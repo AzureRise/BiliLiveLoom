@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows-build-test:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - name: Core unit tests
+        run: cargo test -p blt-core --lib
+      - name: Desktop unit tests
+        run: cargo test -p blt-desktop --bin BiliLive-Tools
+      - name: Compile desktop binaries
+        run: cargo check -p blt-desktop --bins
+      - name: Build release executable
+        run: cargo build --release --locked -p blt-desktop --bin BiliLive-Tools

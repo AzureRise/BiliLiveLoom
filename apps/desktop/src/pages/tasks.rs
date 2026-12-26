@@ -1,0 +1,461 @@
+use crate::app::DesktopApp;
+use crate::async_rt::ToastTone;
+use crate::forms::{TaskGroup, ToolsTab};
+use crate::pages;
+use crate::widgets;
+use blt_core::models::*;
+use cpui::{Align, FileDialog, IconName, Style, TableColumn, Ui};
+
+enum TaskOp {
+    Cancel(String),
+    Retry(String),
+    Move(String, bool),
+}
+
+pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
+    let (window_w, _) = ui.window_size();
+    let detail_width = if window_w < 1250.0 { 344.0 } else { 384.0 };
+    let tasks = app.snapshot.tasks.clone();
+    let query = app.tasks.search.trim().to_lowercase();
+    let group = app.tasks.group;
+    let kind_filter = app.tasks.kind_filter;
+    let mut filtered: Vec<TaskSnapshot> = tasks
+        .iter()
+        .filter(|t| match group {
+            TaskGroup::All => true,
+            TaskGroup::Active => !t.status.is_terminal(),
+            TaskGroup::Finished => t.status.is_terminal(),
+            TaskGroup::Failed => t.status == TaskStatus::Failed,
+        })
+        .filter(|t| kind_filter.is_none_or(|k| t.spec.kind() == k))
+        .filter(|t| {
+            query.is_empty()
+                || t.title.to_lowercase().contains(&query)
+                || t.id.to_lowercase().contains(&query)
+                || t.spec.primary_input().to_lowercase().contains(&query)
+                || t.spec.output_path().unwrap_or("").to_lowercase().contains(&query)
+                || t.error.as_deref().unwrap_or("").to_lowercase().contains(&query)
+                || t.spec.kind().label().contains(&query)
+        })
+        .cloned()
+        .collect();
+    filtered.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+    if app.tasks.selected_id.is_none()
+        || !filtered.iter().any(|t| Some(&t.id) == app.tasks.selected_id.as_ref())
+    {
+        app.tasks.selected_id = filtered.first().map(|t| t.id.clone());
+    }
+    let selected: Option<TaskSnapshot> = app
+        .tasks
+        .selected_id
+        .as_ref()
+        .and_then(|id| tasks.iter().find(|t| &t.id == id).cloned());
+    let unfinished = tasks.iter().filter(|t| t.status.is_terminal()).count();
+    let mut op: Option<TaskOp> = None;
+    let mut remove_selected = false;
+    let mut clear_finished = false;
+    let mut open_path: Option<String> = None;
+    let mut upload_files: Option<Vec<String>> = None;
+    let mut create_burn: Option<BurnSpec> = None;
+    let mut retool: Option<(ToolsTab, String)> = None;
+    let mut retool_encode: Option<EncodeOptions> = None;
+    let mut retool_clip_copy = false;
+    let mut retool_repair_prefer: Option<bool> = None;
+    let mut copy_logs: Option<String> = None;
+    let mut copy_path: Option<String> = None;
+    let paused = app.backend.queue_paused();
+    let mut toggle_pause = false;
+
+    ui.column().fill().px(26).py(20).gap(14).children(|ui| {
+        pages::page_header(ui, "任务队列", app.page.subtitle(), |ui| {
+            let pause_button = ui.button(if paused { "继续队列" } else { "暂停队列" }).small();
+            let pause_button = if paused { pause_button.primary() } else { pause_button.outline() };
+            if pause_button.clicked() {
+                toggle_pause = true;
+            }
+            if ui.button(format!("清除已结束 ({unfinished})")).icon(IconName::Trash).ghost().small().disabled(unfinished == 0).clicked() {
+                clear_finished = true;
+            }
+        });
+        widgets::card(ui, |ui| {
+            ui.row().w_fill().gap(10).items_center().children(|ui| {
+                ui.segmented(&mut app.tasks.group).small().children(|group| {
+                    group.item(TaskGroup::All, "全部");
+                    group.item(TaskGroup::Active, "进行中");
+                    group.item(TaskGroup::Finished, "已结束");
+                    group.item(TaskGroup::Failed, "失败");
+                });
+                let kind_options: Vec<(Option<TaskKind>, &str)> = std::iter::once((None, "全部类型"))
+                    .chain(TaskKind::ALL.iter().map(|k| (Some(*k), k.label())))
+                    .collect();
+                ui.select(&mut app.tasks.kind_filter, &kind_options).w(136);
+                ui.text_input(&mut app.tasks.search).placeholder("搜索标题、路径、ID、错误…").icon(IconName::Search).w_fill().clearable();
+                ui.text(format!("{} / {}", filtered.len(), tasks.len())).text_sm().muted();
+            });
+            if paused {
+                widgets::hint(ui, "队列已暂停：正在运行的任务会继续完成，排队中的任务不会启动。点击右上角“继续队列”恢复（暂停只对本次运行有效）。");
+            }
+        });
+
+        ui.row().w_fill().h_fill().gap(14).items_start().children(|ui| {
+            let t = ui.theme();
+            ui.container(
+                Style::column()
+                    .w_fill()
+                    .h_fill()
+                    .min_h(300.0)
+                    .bg(t.surface)
+                    .border(1, t.border)
+                    .rounded(t.radius_lg)
+                    .overflow_hidden(),
+            )
+            .children(|ui| {
+                if filtered.is_empty() {
+                    ui.container(Style::column().w_fill().h_fill().items_center().justify_center().p(24)).children(|ui| {
+                        if tasks.is_empty() {
+                            widgets::empty_block(ui, IconName::Layers, "还没有任务", "从创作台或媒体工具提交任务，它们会按顺序出现在这里。", None);
+                        } else {
+                            widgets::empty_block(ui, IconName::Search, "没有符合条件的任务", "换一个关键词、类型或状态筛选。", None);
+                        }
+                    });
+                } else {
+                    let columns = [
+                        TableColumn::new("任务"),
+                        TableColumn::new("状态").w(80),
+                        TableColumn::new("进度").w(70).align(Align::End),
+                        TableColumn::new("创建时间").w(106).align(Align::End),
+                    ];
+                    let mut sel_idx = filtered
+                        .iter()
+                        .position(|t| Some(&t.id) == app.tasks.selected_id.as_ref());
+                    let table = ui.table(&columns, filtered.len()).h_fill().selected(&mut sel_idx).row_height(42.0);
+                    table.show(|row, i| {
+                        let task = &filtered[i];
+                        let prefix = if task.origin.is_some() { "订阅 · " } else if task.automated { "自动 · " } else { "" };
+                        row.text(format!("{prefix}{}", task.title));
+                        let (label, color) = match task.status {
+                            TaskStatus::Queued => ("排队中", t.muted_foreground),
+                            TaskStatus::Running => ("处理中", t.accent),
+                            TaskStatus::Succeeded => ("已完成", t.success),
+                            TaskStatus::Failed => ("失败", t.danger),
+                            TaskStatus::Cancelled => ("已取消", t.muted_foreground),
+                        };
+                        row.text(label).text_color(color);
+                        let pct = if task.status == TaskStatus::Succeeded { 100 } else { (task.progress * 100.0).round() as i32 };
+                        row.text(format!("{pct}%")).muted();
+                        row.text(widgets::short_time(task.created_at)).muted();
+                    });
+                    if let Some(i) = sel_idx {
+                        app.tasks.selected_id = Some(filtered[i].id.clone());
+                    }
+                }
+            });
+
+            // ---- Task detail rail ----
+            let t = ui.theme();
+            ui.container(
+                Style::column()
+                    .w(detail_width)
+                    .h_fill()
+                    .min_h(300.0)
+                    .p(16)
+                    .gap(10)
+                    .bg(t.surface)
+                    .border(1, t.border)
+                    .rounded(t.radius_lg)
+                    .overflow_hidden(),
+            )
+            .children(|ui| {
+                let Some(task) = &selected else {
+                    ui.heading("任务详情");
+                    widgets::hint(ui, "从左侧选择一条任务。这里会显示进度、错误、输出文件、完整日志，以及重试和诊断导出。");
+                    return;
+                };
+                ui.row().w_fill().items_start().gap(8).children(|ui| {
+                    ui.column().w_fill().gap(3).children(|ui| {
+                        ui.heading(&task.title);
+                        let origin = task.origin.as_deref().map(|o| format!(" · 来源：{o}")).unwrap_or_default();
+                        ui.text(format!("{} · {}{}", task.spec.kind().label(), widgets::full_time(task.created_at), origin)).text_sm().muted();
+                    });
+                    let (tone, _) = status_tone(task.status);
+                    widgets::badge(ui, task.status.label(), tone);
+                });
+                ui.progress(task.progress).w_fill();
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    ui.text(format!("{:.0}%", task.progress * 100.0)).text_sm().font_medium();
+                    ui.text(&task.stage).text_sm().muted().w_fill().truncate();
+                });
+                if let Some(err) = &task.error {
+                    ui.alert(err).title("任务失败原因").danger();
+                }
+                if let Some(next) = &task.follow_up {
+                    widgets::badge(ui, format!("成功后自动创建：{}", next.kind().label()), widgets::Tone::Accent);
+                }
+                ui.flow().gap(6).items_center().children(|ui| {
+                    match task.status {
+                        TaskStatus::Queued => {
+                            if ui.button("提前").icon(IconName::ArrowUp).outline().small().clicked() { op = Some(TaskOp::Move(task.id.clone(), true)); }
+                            if ui.button("延后").icon(IconName::ArrowDown).outline().small().clicked() { op = Some(TaskOp::Move(task.id.clone(), false)); }
+                            if ui.button("取消").icon(IconName::Stop).danger().small().clicked() { op = Some(TaskOp::Cancel(task.id.clone())); }
+                        }
+                        TaskStatus::Running => {
+                            if ui.button("取消任务").icon(IconName::Stop).danger().small().clicked() { op = Some(TaskOp::Cancel(task.id.clone())); }
+                        }
+                        _ => {
+                            if ui.button("重新运行").icon(IconName::RotateCcw).outline().small().clicked() { op = Some(TaskOp::Retry(task.id.clone())); }
+                            if ui.button("移除记录").icon(IconName::Trash).ghost().small().clicked() { remove_selected = true; }
+                            if ui.button("导出诊断").icon(IconName::Download).ghost().small().clicked() {
+                                ui.show_file_dialog(
+                                    "tasks.diag_export",
+                                    FileDialog::save_file().title("导出任务诊断报告").file_name(format!("blt-diagnostic-{}.json", &task.id[..8.min(task.id.len())])).filter("JSON 报告", &["json"]),
+                                );
+                            }
+                        }
+                    }
+                });
+                ui.separator();
+                let (input_name, input_dir) = split_path(task.spec.primary_input());
+                ui.column().w_fill().gap(1).children(|ui| {
+                    ui.text("输入").text_sm().muted();
+                    ui.text(input_name).text_sm().font_medium().w_fill().truncate();
+                    if !input_dir.is_empty() {
+                        ui.text(input_dir).text_sm().mono().muted().w_fill().truncate();
+                    }
+                });
+                if !task.outputs.is_empty() {
+                    ui.text(format!("输出 · {} 个文件", task.outputs.len())).text_sm().muted();
+                    for output in &task.outputs {
+                        let (name, dir) = split_path(output);
+                        let exists = std::path::Path::new(output).exists();
+                        ui.container(Style::column().w_fill().gap(3).p(8).bg(theme_inset(&t)).rounded(t.radius_sm)).children(|ui| {
+                            ui.row().w_fill().gap(5).items_center().children(|ui| {
+                                ui.column().w_fill().gap(1).children(|ui| {
+                                    ui.text(name).text_sm().font_medium().w_fill().truncate();
+                                    if !dir.is_empty() {
+                                        ui.text(dir).text_sm().mono().muted().w_fill().truncate();
+                                    }
+                                });
+                                if ui.button("复制路径").icon(IconName::Copy).ghost().small().clicked() {
+                                    copy_path = Some(output.clone());
+                                }
+                                if ui.button("打开位置").icon(IconName::FolderOpen).outline().small().disabled(!exists).clicked() {
+                                    open_path = Some(output.clone());
+                                }
+                            });
+                        });
+                    }
+                } else if let Some(out) = task.spec.output_path().filter(|p| !p.trim().is_empty()) {
+                    let (name, dir) = split_path(out);
+                    ui.column().w_fill().gap(1).children(|ui| {
+                        ui.text(if task.status == TaskStatus::Running { "正在写入" } else { "预期输出（完成后出现）" }).text_sm().muted();
+                        ui.text(&name).text_sm().font_medium().w_fill().truncate();
+                        if !dir.is_empty() {
+                            ui.text(&dir).text_sm().mono().muted().w_fill().truncate();
+                        }
+                    });
+                    ui.row().w_fill().gap(6).children(|ui| {
+                        if ui.button("复制输出路径").icon(IconName::Copy).ghost().small().clicked() {
+                            copy_path = Some(out.to_string());
+                        }
+                        let dir_exists = !dir.is_empty() && std::path::Path::new(&dir).is_dir();
+                        if ui.button("打开输出目录").icon(IconName::FolderOpen).ghost().small().disabled(!dir_exists).clicked() {
+                            open_path = Some(dir.clone());
+                        }
+                    });
+                }
+                if task.status == TaskStatus::Succeeded {
+                    ui.flow().gap(6).children(|ui| {
+                        match &task.spec {
+                            TaskSpec::Burn(spec) => {
+                                if ui.button("再压一份").icon(IconName::Film).outline().small().clicked() {
+                                    create_burn = Some(spec.clone());
+                                }
+                                if ui.button("送去上传").icon(IconName::Upload).primary().small().clicked() {
+                                    upload_files = Some(task.outputs.clone());
+                                }
+                            }
+                            TaskSpec::Transcode(spec) => {
+                                if ui.button("送去上传").icon(IconName::Upload).primary().small().clicked() {
+                                    upload_files = Some(task.outputs.clone());
+                                }
+                                if ui.button("用相同参数再转码").icon(IconName::Refresh).outline().small().clicked() {
+                                    retool = Some((ToolsTab::Transcode, spec.input.clone()));
+                                    retool_encode = Some(spec.encode.clone());
+                                }
+                            }
+                            TaskSpec::AudioExtract(spec) => {
+                                if ui.button("打开音频") .icon(IconName::FolderOpen).outline().small().clicked() {
+                                    open_path = task.outputs.first().cloned();
+                                }
+                                let _ = spec;
+                            }
+                            TaskSpec::Clip(spec) => {
+                                if ui.button("用相同素材再切片").icon(IconName::Scissors).outline().small().clicked() {
+                                    retool = Some((ToolsTab::Clip, spec.input.clone()));
+                                    retool_clip_copy = spec.encode.is_none();
+                                    retool_encode = spec.encode.clone();
+                                }
+                            }
+                            TaskSpec::DanmakuConvert(spec) => {
+                                if ui.button("继续生成高能进度").icon(IconName::Flame).outline().small().clicked() {
+                                    retool = Some((ToolsTab::HotProgress, spec.input.clone()));
+                                }
+                            }
+                            TaskSpec::Repair(spec) => {
+                                if ui.button("用相同素材再修复").icon(IconName::Wrench).outline().small().clicked() {
+                                    retool = Some((ToolsTab::Repair, spec.input.clone()));
+                                    retool_repair_prefer = Some(spec.prefer_bililive);
+                                }
+                            }
+                            TaskSpec::Download(_) | TaskSpec::Sync(_) => {
+                                if !task.outputs.is_empty() {
+                                    if ui.button("打开输出位置").icon(IconName::FolderOpen).outline().small().clicked() {
+                                        open_path = task.outputs.first().cloned();
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    });
+                }
+                ui.separator();
+                ui.row().w_fill().items_center().children(|ui| {
+                    ui.text("运行日志").text_sm().muted();
+                    ui.spacer();
+                    if !task.logs.is_empty() {
+                        if ui.button("复制日志").icon(IconName::Copy).ghost().small().clicked() {
+                            copy_logs = Some(task.logs.join("\n"));
+                        }
+                    }
+                });
+                ui.container(Style::column().w_fill().h_fill().min_h(110.0).p(10).bg(theme_inset(&t)).rounded(t.radius)).children(|ui| {
+                    ui.scroll().fill().stick_to_end().children(|ui| {
+                        ui.column().w_fill().gap(3).children(|ui| {
+                            for line in task.logs.iter().rev().take(120).collect::<Vec<_>>().into_iter().rev() {
+                                let is_error = line.contains("失败") || line.contains("Error") || line.contains("error");
+                                if is_error {
+                                    ui.text(line.clone()).text_sm().mono().w_fill().text_color(t.danger);
+                                } else {
+                                    ui.text(line.clone()).text_sm().mono().w_fill();
+                                }
+                            }
+                        });
+                    });
+                });
+            });
+        });
+    });
+
+    if clear_finished {
+        app.confirm_clear_tasks = true;
+    }
+    if toggle_pause {
+        app.backend.set_queue_paused(!paused);
+        app.async_rt.toast(
+            if paused { "队列已继续" } else { "队列已暂停" },
+            if paused { "排队中的任务会按并发上限继续启动".to_string() } else { "运行中的任务继续完成；排队任务保留在原位".to_string() },
+            ToastTone::Info,
+        );
+    }
+    if remove_selected {
+        if let Some(id) = app.tasks.selected_id.clone() {
+            app.confirm_task_remove = Some(id);
+        }
+    }
+    if let Some(path) = open_path {
+        if let Err(err) = blt_core::fsutil::reveal_path(std::path::Path::new(&path)) {
+            app.async_rt.toast("无法打开位置", err, ToastTone::Warning);
+        }
+    }
+    if let Some(text) = copy_logs {
+        ui.copy_text(text);
+        app.async_rt.toast("日志已复制到剪贴板", "", ToastTone::Info);
+    }
+    if let Some(text) = copy_path {
+        ui.copy_text(text);
+        app.async_rt.toast("路径已复制到剪贴板", "", ToastTone::Info);
+    }
+    if let Some(spec) = create_burn {
+        app.create.tab = crate::forms::CreateTab::Encode;
+        app.use_in_create(&spec.input, Some(&spec.subtitle));
+        app.create.encode = spec.encode;
+        app.create.danmaku = spec.danmaku;
+        app.create.subtitle_offset = spec.subtitle_offset_seconds;
+        app.create.trim_enabled = spec.trim_duration.is_some();
+        app.create.trim_start = spec.trim_start;
+        if let Some(d) = spec.trim_duration { app.create.trim_duration = d; }
+        app.create.fonts_dir = spec.fonts_dir;
+    }
+    if let Some((tab, input)) = retool {
+        app.use_in_tools(tab, &input);
+        if let Some(encode) = retool_encode {
+            match tab {
+                ToolsTab::Transcode => app.tools.encode = encode,
+                ToolsTab::Clip => {
+                    app.tools.clip_encode = encode;
+                    app.tools.clip_reencode = !retool_clip_copy;
+                }
+                _ => {}
+            }
+        }
+        if let Some(prefer) = retool_repair_prefer {
+            app.tools.repair_prefer_bililive = prefer;
+            app.tools.output_edited = false;
+            app.tools.output.clear();
+            app.tools.sync_output(&app.backend);
+        }
+    }
+    if let Some(outputs) = upload_files {
+        let files = outputs.into_iter().filter(|p| std::path::Path::new(p).is_file()).collect();
+        app.use_in_upload(files, selected.as_ref().map(|t| t.title.clone()));
+    }
+    if let Some(op) = op {
+        match op {
+            TaskOp::Cancel(id) => {
+                if let Err(err) = app.backend.cancel_task(&id) {
+                    app.async_rt.toast("无法取消任务", err, ToastTone::Warning);
+                }
+            }
+            TaskOp::Retry(id) => match app.backend.retry_task(&id) {
+                Ok(task) => {
+                    app.tasks.selected_id = Some(task.id);
+                    app.async_rt.toast("已创建新的重试任务", "", ToastTone::Success);
+                }
+                Err(err) => app.async_rt.toast("无法重新运行任务", err, ToastTone::Warning),
+            },
+            TaskOp::Move(id, up) => {
+                if let Err(err) = app.backend.move_queued_task(&id, up) {
+                    app.async_rt.toast("无法调整队列顺序", err, ToastTone::Warning);
+                }
+            }
+        }
+    }
+}
+
+fn status_tone(status: TaskStatus) -> (widgets::Tone, ()) {
+    match status {
+        TaskStatus::Queued => (widgets::Tone::Neutral, ()),
+        TaskStatus::Running => (widgets::Tone::Accent, ()),
+        TaskStatus::Succeeded => (widgets::Tone::Success, ()),
+        TaskStatus::Failed => (widgets::Tone::Danger, ()),
+        TaskStatus::Cancelled => (widgets::Tone::Neutral, ()),
+    }
+}
+
+fn theme_inset(t: &cpui::Theme) -> cpui::Color {
+    t.background.mix(t.foreground, 0.03)
+}
+
+fn split_path(path: &str) -> (String, String) {
+    let p = std::path::Path::new(path);
+    let name = p
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| path.to_string());
+    let dir = p
+        .parent()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    (name, dir)
+}

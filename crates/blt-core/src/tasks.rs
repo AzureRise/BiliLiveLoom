@@ -1,0 +1,1388 @@
+//! Task workers: build an explicit plan, run external tools with progress and
+//! cancellation, validate outputs, and only then atomically publish files.
+
+use crate::backend::Inner;
+use crate::biliup;
+use crate::danmaku::{
+    blacklist_text, build_convert_args, generate_hot_progress, activity_times, render_hot_progress, shift_ass, shift_srt,
+};
+use crate::ffmpeg::{
+    build_audio_extract_args, build_burn_args, build_burn_overlay_args, build_clip_args, build_merge_args,
+    build_repair_args, build_transcode_args, effective_duration, parse_progress_line,
+};
+use crate::fsutil::{
+    check_destination, check_source, ensure_dir, replace_file, task_temp_for, verify_output,
+};
+use crate::media::{probe_duration, probe_media, MediaInfo};
+use crate::models::*;
+use crate::process::{run_streaming, CancelToken};
+use crate::sync::{execute_plan, plan_sync};
+use crate::tools;
+use serde_json::Value;
+use std::collections::VecDeque;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+pub(crate) struct TaskRunResult {
+    pub status: TaskStatus,
+    pub error: Option<String>,
+    pub outputs: Vec<String>,
+    pub stage: String,
+    /// Whether the task services should raise a completion notification.
+    pub notify: bool,
+}
+
+impl TaskRunResult {
+    pub fn succeeded(outputs: Vec<String>, stage: &str) -> Self {
+        Self {
+            status: TaskStatus::Succeeded,
+            error: None,
+            outputs,
+            stage: stage.into(),
+            notify: true,
+        }
+    }
+    pub fn failed(error: impl Into<String>) -> Self {
+        Self {
+            status: TaskStatus::Failed,
+            error: Some(error.into()),
+            outputs: Vec::new(),
+            stage: "失败".into(),
+            notify: true,
+        }
+    }
+    pub fn cancelled() -> Self {
+        Self {
+            status: TaskStatus::Cancelled,
+            error: None,
+            outputs: Vec::new(),
+            stage: "已取消".into(),
+            notify: false,
+        }
+    }
+}
+
+enum ExecError {
+    Cancelled,
+    Failed(String),
+    /// Failed after some outputs were already committed (e.g. WebDAV partial
+    /// upload). The output list stays visible in the task detail for recovery.
+    FailedWithOutputs(String, Vec<String>),
+}
+
+impl From<String> for ExecError {
+    fn from(value: String) -> Self {
+        ExecError::Failed(value)
+    }
+}
+
+impl From<&str> for ExecError {
+    fn from(value: &str) -> Self {
+        ExecError::Failed(value.to_string())
+    }
+}
+
+impl From<std::io::Error> for ExecError {
+    fn from(value: std::io::Error) -> Self {
+        ExecError::Failed(value.to_string())
+    }
+}
+
+struct Scratch {
+    dir: PathBuf,
+}
+
+impl Scratch {
+    fn new(inner: &Inner, task_id: &str) -> Result<Self, String> {
+        let dir = inner.data_dir.join("tmp").join(task_id);
+        if dir.exists() {
+            let _ = fs::remove_dir_all(&dir);
+        }
+        fs::create_dir_all(&dir).map_err(|e| format!("无法创建任务临时目录：{e}"))?;
+        Ok(Self { dir })
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn abs_path(text: &str) -> String {
+    std::path::absolute(Path::new(text))
+        .unwrap_or_else(|_| PathBuf::from(text))
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn output_text(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+/// Execute a task synchronously on a dedicated queue worker thread.
+pub(crate) fn run_task(inner: &Arc<Inner>, id: &str, spec: &TaskSpec, cancel: &CancelToken) -> TaskRunResult {
+    inner.log_task(id, &format!("[开始] {}", task_intro(spec)));
+    if let Err(err) = validate_spec(spec) {
+        return TaskRunResult::failed(err);
+    }
+    if let Err(err) = validate_io_targets(spec) {
+        return TaskRunResult::failed(err);
+    }
+    let result = match spec {
+        TaskSpec::Transcode(s) => run_transcode(inner, id, s, cancel),
+        TaskSpec::Burn(s) => run_burn(inner, id, s, cancel),
+        TaskSpec::DanmakuConvert(s) => run_convert(inner, id, s, cancel),
+        TaskSpec::AudioExtract(s) => run_audio(inner, id, s, cancel),
+        TaskSpec::Merge(s) => run_merge(inner, id, s, cancel),
+        TaskSpec::Repair(s) => run_repair(inner, id, s, cancel),
+        TaskSpec::Clip(s) => run_clip(inner, id, s, cancel),
+        TaskSpec::HotProgress(s) => run_hot_progress(inner, id, s, cancel),
+        TaskSpec::Download(s) => run_download(inner, id, s, cancel),
+        TaskSpec::Upload(s) => run_upload(inner, id, s, cancel),
+        TaskSpec::Sync(s) => run_sync(inner, id, s, cancel),
+        TaskSpec::Webdav(s) => run_webdav(inner, id, s, cancel),
+    };
+    match result {
+        Ok((outputs, stage)) => {
+            inner.progress_task(id, 1.0, &stage);
+            TaskRunResult::succeeded(outputs, &stage)
+        }
+        Err(ExecError::Cancelled) => TaskRunResult::cancelled(),
+        Err(ExecError::Failed(message)) => TaskRunResult::failed(message),
+        Err(ExecError::FailedWithOutputs(message, outputs)) => {
+            let mut result = TaskRunResult::failed(message);
+            result.outputs = outputs;
+            result.stage = "部分完成，失败".into();
+            result
+        }
+    }
+}
+
+/// Validate filesystem-level safety rules shared by the queue entry point and
+/// the worker. Kept separate from `validate_spec` because it reads paths.
+pub(crate) fn validate_io_targets(spec: &TaskSpec) -> Result<(), String> {
+    let check = |output: &str, inputs: &[&str]| -> Result<(), String> {
+        let input_paths: Vec<&Path> = inputs.iter().map(|p| Path::new(*p)).collect();
+        crate::fsutil::check_output_not_input(Path::new(output), &input_paths)
+    };
+    match spec {
+        TaskSpec::Transcode(s) => check(&s.output, &[&s.input]),
+        TaskSpec::Burn(s) => check(&s.output, &[&s.input]),
+        TaskSpec::DanmakuConvert(s) => check(&s.output, &[&s.input]),
+        TaskSpec::AudioExtract(s) => check(&s.output, &[&s.input]),
+        TaskSpec::Merge(s) => check(&s.output, &s.inputs.iter().map(String::as_str).collect::<Vec<_>>()),
+        TaskSpec::Repair(s) => check(&s.output, &[&s.input]),
+        TaskSpec::Clip(s) => check(&s.output, &[&s.input]),
+        TaskSpec::HotProgress(s) => check(&s.output, &[&s.input]),
+        TaskSpec::Download(_) | TaskSpec::Upload(_) | TaskSpec::Sync(_) | TaskSpec::Webdav(_) => Ok(()),
+    }
+}
+
+fn task_intro(spec: &TaskSpec) -> String {
+    match spec {
+        TaskSpec::Transcode(s) => format!("转码 {} → {}", s.input, s.output),
+        TaskSpec::Burn(s) => format!("弹幕压制 {}（{}）→ {}", s.input, s.subtitle, s.output),
+        TaskSpec::DanmakuConvert(s) => format!("XML 弹幕转 ASS {} → {}", s.input, s.output),
+        TaskSpec::AudioExtract(s) => format!("提取音频 {} → {}", s.input, s.output),
+        TaskSpec::Merge(s) => format!("合并 {} 个视频 → {}", s.inputs.len(), s.output),
+        TaskSpec::Repair(s) => format!("修复 {} → {}", s.input, s.output),
+        TaskSpec::Clip(s) => format!("切片 {}（起点 {:.2}s）→ {}", s.input, s.start_seconds, s.output),
+        TaskSpec::HotProgress(s) => format!("生成高能进度 PNG {} → {}", s.input, s.output),
+        TaskSpec::Download(s) => format!("下载 {} → {}", s.url, s.output_dir),
+        TaskSpec::Upload(s) if s.append_only || !s.append_to.trim().is_empty() => {
+            format!("追加 {} 个分 P 到已有稿件 {}", s.files.len(), s.append_to.trim())
+        }
+        TaskSpec::Upload(s) => format!("上传 {} 个文件：{}", s.files.len(), s.title),
+        TaskSpec::Sync(s) => format!("同步 {} → {}", s.source, s.destination),
+        TaskSpec::Webdav(s) => format!("WebDAV 同步 {} → {}", s.source, s.base_url),
+    }
+}
+
+struct FfmpegRun {
+    success: bool,
+    cancelled: bool,
+    code: Option<i32>,
+    tail: String,
+}
+
+/// Run FFmpeg with `-progress pipe:1`, parsing out_time/speed on stdout and
+/// keeping a short stderr tail for a useful error message.
+fn run_ffmpeg(
+    inner: &Arc<Inner>,
+    id: &str,
+    ffmpeg: &Path,
+    args: &[String],
+    total_duration: Option<f64>,
+    progress_base: f64,
+    progress_span: f64,
+    cancel: &CancelToken,
+) -> Result<FfmpegRun, ExecError> {
+    inner.log_task(id, &format!("[命令] {} {}", ffmpeg.display(), args.join(" ")));
+    let mut command = Command::new(ffmpeg);
+    command.args(args);
+    let mut last_out_seconds = 0.0f64;
+    let mut last_speed = String::new();
+    let mut stderr_tail: VecDeque<String> = VecDeque::new();
+    let mut stage_tick = Instant::now();
+    let outcome = run_streaming(command, cancel, |line, is_err| {
+        if is_err {
+            if !line.trim().is_empty() {
+                stderr_tail.push_back(line.trim().to_string());
+                while stderr_tail.len() > 8 {
+                    stderr_tail.pop_front();
+                }
+                if stderr_tail.len() <= 2 || line.contains("Error") || line.contains("error") || line.contains("Invalid") {
+                    inner.log_task(id, line);
+                }
+            }
+            return;
+        }
+        if let Some((key, value)) = parse_progress_line(line) {
+            match key {
+                "out_time_us" | "out_time_ms" => {
+                    if let Ok(micros) = value.parse::<f64>() {
+                        last_out_seconds = micros / 1_000_000.0;
+                    }
+                }
+                "out_time" => {
+                    if let Some(sec) = parse_clock_time(value) {
+                        last_out_seconds = sec;
+                    }
+                }
+                "speed" => {
+                    last_speed = value.to_string();
+                }
+                "progress" => {
+                    if stage_tick.elapsed() >= Duration::from_millis(300) {
+                        stage_tick = Instant::now();
+                        let stage = if total_duration.is_some() {
+                            format!(
+                                "编码中 · {} · 已处理 {}{}",
+                                if last_speed.is_empty() { "—" } else { &last_speed },
+                                human_duration(last_out_seconds),
+                                if total_duration.is_some() { format!(" / {}", human_duration(total_duration.unwrap_or(0.0))) } else { String::new() }
+                            )
+                        } else {
+                            format!("处理中 · 已处理 {}{}", human_duration(last_out_seconds), if last_speed.is_empty() { String::new() } else { format!(" · {}", last_speed) })
+                        };
+                        let fraction = total_duration
+                            .filter(|d| *d > 0.0)
+                            .map(|d| progress_base + progress_span * (last_out_seconds / d).clamp(0.0, 1.0))
+                            .unwrap_or(progress_base);
+                        inner.progress_task(id, fraction, &stage);
+                    }
+                }
+                _ => {}
+            }
+        } else if !line.trim().is_empty() {
+            inner.log_task(id, line);
+        }
+    });
+    let outcome = match outcome {
+        Ok(o) => o,
+        Err(err) => return Err(ExecError::Failed(err)),
+    };
+    let tail: Vec<String> = stderr_tail.into_iter().collect();
+    Ok(FfmpegRun {
+        success: outcome.success,
+        cancelled: outcome.cancelled || cancel.is_cancelled(),
+        code: outcome.code,
+        tail: tail.join(" | "),
+    })
+}
+
+fn parse_clock_time(text: &str) -> Option<f64> {
+    let mut parts = text.trim().split(':');
+    let h: f64 = parts.next()?.parse().ok()?;
+    let m: f64 = parts.next()?.parse().ok()?;
+    let s: f64 = parts.next()?.parse().ok()?;
+    Some(h * 3600.0 + m * 60.0 + s)
+}
+
+fn ffmpeg_path(inner: &Inner) -> Result<PathBuf, ExecError> {
+    let settings = inner.settings.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    tools::resolve(&settings).ffmpeg().map(Path::to_path_buf).map_err(ExecError::Failed)
+}
+
+fn ffprobe_path(inner: &Inner) -> Option<PathBuf> {
+    let settings = inner.settings.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    tools::resolve(&settings).ffprobe
+}
+
+fn duration_of(ffprobe: Option<&Path>, input: &Path) -> Option<f64> {
+    let ffprobe = ffprobe?;
+    probe_duration(ffprobe, input).ok().filter(|d| d.is_finite() && *d > 0.0)
+}
+
+fn publish_temp(temp: &Path, dest: &Path, overwrite: bool) -> Result<String, String> {
+    verify_output(temp)?;
+    if dest.exists() && !overwrite {
+        return Err(format!("输出文件在任务执行期间出现：{}，未覆盖它。", dest.display()));
+    }
+    replace_file(temp, dest).map_err(|e| format!("发布输出失败 {}：{e}", dest.display()))?;
+    Ok(output_text(dest))
+}
+
+fn cancelled() -> ExecError {
+    ExecError::Cancelled
+}
+
+// ---------------------------------------------------------------------------
+// FFmpeg pipelines
+// ---------------------------------------------------------------------------
+
+fn run_transcode(inner: &Arc<Inner>, id: &str, spec: &TranscodeSpec, cancel: &CancelToken) -> Result<(Vec<String>, String), ExecError> {
+    let input = Path::new(&spec.input);
+    check_source(input, "输入视频")?;
+    let dest = Path::new(&spec.output);
+    check_destination(dest, spec.overwrite)?;
+    let ffmpeg = ffmpeg_path(inner)?;
+    let ffprobe = ffprobe_path(inner);
+    inner.progress_task(id, 0.02, "读取媒体信息");
+    let source_duration = duration_of(ffprobe.as_deref(), input);
+    let total = effective_duration(source_duration, spec.trim_start, spec.trim_duration);
+    if let Some(parent) = dest.parent() {
+        ensure_dir(parent)?;
+    }
+    let temp = task_temp_for(dest, id);
+    let _ = fs::remove_file(&temp);
+    let args = build_transcode_args(spec, &temp)?;
+    inner.progress_task(id, 0.05, "启动 FFmpeg 转码");
+    let run = run_ffmpeg(inner, id, &ffmpeg, &args, total, 0.05, 0.93, cancel)?;
+    if run.cancelled {
+        let _ = fs::remove_file(&temp);
+        return Err(cancelled());
+    }
+    if !run.success {
+        let _ = fs::remove_file(&temp);
+        return Err(ExecError::Failed(format!("FFmpeg 转码失败（退出码 {:?}）：{}", run.code, run.tail)));
+    }
+    inner.progress_task(id, 0.985, "校验并发布输出");
+    let published = match publish_temp(&temp, dest, spec.overwrite) {
+        Ok(path) => path,
+        Err(err) => {
+            let _ = fs::remove_file(&temp);
+            return Err(ExecError::Failed(err));
+        }
+    };
+    Ok((vec![published], "已完成".into()))
+}
+
+fn run_clip(inner: &Arc<Inner>, id: &str, spec: &ClipSpec, cancel: &CancelToken) -> Result<(Vec<String>, String), ExecError> {
+    let input = Path::new(&spec.input);
+    check_source(input, "输入视频")?;
+    let dest = Path::new(&spec.output);
+    check_destination(dest, spec.overwrite)?;
+    let ffmpeg = ffmpeg_path(inner)?;
+    let ffprobe = ffprobe_path(inner);
+    let source_duration = duration_of(ffprobe.as_deref(), input);
+    let total = effective_duration(source_duration, spec.start_seconds, spec.duration_seconds);
+    if let Some(d) = source_duration {
+        if spec.start_seconds >= d {
+            return Err(ExecError::Failed(format!("切片起点 {:.2}s 超过素材时长 {:.2}s", spec.start_seconds, d)));
+        }
+    }
+    if let Some(parent) = dest.parent() {
+        ensure_dir(parent)?;
+    }
+    let temp = task_temp_for(dest, id);
+    let _ = fs::remove_file(&temp);
+    let args = build_clip_args(spec, &temp)?;
+    inner.progress_task(id, 0.05, if spec.encode.is_some() { "启动精确切片（重新编码）" } else { "启动快速切片（复制码流）" });
+    let run = run_ffmpeg(inner, id, &ffmpeg, &args, total, 0.05, 0.93, cancel)?;
+    if run.cancelled {
+        let _ = fs::remove_file(&temp);
+        return Err(cancelled());
+    }
+    if !run.success {
+        let _ = fs::remove_file(&temp);
+        return Err(ExecError::Failed(format!("FFmpeg 切片失败（退出码 {:?}）：{}", run.code, run.tail)));
+    }
+    inner.progress_task(id, 0.985, "校验并发布切片");
+    let published = match publish_temp(&temp, dest, spec.overwrite) {
+        Ok(p) => p,
+        Err(err) => { let _ = fs::remove_file(&temp); return Err(ExecError::Failed(err)); }
+    };
+    Ok((vec![published], "已完成".into()))
+}
+
+fn write_subtitle_blacklist(tmpdir: &Path, options: &DanmakuOptions) -> Result<Option<PathBuf>, String> {
+    match blacklist_text(options) {
+        None => Ok(None),
+        Some(text) => {
+            let path = tmpdir.join("blacklist.txt");
+            fs::write(&path, text).map_err(|e| format!("无法写入弹幕黑名单临时文件：{e}"))?;
+            Ok(Some(path))
+        }
+    }
+}
+
+fn convert_xml_to_ass(
+    inner: &Arc<Inner>,
+    id: &str,
+    danmaku_factory: &Path,
+    input: &Path,
+    output: &Path,
+    options: &DanmakuOptions,
+    blacklist: Option<&Path>,
+    cancel: &CancelToken,
+) -> Result<(), ExecError> {
+    let args = build_convert_args(input, output, options, blacklist)?;
+    let mut cmd = Command::new(danmaku_factory);
+    cmd.args(&args);
+    inner.log_task(id, &format!("[命令] {} {}", danmaku_factory.display(), args.join(" ")));
+    let outcome = run_streaming(cmd, cancel, |line, _| {
+        if !line.trim().is_empty() {
+            inner.log_task(id, line);
+        }
+    })
+    .map_err(ExecError::Failed)?;
+    if outcome.cancelled || cancel.is_cancelled() {
+        return Err(cancelled());
+    }
+    if !outcome.success {
+        return Err(ExecError::Failed(format!(
+            "DanmakuFactory 失败（退出码 {:?}）。请检查 XML 是否有效、字体是否存在，以及输出目录是否可写。",
+            outcome.code
+        )));
+    }
+    verify_output(output)?;
+    Ok(())
+}
+
+fn run_convert(inner: &Arc<Inner>, id: &str, spec: &DanmakuConvertSpec, cancel: &CancelToken) -> Result<(Vec<String>, String), ExecError> {
+    let input = Path::new(&spec.input);
+    check_source(input, "XML 弹幕文件")?;
+    let dest = Path::new(&spec.output);
+    check_destination(dest, spec.overwrite)?;
+    let danmaku = inner.data_dir.clone();
+    let _ = danmaku;
+    let settings = inner.settings.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    let factory = tools::resolve(&settings).danmaku_factory().map_err(|e| ExecError::Failed(e))?.to_path_buf();
+    let scratch = Scratch::new(inner, id).map_err(ExecError::Failed)?;
+    inner.progress_task(id, 0.05, "解析 XML 并生成 ASS");
+    if let Some(parent) = dest.parent() { ensure_dir(parent)?; }
+    let temp = task_temp_for(dest, id);
+    let _ = fs::remove_file(&temp);
+    let blacklist = write_subtitle_blacklist(&scratch.dir, &spec.options)?;
+    let result = convert_xml_to_ass(inner, id, &factory, input, &temp, &spec.options, blacklist.as_deref(), cancel);
+    if let Err(err) = result {
+        let _ = fs::remove_file(&temp);
+        return Err(err);
+    }
+    inner.progress_task(id, 0.9, "校验 ASS 并发布");
+    let published = match publish_temp(&temp, dest, spec.overwrite) {
+        Ok(p) => p,
+        Err(err) => { let _ = fs::remove_file(&temp); return Err(ExecError::Failed(err)); }
+    };
+    inner.log_task(id, &format!("[输出] {published}"));
+    Ok((vec![published], "已完成".into()))
+}
+
+fn run_burn(inner: &Arc<Inner>, id: &str, spec: &BurnSpec, cancel: &CancelToken) -> Result<(Vec<String>, String), ExecError> {
+    let input = Path::new(&spec.input);
+    let subtitle = Path::new(&spec.subtitle);
+    check_source(input, "输入视频")?;
+    check_source(subtitle, "弹幕/字幕文件")?;
+    let dest = Path::new(&spec.output);
+    check_destination(dest, spec.overwrite)?;
+    let settings = inner.settings.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    let resolved = tools::resolve(&settings);
+    let ffmpeg = resolved.ffmpeg().map_err(|e| ExecError::Failed(e))?.to_path_buf();
+    let ffprobe = resolved.ffprobe.clone();
+    let scratch = Scratch::new(inner, id).map_err(ExecError::Failed)?;
+    let ext = extension_lower(&spec.subtitle);
+    let subtitle_relative = if ext == "xml" {
+        inner.progress_task(id, 0.03, "用 DanmakuFactory 转换 XML");
+        let factory = resolved.danmaku_factory().map_err(|e| ExecError::Failed(e))?.to_path_buf();
+        let blacklist = write_subtitle_blacklist(&scratch.dir, &spec.danmaku)?;
+        let ass_path = scratch.dir.join("sub.ass");
+        convert_xml_to_ass(inner, id, &factory, subtitle, &ass_path, &spec.danmaku, blacklist.as_deref(), cancel)?;
+        if spec.subtitle_offset_seconds != 0.0 {
+            // DanmakuFactory always writes the XML clock; apply the requested
+            // subtitle offset after conversion, exactly as for plain ASS input.
+            let text = fs::read_to_string(&ass_path)
+                .map_err(|e| ExecError::Failed(format!("无法读取刚生成的 ASS：{e}")))?;
+            let shifted = shift_ass(&text, spec.subtitle_offset_seconds).map_err(ExecError::Failed)?;
+            fs::write(&ass_path, shifted)
+                .map_err(|e| ExecError::Failed(format!("无法写回偏移后的 ASS：{e}")))?;
+        }
+        "sub.ass".to_string()
+    } else if ext == "ass" || ext == "ssa" {
+        let text = fs::read_to_string(subtitle).map_err(|e| ExecError::Failed(format!("无法读取 ASS 字幕：{e}")))?;
+        let shifted = if spec.subtitle_offset_seconds != 0.0 {
+            shift_ass(&text, spec.subtitle_offset_seconds).map_err(ExecError::Failed)?
+        } else {
+            text
+        };
+        fs::write(scratch.dir.join("sub.ass"), shifted).map_err(|e| ExecError::Failed(format!("无法写入临时字幕：{e}")))?;
+        "sub.ass".to_string()
+    } else if ext == "srt" {
+        let text = fs::read_to_string(subtitle).map_err(|e| ExecError::Failed(format!("无法读取 SRT 字幕：{e}")))?;
+        let shifted = if spec.subtitle_offset_seconds != 0.0 {
+            shift_srt(&text, spec.subtitle_offset_seconds).map_err(ExecError::Failed)?
+        } else {
+            text
+        };
+        fs::write(scratch.dir.join("sub.srt"), shifted).map_err(|e| ExecError::Failed(format!("无法写入临时字幕：{e}")))?;
+        "sub.srt".to_string()
+    } else {
+        return Err(ExecError::Failed("字幕只支持 .xml、.ass、.ssa、.srt".into()));
+    };
+    let overlay_layout = if let Some(overlay) = &spec.hot_progress_overlay {
+        let probe = ffprobe.as_deref().ok_or_else(|| ExecError::Failed("高能进度叠加需要 ffprobe 才能读取视频宽度与时长".into()))?;
+        let info = crate::media::probe_media(probe, input)
+            .map_err(|e| ExecError::Failed(format!("读取高能进度叠加所需的视频信息失败：{e}")))?;
+        // The PNG is overlaid after any encode.resolution scale/pad, so draw
+        // it at the final display width (or source width when not resizing).
+        let width = spec.encode.resolution.map(|[w, _]| w).unwrap_or_else(|| info.width.unwrap_or(0));
+        if !(100..=8000).contains(&width) {
+            return Err(ExecError::Failed("无法读取视频宽度（高能进度叠加需要 100–8000 像素宽）".into()));
+        }
+        let duration = info.duration_seconds
+            .or_else(|| duration_of(ffprobe.as_deref(), input))
+            .filter(|d| d.is_finite() && *d > 0.0)
+            .ok_or_else(|| ExecError::Failed("无法读取视频时长，不能生成高能进度叠加".into()))?;
+        inner.progress_task(id, 0.09, "生成高能进度叠加图层");
+        let progress_png = scratch.dir.join("hot_progress.png");
+        // Use the already prepared subtitle in scratch: it has the subtitle
+        // offset applied (XML/ASS/SRT), so the activity curve follows what is
+        // actually burned on screen. SRT cue starts are supported too.
+        let times_path = scratch.dir.join(&subtitle_relative);
+        // Align the progress layer with the output window: bucket only the
+        // trimmed range (shifted to output time zero), stretch the wipe to its
+        // duration, and delay its PTS by trim_start so output-side -ss lands on
+        // the first animation frame.
+        let progress_start = spec.trim_start.max(0.0);
+        if progress_start >= duration {
+            return Err(ExecError::Failed(format!("裁剪起点 {progress_start:.3}s 超出源视频时长 {duration:.3}s，无法叠加快能进度")));
+        }
+        let remaining = (duration - progress_start).max(0.001);
+        // Never stretch the wipe beyond what the source can actually emit
+        // when trim_duration asks for more than the remaining duration.
+        let timeline_duration = spec.trim_duration.map(|d| d.min(remaining)).unwrap_or(remaining).max(0.001);
+        let hp_spec = HotProgressSpec {
+            input: times_path.to_string_lossy().into_owned(),
+            output: progress_png.to_string_lossy().into_owned(),
+            width,
+            height: overlay.height,
+            interval_seconds: overlay.interval_seconds,
+            duration_seconds: timeline_duration,
+            color: overlay.color.clone(),
+            fill_color: overlay.fill_color.clone(),
+            overwrite: true,
+        };
+        let times: Vec<f64> = activity_times(&times_path).map_err(ExecError::Failed)?
+            .into_iter()
+            .map(|time| time - progress_start)
+            .filter(|time| *time >= 0.0 && *time < timeline_duration)
+            .collect();
+        let bytes = render_hot_progress(&hp_spec, &times).map_err(ExecError::Failed)?;
+        fs::write(&progress_png, &bytes)
+            .map_err(|e| ExecError::Failed(format!("写入临时高能进度图层失败：{e}")))?;
+        Some((width, timeline_duration, progress_start))
+    } else {
+        None
+    };
+    if let Some(parent) = dest.parent() { ensure_dir(parent)?; }
+    let temp = task_temp_for(dest, id);
+    let temp_abs = PathBuf::from(abs_path(&output_text(&temp)));
+    let _ = fs::remove_file(&temp);
+    let total = effective_duration(
+        duration_of(ffprobe.as_deref(), input),
+        spec.trim_start,
+        spec.trim_duration,
+    );
+    // Run FFmpeg inside the scratch dir so the filtergraph only sees a simple
+    // relative subtitle filename (no drive colon / spaces to mis-parse).
+    let fonts_dir = if spec.fonts_dir.trim().is_empty() { String::new() } else { abs_path(spec.fonts_dir.trim()) };
+    let adjusted = BurnSpec {
+        input: abs_path(&spec.input),
+        subtitle: abs_path(&spec.subtitle),
+        output: output_text(&temp_abs),
+        encode: spec.encode.clone(),
+        danmaku: spec.danmaku.clone(),
+        subtitle_offset_seconds: spec.subtitle_offset_seconds,
+        trim_start: spec.trim_start,
+        trim_duration: spec.trim_duration,
+        fonts_dir,
+        overwrite: spec.overwrite,
+        hot_progress_overlay: spec.hot_progress_overlay.clone(),
+    };
+    let args = if let Some((width, duration, progress_start)) = overlay_layout {
+        build_burn_overlay_args(&adjusted, &temp_abs, &subtitle_relative, "hot_progress.png", width, duration, progress_start)?
+    } else {
+        build_burn_args(&adjusted, &temp_abs, &subtitle_relative)?
+    };
+    inner.progress_task(id, 0.22, "启动 FFmpeg 弹幕压制");
+    inner.log_task(id, &format!("[工作目录] {}", scratch.dir.display()));
+    let mut command = Command::new(&ffmpeg);
+    command.args(&args).current_dir(&scratch.dir);
+    // Reuse the progress parser by routing through a small local adaptation:
+    // run_ffmpeg currently spawns its own command, so implement the loop via a
+    // sibling helper that accepts a prepared Command.
+    let run = run_prepared_ffmpeg(inner, id, command, total, 0.22, 0.75, cancel)?;
+    if run.cancelled {
+        let _ = fs::remove_file(&temp);
+        return Err(cancelled());
+    }
+    if !run.success {
+        let _ = fs::remove_file(&temp);
+        return Err(ExecError::Failed(format!("FFmpeg 弹幕压制失败（退出码 {:?}）：{}", run.code, run.tail)));
+    }
+    inner.progress_task(id, 0.985, "校验并发布压制视频");
+    let published = match publish_temp(&temp, dest, spec.overwrite) {
+        Ok(p) => p,
+        Err(err) => { let _ = fs::remove_file(&temp); return Err(ExecError::Failed(err)); }
+    };
+    inner.log_task(id, &format!("[输出] {published}"));
+    Ok((vec![published], "已完成".into()))
+}
+
+/// Same as `run_ffmpeg`, but for an already prepared `Command` (e.g. with a
+/// custom working directory for libass).
+fn run_prepared_ffmpeg(
+    inner: &Arc<Inner>,
+    id: &str,
+    command: Command,
+    total_duration: Option<f64>,
+    progress_base: f64,
+    progress_span: f64,
+    cancel: &CancelToken,
+) -> Result<FfmpegRun, ExecError> {
+    let mut last_out_seconds = 0.0f64;
+    let mut last_speed = String::new();
+    let mut stderr_tail: VecDeque<String> = VecDeque::new();
+    let mut stage_tick = Instant::now();
+    let outcome = run_streaming(command, cancel, |line, is_err| {
+        if is_err {
+            if !line.trim().is_empty() {
+                stderr_tail.push_back(line.trim().to_string());
+                while stderr_tail.len() > 8 { stderr_tail.pop_front(); }
+                if stderr_tail.len() <= 2 || line.contains("Error") || line.contains("error") || line.contains("Invalid") {
+                    inner.log_task(id, line);
+                }
+            }
+            return;
+        }
+        if let Some((key, value)) = parse_progress_line(line) {
+            match key {
+                "out_time_us" | "out_time_ms" => {
+                    if let Ok(micros) = value.parse::<f64>() { last_out_seconds = micros / 1_000_000.0; }
+                }
+                "out_time" => { if let Some(sec) = parse_clock_time(value) { last_out_seconds = sec; } }
+                "speed" => last_speed = value.to_string(),
+                "progress" => {
+                    if stage_tick.elapsed() >= Duration::from_millis(300) {
+                        stage_tick = Instant::now();
+                        let stage = format!("压制中 · {} · 已处理 {}{}", if last_speed.is_empty() { "—" } else { &last_speed }, human_duration(last_out_seconds), total_duration.map(|d| format!(" / {}", human_duration(d))).unwrap_or_default());
+                        let fraction = total_duration.filter(|d| *d > 0.0).map(|d| progress_base + progress_span * (last_out_seconds / d).clamp(0.0, 1.0)).unwrap_or(progress_base);
+                        inner.progress_task(id, fraction, &stage);
+                    }
+                }
+                _ => {}
+            }
+        } else if !line.trim().is_empty() {
+            inner.log_task(id, line);
+        }
+    });
+    let outcome = outcome.map_err(ExecError::Failed)?;
+    let tail: Vec<String> = stderr_tail.into_iter().collect();
+    Ok(FfmpegRun { success: outcome.success, cancelled: outcome.cancelled || cancel.is_cancelled(), code: outcome.code, tail: tail.join(" | ") })
+}
+
+fn run_audio(inner: &Arc<Inner>, id: &str, spec: &AudioExtractSpec, cancel: &CancelToken) -> Result<(Vec<String>, String), ExecError> {
+    let input = Path::new(&spec.input);
+    check_source(input, "输入音视频")?;
+    let dest = Path::new(&spec.output);
+    check_destination(dest, spec.overwrite)?;
+    let ffmpeg = ffmpeg_path(inner)?;
+    let ffprobe = ffprobe_path(inner);
+    let mut adjusted = spec.clone();
+    if let Some((_, _)) = spec.format.bitrate_bounds() {
+        if adjusted.bitrate_kbps.is_none() {
+            adjusted.bitrate_kbps = Some(adjusted.format.default_bitrate());
+        }
+    }
+    let total = duration_of(ffprobe.as_deref(), input);
+    if let Some(parent) = dest.parent() { ensure_dir(parent)?; }
+    let temp = task_temp_for(dest, id);
+    let _ = fs::remove_file(&temp);
+    let args = build_audio_extract_args(&adjusted, &temp)?;
+    inner.progress_task(id, 0.05, "提取音频");
+    let run = run_ffmpeg(inner, id, &ffmpeg, &args, total, 0.05, 0.93, cancel)?;
+    if run.cancelled { let _ = fs::remove_file(&temp); return Err(cancelled()); }
+    if !run.success {
+        let _ = fs::remove_file(&temp);
+        return Err(ExecError::Failed(format!("FFmpeg 音频提取失败（退出码 {:?}）：{}", run.code, run.tail)));
+    }
+    inner.progress_task(id, 0.985, "校验并发布音频");
+    let published = match publish_temp(&temp, dest, spec.overwrite) {
+        Ok(p) => p,
+        Err(err) => { let _ = fs::remove_file(&temp); return Err(ExecError::Failed(err)); }
+    };
+    Ok((vec![published], "已完成".into()))
+}
+
+fn concat_escape(path: &Path) -> String {
+    let text = path.to_string_lossy().replace('\\', "/");
+    format!("file '{}'", text.replace('\'', "'\\''"))
+}
+
+fn run_merge(inner: &Arc<Inner>, id: &str, spec: &MergeSpec, cancel: &CancelToken) -> Result<(Vec<String>, String), ExecError> {
+    if spec.inputs.len() < 2 {
+        return Err(ExecError::Failed("至少选择两个输入视频".into()));
+    }
+    for (i, input) in spec.inputs.iter().enumerate() {
+        check_source(Path::new(input), &format!("第 {} 个输入视频", i + 1))?;
+    }
+    let dest = Path::new(&spec.output);
+    check_destination(dest, spec.overwrite)?;
+    let ffmpeg = ffmpeg_path(inner)?;
+    let ffprobe = ffprobe_path(inner);
+    // Stream-copy concat is only safe when the inputs share the codec,
+    // picture geometry (and sane fps) plus audio presence/codec. Check with
+    // ffprobe before creating any output; re-encoding skips this constraint.
+    if spec.encode.is_none() {
+        if let Some(ffprobe) = ffprobe.as_deref() {
+            let mut infos = Vec::with_capacity(spec.inputs.len());
+            for input in &spec.inputs {
+                match probe_media(ffprobe, Path::new(input)) {
+                    Ok(info) if info.probe_error.is_none() => infos.push(info),
+                    _ => { infos.clear(); break; }
+                }
+            }
+            if infos.len() == spec.inputs.len() {
+                if let Some(reason) = merge_stream_mismatch(&infos) {
+                    return Err(ExecError::Failed(format!("输入视频参数不一致，无法安全复制码流合并：{reason}。请勾选“重新编码”或先统一转码。")));
+                }
+            }
+        }
+    }
+    let scratch = Scratch::new(inner, id).map_err(ExecError::Failed)?;
+    let list_path = scratch.dir.join("concat.txt");
+    let mut list = String::new();
+    let mut total = Some(0.0f64);
+    for input in &spec.inputs {
+        list.push_str(&concat_escape(Path::new(&abs_path(input))));
+        list.push('\n');
+        match duration_of(ffprobe.as_deref(), Path::new(input)) {
+            Some(d) => { if let Some(t) = total.as_mut() { *t += d; } }
+            None => total = None,
+        }
+    }
+    let mut file = fs::File::create(&list_path).map_err(|e| ExecError::Failed(format!("无法创建 concat 列表：{e}")))?;
+    file.write_all(list.as_bytes()).map_err(|e| ExecError::Failed(format!("无法写入 concat 列表：{e}")))?;
+    drop(file);
+    if let Some(parent) = dest.parent() { ensure_dir(parent)?; }
+    let temp = task_temp_for(dest, id);
+    let _ = fs::remove_file(&temp);
+    let args = build_merge_args(spec, &list_path, &temp)?;
+    inner.progress_task(id, 0.04, if spec.encode.is_some() { "合并并重新编码" } else { "合并视频（复制码流）" });
+    let run = run_ffmpeg(inner, id, &ffmpeg, &args, total, 0.04, 0.94, cancel)?;
+    if run.cancelled { let _ = fs::remove_file(&temp); return Err(cancelled()); }
+    if !run.success {
+        let _ = fs::remove_file(&temp);
+        return Err(ExecError::Failed(format!(
+            "FFmpeg 合并失败（退出码 {:?}）。若素材编码/参数不一致，请选择“重新编码”：{}",
+            run.code, run.tail
+        )));
+    }
+    inner.progress_task(id, 0.985, "校验并发布合并视频");
+    let published = match publish_temp(&temp, dest, spec.overwrite) {
+        Ok(p) => p,
+        Err(err) => { let _ = fs::remove_file(&temp); return Err(ExecError::Failed(err)); }
+    };
+    Ok((vec![published], "已完成".into()))
+}
+
+/// Return a human-readable reason when stream-copy concatenation of `infos`
+/// would be unsafe. Empty/missing probe values are left to FFmpeg's fallback.
+fn merge_stream_mismatch(infos: &[MediaInfo]) -> Option<String> {
+    let first = infos.first()?;
+    for (index, info) in infos.iter().enumerate().skip(1) {
+        let n = index + 1;
+        if info.video_codec != first.video_codec {
+            return Some(format!("视频编码不一致（第1个 {}，第{n}个 {}）", if first.video_codec.is_empty() { "未知" } else { &first.video_codec }, if info.video_codec.is_empty() { "未知" } else { &info.video_codec }));
+        }
+        if info.width != first.width || info.height != first.height {
+            return Some(format!("画面分辨率不一致（第1个 {}×{}，第{n}个 {}×{}）", first.width.unwrap_or(0), first.height.unwrap_or(0), info.width.unwrap_or(0), info.height.unwrap_or(0)));
+        }
+        if let (Some(a), Some(b)) = (first.fps, info.fps) {
+            if (a - b).abs() > 0.5 {
+                return Some(format!("帧率不一致（第1个 {a:.3} fps，第{n}个 {b:.3} fps）"));
+            }
+        }
+        let first_has_audio = !first.audio_codec.trim().is_empty();
+        let this_has_audio = !info.audio_codec.trim().is_empty();
+        if first_has_audio != this_has_audio {
+            return Some(format!("音轨有无不一致（第1个{}音轨，第{n}个{}音轨）", if first_has_audio { "有" } else { "无" }, if this_has_audio { "有" } else { "无" }));
+        }
+        if first_has_audio && info.audio_codec != first.audio_codec {
+            return Some(format!("音频编码不一致（第1个 {}，第{n}个 {}）", first.audio_codec, info.audio_codec));
+        }
+    }
+    None
+}
+
+fn run_repair(inner: &Arc<Inner>, id: &str, spec: &RepairSpec, cancel: &CancelToken) -> Result<(Vec<String>, String), ExecError> {
+    let input = Path::new(&spec.input);
+    check_source(input, "输入 FLV")?;
+    if extension_lower(&spec.input) != "flv" {
+        return Err(ExecError::Failed("FLV 修复只接受 .flv 输入文件".into()));
+    }
+    let dest = Path::new(&spec.output);
+    check_destination(dest, spec.overwrite)?;
+    let settings = inner.settings.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    let resolved = tools::resolve(&settings);
+    if spec.prefer_bililive {
+        if let Some(v2) = resolved.recorder.as_deref() {
+            return run_repair_bililive(inner, id, spec, v2, cancel);
+        }
+    }
+    if spec.prefer_bililive {
+        inner.log_task(id, "[提示] 未找到 BililiveRecorder v2 CLI，改用 FFmpeg 无损重封装。");
+    }
+    let ffmpeg = resolved.ffmpeg().map_err(|e| ExecError::Failed(e))?.to_path_buf();
+    let ffprobe = resolved.ffprobe.as_deref();
+    let total = duration_of(ffprobe, input);
+    if let Some(parent) = dest.parent() { ensure_dir(parent)?; }
+    let temp = task_temp_for(dest, id);
+    let _ = fs::remove_file(&temp);
+    let args = build_repair_args(spec, &temp);
+    inner.progress_task(id, 0.05, "无损重封装 FLV");
+    let run = run_ffmpeg(inner, id, &ffmpeg, &args, total, 0.05, 0.93, cancel)?;
+    if run.cancelled { let _ = fs::remove_file(&temp); return Err(cancelled()); }
+    if !run.success {
+        let _ = fs::remove_file(&temp);
+        return Err(ExecError::Failed(format!("FFmpeg 修复失败（退出码 {:?}）：{}", run.code, run.tail)));
+    }
+    inner.progress_task(id, 0.985, "校验并发布修复结果");
+    let published = match publish_temp(&temp, dest, spec.overwrite) {
+        Ok(p) => p,
+        Err(err) => { let _ = fs::remove_file(&temp); return Err(ExecError::Failed(err)); }
+    };
+    Ok((vec![published], "已完成".into()))
+}
+
+fn run_repair_bililive(inner: &Arc<Inner>, id: &str, spec: &RepairSpec, v2: &Path, cancel: &CancelToken) -> Result<(Vec<String>, String), ExecError> {
+    if extension_lower(&spec.output) != "flv" {
+        return Err(ExecError::Failed(
+            "BililiveRecorder 修复工具输出的是 FLV 分片，请把输出扩展名改为 .flv；若要生成 MP4，请关闭“优先使用 BililiveRecorder 修复”后使用 FFmpeg 重封装。".into(),
+        ));
+    }
+    let dest = Path::new(&spec.output);
+    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+    ensure_dir(parent)?;
+    let stem = dest.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "repaired".into());
+    let ext = dest.extension().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "flv".into());
+    // The v2 tool derives its output name from the base file name. A leading
+    // dot makes it interpret the remainder as an extension and produce
+    // `.fix_p001.flv`, so use a plain temporary base without extra dots.
+    let prefix = format!("blt_fix_{}", &id.replace('-', "")[..8.min(id.replace('-', "").len())]);
+    let base = parent.join(&prefix);
+    // Remove stale parts from an earlier crashed attempt with the same task id.
+    cleanup_fix_parts(parent, &prefix);
+    inner.progress_task(id, 0.1, "使用 BililiveRecorder 修复 FLV");
+    let mut cmd = Command::new(v2);
+    cmd.args(["tool", "fix", &spec.input, &base.to_string_lossy()]);
+    let outcome = run_streaming(cmd, cancel, |line, _| {
+        if !line.trim().is_empty() { inner.log_task(id, line); }
+    }).map_err(ExecError::Failed)?;
+    if outcome.cancelled || cancel.is_cancelled() {
+        cleanup_fix_parts(parent, &prefix);
+        return Err(cancelled());
+    }
+    if !outcome.success {
+        cleanup_fix_parts(parent, &prefix);
+        return Err(ExecError::Failed(format!(
+            "BililiveRecorder 修复工具失败（退出码 {:?}）。若文件损坏严重，可尝试关闭“优先使用 BililiveRecorder 修复”以改用 FFmpeg 重封装。",
+            outcome.code
+        )));
+    }
+    let mut parts: Vec<PathBuf> = fs::read_dir(parent)
+        .map_err(|e| ExecError::Failed(format!("无法读取修复输出目录：{e}")))?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.file_name()
+                .map(|n| {
+                    let n = n.to_string_lossy();
+                    n.starts_with(&format!("{prefix}.fix_p")) && n.to_ascii_lowercase().ends_with(".flv")
+                })
+                .unwrap_or(false)
+        })
+        .collect();
+    parts.sort();
+    if parts.is_empty() {
+        cleanup_fix_parts(parent, &prefix);
+        return Err(ExecError::Failed("BililiveRecorder 报告成功，但未生成修复文件".into()));
+    }
+    // Preflight all final destinations before touching any of them.
+    let mut planned: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for (idx, part) in parts.iter().enumerate() {
+        let target = if idx == 0 {
+            dest.to_path_buf()
+        } else {
+            parent.join(format!("{stem}.part{:03}.{ext}", idx + 1))
+        };
+        if target.exists() && !spec.overwrite {
+            cleanup_fix_parts(parent, &prefix);
+            return Err(ExecError::Failed(format!("修复输出目标已存在：{}，未覆盖。", target.display())));
+        }
+        planned.push((part.clone(), target));
+    }
+    inner.progress_task(id, 0.9, "校验并发布修复文件");
+    let mut outputs = Vec::new();
+    for (part, target) in planned {
+        match verify_output(&part).and_then(|_| replace_file(&part, &target).map_err(|e| format!("发布修复文件失败：{e}")).map(|_| target)) {
+            Ok(path) => outputs.push(output_text(&path)),
+            Err(err) => {
+                cleanup_fix_parts(parent, &prefix);
+                return Err(ExecError::Failed(err));
+            }
+        }
+    }
+    Ok((outputs, "已完成".into()))
+}
+
+fn cleanup_fix_parts(parent: &Path, prefix: &str) {
+    if let Ok(entries) = fs::read_dir(parent) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with(&format!("{prefix}.fix_p")) {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
+fn run_hot_progress(inner: &Arc<Inner>, id: &str, spec: &HotProgressSpec, cancel: &CancelToken) -> Result<(Vec<String>, String), ExecError> {
+    check_source(Path::new(&spec.input), "弹幕/字幕文件")?;
+    let dest = Path::new(&spec.output);
+    check_destination(dest, spec.overwrite)?;
+    if cancel.is_cancelled() { return Err(cancelled()); }
+    inner.progress_task(id, 0.2, "解析弹幕时间点");
+    if let Some(parent) = dest.parent() { ensure_dir(parent)?; }
+    if cancel.is_cancelled() { return Err(cancelled()); }
+    inner.progress_task(id, 0.5, "绘制双层高能进度曲线");
+    let bytes = generate_hot_progress(spec)?;
+    if cancel.is_cancelled() { return Err(cancelled()); }
+    inner.progress_task(id, 0.85, "写入透明 PNG");
+    // Publish atomically to a temp sibling, then replace.
+    let temp = task_temp_for(dest, id);
+    fs::write(&temp, &bytes).map_err(|e| ExecError::Failed(format!("写入 PNG 失败：{e}")))?;
+    let published = match publish_temp(&temp, dest, spec.overwrite) {
+        Ok(p) => p,
+        Err(err) => { let _ = fs::remove_file(&temp); return Err(ExecError::Failed(err)); }
+    };
+    inner.log_task(id, &format!("[输出] {published}（{} 字节）", bytes.len()));
+    Ok((vec![published], "已完成".into()))
+}
+
+// ---------------------------------------------------------------------------
+// biliup pipelines
+// ---------------------------------------------------------------------------
+
+/// Synchronous upload preflight; called by a UI background worker.
+pub fn preflight_upload(biliup: &Path, spec: &UploadSpec) -> Result<String, String> {
+    validate_spec(&TaskSpec::Upload(spec.clone()))?;
+    for file in &spec.files {
+        let path = Path::new(file);
+        check_source(path, "上传文件")?;
+        if extension_lower(file) == "flv" && !spec.files.is_empty() {
+            // FLV upload is allowed; no special handling required here.
+        }
+    }
+    if !(spec.append_only || !spec.append_to.trim().is_empty()) && !spec.cover.trim().is_empty() {
+        check_source(Path::new(spec.cover.trim()), "封面图片")?;
+    }
+    let auth = biliup::check_auth(biliup, &spec.account)?;
+    if !auth.logged_in {
+        let account = if spec.account.trim().is_empty() {
+            "默认账号".to_string()
+        } else {
+            format!("账号“{}”", spec.account.trim())
+        };
+        return Err(format!(
+            "未检测到 biliup 登录凭据（{account}）。请先在发布中心打开登录终端，完成扫码后再预检。"
+        ));
+    }
+    let args = biliup::upload_args(spec, true)?;
+    let mut cmd = Command::new(biliup);
+    cmd.args(&args);
+    let (outcome, stdout, stderr) = crate::process::capture(cmd)?;
+    if !outcome.success {
+        return Err(biliup::format_cli_error(&stderr, &stdout, outcome.code));
+    }
+    let envelope = biliup::parse_envelope(&stdout)
+        .map_err(|e| format!("{e}。{}", biliup::format_cli_error(&stderr, &stdout, outcome.code)))?;
+    let data = envelope.get("data").cloned().unwrap_or(Value::Null);
+    let dry_summary = format!("上传命令预检通过（未上传文件）：{}", biliup::summarize_data(&data));
+    if spec.append_only || !spec.append_to.trim().is_empty() {
+        return Ok(dry_summary);
+    }
+    // New submissions get biliup's metadata precheck as well: local checks
+    // (title/tags/tid/cover/files) plus online login/tid/duplicate checks.
+    let precheck_args = biliup::precheck_args(spec, true)?;
+    let mut precheck_cmd = Command::new(biliup);
+    precheck_cmd.args(&precheck_args);
+    let (precheck_outcome, precheck_stdout, precheck_stderr) = crate::process::capture(precheck_cmd)?;
+    if !precheck_outcome.success {
+        return Err(biliup::format_cli_error(&precheck_stderr, &precheck_stdout, precheck_outcome.code));
+    }
+    let precheck_message = biliup::format_precheck(&precheck_stdout, &precheck_stderr, precheck_outcome.code)?;
+    Ok(format!("{precheck_message}；{dry_summary}"))
+}
+
+fn run_upload(inner: &Arc<Inner>, id: &str, spec: &UploadSpec, cancel: &CancelToken) -> Result<(Vec<String>, String), ExecError> {
+    let append_mode = spec.append_only || !spec.append_to.trim().is_empty();
+    for (i, file) in spec.files.iter().enumerate() {
+        check_source(Path::new(file), &format!("第 {} 个上传文件", i + 1))?;
+    }
+    if !append_mode && !spec.cover.trim().is_empty() {
+        check_source(Path::new(spec.cover.trim()), "封面图片")?;
+    }
+    let settings = inner.settings.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    let binary = tools::resolve(&settings).biliup().map_err(|e| ExecError::Failed(e))?.to_path_buf();
+    let args = biliup::upload_args(spec, false)?;
+    inner.progress_task(id, 0.03, if append_mode { "调用 biliup 向已有稿件追加分 P" } else { "调用 biliup 上传到 B 站" });
+    inner.log_task(id, &format!("[命令] {} {}", binary.display(), args.join(" ")));
+    let mut cmd = Command::new(&binary);
+    cmd.args(&args);
+    let mut stdout_buf = String::new();
+    let mut stderr_tail: VecDeque<String> = VecDeque::new();
+    let outcome = run_streaming(cmd, cancel, |line, is_err| {
+        if is_err {
+            if !line.trim().is_empty() {
+                stderr_tail.push_back(line.trim().to_string());
+                while stderr_tail.len() > 10 { stderr_tail.pop_front(); }
+                inner.log_task(id, line);
+            }
+        } else {
+            if stdout_buf.len() < 4 * 1024 * 1024 {
+                stdout_buf.push_str(line);
+                stdout_buf.push('\n');
+            }
+            if !line.trim_start().starts_with('{') {
+                inner.log_task(id, line);
+            }
+        }
+    }).map_err(ExecError::Failed)?;
+    if outcome.cancelled || cancel.is_cancelled() {
+        return Err(cancelled());
+    }
+    let envelope = biliup::parse_envelope(&stdout_buf);
+    if !outcome.success {
+        let err = match envelope {
+            Err(err) => format!("{}：{err}", if append_mode { "biliup 追加分 P 失败" } else { "biliup 上传失败" }),
+            Ok(_) => format!("{}：退出码 {:?} {}", if append_mode { "biliup 追加分 P 失败" } else { "biliup 上传失败" }, outcome.code, stderr_tail.iter().cloned().collect::<Vec<_>>().join(" | ")),
+        };
+        return Err(ExecError::Failed(err));
+    }
+    let envelope = envelope.map_err(|e| {
+        ExecError::Failed(format!("biliup 退出码为 0，但结果不可识别：{e}。{}", stderr_tail.iter().cloned().collect::<Vec<_>>().join(" | ")))
+    })?;
+    let data = envelope.get("data").cloned().unwrap_or(Value::Null);
+    let summary = biliup::summarize_data(&data);
+    inner.log_task(id, &format!("[上传结果] {summary}"));
+    inner.progress_task(id, 0.97, "上传提交完成，等待平台处理");
+    Ok((Vec::new(), if append_mode { "分 P 已追加到已有稿件".into() } else { "上传已完成".into() }))
+}
+
+fn collect_recent_files(dir: &Path, since: std::time::SystemTime) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    let mut visited = 0usize;
+    while let Some(current) = stack.pop() {
+        if visited > 3000 { break; }
+        visited += 1;
+        let Ok(entries) = fs::read_dir(&current) else { continue };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else { continue };
+            if kind.is_symlink() { continue; }
+            let path = entry.path();
+            if kind.is_dir() {
+                stack.push(path);
+            } else if kind.is_file() {
+                if let Ok(meta) = entry.metadata() {
+                    if meta.len() > 0 && meta.modified().ok().is_some_and(|m| m >= since) {
+                        out.push(path);
+                    }
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+fn run_download(inner: &Arc<Inner>, id: &str, spec: &DownloadSpec, cancel: &CancelToken) -> Result<(Vec<String>, String), ExecError> {
+    let settings = inner.settings.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    let binary = tools::resolve(&settings).biliup().map_err(|e| ExecError::Failed(e))?.to_path_buf();
+    let out_dir = PathBuf::from(spec.output_dir.trim());
+    ensure_dir(&out_dir)?;
+    let args = biliup::download_args(spec)?;
+    let started_system = std::time::SystemTime::now() - Duration::from_secs(2);
+    let started = Instant::now();
+    inner.progress_task(id, 0.03, "调用 biliup 解析并下载");
+    inner.log_task(id, &format!("[命令] {} {}", binary.display(), args.join(" ")));
+    inner.log_task(id, "[提示] biliup 在独立进程中下载；此任务只有完成/失败两个阶段，日志实时显示。");
+    let mut cmd = Command::new(&binary);
+    cmd.args(&args);
+    let mut stdout_buf = String::new();
+    let mut stderr_tail: VecDeque<String> = VecDeque::new();
+    let mut last_log = Instant::now();
+    let outcome = run_streaming(cmd, cancel, |line, is_err| {
+        if is_err {
+            if !line.trim().is_empty() {
+                stderr_tail.push_back(line.trim().to_string());
+                while stderr_tail.len() > 10 { stderr_tail.pop_front(); }
+                inner.log_task(id, line);
+            }
+        } else {
+            if stdout_buf.len() < 4 * 1024 * 1024 {
+                stdout_buf.push_str(line);
+                stdout_buf.push('\n');
+            }
+            if !line.trim_start().starts_with('{') {
+                inner.log_task(id, line);
+            }
+        }
+        if last_log.elapsed() >= Duration::from_millis(600) && !cancel.is_cancelled() {
+            last_log = Instant::now();
+            inner.progress_task(id, 0.08, &format!("正在下载 · 已运行 {}", human_duration(started.elapsed().as_secs_f64())));
+        }
+    }).map_err(ExecError::Failed)?;
+    if outcome.cancelled || cancel.is_cancelled() {
+        // biliup is responsible for its own temporary files; any complete new
+        // files already produced remain valid.
+        return Err(cancelled());
+    }
+    let envelope = biliup::parse_envelope(&stdout_buf);
+    if !outcome.success {
+        let err = match envelope {
+            Err(err) => format!("biliup 下载失败：{err}"),
+            Ok(_) => format!("biliup 下载失败：退出码 {:?} {}", outcome.code, stderr_tail.iter().cloned().collect::<Vec<_>>().join(" | ")),
+        };
+        return Err(ExecError::Failed(err));
+    }
+    let envelope = envelope.map_err(|e| {
+        ExecError::Failed(format!("biliup 退出码为 0，但结果不可识别：{e}。{}", stderr_tail.iter().cloned().collect::<Vec<_>>().join(" | ")))
+    })?;
+    let data = envelope.get("data").cloned().unwrap_or(Value::Null);
+    inner.progress_task(id, 0.92, "核对已下载的成片");
+    let mut files = collect_recent_files(&out_dir, started_system);
+    // Include an explicit path reported by biliup if it exists and was not
+    // already discovered by mtime.
+    for key in ["path", "file", "output", "saved_to"] {
+        if let Some(p) = data.get(key).and_then(Value::as_str) {
+            let candidate = PathBuf::from(p);
+            let candidate = if candidate.is_absolute() { candidate } else { out_dir.join(candidate) };
+            if candidate.is_file() && !files.contains(&candidate) {
+                files.push(candidate);
+            }
+        }
+    }
+    let mut outputs = Vec::new();
+    for file in files {
+        match verify_output(&file) {
+            Ok(_) => outputs.push(output_text(&file)),
+            Err(err) => return Err(ExecError::Failed(format!("下载校验失败：{err}"))),
+        }
+    }
+    if outputs.is_empty() {
+        return Err(ExecError::Failed(format!(
+            "biliup 报告成功，但在 {} 未找到任何新生成的非空文件（{}）。未把退出码 0 当作下载成功。",
+            out_dir.display(),
+            biliup::summarize_data(&data)
+        )));
+    }
+    inner.log_task(id, &format!("[下载结果] 找到 {} 个新文件", outputs.len()));
+    inner.progress_task(id, 0.97, "下载完成，成片已校验");
+    Ok((outputs, "下载已完成".into()))
+}
+
+// ---------------------------------------------------------------------------
+// File synchronization
+// ---------------------------------------------------------------------------
+
+fn run_webdav(inner: &Arc<Inner>, id: &str, spec: &WebDavSpec, cancel: &CancelToken) -> Result<(Vec<String>, String), ExecError> {
+    let files = crate::webdav::collect_files(spec).map_err(ExecError::Failed)?;
+    let total_bytes: u64 = files.iter().map(|f| f.size).sum();
+    let total_files = files.len();
+    inner.log_task(
+        id,
+        &format!(
+            "[WebDAV] 来源 {} 个文件 · {} → {}",
+            total_files,
+            human_size(total_bytes),
+            spec.base_url.trim().trim_end_matches('/')
+        ),
+    );
+    if total_files == 0 {
+        inner.progress_task(id, 0.9, "来源目录没有可上传的文件");
+    }
+    let upload_result = crate::webdav::upload_all_report(spec, cancel, &mut |event| match event {
+        crate::webdav::UploadEvent::FileStart { index, total, relative, size } => {
+            let base = 0.03 + 0.9 * (index as f64 / total.max(1) as f64);
+            inner.progress_task(id, base, &format!("上传 {}/{} · {relative}", index + 1, total));
+            inner.log_task(id, &format!("[上传 {}/{}] {relative} ({})", index + 1, total, human_size(size)));
+        }
+        crate::webdav::UploadEvent::FileSkipped { relative } => {
+            inner.log_task(id, &format!("[跳过] {relative} 远端已存在"));
+        }
+        crate::webdav::UploadEvent::FileUploaded { relative, url } => {
+            inner.log_task(id, &format!("[完成] {relative} → {url}"));
+        }
+    });
+    match upload_result {
+        Ok(report) => {
+            let outputs = report.outputs;
+            if let Some(failure) = report.failure {
+                inner.log_task(id, &format!("[部分完成] 已成功上传 {} 个文件；后续文件失败：{failure}", outputs.len()));
+                return Err(ExecError::FailedWithOutputs(
+                    format!("WebDAV 上传部分失败（已上传 {} 个文件，其余可重试）：{failure}", outputs.len()),
+                    outputs,
+                ));
+            }
+            let stage = if total_files == 0 {
+                "WebDAV 同步完成（没有可上传的文件）".to_string()
+            } else if outputs.is_empty() {
+                "WebDAV 同步完成（远端均已存在，没有上传新文件）".to_string()
+            } else {
+                format!("WebDAV 同步完成 · 上传 {} 个文件（{}）", outputs.len(), human_size(total_bytes))
+            };
+            inner.progress_task(id, 0.98, "核对 WebDAV 上传结果");
+            Ok((outputs, stage))
+        }
+        Err(crate::webdav::WebDavError::Cancelled) => Err(ExecError::Cancelled),
+        Err(crate::webdav::WebDavError::Failed(message)) => Err(ExecError::Failed(message)),
+    }
+}
+
+fn run_sync(inner: &Arc<Inner>, id: &str, spec: &SyncSpec, cancel: &CancelToken) -> Result<(Vec<String>, String), ExecError> {
+    let src = Path::new(spec.source.trim());
+    let dst = Path::new(spec.destination.trim());
+    if !src.exists() {
+        return Err(ExecError::Failed(format!("同步源不存在：{}", src.display())));
+    }
+    inner.progress_task(id, 0.02, "扫描同步源并生成计划");
+    let plan = plan_sync(spec, 50_000)?;
+    inner.log_task(id, &format!(
+        "[计划] 共 {} 项：复制 {} 项（{}），跳过 {} 项",
+        plan.items.len(), plan.copy_count, human_size(plan.bytes_to_copy()), plan.skip_count
+    ));
+    if plan.items.is_empty() {
+        if src.is_dir() { ensure_dir(dst)?; }
+        return Ok((vec![output_text(dst)], "已完成（无可同步文件）".into()));
+    }
+    let bytes_to_copy = plan.bytes_to_copy().max(1);
+    let outcome = execute_plan(
+        &plan,
+        bytes_to_copy,
+        cancel,
+        |fraction, stage| {
+            let adjusted = 0.03 + fraction * 0.92;
+            let stage = if stage == "正在复制文件" { format!("{} · {}", stage, human_duration(0.0).replace("00:00", "")) } else { stage.to_string() };
+            let _ = stage;
+            inner.progress_task(id, adjusted, "正在复制文件");
+        },
+        |line| inner.log_task(id, &line),
+    );
+    match outcome {
+        Ok(result) => {
+            inner.log_task(id, &format!("[同步完成] 复制 {} 个，跳过 {} 个，共 {} 字节", result.copied, result.skipped, result.copied_bytes));
+            Ok((vec![output_text(dst)], "同步完成".into()))
+        }
+        Err(err) if err == "已取消" || cancel.is_cancelled() => Err(cancelled()),
+        Err(err) => Err(ExecError::Failed(err)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{AudioFormat, MergeSpec, RepairSpec};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn stamp() -> u128 {
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis()
+    }
+
+    #[test]
+    fn clock_parser_handles_hours() {
+        assert!((parse_clock_time("01:02:03.500").unwrap() - 3723.5).abs() < 1e-6);
+        assert!(parse_clock_time("bad").is_none());
+    }
+
+    #[test]
+    fn concat_list_escapes_single_quotes() {
+        let text = concat_escape(Path::new("C:/a b/it's.mp4"));
+        assert_eq!(text, "file 'C:/a b/it'\\''s.mp4'");
+    }
+
+    #[test]
+    fn collect_recent_files_only_returns_new_nonempty_files() {
+        let dir = std::env::temp_dir().join(format!("blt-recent-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        let since = SystemTime::now() - Duration::from_secs(5);
+        fs::write(dir.join("a.mp4"), b"abc").unwrap();
+        fs::write(dir.join("empty.mp4"), b"").unwrap();
+        fs::write(dir.join("sub/b.mp4"), b"x").unwrap();
+        let found = collect_recent_files(&dir, since);
+        assert_eq!(found.len(), 2);
+        assert!(found.iter().all(|p| p.file_name().unwrap() != "empty.mp4"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn invalid_specs_are_rejected_before_dispatch() {
+        let spec = TaskSpec::Merge(MergeSpec {
+            inputs: vec!["only-one.mp4".into()],
+            output: "out.mp4".into(),
+            encode: None,
+            overwrite: false,
+        });
+        assert!(validate_spec(&spec).is_err());
+        let spec = TaskSpec::AudioExtract(AudioExtractSpec {
+            input: "in.mp4".into(), output: "out.ogg".into(), format: AudioFormat::Mp3, bitrate_kbps: Some(192), overwrite: false,
+        });
+        assert!(validate_spec(&spec).is_err());
+        let spec = TaskSpec::Repair(RepairSpec { input: "a.mp4".into(), output: "b.flv".into(), prefer_bililive: false, overwrite: false });
+        // Spec validation allows the file name here; the worker checks the .flv input extension.
+        assert!(validate_spec(&spec).is_ok());
+        let _ = stamp();
+    }
+
+    fn merge_info(codec: &str, width: u32, height: u32, audio: &str, fps: f64) -> MediaInfo {
+        MediaInfo {
+            path: "C:/rec/sample.mp4".into(), name: "sample.mp4".into(), extension: "mp4".into(),
+            kind: "video".into(), size_bytes: 1, modified_epoch_ms: None, duration_seconds: Some(1.0),
+            width: Some(width), height: Some(height), video_codec: codec.into(), audio_codec: audio.into(),
+            fps: Some(fps), bit_rate: None, probe_error: None,
+        }
+    }
+
+    #[test]
+    fn merge_stream_preflight_reports_codec_geometry_fps_and_audio_mismatches() {
+        let base = merge_info("h264", 1920, 1080, "aac", 30.0);
+        assert_eq!(merge_stream_mismatch(&[base.clone(), base.clone()]), None, "identical stream parameters pass");
+        let same_with_small_fps_noise = merge_info("h264", 1920, 1080, "aac", 29.97);
+        assert_eq!(merge_stream_mismatch(&[base.clone(), same_with_small_fps_noise]), None, "29.97 vs 30 fps is tolerated");
+        let codec = merge_stream_mismatch(&[base.clone(), merge_info("hevc", 1920, 1080, "aac", 30.0)]).unwrap();
+        assert!(codec.contains("视频编码不一致") && codec.contains("hevc"), "{codec}");
+        let size = merge_stream_mismatch(&[base.clone(), merge_info("h264", 1280, 720, "aac", 30.0)]).unwrap();
+        assert!(size.contains("分辨率不一致") && size.contains("1280×720"), "{size}");
+        let fps = merge_stream_mismatch(&[base.clone(), merge_info("h264", 1920, 1080, "aac", 60.0)]).unwrap();
+        assert!(fps.contains("帧率不一致"), "{fps}");
+        let no_audio = merge_stream_mismatch(&[base.clone(), merge_info("h264", 1920, 1080, "", 30.0)]).unwrap();
+        assert!(no_audio.contains("音轨有无不一致"), "{no_audio}");
+        let audio_codec = merge_stream_mismatch(&[base.clone(), merge_info("h264", 1920, 1080, "opus", 30.0)]).unwrap();
+        assert!(audio_codec.contains("音频编码不一致"), "{audio_codec}");
+    }
+}

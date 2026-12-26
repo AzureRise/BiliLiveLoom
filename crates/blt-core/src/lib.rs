@@ -1,0 +1,35 @@
+//! Core services for BiliLive Tools CPUI.
+//!
+//! This crate has no UI dependency. Every user-visible operation is exposed
+//! here so the same behavior can be exercised without a window in tests.
+
+pub mod automation;
+pub mod autostart;
+pub mod backend;
+pub mod bili_api;
+pub mod biliup;
+pub mod danmaku;
+pub mod ffmpeg;
+pub mod ffmpeg_recorder;
+pub mod fsutil;
+pub mod media;
+pub mod models;
+pub mod notifications;
+pub mod process;
+pub mod preview;
+pub mod recorder;
+pub mod subscription;
+pub mod sync;
+pub mod tasks;
+pub mod tools;
+pub mod webhook;
+pub mod webhook_events;
+pub mod webdav;
+
+pub use backend::{Backend, default_data_dir, validate_settings};
+pub use media::MediaInfo;
+pub use models::*;
+
+pub fn version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}

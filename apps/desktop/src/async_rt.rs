@@ -1,0 +1,176 @@
+//! Worker → UI communication. Background threads never touch UI state: they
+//! return a payload, send it through a channel, then wake the event loop.
+
+use blt_core::biliup::AuthStatus;
+use blt_core::models::SyncSpec;
+use blt_core::sync::SyncPlan;
+use blt_core::Backend;
+use blt_core::MediaInfo;
+use cpui::Waker;
+use std::collections::{HashSet, VecDeque};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread;
+use std::time::Instant;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ToastTone {
+    Info,
+    Success,
+    Warning,
+    Danger,
+}
+
+#[derive(Clone)]
+pub struct ToastEvent {
+    pub text: String,
+    pub detail: String,
+    pub tone: ToastTone,
+}
+
+pub enum Payload {
+    None,
+    Text(String),
+    Library {
+        root: String,
+        recursive: bool,
+        files: Vec<MediaInfo>,
+        note: String,
+    },
+    LibraryTrash { source: String, trashed: String },
+    LibraryRestore { original: String, trashed: String },
+    Auth(AuthStatus),
+    Room,
+    SyncPreview { spec: SyncSpec, plan: SyncPlan },
+    Subscription(blt_core::models::Subscription),
+    SubscriptionCheck(blt_core::models::SubscriptionCheck),
+    SubscriptionsChecked(Vec<blt_core::models::SubscriptionCheck>),
+    Preview { spec: blt_core::models::PreviewSpec, path: String },
+    Preflight { spec: blt_core::models::UploadSpec, text: String },
+}
+
+pub struct Completed {
+    pub key: String,
+    pub result: Result<Payload, String>,
+    pub silent: bool,
+    pub success_toast: Option<String>,
+}
+
+struct AsyncMsg {
+    key: String,
+    result: Result<Payload, String>,
+    silent: bool,
+    success_toast: Option<String>,
+}
+
+pub struct AsyncRuntime {
+    tx: Sender<AsyncMsg>,
+    rx: Receiver<AsyncMsg>,
+    waker: Option<Waker>,
+    pending: HashSet<String>,
+    toasts: VecDeque<ToastEvent>,
+    pub last_live_sync: Instant,
+    pub last_subscription_tick: Instant,
+}
+
+impl AsyncRuntime {
+    pub fn new() -> Self {
+        let (tx, rx) = mpsc::channel();
+        Self {
+            tx,
+            rx,
+            waker: None,
+            pending: HashSet::new(),
+            toasts: VecDeque::new(),
+            last_live_sync: Instant::now() - std::time::Duration::from_secs(30),
+            last_subscription_tick: Instant::now() - std::time::Duration::from_secs(60),
+        }
+    }
+
+    pub fn has_waker(&self) -> bool {
+        self.waker.is_some()
+    }
+
+    pub fn set_waker(&mut self, waker: Waker) {
+        self.waker = Some(waker);
+    }
+
+    pub fn is_pending(&self, key: &str) -> bool {
+        self.pending.contains(key)
+    }
+
+    pub fn is_pending_prefix(&self, prefix: &str) -> bool {
+        self.pending.iter().any(|key| key.starts_with(prefix))
+    }
+
+    pub fn pending_count(&self) -> usize {
+        self.pending.len()
+    }
+
+    pub fn toast(&mut self, text: impl Into<String>, detail: impl Into<String>, tone: ToastTone) {
+        self.toasts.push_back(ToastEvent {
+            text: text.into(),
+            detail: detail.into(),
+            tone,
+        });
+    }
+
+    pub fn pop_toast(&mut self) -> Option<ToastEvent> {
+        self.toasts.pop_front()
+    }
+
+    pub fn spawn<F>(
+        &mut self,
+        backend: Backend,
+        key: impl Into<String>,
+        silent: bool,
+        success_toast: Option<&str>,
+        f: F,
+    ) where
+        F: FnOnce(Backend) -> Result<Payload, String> + Send + 'static,
+    {
+        let key = key.into();
+        if self.pending.contains(&key) {
+            return;
+        }
+        let Some(waker) = self.waker.clone() else {
+            self.toast("界面尚未就绪", "请稍后再试", ToastTone::Warning);
+            return;
+        };
+        self.pending.insert(key.clone());
+        let tx = self.tx.clone();
+        let worker_key = key.clone();
+        let success = success_toast.map(str::to_string);
+        let spawned = thread::Builder::new()
+            .name(format!("blt-ui-{worker_key}"))
+            .spawn(move || {
+                let result = catch_unwind(AssertUnwindSafe(|| f(backend)))
+                    .unwrap_or_else(|_| Err("后台操作意外中止，请重试".into()));
+                let _ = tx.send(AsyncMsg {
+                    key: worker_key,
+                    result,
+                    silent,
+                    success_toast: success,
+                });
+                waker.wake();
+            });
+        if spawned.is_err() {
+            self.pending.remove(&key);
+            self.toast("无法启动后台操作", "系统线程创建失败", ToastTone::Danger);
+        }
+    }
+
+    pub fn drain_completed(&mut self) -> Vec<Completed> {
+        let mut out = Vec::new();
+        for msg in self.rx.try_iter() {
+            self.pending.remove(&msg.key);
+            out.push(Completed {
+                key: msg.key,
+                result: msg.result,
+                silent: msg.silent,
+                success_toast: msg.success_toast,
+            });
+        }
+        out
+    }
+}

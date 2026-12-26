@@ -1,0 +1,4037 @@
+//! Application backend: durable stores, queue scheduling, WebHook ingestion,
+//! recorder supervision and the facade used by the desktop UI.
+
+use crate::automation::{apply_event_to_live_store, plan_action, rule_matches, RuleEffect};
+use crate::bili_api::{fetch_room_info, parse_room_reference};
+use crate::biliup;
+use crate::ffmpeg_recorder::{self, RecordingNameContext};
+use crate::fsutil::{ensure_dir, read_json_or_default, write_json};
+use crate::media::MediaInfo;
+use crate::models::*;
+use crate::notifications;
+use crate::process::{CancelToken, capture};
+use crate::recorder::{self, RecorderClient};
+use crate::tasks::{run_task, validate_io_targets, TaskRunResult};
+use crate::tools::{self, ResolvedTools};
+use crate::webhook::{BLREC_WEBHOOK_PATH, CUSTOM_WEBHOOK_PATH, LEGACY_WEBHOOK_PATH, WEBHOOK_PATH, WebhookServer};
+use crate::webhook_events::{normalize_blrec_webhook, normalize_custom_webhook, normalize_webhook};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+type Notifier = Arc<dyn Fn() + Send + Sync>;
+
+#[derive(Default)]
+pub(crate) struct TasksState {
+    pub tasks: Vec<TaskSnapshot>,
+}
+
+struct RecorderRuntime {
+    child: Option<Child>,
+    cached: RecorderCached,
+}
+
+struct FfmpegActive {
+    child: Child,
+    output: PathBuf,
+    session_id: String,
+    started_at: chrono::DateTime<chrono::Utc>,
+    http_fallback: bool,
+    started_emitted: bool,
+    title: String,
+}
+
+impl Default for RecorderRuntime {
+    fn default() -> Self {
+        Self {
+            child: None,
+            cached: RecorderCached::default(),
+        }
+    }
+}
+
+/// Shared backend state. Background workers and the WebHook listener keep a
+/// clone of the outer `Backend`; the server handler uses a `Weak` reference so
+/// closing the last Backend can tear the listener down.
+pub(crate) struct Inner {
+    pub(crate) data_dir: PathBuf,
+    revision: AtomicU64,
+    notifier: Mutex<Option<Notifier>>,
+    pub(crate) settings: Mutex<Settings>,
+    pub(crate) tasks: Mutex<TasksState>,
+    pub(crate) presets: Mutex<PresetStore>,
+    pub(crate) live: Mutex<LiveStore>,
+    pub(crate) automation: Mutex<AutomationStore>,
+    pub(crate) inbox: Mutex<InboxStore>,
+    pub(crate) subscriptions: Mutex<SubscriptionStore>,
+    recorder: Mutex<RecorderRuntime>,
+    recorder_op_lock: Mutex<()>,
+    /// Rooms managed by the in-process FFmpeg live recorder.
+    ffmpeg_rooms: Mutex<Vec<FfmpegManagedRoom>>,
+    /// App-side mirror of rooms managed by the 录播姬 v2 engine. Re-applied
+    /// after every engine start so room state survives even if v2's own
+    /// config.json cannot be replaced (e.g. restricted filesystem).
+    v2_rooms: Mutex<Vec<FfmpegManagedRoom>>,
+    ffmpeg_active: Mutex<HashMap<u32, FfmpegActive>>,
+    ffmpeg_manual_stop: Mutex<HashMap<u32, ()>>,
+    ffmpeg_retry_at: Mutex<HashMap<u32, chrono::DateTime<chrono::Utc>>>,
+    ffmpeg_tick_lock: Mutex<()>,
+    /// Incremented whenever the selected recorder engine is stopped/switched;
+    /// supervisor threads exit when it no longer matches their generation.
+    engine_generation: AtomicU64,
+    /// Set by the desktop app after open; when true, settings changes restart
+    /// the selected recording engine automatically.
+    auto_engine: AtomicBool,
+    /// Set on shutdown so an in-flight auto-start cannot spawn/keep a recorder
+    /// after the window has closed.
+    shutting_down: AtomicBool,
+    room_cache: Mutex<HashMap<u32, LiveRoomInfo>>,
+    tools: Mutex<ToolsStatus>,
+    webhook: Mutex<Option<WebhookServer>>,
+    webhook_stopped: Mutex<WebhookStatus>,
+    running: Mutex<HashMap<String, CancelToken>>,
+    schedule_lock: Mutex<()>,
+    live_sync_lock: Mutex<()>,
+    /// Session-only queue pause. Running tasks finish; queued tasks wait.
+    queue_paused: AtomicBool,
+    state_error: Mutex<Option<String>>,
+}
+
+#[derive(Clone)]
+pub struct Backend {
+    pub(crate) inner: Arc<Inner>,
+}
+
+fn trash_meta_path(trashed: &Path) -> PathBuf {
+    let parent = trashed.parent().unwrap_or_else(|| Path::new("."));
+    let mut name = trashed.file_name().unwrap_or_default().to_os_string();
+    name.push(".json");
+    parent.join(".bltmeta").join(name)
+}
+
+fn legacy_trash_meta_path(trashed: &Path) -> PathBuf {
+    let mut name = trashed.as_os_str().to_os_string();
+    name.push(".bltmeta.json");
+    PathBuf::from(name)
+}
+
+/// Move a file without ever replacing an existing destination. Windows uses
+/// MoveFileExW WITHOUT MOVEFILE_REPLACE_EXISTING (std::fs::rename does replace
+/// there); Unix uses hard_link (atomic EEXIST) then removes the source. A
+/// cross-volume/unsupported fallback creates the destination with create_new
+/// and only removes it on failure if this call created it.
+fn move_no_replace(source: &Path, target: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let wide = |p: &Path| {
+            let text = p.as_os_str().to_string_lossy().replace('/', "\\");
+            // MoveFileExW without the extended-length prefix fails with
+            // ERROR_PATH_NOT_FOUND above MAX_PATH. Apply it to absolute
+            // drive/UNC paths; relative paths keep the ordinary form.
+            let extended = if text.starts_with("\\\\?\\") {
+                text
+            } else if let Some(rest) = text.strip_prefix("\\\\") {
+                format!("\\\\?\\UNC\\{rest}")
+            } else if text.as_bytes().get(1) == Some(&b':') {
+                format!("\\\\?\\{text}")
+            } else {
+                text
+            };
+            extended.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>()
+        };
+        let (src, dst) = (wide(source), wide(target));
+        let ok = unsafe {
+            windows_sys::Win32::Storage::FileSystem::MoveFileExW(src.as_ptr(), dst.as_ptr(), windows_sys::Win32::Storage::FileSystem::MOVEFILE_WRITE_THROUGH)
+        };
+        if ok != 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if !matches!(err.raw_os_error(), Some(17) | Some(50)) {
+            return Err(if err.raw_os_error() == Some(183) { "目标已存在，未覆盖".to_string() } else { format!("移动失败：{err}") });
+        }
+        // ERROR_NOT_SAME_DEVICE / ERROR_NOT_SUPPORTED: use the safe copy fallback below.
+    }
+    #[cfg(not(windows))]
+    {
+        match std::fs::hard_link(source, target) {
+            Ok(()) => {
+                if let Err(err) = std::fs::remove_file(source) {
+                    let _ = std::fs::remove_file(target);
+                    return Err(format!("已创建目标但无法移除源：{err}"));
+                }
+                return Ok(());
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => return Err("目标已存在，未覆盖".to_string()),
+            Err(_) => {}
+        }
+    }
+    use std::io::Write as _;
+    let mut src = std::fs::File::open(source).map_err(|e| format!("打开源文件失败：{e}"))?;
+    let mut dst = std::fs::OpenOptions::new().write(true).create_new(true).open(target).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists { "目标已存在，未覆盖".to_string() } else { format!("创建目标失败：{e}") }
+    })?;
+    if let Err(err) = std::io::copy(&mut src, &mut dst).and_then(|_| dst.flush()) {
+        drop(dst);
+        let _ = std::fs::remove_file(target);
+        return Err(format!("复制到目标失败：{err}"));
+    }
+    let _ = dst.sync_all();
+    drop(dst);
+    drop(src);
+    if let Err(err) = std::fs::remove_file(source) {
+        let _ = std::fs::remove_file(target);
+        return Err(format!("已复制到目标但无法移除源：{err}"));
+    }
+    Ok(())
+}
+
+/// Ask every active FFmpeg recorder to quit gracefully (`q\n` on stdin), wait
+/// up to one shared deadline (not N × timeout), then kill and reap stragglers.
+fn stop_active_gracefully(procs: &mut [FfmpegActive], wait: Duration) {
+    use std::io::Write as _;
+    for proc in procs.iter_mut() {
+        if let Some(stdin) = proc.child.stdin.as_mut() {
+            let _ = stdin.write_all(b"q\n");
+            let _ = stdin.flush();
+        }
+    }
+    let started = Instant::now();
+    let mut alive = vec![true; procs.len()];
+    loop {
+        let mut remaining = 0usize;
+        for (i, proc) in procs.iter_mut().enumerate() {
+            if !alive[i] { continue; }
+            match proc.child.try_wait() {
+                Ok(Some(_)) => alive[i] = false,
+                _ => remaining += 1,
+            }
+        }
+        if remaining == 0 || started.elapsed() >= wait { break; }
+        thread::sleep(Duration::from_millis(50));
+    }
+    for (i, proc) in procs.iter_mut().enumerate() {
+        if alive[i] {
+            let _ = proc.child.kill();
+            let _ = proc.child.wait();
+        }
+    }
+}
+
+/// Match a WebHook event's room against the configured blacklist. Accepts
+/// ASCII/Chinese commas, semicolons and whitespace; `*` ignores every event.
+pub fn webhook_room_blacklisted(blacklist: &str, room_id: Option<u32>) -> bool {
+    let mut has_wildcard = false;
+    let mut matched = false;
+    for token in blacklist.split(|c: char| c == ',' || c == '，' || c == ';' || c == '；' || c.is_whitespace()).filter(|s| !s.is_empty()) {
+        if token == "*" { has_wildcard = true; }
+        if let Some(id) = room_id {
+            if token.parse::<u32>().ok() == Some(id) { matched = true; }
+        }
+    }
+    has_wildcard || matched
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+fn settings_path(data_dir: &Path) -> PathBuf { data_dir.join("settings.json") }
+fn tasks_path(data_dir: &Path) -> PathBuf { data_dir.join("tasks.json") }
+fn presets_path(data_dir: &Path) -> PathBuf { data_dir.join("presets.json") }
+fn live_path(data_dir: &Path) -> PathBuf { data_dir.join("live.json") }
+fn automation_path(data_dir: &Path) -> PathBuf { data_dir.join("automation.json") }
+fn inbox_path(data_dir: &Path) -> PathBuf { data_dir.join("inbox.json") }
+fn subscriptions_path(data_dir: &Path) -> PathBuf { data_dir.join("subscriptions.json") }
+fn ffmpeg_rooms_path(data_dir: &Path) -> PathBuf { data_dir.join("ffmpeg-rooms.json") }
+fn v2_rooms_path(data_dir: &Path) -> PathBuf { data_dir.join("v2-rooms.json") }
+
+/// Resolve the application data directory. `BLT_DATA_DIR` overrides the normal
+/// `%APPDATA%/BiliLive-Tools-CPUI` location, which makes tests and portable
+/// verification isolated from the user's real state.
+pub fn default_data_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("BLT_DATA_DIR") {
+        if !dir.is_empty() {
+            return PathBuf::from(dir);
+        }
+    }
+    if cfg!(windows) {
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            return PathBuf::from(appdata).join("BiliLive-Tools-CPUI");
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        return PathBuf::from(home).join(".local/share/BiliLive-Tools-CPUI");
+    }
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")).join("blt-data")
+}
+
+pub fn validate_settings(settings: &Settings) -> Result<(), String> {
+    if settings.output_dir.trim().is_empty()
+        || settings.records_dir.trim().is_empty()
+        || settings.downloads_dir.trim().is_empty()
+    {
+        return Err("输出、录制和下载目录都不能为空".into());
+    }
+    if !(1..=16).contains(&settings.max_concurrent) {
+        return Err("并发任务数需在 1–16 之间".into());
+    }
+    if !(1024..=65535).contains(&settings.recorder_api_port)
+        || !(1024..=65535).contains(&settings.webhook_port)
+    {
+        return Err("本地端口需在 1024–65535 之间".into());
+    }
+    if settings.recorder_api_port == settings.webhook_port {
+        return Err("录播姬接口端口与 WebHook 端口不能相同".into());
+    }
+    if !(5..=3600).contains(&settings.monitor_interval_secs) {
+        return Err("直播间监控间隔需在 5–3600 秒之间".into());
+    }
+    if !(80..=30000).contains(&settings.recorder_quality) {
+        return Err("录制画质 qn 不在支持范围（80–30000）".into());
+    }
+    if settings.recorder_name_rule.trim().is_empty() || settings.recorder_name_rule.contains('\0') || settings.recorder_name_rule.chars().count() > 240 {
+        return Err("录制文件命名规则不能为空、不能含 NUL，且不超过 240 个字符".into());
+    }
+    if !(1..=16).contains(&settings.recorder_max_concurrent) {
+        return Err("最大并发录制数需在 1–16 之间".into());
+    }
+    if settings.recorder_wait_ms > 10_000 {
+        return Err("开始录制前等待需在 0–10000 毫秒之间".into());
+    }
+    if settings.recorder_segment_minutes > 1440 {
+        return Err("分段时长需在 0–1440 分钟之间（0 为关闭）".into());
+    }
+    if settings.recorder_quality_retry > 10 {
+        return Err("流匹配重试次数需在 0–10 之间".into());
+    }
+    if !matches!(settings.recorder_record_mode.as_str(), "standard" | "raw") {
+        return Err("录播姬 v2 记录模式只支持 standard 或 raw".into());
+    }
+    let start = settings.recorder_handle_time_start.trim();
+    let end = settings.recorder_handle_time_end.trim();
+    let valid_hhmm = |text: &str| {
+        let Some((h, m)) = text.split_once(':') else { return false; };
+        if h.len() > 2 || m.len() != 2 { return false; }
+        matches!((h.parse::<u32>(), m.parse::<u32>()), (Ok(h), Ok(m)) if h < 24 && m < 60)
+    };
+    if start.is_empty() != end.is_empty() || (!start.is_empty() && (!valid_hhmm(start) || !valid_hhmm(end))) {
+        return Err("录制监控时段需同时填写合法的 HH:MM 开始与结束时间，或两者都留空".into());
+    }
+    if settings.recorder_title_keywords.chars().count() > 2000 {
+        return Err("禁止自动录制的标题关键词不能超过 2000 个字符".into());
+    }
+    if settings.recorder_custom_host.trim().chars().any(char::is_whitespace) || settings.recorder_custom_host.chars().count() > 255 {
+        return Err("自定义 CDN Host 不能含空白且不超过 255 个字符".into());
+    }
+    if settings.webhook_blacklist.chars().count() > 2000 {
+        return Err("WebHook 黑名单不能超过 2000 个字符".into());
+    }
+    if !(1..=1440).contains(&settings.subscription_check_minutes) {
+        return Err("订阅自动检查间隔需在 1–1440 分钟之间".into());
+    }
+    settings.default_encode.validate()?;
+    settings.default_danmaku.validate()?;
+    if settings.default_upload.tid == 0 {
+        return Err("默认投稿分区不能为 0".into());
+    }
+    if settings.default_upload.copyright != 1 && settings.default_upload.copyright != 2 {
+        return Err("默认投稿类型只能是自制或转载".into());
+    }
+    if !matches!(settings.default_upload.submit.as_str(), "app" | "web") {
+        return Err("默认提交接口只支持 app 或 web".into());
+    }
+    for (i, channel) in settings.notification_channels.iter().enumerate() {
+        if settings.notification_channels[..i]
+            .iter()
+            .any(|prev| prev.name.trim().eq_ignore_ascii_case(channel.name.trim()))
+        {
+            return Err(format!("通知渠道名称不能重复：{}", channel.name.trim()));
+        }
+        channel
+            .validate()
+            .map_err(|err| format!("通知渠道 #{}（{}）：{err}", i + 1, channel.name.trim()))?;
+    }
+    let url = settings.notify_webhook_url.trim();
+    if !url.is_empty() && !is_valid_http_url(url) {
+        return Err("出站通知 WebHook 需是带有效主机与端口的 http(s):// 地址".into());
+    }
+    Ok(())
+}
+
+fn seeded_presets() -> PresetStore {
+    PresetStore {
+        encodes: vec![
+            EncodePreset {
+                id: "builtin-h264-balanced".into(),
+                name: "H.264 · 均衡 1080p".into(),
+                encode: EncodeOptions {
+                    encoder: Encoder::H264,
+                    quality: QualityMode::Crf { value: 23 },
+                    audio: AudioCodec::Aac,
+                    preset: "medium".into(),
+                    resolution: Some([1920, 1080]),
+                    hardware_decode: false,
+                    fps: 0,
+                    audio_bitrate_kbps: 0,
+                },
+                created_at: now(),
+            },
+            EncodePreset {
+                id: "builtin-hevc-quality".into(),
+                name: "H.265 · 高画质".into(),
+                encode: EncodeOptions {
+                    encoder: Encoder::Hevc,
+                    quality: QualityMode::Crf { value: 22 },
+                    audio: AudioCodec::Aac,
+                    preset: "medium".into(),
+                    resolution: None,
+                    hardware_decode: false,
+                    fps: 0,
+                    audio_bitrate_kbps: 0,
+                },
+                created_at: now(),
+            },
+            EncodePreset {
+                id: "builtin-copy".into(),
+                name: "仅封装 · 不改编码".into(),
+                encode: EncodeOptions {
+                    encoder: Encoder::Copy,
+                    quality: QualityMode::Crf { value: 23 },
+                    audio: AudioCodec::Copy,
+                    preset: String::new(),
+                    resolution: None,
+                    hardware_decode: false,
+                    fps: 0,
+                    audio_bitrate_kbps: 0,
+                },
+                created_at: now(),
+            },
+        ],
+        danmakus: vec![DanmakuPreset {
+            id: "builtin-danmaku-default".into(),
+            name: "默认 · 雅黑 40".into(),
+            options: DanmakuOptions::default(),
+            created_at: now(),
+        }],
+        uploads: Vec::new(),
+    }
+}
+
+impl Backend {
+    pub fn open(data_dir: impl AsRef<Path>) -> Result<Self, String> {
+        let data_dir = data_dir.as_ref().to_path_buf();
+        fs::create_dir_all(&data_dir).map_err(|e| format!("无法创建数据目录 {}：{e}", data_dir.display()))?;
+        let mut settings: Settings = read_json_or_default(&settings_path(&data_dir));
+        settings.fill_missing(&data_dir);
+        validate_settings(&settings)?;
+        for dir in [&settings.output_dir, &settings.records_dir, &settings.downloads_dir] {
+            ensure_dir(Path::new(dir)).map_err(|e| format!("无法创建目录 {dir}：{e}"))?;
+        }
+        ensure_dir(&data_dir.join("tmp")).map_err(|e| format!("无法创建临时目录：{e}"))?;
+        ensure_dir(&data_dir.join("logs")).map_err(|e| format!("无法创建日志目录：{e}"))?;
+        let _ = write_json(&settings_path(&data_dir), &settings);
+
+        // Recover queue state. Running work cannot still be running after the
+        // process owning it exited; queued work remains queued and is scheduled
+        // once the backend is fully constructed.
+        let tf: TasksFile = read_json_or_default(&tasks_path(&data_dir));
+        let mut tasks = tf.tasks;
+        let mut recovered = false;
+        for task in &mut tasks {
+            if task.status == TaskStatus::Running {
+                task.status = TaskStatus::Failed;
+                task.error = Some("应用上次退出时任务仍在运行，已标记为中断；可重新运行。".into());
+                task.stage = "已中断".into();
+                task.finished_at = Some(now());
+                task.logs.push("[应用] 检测到上次未结束的任务，已标记为中断".into());
+                recovered = true;
+            }
+            if task.logs.len() > 160 {
+                let cut = task.logs.len() - 160;
+                task.logs.drain(0..cut);
+            }
+        }
+        if recovered {
+            let _ = write_json(&tasks_path(&data_dir), &TasksFile { tasks: tasks.clone() });
+        }
+
+        let presets = if presets_path(&data_dir).is_file() {
+            read_json_or_default(&presets_path(&data_dir))
+        } else {
+            let seeds = seeded_presets();
+            let _ = write_json(&presets_path(&data_dir), &seeds);
+            seeds
+        };
+        let live: LiveStore = read_json_or_default(&live_path(&data_dir));
+        let mut automation: AutomationStore = read_json_or_default(&automation_path(&data_dir));
+        automation.runs.truncate(500);
+        let inbox: InboxStore = read_json_or_default(&inbox_path(&data_dir));
+        let subscriptions: SubscriptionStore = read_json_or_default(&subscriptions_path(&data_dir));
+        let ffmpeg_rooms: Vec<FfmpegManagedRoom> = read_json_or_default(&ffmpeg_rooms_path(&data_dir));
+        let v2_rooms: Vec<FfmpegManagedRoom> = read_json_or_default(&v2_rooms_path(&data_dir));
+        let tools_status = tools::probe(&settings);
+
+        let inner = Arc::new(Inner {
+            data_dir: data_dir.clone(),
+            revision: AtomicU64::new(1),
+            notifier: Mutex::new(None),
+            settings: Mutex::new(settings),
+            tasks: Mutex::new(TasksState { tasks }),
+            presets: Mutex::new(presets),
+            live: Mutex::new(live),
+            automation: Mutex::new(automation),
+            inbox: Mutex::new(inbox),
+            subscriptions: Mutex::new(subscriptions),
+            recorder: Mutex::new(RecorderRuntime::default()),
+            recorder_op_lock: Mutex::new(()),
+            ffmpeg_rooms: Mutex::new(ffmpeg_rooms),
+            v2_rooms: Mutex::new(v2_rooms),
+            ffmpeg_active: Mutex::new(HashMap::new()),
+            ffmpeg_manual_stop: Mutex::new(HashMap::new()),
+            ffmpeg_retry_at: Mutex::new(HashMap::new()),
+            ffmpeg_tick_lock: Mutex::new(()),
+            engine_generation: AtomicU64::new(0),
+            auto_engine: AtomicBool::new(false),
+            shutting_down: AtomicBool::new(false),
+            room_cache: Mutex::new(HashMap::new()),
+            tools: Mutex::new(tools_status),
+            webhook: Mutex::new(None),
+            webhook_stopped: Mutex::new(WebhookStatus::default()),
+            running: Mutex::new(HashMap::new()),
+            schedule_lock: Mutex::new(()),
+            live_sync_lock: Mutex::new(()),
+            queue_paused: AtomicBool::new(false),
+            state_error: Mutex::new(None),
+        });
+        let backend = Self { inner };
+        let auto_webhook = lock(&backend.inner.settings).auto_start_webhook;
+        if auto_webhook {
+            if let Err(err) = backend.start_webhook() {
+                backend.inner.note_error(format!("自动启动 WebHook 失败：{err}"));
+            }
+        }
+        backend.inner.schedule();
+        Ok(backend)
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.inner.data_dir
+    }
+
+    pub fn set_notifier(&self, notifier: impl Fn() + Send + Sync + 'static) {
+        *lock(&self.inner.notifier) = Some(Arc::new(notifier));
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.inner.revision.load(Ordering::SeqCst)
+    }
+
+    pub fn snapshot(&self) -> AppSnapshot {
+        let inner = &self.inner;
+        let settings = lock(&inner.settings).clone();
+        let tasks = lock(&inner.tasks).tasks.clone();
+        let presets = lock(&inner.presets).clone();
+        let live = lock(&inner.live).clone();
+        let automation = lock(&inner.automation).clone();
+        let inbox = lock(&inner.inbox).clone();
+        let subscriptions = lock(&inner.subscriptions).subscriptions.clone();
+        let recorder = lock(&inner.recorder).cached.clone();
+        let tools = lock(&inner.tools).clone();
+        let room_cache = {
+            let mut cache: Vec<(u32, LiveRoomInfo)> = lock(&inner.room_cache)
+                .iter()
+                .map(|(k, v)| (*k, v.clone()))
+                .collect();
+            cache.sort_by_key(|(id, _)| *id);
+            cache
+        };
+        let state_error = lock(&inner.state_error).clone();
+        let stats = compute_stats(&tasks, &live, &inbox, &recorder);
+        AppSnapshot {
+            revision: inner.revision.load(Ordering::SeqCst),
+            data_dir: inner.data_dir.to_string_lossy().into_owned(),
+            settings,
+            tasks,
+            presets,
+            live,
+            automation,
+            inbox,
+            subscriptions,
+            recorder,
+            tools,
+            webhook: self.webhook_status(),
+            stats,
+            room_cache,
+            recorder_log: recorder::read_log_tail(&inner.data_dir.join("logs/recorder-engine.log"), 24),
+            state_error,
+        }
+    }
+
+    pub fn clear_state_error(&self) {
+        *lock(&self.inner.state_error) = None;
+        self.inner.bump();
+    }
+
+    // ----- settings and tools -----
+
+    pub fn save_settings(&self, mut next: Settings) -> Result<(), String> {
+        let root = self.inner.data_dir.clone();
+        next.fill_missing(&root);
+        validate_settings(&next)?;
+        let previous = lock(&self.inner.settings).clone();
+        let auto_engine = self.inner.auto_engine.load(Ordering::SeqCst);
+        let engine_restart_needed = next.recorder_engine != previous.recorder_engine
+            || next.records_dir.trim() != previous.records_dir.trim()
+            || next.recorder_api_port != previous.recorder_api_port
+            || next.monitor_interval_secs != previous.monitor_interval_secs
+            || next.ffmpeg_path != previous.ffmpeg_path
+            || next.recorder_path != previous.recorder_path
+            || next.recorder_quality != previous.recorder_quality
+            || next.recorder_stream_format != previous.recorder_stream_format
+            || next.recorder_stream_codec != previous.recorder_stream_codec
+            || next.recorder_name_rule != previous.recorder_name_rule
+            || next.recorder_max_concurrent != previous.recorder_max_concurrent
+            || next.recorder_wait_ms != previous.recorder_wait_ms
+            || next.recorder_segment_minutes != previous.recorder_segment_minutes
+            || next.recorder_segment_on_title_change != previous.recorder_segment_on_title_change
+            || next.recorder_save_cover != previous.recorder_save_cover
+            || next.recorder_convert_to_mp4 != previous.recorder_convert_to_mp4
+            || next.recorder_quality_retry != previous.recorder_quality_retry
+            || next.recorder_record_retry_immediately != previous.recorder_record_retry_immediately
+            || next.recorder_danmaku != previous.recorder_danmaku
+            || next.recorder_danmaku_raw != previous.recorder_danmaku_raw
+            || next.recorder_danmaku_superchat != previous.recorder_danmaku_superchat
+            || next.recorder_danmaku_gift != previous.recorder_danmaku_gift
+            || next.recorder_danmaku_guard != previous.recorder_danmaku_guard
+            || next.recorder_use_server_timestamp != previous.recorder_use_server_timestamp
+            || next.recorder_danmaku_stats != previous.recorder_danmaku_stats
+            || next.recorder_only_audio != previous.recorder_only_audio
+            || next.recorder_custom_host != previous.recorder_custom_host
+            || next.recorder_title_keywords != previous.recorder_title_keywords
+            || next.recorder_handle_time_start != previous.recorder_handle_time_start
+            || next.recorder_handle_time_end != previous.recorder_handle_time_end
+            || next.recorder_record_mode != previous.recorder_record_mode
+            || next.recorder_flv_split_on_script_tag != previous.recorder_flv_split_on_script_tag
+            || next.recorder_flv_disable_split_annex_b != previous.recorder_flv_disable_split_annex_b
+            || next.recorder_flv_write_metadata != previous.recorder_flv_write_metadata
+            || (next.webhook_port != previous.webhook_port && next.recorder_engine == RecorderEngine::Bililive);
+        if auto_engine && engine_restart_needed {
+            // Engine options are live-applied: stop the old engine with the old
+            // settings, persist, then start the selected engine again below.
+            self.stop_recorder();
+        } else if lock(&self.inner.recorder).cached.running {
+            if next.recorder_api_port != previous.recorder_api_port {
+                return Err("录播姬正在运行，请先停止录播姬再修改接口端口".into());
+            }
+            if next.records_dir.trim() != previous.records_dir.trim() {
+                return Err("录播姬正在运行，请先停止录播姬再修改录制工作目录；否则引擎仍会写入旧目录，而事件会在新目录里找不到文件。".into());
+            }
+        }
+        for dir in [&next.output_dir, &next.records_dir, &next.downloads_dir] {
+            ensure_dir(Path::new(dir)).map_err(|e| format!("无法创建目录 {dir}：{e}"))?;
+        }
+        write_json(&settings_path(&root), &next).map_err(|e| format!("保存设置失败：{e}"))?;
+        let webhook_running = lock(&self.inner.webhook).is_some();
+        let webhook_port_changed = next.webhook_port != previous.webhook_port;
+        if webhook_running && webhook_port_changed {
+            self.stop_webhook();
+        }
+        let tools_changed = next.ffmpeg_path != previous.ffmpeg_path
+            || next.ffprobe_path != previous.ffprobe_path
+            || next.danmaku_factory_path != previous.danmaku_factory_path
+            || next.recorder_path != previous.recorder_path
+            || next.recorder_v2_path != previous.recorder_v2_path
+            || next.biliup_path != previous.biliup_path;
+        *lock(&self.inner.settings) = next.clone();
+        if tools_changed {
+            let status = tools::probe(&next);
+            *lock(&self.inner.tools) = status;
+        }
+        if (next.auto_start_webhook || webhook_running) && lock(&self.inner.webhook).is_none() {
+            if let Err(err) = self.start_webhook() {
+                self.inner.note_error(format!("设置已保存，但启动 WebHook 失败：{err}"));
+            }
+        }
+        if auto_engine && engine_restart_needed {
+            let worker = self.clone();
+            thread::spawn(move || {
+                let _ = worker.start_recorder();
+            });
+        }
+        self.inner.bump();
+        Ok(())
+    }
+
+    pub fn refresh_tools(&self) -> ToolsStatus {
+        let settings = lock(&self.inner.settings).clone();
+        let status = tools::probe(&settings);
+        *lock(&self.inner.tools) = status.clone();
+        self.inner.bump();
+        status
+    }
+
+    pub fn resolved_tools(&self) -> ResolvedTools {
+        tools::resolve(&lock(&self.inner.settings))
+    }
+
+    /// Called by the desktop app after opening: start the selected recorder
+    /// engine automatically and live-apply future engine-related settings.
+    pub fn enable_auto_engine(&self) {
+        self.inner.auto_engine.store(true, Ordering::SeqCst);
+        let worker = self.clone();
+        thread::spawn(move || {
+            let _ = worker.start_recorder();
+        });
+    }
+
+    pub fn export_settings(&self) -> Result<String, String> {
+        let settings = lock(&self.inner.settings).clone();
+        serde_json::to_string_pretty(&json!({
+            "schema": "bili-live-tools-cpui/settings",
+            "version": 1,
+            "exported_at": now(),
+            "settings": settings,
+        }))
+        .map_err(|e| format!("导出设置失败：{e}"))
+    }
+
+    pub fn import_settings(&self, text: &str) -> Result<Settings, String> {
+        let value: serde_json::Value = serde_json::from_str(text).map_err(|e| format!("设置备份不是有效 JSON：{e}"))?;
+        let maybe = if value.get("schema").and_then(|s| s.as_str()) == Some("bili-live-tools-cpui/settings") {
+            value.get("settings").cloned().ok_or_else(|| "设置备份缺少 settings 字段".to_string())?
+        } else if value.get("schema").is_some() {
+            return Err("不是 BiliLive Tools CPUI 的设置备份".into());
+        } else {
+            value
+        };
+        let mut settings: Settings = serde_json::from_value(maybe).map_err(|e| format!("设置备份格式不受支持：{e}"))?;
+        settings.fill_missing(&self.inner.data_dir);
+        validate_settings(&settings)?;
+        Ok(settings)
+    }
+
+    // ----- presets -----
+
+    pub fn save_encode_preset(&self, name: &str, encode: EncodeOptions) -> Result<EncodePreset, String> {
+        let name = name.trim();
+        if name.is_empty() || name.chars().count() > 40 {
+            return Err("编码模板名称需为 1–40 个字符".into());
+        }
+        encode.validate()?;
+        let mut store = lock(&self.inner.presets);
+        let preset = if let Some(existing) = store.encodes.iter_mut().find(|p| p.name == name) {
+            existing.encode = encode;
+            existing.clone()
+        } else {
+            let p = EncodePreset { id: uuid::Uuid::new_v4().to_string(), name: name.into(), encode, created_at: now() };
+            store.encodes.push(p.clone());
+            p
+        };
+        self.inner.persist_presets(&store)?;
+        drop(store);
+        self.inner.bump();
+        Ok(preset)
+    }
+
+    pub fn delete_encode_preset(&self, id: &str) -> Result<(), String> {
+        let mut store = lock(&self.inner.presets);
+        let before = store.encodes.len();
+        store.encodes.retain(|p| p.id != id);
+        if store.encodes.len() == before {
+            return Err("编码模板不存在".into());
+        }
+        self.inner.persist_presets(&store)?;
+        drop(store);
+        self.inner.bump();
+        Ok(())
+    }
+
+    pub fn save_danmaku_preset(&self, name: &str, options: DanmakuOptions) -> Result<DanmakuPreset, String> {
+        let name = name.trim();
+        if name.is_empty() || name.chars().count() > 40 {
+            return Err("弹幕预设名称需为 1–40 个字符".into());
+        }
+        options.validate()?;
+        let mut store = lock(&self.inner.presets);
+        let preset = if let Some(existing) = store.danmakus.iter_mut().find(|p| p.name == name) {
+            existing.options = options;
+            existing.clone()
+        } else {
+            let p = DanmakuPreset { id: uuid::Uuid::new_v4().to_string(), name: name.into(), options, created_at: now() };
+            store.danmakus.push(p.clone());
+            p
+        };
+        self.inner.persist_presets(&store)?;
+        drop(store);
+        self.inner.bump();
+        Ok(preset)
+    }
+
+    pub fn delete_danmaku_preset(&self, id: &str) -> Result<(), String> {
+        let mut store = lock(&self.inner.presets);
+        let before = store.danmakus.len();
+        store.danmakus.retain(|p| p.id != id);
+        if store.danmakus.len() == before {
+            return Err("弹幕预设不存在".into());
+        }
+        self.inner.persist_presets(&store)?;
+        drop(store);
+        self.inner.bump();
+        Ok(())
+    }
+
+    /// Save or update a reusable upload metadata template by name. Files,
+    /// account and credentials are intentionally not part of a template.
+    pub fn save_upload_template(&self, name: &str, mut template: UploadTemplate) -> Result<UploadTemplate, String> {
+        let name = name.trim();
+        if name.is_empty() || name.chars().count() > 40 {
+            return Err("投稿模板名称需为 1–40 个字符".into());
+        }
+        template.name = name.to_string();
+        template.validate()?;
+        let mut store = lock(&self.inner.presets);
+        let saved = if let Some(existing) = store.uploads.iter_mut().find(|p| p.name == name) {
+            template.id = existing.id.clone();
+            template.created_at = existing.created_at;
+            *existing = template;
+            existing.clone()
+        } else {
+            if store.uploads.len() >= 50 {
+                return Err("投稿模板最多保存 50 个，请先删除不用的模板".into());
+            }
+            template.id = uuid::Uuid::new_v4().to_string();
+            template.created_at = now();
+            store.uploads.push(template.clone());
+            template
+        };
+        self.inner.persist_presets(&store)?;
+        drop(store);
+        self.inner.bump();
+        Ok(saved)
+    }
+
+    pub fn delete_upload_template(&self, id: &str) -> Result<(), String> {
+        let mut store = lock(&self.inner.presets);
+        let before = store.uploads.len();
+        store.uploads.retain(|p| p.id != id);
+        if store.uploads.len() == before {
+            return Err("投稿模板不存在".into());
+        }
+        self.inner.persist_presets(&store)?;
+        drop(store);
+        self.inner.bump();
+        Ok(())
+    }
+
+    // ----- queue facade -----
+
+    /// Whether new queued tasks are currently held back. This pause is
+    /// session-only (not persisted) and never interrupts running tasks.
+    pub fn queue_paused(&self) -> bool {
+        self.inner.queue_paused.load(Ordering::SeqCst)
+    }
+
+    /// Pause/resume launching queued tasks. Resuming immediately schedules
+    /// eligible queued work. Running tasks keep their normal lifecycle.
+    pub fn set_queue_paused(&self, paused: bool) {
+        let changed = {
+            // Serialize with schedule(): once pause returns, no dispatcher that
+            // already passed the old flag check can still launch a queued task.
+            let _guard = lock(&self.inner.schedule_lock);
+            self.inner.queue_paused.swap(paused, Ordering::SeqCst) != paused
+        };
+        if changed {
+            self.inner.bump();
+            if !paused {
+                self.inner.schedule();
+            }
+        }
+    }
+
+    pub fn add_task(&self, spec: TaskSpec) -> Result<TaskSnapshot, String> {
+        self.inner.add_task_spec(spec, false)
+    }
+
+    /// Enqueue a task and, when `follow_up` is set, automatically enqueue that
+    /// task after this one succeeds. This is how the Create page implements
+    /// "完成压制后自动投稿" durably across UI redraws or a restart.
+    pub fn add_task_with_follow_up(
+        &self,
+        spec: TaskSpec,
+        follow_up: Option<TaskSpec>,
+    ) -> Result<TaskSnapshot, String> {
+        if let Some(next) = &follow_up {
+            validate_spec(next)?;
+        }
+        self.inner.add_task_spec_with_follow_up(spec, false, follow_up)
+    }
+
+    pub fn add_tasks(&self, specs: Vec<TaskSpec>) -> Result<Vec<TaskSnapshot>, String> {
+        let mut out = Vec::new();
+        for spec in specs {
+            out.push(self.inner.add_task_spec(spec, false)?);
+        }
+        Ok(out)
+    }
+
+    pub fn cancel_task(&self, id: &str) -> Result<(), String> {
+        self.inner.cancel_task(id)
+    }
+
+    pub fn retry_task(&self, id: &str) -> Result<TaskSnapshot, String> {
+        self.inner.retry_task(id)
+    }
+
+    pub fn remove_task(&self, id: &str) -> Result<(), String> {
+        self.inner.remove_task(id)
+    }
+
+    pub fn move_queued_task(&self, id: &str, up: bool) -> Result<(), String> {
+        self.inner.move_queued_task(id, up)
+    }
+
+    pub fn clear_finished_tasks(&self) -> Result<usize, String> {
+        self.inner.clear_finished_tasks()
+    }
+
+    // ----- media helpers -----
+
+    pub fn probe_media_file(&self, path: &str) -> Result<MediaInfo, String> {
+        let ffprobe = self.resolved_tools().ffprobe()?.to_path_buf();
+        crate::media::probe_media(&ffprobe, Path::new(path))
+    }
+
+    pub fn scan_library(&self, root: &str, recursive: bool) -> Result<(Vec<MediaInfo>, String), String> {
+        let ffprobe = self.resolved_tools().ffprobe;
+        crate::media::scan_directory(ffprobe.as_deref(), Path::new(root), recursive, 500, 2000)
+    }
+
+    /// Rename one library file in place. Never overwrites, never moves between
+    /// directories, and never touches already-running tasks or their queued
+    /// input paths (callers must tell the user to re-select/re-add if needed).
+    pub fn rename_library_file(&self, path: &str, new_name: &str) -> Result<String, String> {
+        let source = Path::new(path);
+        let meta = std::fs::metadata(source).map_err(|e| format!("无法读取素材文件 {}：{e}", source.display()))?;
+        if !meta.is_file() {
+            return Err("只能重命名素材文件，不能重命名目录".into());
+        }
+        let new_name = new_name.trim();
+        if new_name.is_empty() {
+            return Err("新文件名不能为空".into());
+        }
+        let mut components = Path::new(new_name).components();
+        let single_normal = matches!(components.next(), Some(std::path::Component::Normal(_))) && components.next().is_none();
+        if !single_normal || new_name.contains(':') || new_name.chars().any(|c| c == '/' || c == '\\' || c == '\0' || c.is_control()) {
+            return Err("新文件名只能是单个文件名，不能包含路径分隔符、盘符前缀或控制字符".into());
+        }
+        let parent = source.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+        let target = parent.join(new_name);
+        if target == source {
+            return Err("新文件名与原文件名相同".into());
+        }
+        // `exists` follows symlinks and misses broken links; use
+        // symlink_metadata so any directory entry at the target blocks rename.
+        let mut same_file = false;
+        if std::fs::symlink_metadata(&target).is_ok() {
+            // On case-insensitive filesystems (NTFS) a case-only rename makes
+            // the target resolve to the source itself; allow exactly that.
+            same_file = std::fs::canonicalize(source).ok().zip(std::fs::canonicalize(&target).ok()).is_some_and(|(a, b)| a == b);
+            if !same_file {
+                return Err(format!("目标文件已存在：{new_name}"));
+            }
+        }
+        let moved = if same_file { std::fs::rename(source, &target).map_err(|e| format!("移动失败：{e}")) } else { move_no_replace(source, &target) };
+        moved.map_err(|e| format!("重命名失败（文件可能被占用、名称无效或目标已存在）：{e}"))?;
+        Ok(target.to_string_lossy().into_owned())
+    }
+
+    /// Move one ordinary library file into the application-managed trash
+    /// directory (`<data_dir>/library-trash`). Recoverable: bytes are never
+    /// deleted; there is no restore UI yet. Never overwrites a trash entry.
+    pub fn trash_library_file(&self, path: &str) -> Result<String, String> {
+        // Make the recorded undo/restore path absolute up front. Scanned
+        // library roots may be relative; restore intentionally accepts only
+        // absolute original paths.
+        let source = std::path::absolute(Path::new(path)).map_err(|e| format!("无法解析素材绝对路径 {path}：{e}"))?;
+        let meta = std::fs::symlink_metadata(&source).map_err(|e| format!("无法读取素材文件 {}：{e}", source.display()))?;
+        if !meta.file_type().is_file() {
+            return Err("只能移除普通素材文件（目录与符号链接不支持）".into());
+        }
+        let name = source.file_name().and_then(|n| n.to_str()).filter(|n| !n.is_empty()).ok_or_else(|| "素材文件名无法识别".to_string())?;
+        let trash_dir = self.inner.data_dir.join("library-trash");
+        ensure_dir(&trash_dir).map_err(|e| format!("无法创建应用回收站目录：{e}"))?;
+        let unique = uuid::Uuid::new_v4().simple().to_string();
+        let target = trash_dir.join(format!("{}-{}-{}", chrono::Utc::now().timestamp_millis(), &unique[..8], name));
+        if std::fs::symlink_metadata(&target).is_ok() {
+            return Err("应用回收站目标已存在，未移动文件".into());
+        }
+        move_no_replace(&source, &target).map_err(|e| format!("移到应用回收站失败：{e}"))?;
+        // Best-effort persistent metadata so the entry can be listed and
+        // restored after an app restart. A write failure does not undo the
+        // move; it only makes the entry a manual/legacy one.
+        let meta_path = trash_meta_path(&target);
+        if let Some(parent) = meta_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let trash_meta = TrashMeta {
+            original_path: source.to_string_lossy().into_owned(),
+            trashed_at_ms: chrono::Utc::now().timestamp_millis(),
+            size_bytes: meta.len(),
+        };
+        if let Err(err) = write_json(&meta_path, &trash_meta) {
+            *lock(&self.inner.state_error) = Some(format!("写入回收站元数据失败：{err}"));
+        }
+        Ok(target.to_string_lossy().into_owned())
+    }
+
+    /// Restore one app-trash file to its original absolute path. Refuses to
+    /// overwrite an existing file and only accepts direct children of this
+    /// data directory's `library-trash` folder.
+    pub fn restore_library_file(&self, trashed_path: &str, original_path: &str) -> Result<(), String> {
+        let trash_dir = self.inner.data_dir.join("library-trash");
+        let trash = Path::new(trashed_path);
+        if trash.parent() != Some(trash_dir.as_path()) || trash.file_name().is_none() {
+            return Err("只能还原应用回收站 library-trash 中的文件".into());
+        }
+        let meta = std::fs::symlink_metadata(trash).map_err(|e| format!("无法读取回收站文件：{e}"))?;
+        if !meta.file_type().is_file() {
+            return Err("只能还原普通文件".into());
+        }
+        let original = Path::new(original_path);
+        if !original.is_absolute() || original.file_name().is_none() {
+            return Err("还原目标必须是带文件名的绝对路径".into());
+        }
+        if std::fs::symlink_metadata(original).is_ok() {
+            return Err(format!("原位置已存在同名文件，未覆盖：{}", original.display()));
+        }
+        let parent = original.parent().ok_or_else(|| "还原目标缺少父目录".to_string())?;
+        ensure_dir(parent).map_err(|e| format!("无法重建原目录：{e}"))?;
+        // Kernel-level no-replace move (or create_new copy on another volume);
+        // a concurrently created same-name original is never overwritten or
+        // deleted by this restore.
+        move_no_replace(trash, original).map_err(|e| format!("还原失败：{e}"))?;
+        let _ = std::fs::remove_file(trash_meta_path(trash));
+        let _ = std::fs::remove_file(legacy_trash_meta_path(trash));
+        Ok(())
+    }
+
+    /// List application-trash files newest first, with original paths from
+    /// metadata sidecars when available (legacy entries have `None`).
+    pub fn list_library_trash(&self) -> Vec<TrashEntry> {
+        let trash_dir = self.inner.data_dir.join("library-trash");
+        let mut entries = Vec::new();
+        let Ok(read_dir) = std::fs::read_dir(&trash_dir) else { return entries; };
+        for item in read_dir.flatten() {
+            let path = item.path();
+            let name_string = item.file_name().to_string_lossy().into_owned();
+            if name_string.ends_with(".bltmeta.json") {
+                // Legacy versions wrote sidecars next to entries. Skip only
+                // when the matching base file exists, so a real trashed file
+                // whose name ends in `.bltmeta.json` is not hidden.
+                let base = path.with_file_name(&name_string[..name_string.len() - ".bltmeta.json".len()]);
+                if base.is_file() {
+                    continue;
+                }
+            }
+            let Ok(file_meta) = std::fs::symlink_metadata(&path) else { continue; };
+            if !file_meta.file_type().is_file() {
+                continue;
+            }
+            let meta: Option<TrashMeta> = std::fs::read_to_string(trash_meta_path(&path))
+                .or_else(|_| std::fs::read_to_string(legacy_trash_meta_path(&path)))
+                .ok()
+                .and_then(|text| serde_json::from_str(&text).ok());
+            let (original_path, trashed_at_ms) = match meta {
+                Some(meta) => (Some(meta.original_path), meta.trashed_at_ms),
+                None => {
+                    let modified = file_meta.modified().ok().and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as i64).unwrap_or(0);
+                    (None, modified)
+                }
+            };
+            let display_name = original_path.as_deref().and_then(|p| Path::new(p).file_name().and_then(|n| n.to_str()).map(str::to_string)).unwrap_or_else(|| name_string.splitn(3, '-').nth(2).unwrap_or(&name_string).to_string());
+            entries.push(TrashEntry { trashed_path: path.to_string_lossy().into_owned(), name: display_name, original_path, size_bytes: file_meta.len(), trashed_at_ms });
+        }
+        entries.sort_by(|a, b| b.trashed_at_ms.cmp(&a.trashed_at_ms));
+        entries
+    }
+
+    /// Suggest a non-conflicting output path using the configured output root.
+    pub fn suggest_output(&self, input: &str, suffix: &str, extension: &str) -> String {
+        let settings = lock(&self.inner.settings);
+        let out_dir = Path::new(&settings.output_dir);
+        let p = crate::media::suggested_output(Path::new(input), out_dir, suffix, extension);
+        crate::fsutil::unique_path(&p).to_string_lossy().into_owned()
+    }
+
+    // ----- WebHook -----
+
+    pub fn start_webhook(&self) -> Result<WebhookStatus, String> {
+        if let Some(server) = lock(&self.inner.webhook).as_ref() {
+            return Ok(server.status());
+        }
+        let port = lock(&self.inner.settings).webhook_port;
+        let weak = Arc::downgrade(&self.inner);
+        let server = WebhookServer::start(port, move |path, payload| {
+            let inner = weak.upgrade().ok_or_else(|| "应用正在退出".to_string())?;
+            inner.ingest_webhook(path, payload)
+        })?;
+        let status = server.status();
+        *lock(&self.inner.webhook) = Some(server);
+        *lock(&self.inner.webhook_stopped) = status.clone();
+        self.inner.bump();
+        Ok(status)
+    }
+
+    pub fn stop_webhook(&self) -> WebhookStatus {
+        let server = lock(&self.inner.webhook).take();
+        let status = if let Some(mut server) = server {
+            let mut status = server.status();
+            server.stop();
+            status.running = false;
+            status
+        } else {
+            let mut status = lock(&self.inner.webhook_stopped).clone();
+            status.running = false;
+            status
+        };
+        *lock(&self.inner.webhook_stopped) = status.clone();
+        self.inner.bump();
+        status
+    }
+
+    pub fn webhook_status(&self) -> WebhookStatus {
+        if let Some(server) = lock(&self.inner.webhook).as_ref() {
+            server.status()
+        } else {
+            lock(&self.inner.webhook_stopped).clone()
+        }
+    }
+
+    // ----- recorder -----
+
+    pub fn recorder_cached(&self) -> RecorderCached {
+        lock(&self.inner.recorder).cached.clone()
+    }
+
+    fn check_recorder_process(&self) -> bool {
+        let mut guard = lock(&self.inner.recorder);
+        let mut exited = None;
+        if let Some(child) = guard.child.as_mut() {
+            match child.try_wait() {
+                Ok(Some(status)) => exited = Some(status.to_string()),
+                Ok(None) => {}
+                Err(err) => exited = Some(err.to_string()),
+            }
+        }
+        if exited.is_some() {
+            guard.child = None;
+            guard.cached.running = false;
+            guard.cached.pid = None;
+            guard.cached.rooms.clear();
+            guard.cached.error = Some(format!("录播姬进程已退出：{}", exited.unwrap_or_default()));
+            return false;
+        }
+        guard.cached.running
+    }
+
+    fn recorder_engine(&self) -> RecorderEngine {
+        lock(&self.inner.settings).recorder_engine
+    }
+
+    /// Start whichever recording engine is selected in Settings. The desktop
+    /// app calls this automatically at startup and after settings changes;
+    /// users never need to press a global "start recorder" button.
+    pub fn start_recorder(&self) -> Result<RecorderCached, String> {
+        if self.inner.shutting_down.load(Ordering::SeqCst) {
+            return Err("应用正在退出，取消启动录制引擎".into());
+        }
+        let engine = self.recorder_engine();
+        let other_running = {
+            let rec = lock(&self.inner.recorder);
+            rec.cached.running && rec.cached.engine != engine
+        };
+        if other_running {
+            self.stop_recorder();
+        }
+        let result = match engine {
+            RecorderEngine::Bililive => self.start_bililive_recorder(),
+            RecorderEngine::Ffmpeg => self.start_ffmpeg_recorder(),
+        };
+        if let Err(err) = &result {
+            let mut rec = lock(&self.inner.recorder);
+            rec.cached.running = false;
+            rec.cached.engine = engine;
+            rec.cached.error.get_or_insert_with(|| err.clone());
+        }
+        if result.is_err() {
+            self.inner.bump();
+        }
+        result
+    }
+
+    fn start_bililive_recorder(&self) -> Result<RecorderCached, String> {
+        let _op = lock(&self.inner.recorder_op_lock);
+        if self.check_recorder_process() {
+            return Ok(self.recorder_cached());
+        }
+        let settings = lock(&self.inner.settings).clone();
+        lock(&self.inner.recorder).cached.engine = RecorderEngine::Bililive;
+        let tools = tools::resolve(&settings);
+        let binary = match tools.recorder() {
+            Ok(p) => p.to_path_buf(),
+            Err(err) => {
+                let mut rec = lock(&self.inner.recorder);
+                rec.cached.running = false;
+                rec.cached.error = Some(err.clone());
+                drop(rec);
+                self.inner.bump();
+                return Err(err);
+            }
+        };
+        // Recorder events are part of the recording workflow; ensure our receiver
+        // is actually listening before starting the engine (the old project had
+        // a gap here when its receiver was not auto-started).
+        let hook = match self.start_webhook() {
+            Ok(status) => status,
+            Err(err) => {
+                let msg = format!("无法启动 WebHook 接收器，录制未启动：{err}");
+                lock(&self.inner.recorder).cached.error = Some(msg.clone());
+                self.inner.bump();
+                return Err(msg);
+            }
+        };
+        let workspace = PathBuf::from(&settings.records_dir);
+        fs::create_dir_all(&workspace).map_err(|e| format!("无法创建录制工作目录：{e}"))?;
+        let log_path = self.inner.data_dir.join("logs/recorder-engine.log");
+        let mut child = match recorder::spawn_recorder(&binary, &workspace, settings.recorder_api_port, &log_path) {
+            Ok(c) => c,
+            Err(err) => {
+                lock(&self.inner.recorder).cached.error = Some(err.clone());
+                self.inner.bump();
+                return Err(err);
+            }
+        };
+        let pid = child.id();
+        let client = RecorderClient::new(settings.recorder_api_port);
+        let mut ready = false;
+        let ready_started = Instant::now();
+        while ready_started.elapsed() < Duration::from_secs(15) {
+            if self.inner.shutting_down.load(Ordering::SeqCst) {
+                // Do not leave a just-spawned v2 CLI behind when the user
+                // closes the window during engine startup.
+                recorder::stop_child_tree(&mut child);
+                return Err("应用正在退出，已取消启动录播姬 v2".into());
+            }
+            if client.ping() {
+                ready = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(120));
+        }
+        if !ready {
+            recorder::stop_child_tree(&mut child);
+            let tail = recorder::read_log_tail(&log_path, 4).join(" | ");
+            let msg = format!(
+                "录播姬 v2 未能在 127.0.0.1:{} 就绪。请确认使用 BililiveRecorder v2 CLI（BililiveRecorder.Cli.exe）、端口未被占用、工作区可写。日志：{}",
+                settings.recorder_api_port,
+                if tail.is_empty() { "（无日志）".into() } else { tail }
+            );
+            let mut rec = lock(&self.inner.recorder);
+            rec.cached.running = false;
+            rec.cached.pid = None;
+            rec.cached.error = Some(msg.clone());
+            drop(rec);
+            self.inner.bump();
+            return Err(msg);
+        }
+        if self.inner.shutting_down.load(Ordering::SeqCst) {
+            recorder::stop_child_tree(&mut child);
+            return Err("应用正在退出，已取消启动录播姬 v2".into());
+        }
+        let version = client.version().unwrap_or_else(|| "录播姬 v2".into());
+        if let Err(err) = client.apply_global_config(&settings) {
+            recorder::stop_child_tree(&mut child);
+            let msg = format!("录播姬 v2 已启动，但应用统一录制参数失败：{err}");
+            let mut rec = lock(&self.inner.recorder);
+            rec.cached.running = false;
+            rec.cached.pid = None;
+            rec.cached.error = Some(msg.clone());
+            drop(rec);
+            self.inner.bump();
+            return Err(msg);
+        }
+        let mut warning = None;
+        if let Err(err) = client.configure_webhook(&hook.address) {
+            warning = Some(format!("录播姬 v2 已启动，但自动配置 WebHook 失败：{err}。可在录播姬设置中手动填入 {}。", hook.address));
+        }
+        {
+            let existing = client.rooms().unwrap_or_default();
+            let mut mirrors = lock(&self.inner.v2_rooms).clone();
+            for r in &existing {
+                if !mirrors.iter().any(|m| m.room_id == r.room_id) {
+                    mirrors.push(FfmpegManagedRoom { room_id: r.room_id, auto_record: r.auto_record, name: r.name.clone(), title: r.title.clone() });
+                }
+            }
+            for m in &mut mirrors {
+                if let Some(r) = existing.iter().find(|r| r.room_id == m.room_id) {
+                    if !r.name.trim().is_empty() { m.name = r.name.clone(); }
+                    if !r.title.trim().is_empty() { m.title = r.title.clone(); }
+                }
+                if let Err(err) = client.add_or_update_room(m.room_id, m.auto_record) {
+                    warning = Some(format!("录播姬 v2 已启动，但恢复托管直播间 {} 失败：{err}", m.room_id));
+                    break;
+                }
+            }
+            let _ = write_json(&v2_rooms_path(&self.inner.data_dir), &mirrors);
+            *lock(&self.inner.v2_rooms) = mirrors;
+        }
+        let rooms = client.rooms().unwrap_or_default();
+        let cached = RecorderCached {
+            running: true,
+            engine: RecorderEngine::Bililive,
+            pid: Some(pid),
+            binary_path: binary.to_string_lossy().into_owned(),
+            version,
+            error: warning,
+            rooms,
+            last_sync: Some(now()),
+        };
+        {
+            let mut rec = lock(&self.inner.recorder);
+            rec.child = Some(child);
+            rec.cached = cached.clone();
+        }
+        self.inner.bump();
+        Ok(cached)
+    }
+
+    fn ffmpeg_update_cached(&self) {
+        if !lock(&self.inner.recorder).cached.running || lock(&self.inner.recorder).cached.engine != RecorderEngine::Ffmpeg {
+            return;
+        }
+        let rooms = lock(&self.inner.ffmpeg_rooms).clone();
+        let cache = lock(&self.inner.room_cache).clone();
+        let active_set: std::collections::HashSet<u32> = lock(&self.inner.ffmpeg_active).keys().copied().collect();
+        let views: Vec<RecorderRoom> = rooms.iter().map(|room| {
+            let info = cache.get(&room.room_id);
+            let recording = active_set.contains(&room.room_id);
+            RecorderRoom {
+                id: format!("ffmpeg-{}", room.room_id), room_id: room.room_id,
+                short_id: info.map(|i| i.short_id).unwrap_or(0), uid: info.map(|i| i.uid).unwrap_or(0),
+                group_id: None,
+                name: info.map(|i| i.uname.clone()).filter(|s| !s.trim().is_empty()).unwrap_or_else(|| room.name.clone()),
+                title: info.map(|i| i.title.clone()).filter(|s| !s.trim().is_empty()).unwrap_or_else(|| room.title.clone()),
+                parent_area_name: None, area_name: None, is_streaming: info.is_some_and(|i| i.live_status == 1),
+                is_recording: recording, auto_record: room.auto_record,
+                danmaku_status: if recording { "recording".into() } else { String::new() },
+            }
+        }).collect();
+        let mut rec = lock(&self.inner.recorder);
+        rec.cached.rooms = views;
+        rec.cached.last_sync = Some(now());
+    }
+
+    fn ffmpeg_emit_event(&self, room_id: u32, event_type: &str, session_id: &str, output: Option<&Path>, duration: Option<f64>, size: Option<u64>) {
+        let settings = lock(&self.inner.settings).clone();
+        let records_dir = PathBuf::from(&settings.records_dir);
+        let info = lock(&self.inner.room_cache).get(&room_id).cloned();
+        let managed = lock(&self.inner.ffmpeg_rooms).iter().find(|r| r.room_id == room_id).cloned().unwrap_or_default();
+        let name = info.as_ref().map(|i| i.uname.clone()).filter(|s| !s.trim().is_empty()).unwrap_or(managed.name);
+        let title = info.as_ref().map(|i| i.title.clone()).filter(|s| !s.trim().is_empty()).unwrap_or(managed.title);
+        let mut data = serde_json::Map::new();
+        data.insert("SessionId".into(), json!(session_id));
+        if let Some(output) = output {
+            let relative = output.strip_prefix(&records_dir).unwrap_or(output);
+            data.insert("RelativePath".into(), json!(relative.to_string_lossy().replace('\\', "/")));
+            if let Some(size) = size { data.insert("FileSize".into(), json!(size)); }
+            if let Some(duration) = duration { data.insert("Duration".into(), json!(duration)); }
+        }
+        let payload = json!({
+            "version": 3,
+            "type": event_type,
+            "id": uuid::Uuid::new_v4().to_string(),
+            "occurredAt": now().to_rfc3339(),
+            "room": {"number": room_id, "name": name, "title": title},
+            "data": Value::Object(data),
+        });
+        let _ = self.inner.clone().ingest_webhook("/webhook/internal-ffmpeg", payload);
+    }
+
+    fn ffmpeg_reap_finished(&self) -> usize {
+        let mut finished: Vec<(u32, FfmpegActive)> = Vec::new();
+        let mut failed = Vec::new();
+        {
+            let mut active = lock(&self.inner.ffmpeg_active);
+            let ids: Vec<u32> = active.keys().copied().collect();
+            for id in ids {
+                let status = match active.get_mut(&id) { Some(item) => item.child.try_wait(), None => continue };
+                match status {
+                    Ok(Some(status)) => {
+                        if let Some(proc) = active.remove(&id) {
+                            if !status.success() { failed.push(id); }
+                            finished.push((id, proc));
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(_) => { failed.push(id); }
+                }
+            }
+        }
+        let count = finished.len();
+        let mut retry_ids = Vec::new();
+        let mut closed_ids = Vec::new();
+        for (id, proc) in finished {
+            let duration = (now() - proc.started_at).num_milliseconds().max(0) as f64 / 1000.0;
+            let size = fs::metadata(&proc.output).ok().map(|m| m.len());
+            let quick_failure = size.unwrap_or(0) == 0;
+            if quick_failure && !proc.http_fallback {
+                let log = fs::read_to_string(self.inner.data_dir.join("logs").join(format!("ffmpeg-recorder-{id}.log"))).unwrap_or_default();
+                let tail: String = log.chars().rev().take(4000).collect::<String>().chars().rev().collect();
+                if tail.contains("Unable to acquire security credentials") || tail.contains("tls") || tail.contains("SSL") {
+                    retry_ids.push(id);
+                    continue;
+                }
+            }
+            if size.unwrap_or(0) == 0 {
+                lock(&self.inner.recorder).cached.error = Some(format!("FFmpeg 未能录制出有效文件：直播间 {id}（详见 logs/ffmpeg-recorder-{id}.log）"));
+                continue;
+            }
+            closed_ids.push(id);
+            self.ffmpeg_emit_event(id, "recording.output.closed", &proc.session_id, Some(&proc.output), Some(duration), size);
+        }
+        for id in retry_ids {
+            if let Err(err) = self.ffmpeg_start_recording_mode(id, true) {
+                lock(&self.inner.recorder).cached.error = Some(format!("HTTPS 直播流失败，HTTP 回退也未成功：直播间 {id}：{err}"));
+            }
+        }
+        if !closed_ids.is_empty() && lock(&self.inner.settings).recorder_record_retry_immediately {
+            let managed = lock(&self.inner.ffmpeg_rooms).clone();
+            let cache = lock(&self.inner.room_cache).clone();
+            for id in closed_ids {
+                let auto = managed.iter().any(|r| r.room_id == id && r.auto_record);
+                if !auto || lock(&self.inner.ffmpeg_manual_stop).contains_key(&id) || !cache.get(&id).is_some_and(|i| i.live_status == 1) {
+                    continue;
+                }
+                // "立即重试" still needs a small backoff if FFmpeg keeps
+                // exiting right away (offline lag / unsupported stream),
+                // otherwise the supervisor would busy-loop.
+                {
+                    let mut retries = lock(&self.inner.ffmpeg_retry_at);
+                    if retries.get(&id).is_some_and(|last| (now() - *last).num_seconds() < 15) { continue; }
+                    retries.insert(id, now());
+                }
+                if let Err(err) = self.ffmpeg_start_recording(id) {
+                    lock(&self.inner.recorder).cached.error = Some(format!("录制结束后立即重试失败：直播间 {id}：{err}"));
+                }
+            }
+        }
+        if !failed.is_empty() {
+            lock(&self.inner.recorder).cached.error = Some(format!("FFmpeg 录制进程退出异常：直播间 {}", failed.iter().map(u32::to_string).collect::<Vec<_>>().join(", ")));
+        }
+        count
+    }
+
+    fn ffmpeg_tick(&self) -> Result<(), String> {
+        let _tick = lock(&self.inner.ffmpeg_tick_lock);
+        self.ffmpeg_reap_finished();
+        {
+            let mut active = lock(&self.inner.ffmpeg_active);
+            let mut ready: Vec<(u32, String, std::path::PathBuf)> = Vec::new();
+            for (id, proc) in active.iter_mut() {
+                if !proc.started_emitted && fs::metadata(&proc.output).map(|m| m.len() > 0).unwrap_or(false) {
+                    proc.started_emitted = true;
+                    ready.push((*id, proc.session_id.clone(), proc.output.clone()));
+                }
+            }
+            drop(active);
+            let save_cover = lock(&self.inner.settings).recorder_save_cover;
+            for (id, session_id, output) in ready {
+                self.ffmpeg_emit_event(id, "recording.started", &session_id, None, None, None);
+                if save_cover {
+                    if let Some(cover_url) = lock(&self.inner.room_cache).get(&id).map(|info| info.cover.clone()).filter(|u| !u.trim().is_empty()) {
+                        let cover_path = output.with_extension("cover.jpg");
+                        let _ = thread::Builder::new().name("blt-recorder-cover".into()).spawn(move || {
+                            let _ = ffmpeg_recorder::download_cover(&cover_url, &cover_path);
+                        });
+                    }
+                }
+            }
+        }
+        let settings = lock(&self.inner.settings).clone();
+        if settings.recorder_engine != RecorderEngine::Ffmpeg || !lock(&self.inner.recorder).cached.running {
+            return Ok(());
+        }
+        let managed = lock(&self.inner.ffmpeg_rooms).clone();
+        let previous = lock(&self.inner.room_cache).clone();
+        let mut cache = previous.clone();
+        let mut fetch_errors = Vec::new();
+        for room in &managed {
+            match fetch_room_info(room.room_id) {
+                Ok(info) => { cache.insert(room.room_id, info); }
+                Err(err) => fetch_errors.push(format!("直播间 {}：{err}", room.room_id)),
+            }
+        }
+        *lock(&self.inner.room_cache) = cache.clone();
+        let mut metadata_changed = false;
+        {
+            let mut rooms = lock(&self.inner.ffmpeg_rooms);
+            for room in rooms.iter_mut() {
+                if let Some(info) = cache.get(&room.room_id) {
+                    if !info.uname.trim().is_empty() && room.name != info.uname { room.name = info.uname.clone(); metadata_changed = true; }
+                    if !info.title.trim().is_empty() && room.title != info.title { room.title = info.title.clone(); metadata_changed = true; }
+                }
+            }
+            if metadata_changed { let _ = write_json(&ffmpeg_rooms_path(&self.inner.data_dir), &*rooms); }
+        }
+        let transitions = live_start_transitions(&previous, &cache);
+        if settings.notify_live_start && !transitions.is_empty() { self.notify_live_start(&transitions, &settings); }
+        // Unified segmentation: time limit and title-change cut. Closing the
+        // active FFmpeg lets the normal auto-start loop below open the next
+        // uniquely named segment (manual-stop suppression is not set here).
+        let cut_ids: Vec<u32> = {
+            let active = lock(&self.inner.ffmpeg_active);
+            active.iter().filter_map(|(id, proc)| {
+                let elapsed_secs = (now() - proc.started_at).num_seconds().max(0);
+                let time_up = ffmpeg_recorder::segment_time_due(elapsed_secs, settings.recorder_segment_minutes);
+                let title_changed = settings.recorder_segment_on_title_change
+                    && cache.get(id).is_some_and(|info| !info.title.trim().is_empty() && info.title != proc.title);
+                (time_up || title_changed).then_some(*id)
+            }).collect()
+        };
+        for id in cut_ids { self.ffmpeg_stop_active(Some(id)); }
+        let time_window_open = ffmpeg_recorder::handling_time_allows(&settings.recorder_handle_time_start, &settings.recorder_handle_time_end, chrono::Local::now());
+        let max_concurrent = settings.recorder_max_concurrent.max(1) as usize;
+        let mut active_count = lock(&self.inner.ffmpeg_active).len();
+        let mut start_errors = Vec::new();
+        for room in &managed {
+            if !room.auto_record { continue; }
+            if !cache.get(&room.room_id).is_some_and(|i| i.live_status == 1) {
+                lock(&self.inner.ffmpeg_manual_stop).remove(&room.room_id);
+                continue;
+            }
+            if lock(&self.inner.ffmpeg_manual_stop).contains_key(&room.room_id) { continue; }
+            if lock(&self.inner.ffmpeg_active).contains_key(&room.room_id) { continue; }
+            if active_count >= max_concurrent { start_errors.push(format!("{}：已达到并发录制上限 {max_concurrent}", room.room_id)); continue; }
+            if !time_window_open { continue; }
+            if let Some(info) = cache.get(&room.room_id) {
+                if ffmpeg_recorder::title_keyword_matches(&settings.recorder_title_keywords, &info.title) { continue; }
+            }
+            match self.ffmpeg_start_recording(room.room_id) {
+                Ok(()) => {
+                    active_count += 1;
+                    if settings.recorder_wait_ms > 0 {
+                        thread::sleep(Duration::from_millis(settings.recorder_wait_ms.min(2000)));
+                    }
+                }
+                Err(err) => start_errors.push(format!("{}：{err}", room.room_id)),
+            }
+        }
+        self.ffmpeg_update_cached();
+        {
+            let mut rec = lock(&self.inner.recorder);
+            if !start_errors.is_empty() || !fetch_errors.is_empty() {
+                let mut parts = Vec::new();
+                if !start_errors.is_empty() { parts.push(format!("启动录制失败：{}", start_errors.join("；"))); }
+                if !fetch_errors.is_empty() { parts.push(format!("刷新直播间失败：{}", fetch_errors.join("；"))); }
+                let mut msg = parts.join(" | ");
+                if msg.chars().count() > 500 { msg = msg.chars().take(500).collect(); }
+                rec.cached.error = Some(msg);
+            } else if rec.cached.error.as_deref().is_some_and(|e| e.starts_with("启动录制失败") || e.starts_with("刷新直播间失败") || e.starts_with("FFmpeg 录制进程退出异常")) {
+                rec.cached.error = None;
+            }
+        }
+        self.inner.bump();
+        Ok(())
+    }
+
+    fn ffmpeg_start_recording(&self, room_id: u32) -> Result<(), String> {
+        self.ffmpeg_start_recording_mode(room_id, false)
+    }
+
+    fn ffmpeg_start_recording_mode(&self, room_id: u32, http_fallback: bool) -> Result<(), String> {
+        if lock(&self.inner.ffmpeg_active).contains_key(&room_id) { return Ok(()); }
+        lock(&self.inner.ffmpeg_manual_stop).remove(&room_id);
+        let settings = lock(&self.inner.settings).clone();
+        let resolved = tools::resolve(&settings);
+        let ffmpeg = resolved.ffmpeg().map_err(|err| err.clone())?;
+        let info = lock(&self.inner.room_cache).get(&room_id).cloned().unwrap_or_default();
+        let managed = lock(&self.inner.ffmpeg_rooms).iter().find(|r| r.room_id == room_id).cloned().unwrap_or(FfmpegManagedRoom { room_id, auto_record: false, name: info.uname.clone(), title: info.title.clone() });
+        let retries = settings.recorder_quality_retry.min(10);
+        let mut choice_result: Result<ffmpeg_recorder::StreamChoice, String> = Err("未尝试获取直播流".into());
+        for attempt in 0..=retries {
+            choice_result = ffmpeg_recorder::fetch_play_info(room_id, settings.recorder_quality)
+                .and_then(|data| ffmpeg_recorder::parse_stream_choice(&data, settings.recorder_quality, settings.recorder_stream_format, settings.recorder_stream_codec));
+            if choice_result.is_ok() { break; }
+            if attempt < retries { thread::sleep(Duration::from_millis(settings.recorder_wait_ms.clamp(100, 5000))); }
+        }
+        let mut choice = choice_result?;
+        if !settings.recorder_custom_host.trim().is_empty() {
+            choice.url = ffmpeg_recorder::apply_custom_host(&choice.url, &settings.recorder_custom_host);
+        }
+        if http_fallback {
+            if let Some(rest) = choice.url.strip_prefix("https://") {
+                choice.url = format!("http://{rest}");
+            }
+        }
+        let ext = ffmpeg_recorder::recording_extension(&choice.format);
+        let ctx = RecordingNameContext {
+            room_id,
+            owner: if info.uname.trim().is_empty() { managed.name.clone() } else { info.uname.clone() },
+            title: if info.title.trim().is_empty() { managed.title.clone() } else { info.title.clone() },
+            remarks: managed.name.clone(),
+        };
+        let base = Path::new(&settings.records_dir);
+        let output = crate::fsutil::unique_path(&ffmpeg_recorder::recording_output_path(base, &settings.recorder_name_rule, &ctx, chrono::Local::now(), ext));
+        if let Some(parent) = output.parent() { ensure_dir(parent).map_err(|err| format!("无法创建录制子目录：{err}"))?; }
+        let args = ffmpeg_recorder::build_record_args_with_options(&choice, &output, settings.recorder_only_audio);
+        let log_dir = self.inner.data_dir.join("logs");
+        let _ = fs::create_dir_all(&log_dir);
+        let log_path = log_dir.join(format!("ffmpeg-recorder-{room_id}.log"));
+        let log = fs::OpenOptions::new().create(true).append(true).open(&log_path).map_err(|err| format!("无法创建 FFmpeg 录制日志：{err}"))?;
+        let log_err = log.try_clone().map_err(|err| format!("无法复制 FFmpeg 日志句柄：{err}"))?;
+        let mut cmd = Command::new(ffmpeg);
+        cmd.args(&args).stdin(Stdio::piped()).stdout(Stdio::from(log)).stderr(Stdio::from(log_err));
+        crate::process::hide_console(&mut cmd);
+        let child = cmd.spawn().map_err(|err| format!("无法启动 FFmpeg 录制进程：{err}"))?;
+        let session_id = uuid::Uuid::new_v4().to_string();
+        {
+            let mut active = lock(&self.inner.ffmpeg_active);
+            if active.contains_key(&room_id) { return Ok(()); }
+            active.insert(room_id, FfmpegActive { child, output: output.clone(), session_id: session_id.clone(), started_at: now(), http_fallback, started_emitted: false, title: ctx.title.clone() });
+        }
+        self.ffmpeg_update_cached();
+        self.inner.bump();
+        Ok(())
+    }
+
+    fn ffmpeg_stop_active(&self, only: Option<u32>) -> usize {
+        let entries: Vec<(u32, FfmpegActive)> = {
+            let mut active = lock(&self.inner.ffmpeg_active);
+            match only {
+                Some(id) => active.remove(&id).into_iter().map(|p| (id, p)).collect(),
+                None => active.drain().collect(),
+            }
+        };
+        let count = entries.len();
+        let mut ids: Vec<u32> = Vec::with_capacity(count);
+        let mut procs: Vec<FfmpegActive> = Vec::with_capacity(count);
+        for (id, proc) in entries { ids.push(id); procs.push(proc); }
+        stop_active_gracefully(&mut procs, Duration::from_secs(5));
+        for (id, proc) in ids.into_iter().zip(procs.into_iter()) {
+            let duration = (now() - proc.started_at).num_milliseconds().max(0) as f64 / 1000.0;
+            let size = fs::metadata(&proc.output).ok().map(|m| m.len());
+            self.ffmpeg_emit_event(id, "recording.output.closed", &proc.session_id, Some(&proc.output), Some(duration), size);
+        }
+        count
+    }
+
+    fn start_ffmpeg_recorder(&self) -> Result<RecorderCached, String> {
+        let _op = lock(&self.inner.recorder_op_lock);
+        if lock(&self.inner.recorder).cached.running && lock(&self.inner.recorder).cached.engine == RecorderEngine::Ffmpeg {
+            return Ok(self.recorder_cached());
+        }
+        let settings = lock(&self.inner.settings).clone();
+        let resolved = tools::resolve(&settings);
+        let binary = match resolved.ffmpeg() {
+            Ok(path) => path.to_path_buf(),
+            Err(err) => {
+                let mut rec = lock(&self.inner.recorder);
+                rec.cached = RecorderCached { running: false, engine: RecorderEngine::Ffmpeg, error: Some(err.clone()), ..RecorderCached::default() };
+                drop(rec);
+                self.inner.bump();
+                return Err(err);
+            }
+        };
+        if let Some(mut child) = lock(&self.inner.recorder).child.take() { recorder::stop_child_tree(&mut child); }
+        if settings.auto_start_webhook && lock(&self.inner.webhook).is_none() {
+            if let Err(err) = self.start_webhook() { self.inner.note_error(format!("启动 WebHook 失败：{err}")); }
+        }
+        let engine_generation = self.inner.engine_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let cached = RecorderCached {
+            running: true, engine: RecorderEngine::Ffmpeg, pid: None,
+            binary_path: binary.to_string_lossy().into_owned(), version: "FFmpeg 直播录制".into(),
+            error: None, rooms: Vec::new(), last_sync: Some(now()),
+        };
+        {
+            let mut rec = lock(&self.inner.recorder);
+            rec.child = None;
+            rec.cached = cached.clone();
+        }
+        self.ffmpeg_update_cached();
+        let cached = self.recorder_cached();
+        let weak = Arc::downgrade(&self.inner);
+        let interval = Duration::from_secs(settings.monitor_interval_secs.max(5));
+        let _ = thread::Builder::new().name("blt-ffmpeg-recorder".into()).spawn(move || {
+            loop {
+                {
+                    let Some(inner) = weak.upgrade() else { return; };
+                    if inner.engine_generation.load(Ordering::SeqCst) != engine_generation { return; }
+                    let backend = Backend { inner: inner.clone() };
+                    let _ = backend.ffmpeg_tick();
+                }
+                let started = Instant::now();
+                while started.elapsed() < interval {
+                    thread::sleep(Duration::from_millis(200));
+                    let Some(inner) = weak.upgrade() else { return; };
+                    if inner.engine_generation.load(Ordering::SeqCst) != engine_generation { return; }
+                }
+            }
+        });
+        self.inner.bump();
+        Ok(cached)
+    }
+
+    fn refresh_ffmpeg_recorder(&self) -> Result<RecorderCached, String> {
+        self.ffmpeg_reap_finished();
+        self.ffmpeg_update_cached();
+        Ok(self.recorder_cached())
+    }
+
+    pub fn stop_recorder(&self) -> RecorderCached {
+        self.stop_recorder_inner(true)
+    }
+
+    fn stop_recorder_inner(&self, emit_events: bool) -> RecorderCached {
+        let generation = self.inner.engine_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let _ = generation;
+        let engine = self.recorder_engine();
+        if emit_events {
+            let _ = self.ffmpeg_stop_active(None);
+        } else {
+            let mut entries: Vec<FfmpegActive> = { lock(&self.inner.ffmpeg_active).drain().map(|(_, p)| p).collect() };
+            // Closing the window must not hang for 5s per room: one shared
+            // deadline for all active FFmpeg children, then kill/reap.
+            stop_active_gracefully(&mut entries, Duration::from_secs(3));
+        }
+        let _op = lock(&self.inner.recorder_op_lock);
+        let mut rec = lock(&self.inner.recorder);
+        if let Some(mut child) = rec.child.take() {
+            recorder::stop_child_tree(&mut child);
+        }
+        rec.cached.running = false;
+        rec.cached.pid = None;
+        rec.cached.rooms.clear();
+        rec.cached.error = None;
+        rec.cached.engine = engine;
+        let cached = rec.cached.clone();
+        drop(rec);
+        self.inner.bump();
+        cached
+    }
+
+    pub fn refresh_recorder(&self) -> Result<RecorderCached, String> {
+        if self.recorder_engine() == RecorderEngine::Ffmpeg {
+            return self.refresh_ffmpeg_recorder();
+        }
+        if !self.check_recorder_process() {
+            let cached = self.recorder_cached();
+            if cached.error.is_some() {
+                self.inner.bump();
+            }
+            return Ok(cached);
+        }
+        let port = lock(&self.inner.settings).recorder_api_port;
+        let client = RecorderClient::new(port);
+        let result = client.rooms();
+        let mut rec = lock(&self.inner.recorder);
+        match result {
+            Ok(mut rooms) => {
+                // v2's own room metadata may still be empty while its network
+                // refresh is pending/failing; fall back to the app-side mirror
+                // populated from public Bilibili metadata.
+                let mirrors = lock(&self.inner.v2_rooms).clone();
+                for room in &mut rooms {
+                    if let Some(m) = mirrors.iter().find(|m| m.room_id == room.room_id) {
+                        if room.name.trim().is_empty() { room.name = m.name.clone(); }
+                        if room.title.trim().is_empty() { room.title = m.title.clone(); }
+                    }
+                }
+                rec.cached.rooms = rooms;
+                rec.cached.last_sync = Some(now());
+                // Keep a WebHook configuration warning if one was recorded at start.
+                if rec.cached.error.as_deref().is_some_and(|e| e.starts_with("录播姬接口")) {
+                    rec.cached.error = None;
+                }
+                let cached = rec.cached.clone();
+                drop(rec);
+                self.inner.bump();
+                Ok(cached)
+            }
+            Err(err) => {
+                rec.cached.error = Some(err.clone());
+                drop(rec);
+                self.inner.bump();
+                Err(err)
+            }
+        }
+    }
+
+    fn ensure_recorder_client(&self) -> Result<RecorderClient, String> {
+        if !self.check_recorder_process() {
+            let cached = self.recorder_cached();
+            return Err(cached
+                .error
+                .filter(|e| !e.trim().is_empty())
+                .unwrap_or_else(|| "录播姬引擎尚未就绪；应用会自动启动，请查看错误提示或检查引擎路径".into()));
+        }
+        let port = lock(&self.inner.settings).recorder_api_port;
+        Ok(RecorderClient::new(port))
+    }
+
+    fn ffmpeg_add_room(&self, reference: &str, auto_record: bool) -> Result<RecorderRoom, String> {
+        let room_id = parse_room_reference(reference)?;
+        let info = fetch_room_info(room_id).ok();
+        if let Some(info) = &info {
+            lock(&self.inner.room_cache).insert(info.room_id, info.clone());
+        }
+        {
+            let mut rooms = lock(&self.inner.ffmpeg_rooms);
+            if let Some(existing) = rooms.iter_mut().find(|r| r.room_id == room_id) {
+                existing.auto_record = auto_record;
+                if let Some(info) = &info {
+                    if !info.uname.trim().is_empty() { existing.name = info.uname.clone(); }
+                    if !info.title.trim().is_empty() { existing.title = info.title.clone(); }
+                }
+            } else {
+                rooms.push(FfmpegManagedRoom {
+                    room_id, auto_record,
+                    name: info.as_ref().map(|i| i.uname.clone()).unwrap_or_default(),
+                    title: info.as_ref().map(|i| i.title.clone()).unwrap_or_default(),
+                });
+            }
+            let _ = write_json(&ffmpeg_rooms_path(&self.inner.data_dir), &*rooms);
+        }
+        if lock(&self.inner.recorder).cached.running {
+            let _ = self.ffmpeg_tick();
+        } else {
+            let rooms = lock(&self.inner.ffmpeg_rooms).clone();
+            let cache = lock(&self.inner.room_cache).clone();
+            let views: Vec<RecorderRoom> = rooms.iter().map(|room| {
+                let info = cache.get(&room.room_id);
+                RecorderRoom {
+                    id: format!("ffmpeg-{}", room.room_id), room_id: room.room_id,
+                    short_id: info.map(|i| i.short_id).unwrap_or(0), uid: info.map(|i| i.uid).unwrap_or(0),
+                    group_id: None,
+                    name: info.map(|i| i.uname.clone()).filter(|s| !s.trim().is_empty()).unwrap_or_else(|| room.name.clone()),
+                    title: info.map(|i| i.title.clone()).filter(|s| !s.trim().is_empty()).unwrap_or_else(|| room.title.clone()),
+                    parent_area_name: None, area_name: None, is_streaming: info.is_some_and(|i| i.live_status == 1),
+                    is_recording: false, auto_record: room.auto_record, danmaku_status: String::new(),
+                }
+            }).collect();
+            let mut rec = lock(&self.inner.recorder);
+            rec.cached.engine = RecorderEngine::Ffmpeg;
+            rec.cached.rooms = views;
+        }
+        self.inner.bump();
+        self.recorder_cached().rooms.into_iter().find(|r| r.room_id == room_id).ok_or_else(|| format!("FFmpeg 录制引擎未返回直播间 {room_id}"))
+    }
+
+    fn ffmpeg_remove_room(&self, room_id: u32) -> Result<(), String> {
+        let removed = {
+            let mut rooms = lock(&self.inner.ffmpeg_rooms);
+            let before = rooms.len();
+            rooms.retain(|r| r.room_id != room_id);
+            let removed = rooms.len() != before;
+            if removed { let _ = write_json(&ffmpeg_rooms_path(&self.inner.data_dir), &*rooms); }
+            removed
+        };
+        if !removed { return Err(format!("FFmpeg 录制引擎中没有直播间 {room_id}")); }
+        let _ = self.ffmpeg_stop_active(Some(room_id));
+        lock(&self.inner.ffmpeg_manual_stop).remove(&room_id);
+        lock(&self.inner.room_cache).remove(&room_id);
+        self.ffmpeg_update_cached();
+        self.inner.bump();
+        Ok(())
+    }
+
+    fn ffmpeg_set_room_auto(&self, room_id: u32, auto_record: bool) -> Result<(), String> {
+        {
+            let mut rooms = lock(&self.inner.ffmpeg_rooms);
+            let Some(room) = rooms.iter_mut().find(|r| r.room_id == room_id) else { return Err(format!("FFmpeg 录制引擎中没有直播间 {room_id}")); };
+            room.auto_record = auto_record;
+            let _ = write_json(&ffmpeg_rooms_path(&self.inner.data_dir), &*rooms);
+        }
+        if auto_record { lock(&self.inner.ffmpeg_manual_stop).remove(&room_id); }
+        self.ffmpeg_update_cached();
+        self.inner.bump();
+        Ok(())
+    }
+
+    pub fn add_room(&self, reference: &str, auto_record: bool) -> Result<RecorderRoom, String> {
+        if self.recorder_engine() == RecorderEngine::Ffmpeg { return self.ffmpeg_add_room(reference, auto_record); }
+        let room_id = parse_room_reference(reference)?;
+        let client = self.ensure_recorder_client()?;
+        client.add_or_update_room(room_id, auto_record)?;
+        {
+            let info = fetch_room_info(room_id).ok();
+            let mut rooms = lock(&self.inner.v2_rooms);
+            let name = info.as_ref().map(|i| i.uname.clone()).unwrap_or_default();
+            let title = info.as_ref().map(|i| i.title.clone()).unwrap_or_default();
+            if let Some(room) = rooms.iter_mut().find(|r| r.room_id == room_id) {
+                room.auto_record = auto_record;
+                if !name.trim().is_empty() { room.name = name; }
+                if !title.trim().is_empty() { room.title = title; }
+            } else {
+                rooms.push(FfmpegManagedRoom { room_id, auto_record, name, title });
+            }
+            let _ = write_json(&v2_rooms_path(&self.inner.data_dir), &*rooms);
+        }
+        let _ = self.refresh_recorder();
+        if let Ok(info) = fetch_room_info(room_id) {
+            lock(&self.inner.room_cache).insert(info.room_id, info.clone());
+            if let Some(room) = lock(&self.inner.room_cache).get(&info.room_id) {
+                let _ = room;
+            }
+        }
+        self.inner.bump();
+        lock(&self.inner.recorder)
+            .cached
+            .rooms
+            .iter()
+            .find(|r| r.room_id == room_id)
+            .cloned()
+            .ok_or_else(|| format!("录播姬未返回直播间 {room_id}"))
+    }
+
+    pub fn remove_room(&self, room_id: u32) -> Result<(), String> {
+        if self.recorder_engine() == RecorderEngine::Ffmpeg { return self.ffmpeg_remove_room(room_id); }
+        let client = self.ensure_recorder_client()?;
+        client.remove_room(room_id)?;
+        {
+            let mut rooms = lock(&self.inner.v2_rooms);
+            rooms.retain(|r| r.room_id != room_id);
+            let _ = write_json(&v2_rooms_path(&self.inner.data_dir), &*rooms);
+        }
+        lock(&self.inner.room_cache).remove(&room_id);
+        let _ = self.refresh_recorder();
+        Ok(())
+    }
+
+    pub fn set_room_auto_record(&self, room_id: u32, auto_record: bool) -> Result<(), String> {
+        if self.recorder_engine() == RecorderEngine::Ffmpeg { return self.ffmpeg_set_room_auto(room_id, auto_record); }
+        let client = self.ensure_recorder_client()?;
+        client.set_auto_record(room_id, auto_record)?;
+        {
+            let mut rooms = lock(&self.inner.v2_rooms);
+            if let Some(room) = rooms.iter_mut().find(|r| r.room_id == room_id) {
+                room.auto_record = auto_record;
+                let _ = write_json(&v2_rooms_path(&self.inner.data_dir), &*rooms);
+            }
+        }
+        let _ = self.refresh_recorder();
+        Ok(())
+    }
+
+    pub fn refresh_room(&self, room_id: u32) -> Result<(), String> {
+        if self.recorder_engine() == RecorderEngine::Ffmpeg {
+            match fetch_room_info(room_id) {
+                Ok(info) => { lock(&self.inner.room_cache).insert(room_id, info); }
+                Err(err) => return Err(err),
+            }
+            self.ffmpeg_update_cached();
+            self.inner.bump();
+            return Ok(());
+        }
+        let client = self.ensure_recorder_client()?;
+        client.refresh_room(room_id)?;
+        let _ = self.refresh_recorder();
+        Ok(())
+    }
+
+    pub fn start_room_recording(&self, room_id: u32) -> Result<(), String> {
+        if self.recorder_engine() == RecorderEngine::Ffmpeg {
+            if !lock(&self.inner.ffmpeg_rooms).iter().any(|r| r.room_id == room_id) {
+                return Err(format!("FFmpeg 录制引擎中没有直播间 {room_id}"));
+            }
+            return self.ffmpeg_start_recording(room_id);
+        }
+        let client = self.ensure_recorder_client()?;
+        client.start_recording(room_id)?;
+        let _ = self.refresh_recorder();
+        Ok(())
+    }
+
+    pub fn stop_room_recording(&self, room_id: u32) -> Result<(), String> {
+        if self.recorder_engine() == RecorderEngine::Ffmpeg {
+            if self.ffmpeg_stop_active(Some(room_id)) == 0 { return Err(format!("直播间 {room_id} 当前没有在录制")); }
+            // Do not immediately auto-restart while the same stream is still
+            // live; clearing happens when it goes offline or the user starts
+            // recording / re-enables auto-record.
+            lock(&self.inner.ffmpeg_manual_stop).insert(room_id, ());
+            self.ffmpeg_update_cached();
+            self.inner.bump();
+            return Ok(());
+        }
+        let client = self.ensure_recorder_client()?;
+        client.stop_recording(room_id)?;
+        let _ = self.refresh_recorder();
+        Ok(())
+    }
+
+    /// Refresh recorder state and public Bilibili room metadata for every
+    /// monitored room. Designed for a background worker, not the render thread.
+    pub fn sync_live(&self) -> Result<String, String> {
+        let _sync_guard = lock(&self.inner.live_sync_lock);
+        if self.recorder_engine() == RecorderEngine::Ffmpeg {
+            self.ffmpeg_tick()?;
+            let cached = self.recorder_cached();
+            if !cached.running { return Ok("FFmpeg 录制引擎尚未就绪".into()); }
+            return if let Some(err) = cached.error { Err(err) } else { Ok(format!("已检查 {} 个直播间", cached.rooms.len())) };
+        }
+        let cached = self.refresh_recorder()?;
+        if !cached.running {
+            return Ok("录播姬未运行".into());
+        }
+        let mut failures = 0usize;
+        let mut last_error = String::new();
+        let previous = lock(&self.inner.room_cache).clone();
+        let mut cache = previous.clone();
+        for room in cached.rooms.iter().take(40) {
+            match fetch_room_info(room.room_id) {
+                Ok(info) => {
+                    cache.insert(room.room_id, info);
+                }
+                Err(err) => {
+                    failures += 1;
+                    last_error = err;
+                }
+            }
+        }
+        let transitions = live_start_transitions(&previous, &cache);
+        *lock(&self.inner.room_cache) = cache;
+        let settings = lock(&self.inner.settings).clone();
+        if settings.notify_live_start && !transitions.is_empty() {
+            self.notify_live_start(&transitions, &settings);
+        }
+        self.inner.bump();
+        if failures == 0 {
+            Ok(format!("已刷新 {} 个直播间", cached.rooms.len()))
+        } else {
+            Err(format!(
+                "已刷新录播姬房间；B 站资料有 {failures} 个失败：{last_error}"
+            ))
+        }
+    }
+
+    fn notify_live_start(&self, rooms: &[LiveRoomInfo], settings: &Settings) {
+        let legacy = settings.notify_webhook_url.trim().to_string();
+        let channels = settings.notification_channels.clone();
+        for info in rooms {
+            let display = if info.uname.trim().is_empty() {
+                format!("直播间 {}", info.room_id)
+            } else {
+                info.uname.trim().to_string()
+            };
+            let title = format!("{display} 开播了");
+            let body = if info.title.trim().is_empty() {
+                format!("https://live.bilibili.com/{}", info.room_id)
+            } else {
+                format!("{}\nhttps://live.bilibili.com/{}", info.title.trim(), info.room_id)
+            };
+            self.inner.push_notification(&title, &body, "info");
+            let has_targets = !legacy.is_empty() || channels.iter().any(|c| c.enabled);
+            if has_targets {
+                let legacy = legacy.clone();
+                let channels = channels.clone();
+                let inner = self.inner.clone();
+                let title_for_thread = title.clone();
+                thread::spawn(move || {
+                    if let Err(err) = notifications::send_all(&legacy, &channels, &title, &body) {
+                        inner.push_notification("开播通知未送达", &format!("{title_for_thread}：{err}"), "warning");
+                        inner.bump();
+                    }
+                });
+            }
+        }
+    }
+
+    fn notify_recording_event(&self, event: &crate::models::WebhookEvent, settings: &Settings) {
+        let room_id = event.room_id;
+        let cached = room_id.and_then(|id| lock(&self.inner.room_cache).get(&id).cloned());
+        let owner = if !event.room_name.trim().is_empty() {
+            event.room_name.trim().to_string()
+        } else if let Some(info) = cached.as_ref().filter(|i| !i.uname.trim().is_empty()) {
+            info.uname.trim().to_string()
+        } else if let Some(id) = room_id {
+            format!("直播间 {id}")
+        } else {
+            "直播录制".to_string()
+        };
+        let title_text = if !event.title.trim().is_empty() {
+            event.title.trim().to_string()
+        } else {
+            cached.as_ref().map(|i| i.title.trim().to_string()).filter(|s| !s.is_empty()).unwrap_or_default()
+        };
+        let (title, action) = match event.event_type.as_str() {
+            "SessionStarted" => (format!("{owner} 开始录制"), "录制已开始"),
+            _ => (format!("{owner} 录制文件已完成"), "录制文件已关闭"),
+        };
+        let mut body = action.to_string();
+        if !title_text.is_empty() { body.push_str(&format!("\n直播标题：{title_text}")); }
+        if let Some(path) = event.relative_path.as_deref().filter(|s| !s.trim().is_empty()) { body.push_str(&format!("\n文件：{path}")); }
+        if let Some(size) = event.file_size { body.push_str(&format!("\n大小：{size} 字节")); }
+        self.inner.push_notification(&title, &body, "info");
+        let legacy = settings.notify_webhook_url.trim().to_string();
+        let channels = settings.notification_channels.clone();
+        if !legacy.is_empty() || channels.iter().any(|c| c.enabled) {
+            let inner = self.inner.clone();
+            thread::spawn(move || {
+                if let Err(err) = notifications::send_all(&legacy, &channels, &title, &body) {
+                    inner.push_notification("录制通知未送达", &format!("{title}：{err}"), "warning");
+                    inner.bump();
+                }
+            });
+        }
+    }
+
+    fn notify_new_subscription_items(&self, name: &str, items: &[crate::subscription::ArchiveItem], settings: &Settings) {
+        if items.is_empty() {
+            return;
+        }
+        let (title, body) = subscription_notification_text(name, items);
+        self.inner.push_notification(&title, &body, "info");
+        let legacy = settings.notify_webhook_url.trim().to_string();
+        let channels = settings.notification_channels.clone();
+        if !legacy.is_empty() || channels.iter().any(|c| c.enabled) {
+            let inner = self.inner.clone();
+            let title_for_thread = title.clone();
+            thread::spawn(move || {
+                if let Err(err) = notifications::send_all(&legacy, &channels, &title, &body) {
+                    inner.push_notification("订阅新稿通知未送达", &format!("{title_for_thread}：{err}"), "warning");
+                    inner.bump();
+                }
+            });
+        }
+    }
+
+    // ----- automation rules and inbox -----
+
+    pub fn save_rule(&self, mut rule: AutomationRule) -> Result<AutomationRule, String> {
+        validate_rule(&rule)?;
+        if rule.name.trim().is_empty() {
+            rule.name = "未命名规则".into();
+        }
+        let mut store = lock(&self.inner.automation);
+        if rule.id.trim().is_empty() {
+            rule.id = uuid::Uuid::new_v4().to_string();
+            rule.created_at = now();
+            store.rules.push(rule.clone());
+        } else if let Some(existing) = store.rules.iter_mut().find(|r| r.id == rule.id) {
+            rule.created_at = existing.created_at;
+            *existing = rule.clone();
+        } else {
+            store.rules.push(rule.clone());
+        }
+        self.inner.persist_automation(&store)?;
+        drop(store);
+        self.inner.bump();
+        Ok(rule)
+    }
+
+    pub fn delete_rule(&self, id: &str) -> Result<(), String> {
+        let mut store = lock(&self.inner.automation);
+        let before = store.rules.len();
+        store.rules.retain(|r| r.id != id);
+        if store.rules.len() == before {
+            return Err("规则不存在".into());
+        }
+        self.inner.persist_automation(&store)?;
+        drop(store);
+        self.inner.bump();
+        Ok(())
+    }
+
+    pub fn set_rule_enabled(&self, id: &str, enabled: bool) -> Result<(), String> {
+        let mut store = lock(&self.inner.automation);
+        let Some(rule) = store.rules.iter_mut().find(|r| r.id == id) else {
+            return Err("规则不存在".into());
+        };
+        rule.enabled = enabled;
+        self.inner.persist_automation(&store)?;
+        drop(store);
+        self.inner.bump();
+        Ok(())
+    }
+
+    pub fn mark_notifications_read(&self) {
+        let mut inbox = lock(&self.inner.inbox);
+        for item in &mut inbox.items {
+            item.read = true;
+        }
+        self.inner.persist_inbox(&inbox);
+        drop(inbox);
+        self.inner.bump();
+    }
+
+    pub fn clear_read_notifications(&self) {
+        let mut inbox = lock(&self.inner.inbox);
+        inbox.items.retain(|n| !n.read);
+        inbox.items.truncate(200);
+        self.inner.persist_inbox(&inbox);
+        drop(inbox);
+        self.inner.bump();
+    }
+
+    pub fn clear_automation_runs(&self) {
+        let mut store = lock(&self.inner.automation);
+        store.runs.clear();
+        let _ = self.inner.persist_automation(&store);
+        drop(store);
+        self.inner.bump();
+    }
+
+    // ----- biliup helpers -----
+
+    pub fn check_biliup_auth(&self, account: &str) -> Result<biliup::AuthStatus, String> {
+        let binary = self.resolved_tools().biliup()?.to_path_buf();
+        biliup::check_auth(&binary, account)
+    }
+
+    pub fn launch_biliup_login(&self, account: &str) -> Result<(), String> {
+        let binary = self.resolved_tools().biliup()?.to_path_buf();
+        tools::launch_login_console(&binary, account)
+    }
+
+    pub fn preflight_upload(&self, spec: &UploadSpec) -> Result<String, String> {
+        let binary = self.resolved_tools().biliup()?.to_path_buf();
+        crate::tasks::preflight_upload(&binary, spec)
+    }
+
+    /// Send a test notification to the saved legacy webhook (if any) and the
+    /// supplied draft channels. Returns how many destinations were attempted.
+    pub fn test_notifications(&self, legacy_webhook: &str, channels: &[NotificationChannel]) -> Result<usize, String> {
+        let count = notifications::send_all(
+            legacy_webhook,
+            channels,
+            "BiliLive Tools 测试通知",
+            "如果你看到这条消息，说明通知渠道配置可用。",
+        )?;
+        if count == 0 {
+            Err("没有启用任何通知渠道；请添加并启用一个渠道，或填写旧版出站 WebHook URL".into())
+        } else {
+            Ok(count)
+        }
+    }
+
+    /// Render a single preview frame to a PNG under the app data directory via
+    /// the same DanmakuFactory/FFmpeg/libass path as final burn-in. Never writes
+    /// or replaces the output video.
+    pub fn render_preview(&self, spec: &PreviewSpec) -> Result<String, String> {
+        let settings = lock(&self.inner.settings).clone();
+        crate::preview::render_preview(&self.inner.data_dir, &settings, spec)
+    }
+
+    // ----- Bilibili series/season subscriptions -----
+
+    fn persist_subscriptions(&self, store: &SubscriptionStore) -> Result<(), String> {
+        match write_json(&subscriptions_path(&self.inner.data_dir), store) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                let message = format!("保存订阅失败：{err}");
+                *lock(&self.inner.state_error) = Some(message.clone());
+                Err(message)
+            }
+        }
+    }
+
+    /// Validate a Bilibili series/season URL against its public metadata and
+    /// persist a subscription. The first `check_subscription` records only a
+    /// baseline; later scans enqueue new BVIDs as biliup download tasks.
+    pub fn add_subscription(&self, url: &str, quality: &str, download_dir: &str) -> Result<Subscription, String> {
+        let (kind, mid, sub_id) = crate::subscription::parse_subscription_url(url)?;
+        let quality = quality.trim().to_ascii_lowercase();
+        if !["best", "highest", "4k", "1080p", "720p", "480p", "360p", "audio"].contains(&quality.as_str()) {
+            return Err("订阅清晰度只支持 best、4k、1080p、720p、480p、360p 或 audio".into());
+        }
+        let name = crate::subscription::fetch_subscription_metadata(&kind, mid, sub_id)?;
+        let settings = lock(&self.inner.settings).clone();
+        let base = if download_dir.trim().is_empty() {
+            settings.downloads_dir.clone()
+        } else {
+            download_dir.trim().to_string()
+        };
+        ensure_dir(Path::new(&base)).map_err(|e| format!("无法创建订阅下载目录 {base}：{e}"))?;
+        let mut store = lock(&self.inner.subscriptions);
+        if store.subscriptions.iter().any(|s| s.kind == kind && s.mid == mid && s.sub_id == sub_id) {
+            return Err("已经订阅过这个合集/系列".into());
+        }
+        let sub = Subscription {
+            id: uuid::Uuid::new_v4().to_string(),
+            name,
+            url: url.trim().to_string(),
+            kind,
+            mid,
+            sub_id,
+            quality: if quality == "highest" { "best".into() } else { quality },
+            download_dir: base,
+            enabled: true,
+            baseline_done: false,
+            seen: Vec::new(),
+            last_checked: None,
+            last_error: None,
+            last_found: 0,
+            created_at: now(),
+        };
+        store.subscriptions.push(sub.clone());
+        let _ = self.persist_subscriptions(&store);
+        drop(store);
+        self.inner.bump();
+        Ok(sub)
+    }
+
+    pub fn remove_subscription(&self, id: &str) -> Result<(), String> {
+        let mut store = lock(&self.inner.subscriptions);
+        let before = store.subscriptions.len();
+        store.subscriptions.retain(|s| s.id != id);
+        if store.subscriptions.len() == before {
+            return Err("订阅不存在".into());
+        }
+        let _ = self.persist_subscriptions(&store);
+        drop(store);
+        self.inner.bump();
+        Ok(())
+    }
+
+    pub fn set_subscription_enabled(&self, id: &str, enabled: bool) -> Result<(), String> {
+        let mut store = lock(&self.inner.subscriptions);
+        let sub = store
+            .subscriptions
+            .iter_mut()
+            .find(|s| s.id == id)
+            .ok_or_else(|| "订阅不存在".to_string())?;
+        sub.enabled = enabled;
+        let _ = self.persist_subscriptions(&store);
+        drop(store);
+        self.inner.bump();
+        Ok(())
+    }
+
+    pub fn set_subscription_options(&self, id: &str, quality: &str, download_dir: &str) -> Result<(), String> {
+        let quality = quality.trim().to_ascii_lowercase();
+        if !["best", "highest", "4k", "1080p", "720p", "480p", "360p", "audio"].contains(&quality.as_str()) {
+            return Err("订阅清晰度不受支持".into());
+        }
+        if download_dir.trim().is_empty() {
+            return Err("订阅下载目录不能为空".into());
+        }
+        let mut store = lock(&self.inner.subscriptions);
+        if !store.subscriptions.iter().any(|s| s.id == id) {
+            return Err("订阅不存在".into());
+        }
+        // Validate the target exists before creating a directory on disk.
+        ensure_dir(Path::new(download_dir.trim()))
+            .map_err(|e| format!("无法创建下载目录 {download_dir}：{e}"))?;
+        let Some(index) = store.subscriptions.iter().position(|s| s.id == id) else {
+            return Err("订阅不存在".into());
+        };
+        let old_quality = store.subscriptions[index].quality.clone();
+        let old_dir = store.subscriptions[index].download_dir.clone();
+        store.subscriptions[index].quality = if quality == "highest" { "best".into() } else { quality };
+        store.subscriptions[index].download_dir = download_dir.trim().to_string();
+        if let Err(err) = self.persist_subscriptions(&store) {
+            // Disk write failed: do not leave the in-memory subscription
+            // diverged from what the user was told was saved.
+            store.subscriptions[index].quality = old_quality;
+            store.subscriptions[index].download_dir = old_dir;
+            return Err(err);
+        }
+        drop(store);
+        self.inner.bump();
+        Ok(())
+    }
+
+    /// Scan one subscription. Baseline scans record the existing BVIDs and do
+    /// not download anything. A scan error is persisted on the subscription and
+    /// returned as `Ok(SubscriptionCheck { error: Some(..), .. })`; only a
+    /// missing/deleted subscription is an `Err`.
+    pub fn check_subscription(&self, id: &str) -> Result<SubscriptionCheck, String> {
+        let initial = lock(&self.inner.subscriptions)
+            .subscriptions
+            .iter()
+            .find(|s| s.id == id)
+            .cloned()
+            .ok_or_else(|| "订阅不存在".to_string())?;
+        let fetched = crate::subscription::fetch_subscription_archives(
+            &initial.kind,
+            initial.mid,
+            initial.sub_id,
+        );
+        let archives = match fetched {
+            Ok(items) => items,
+            Err(err) => {
+                let mut store = lock(&self.inner.subscriptions);
+                if let Some(sub) = store.subscriptions.iter_mut().find(|s| s.id == id) {
+                    sub.last_checked = Some(now());
+                    sub.last_error = Some(err.clone());
+                    sub.last_found = 0;
+                    let _ = self.persist_subscriptions(&store);
+                }
+                drop(store);
+                self.inner.bump();
+                return Ok(SubscriptionCheck {
+                    subscription_id: id.to_string(),
+                    name: initial.name,
+                    baseline: false,
+                    listed: 0,
+                    new_ids: Vec::new(),
+                    queued_task_ids: Vec::new(),
+                    error: Some(err),
+                });
+            }
+        };
+
+        // Serialise the apply phase against concurrent checks and deletes. The
+        // network request above deliberately happens without the lock.
+        let mut store = lock(&self.inner.subscriptions);
+        let Some(current) = store.subscriptions.iter().find(|s| s.id == id).cloned() else {
+            return Err("订阅在检查期间被删除".into());
+        };
+        if initial.enabled && !current.enabled {
+            // The user paused this subscription while its network request was
+            // in flight. Do not queue downloads (and do not advance `seen`, so
+            // the next check after re-enabling can still pick up these items).
+            drop(store);
+            return Ok(SubscriptionCheck {
+                subscription_id: id.to_string(),
+                name: current.name,
+                baseline: false,
+                listed: 0,
+                new_ids: Vec::new(),
+                queued_task_ids: Vec::new(),
+                error: Some("订阅在检查期间已暂停，本次结果未入队；重新启用后会再次检查。".into()),
+            });
+        }
+        let plan = crate::subscription::plan_archives(&current.seen, current.baseline_done, &archives);
+        let mut queued_task_ids: Vec<String> = Vec::new();
+        let mut queued_bvids: Vec<String> = Vec::new();
+        let mut errors: Vec<String> = Vec::new();
+        if !plan.baseline && !plan.new_items.is_empty() {
+            let root_target = Path::new(&current.download_dir).join(crate::subscription::safe_folder_name(&current.name));
+            match ensure_dir(&root_target) {
+                Err(err) => errors.push(format!("无法创建下载目录 {}：{err}", root_target.display())),
+                Ok(()) => {
+                    for item in &plan.new_items {
+                        // One directory per BVID: concurrent download tasks never
+                        // share an output directory, so "new files in this dir"
+                        // cannot claim another task's in-progress output.
+                        let target = root_target.join(&item.bvid);
+                        if let Err(err) = ensure_dir(&target) {
+                            errors.push(format!("无法创建下载目录 {}：{err}", target.display()));
+                            continue;
+                        }
+                        let spec = TaskSpec::Download(DownloadSpec {
+                            url: format!("https://www.bilibili.com/video/{}", item.bvid),
+                            output_dir: target.to_string_lossy().into_owned(),
+                            quality: current.quality.clone(),
+                            all_pages: true,
+                            audio_only: current.quality == "audio",
+                            cover_only: false,
+                            subtitle_only: false,
+                            subtitle_lang: String::new(),
+                            pages: String::new(),
+                        });
+                        match self.inner.add_task_spec(spec, true) {
+                            Ok(task) => {
+                                queued_task_ids.push(task.id);
+                                queued_bvids.push(item.bvid.clone());
+                            }
+                            Err(err) => errors.push(format!("{} {}：{err}", item.bvid, item.title)),
+                        }
+                    }
+                }
+            }
+        }
+        // Only mark successfully queued new items as seen, so a failed enqueue
+        // (or a crash between enqueue and save) is retried by the next scan.
+        let mut seen_next: Vec<String> = current.seen.clone();
+        let mut seen_set: std::collections::HashSet<String> = seen_next.iter().cloned().collect();
+        for archive in &archives {
+            let handled = plan.baseline || queued_bvids.contains(&archive.bvid) || current.seen.contains(&archive.bvid);
+            if handled && seen_set.insert(archive.bvid.clone()) {
+                seen_next.push(archive.bvid.clone());
+            }
+        }
+        let error_text = if errors.is_empty() { None } else { Some(errors.join("\n")) };
+        if let Some(sub) = store.subscriptions.iter_mut().find(|s| s.id == id) {
+            sub.baseline_done = true;
+            sub.seen = seen_next;
+            sub.last_checked = Some(now());
+            sub.last_error = error_text.clone();
+            sub.last_found = queued_task_ids.len();
+        }
+        if !queued_task_ids.is_empty() {
+            let origin = format!("订阅 · {}", current.name);
+            let mut tasks_state = lock(&self.inner.tasks);
+            for task in tasks_state.tasks.iter_mut() {
+                if queued_task_ids.contains(&task.id) {
+                    task.origin = Some(origin.clone());
+                }
+            }
+            self.inner.persist_tasks(&tasks_state.tasks);
+        }
+        let _ = self.persist_subscriptions(&store);
+        drop(store);
+        if !queued_bvids.is_empty() {
+            let settings = lock(&self.inner.settings).clone();
+            if settings.notify_subscription_new {
+                // Only items that were actually queued are announced; failed
+                // enqueues stay unseen and are retried on the next scan.
+                let queued_items: Vec<crate::subscription::ArchiveItem> = plan
+                    .new_items
+                    .iter()
+                    .filter(|item| queued_bvids.contains(&item.bvid))
+                    .cloned()
+                    .collect();
+                self.notify_new_subscription_items(&current.name, &queued_items, &settings);
+            }
+        }
+        self.inner.bump();
+        Ok(SubscriptionCheck {
+            subscription_id: id.to_string(),
+            name: current.name,
+            baseline: plan.baseline,
+            listed: plan.listed,
+            new_ids: queued_bvids,
+            queued_task_ids,
+            error: error_text,
+        })
+    }
+
+    /// Check enabled subscriptions that are due under
+    /// `settings.subscription_check_minutes` (or every enabled one with `force`).
+    pub fn check_due_subscriptions(&self, force: bool) -> Vec<SubscriptionCheck> {
+        // Never hold `settings` while acquiring `subscriptions`: the check
+        // apply path holds `subscriptions` and enqueues tasks, whose scheduler
+        // locks `settings`. Both locks must always be acquired in one order or
+        // a concurrent single-check + check-all could deadlock the app.
+        let minutes = lock(&self.inner.settings).subscription_check_minutes;
+        let subs: Vec<Subscription> = {
+            let store = lock(&self.inner.subscriptions);
+            store.subscriptions.iter().filter(|s| s.enabled).cloned().collect()
+        };
+        let now = now();
+        let mut out = Vec::new();
+        for sub in subs {
+            if !force && !crate::subscription::is_due(&sub, minutes, now) {
+                continue;
+            }
+            match self.check_subscription(&sub.id) {
+                Ok(check) => out.push(check),
+                Err(err) => out.push(SubscriptionCheck {
+                    subscription_id: sub.id.clone(),
+                    name: sub.name.clone(),
+                    baseline: false,
+                    listed: 0,
+                    new_ids: Vec::new(),
+                    queued_task_ids: Vec::new(),
+                    error: Some(err),
+                }),
+            }
+        }
+        out
+    }
+
+    // ----- app lifecycle -----
+
+    pub fn shutdown(&self) {
+        // Prevent an in-flight auto-start from reviving the recorder while we
+        // are tearing down.
+        self.inner.shutting_down.store(true, Ordering::SeqCst);
+        // Signal running tasks first so child processes can be terminated while
+        // the runtime and taskkill are still available. Wait briefly for workers
+        // to mark themselves cancelled and clean partial outputs.
+        let tokens: Vec<CancelToken> = lock(&self.inner.running).values().cloned().collect();
+        for token in &tokens {
+            token.cancel();
+        }
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_millis(1200) && !lock(&self.inner.running).is_empty() {
+            thread::sleep(Duration::from_millis(40));
+        }
+        let _ = self.stop_recorder_inner(false);
+        let _ = self.stop_webhook();
+    }
+}
+
+/// Rooms that were known in the previous poll (not first-seen) and changed
+/// from not-live to live. First observation is deliberately a baseline so
+/// starting the app while a stream is already live does not spam a "start".
+fn live_start_transitions(
+    previous: &HashMap<u32, LiveRoomInfo>,
+    current: &HashMap<u32, LiveRoomInfo>,
+) -> Vec<LiveRoomInfo> {
+    let mut out: Vec<LiveRoomInfo> = current
+        .iter()
+        .filter_map(|(room_id, info)| {
+            let before = previous.get(room_id)?;
+            (before.live_status != 1 && info.live_status == 1).then(|| info.clone())
+        })
+        .collect();
+    out.sort_by_key(|info| info.room_id);
+    out
+}
+
+/// Notification title/body for successfully queued new subscription uploads.
+/// Listing is capped so a very large batch cannot make an unbounded message.
+fn subscription_notification_text(name: &str, items: &[crate::subscription::ArchiveItem]) -> (String, String) {
+    let title = format!("订阅更新 · {name} · {} 个新稿已加入下载", items.len());
+    let mut body = String::new();
+    for (i, item) in items.iter().take(8).enumerate() {
+        if i > 0 {
+            body.push('\n');
+        }
+        let item_title = item.title.trim();
+        if item_title.is_empty() {
+            body.push_str(&format!("{}. {}", i + 1, item.bvid));
+        } else {
+            body.push_str(&format!("{}. {}（{}）", i + 1, item_title, item.bvid));
+        }
+    }
+    if items.len() > 8 {
+        body.push_str(&format!("\n…另有 {} 个新稿", items.len() - 8));
+    }
+    (title, body)
+}
+
+fn compute_stats(
+    tasks: &[TaskSnapshot],
+    live: &LiveStore,
+    inbox: &InboxStore,
+    recorder: &RecorderCached,
+) -> DashboardStats {
+    let mut stats = DashboardStats::default();
+    for task in tasks {
+        match task.status {
+            TaskStatus::Queued => stats.queued += 1,
+            TaskStatus::Running => stats.running += 1,
+            TaskStatus::Failed => stats.failed += 1,
+            TaskStatus::Succeeded => stats.completed += 1,
+            TaskStatus::Cancelled => {}
+        }
+    }
+    stats.recordings = live.sessions.len();
+    stats.active_recordings = live
+        .sessions
+        .iter()
+        .filter(|s| s.active || s.files.iter().any(|f| f.status == "recording"))
+        .count();
+    stats.active_recordings = stats
+        .active_recordings
+        .max(recorder.rooms.iter().filter(|r| r.is_recording).count());
+    stats.recorded_bytes = live.sessions.iter().map(|s| s.total_bytes()).sum();
+    stats.recordings_duration = live.sessions.iter().map(|s| s.total_duration()).sum();
+    stats.unread_notifications = inbox.items.iter().filter(|n| !n.read).count();
+    stats
+}
+
+pub fn validate_rule(rule: &AutomationRule) -> Result<(), String> {
+    if rule.name.chars().count() > 60 {
+        return Err("规则名称不能超过 60 个字符".into());
+    }
+    if rule.title_contains.chars().count() > 100 {
+        return Err("标题关键词不能超过 100 个字符".into());
+    }
+    match &rule.action {
+        RuleAction::Transcode { encode } => encode.validate()?,
+        RuleAction::Burn { danmaku, encode } => {
+            danmaku.validate()?;
+            encode.validate()?;
+        }
+        RuleAction::Sync { destination, .. } => {
+            if destination.trim().is_empty() {
+                return Err("同步动作需要填写目标目录".into());
+            }
+        }
+        RuleAction::Upload {
+            title_template,
+            tid,
+            copyright,
+            source,
+            ..
+        } => {
+            if title_template.chars().count() > 120 {
+                return Err("上传标题模板过长".into());
+            }
+            if *tid == 0 {
+                return Err("上传分区不能为 0".into());
+            }
+            if *copyright != 1 && *copyright != 2 {
+                return Err("上传类型只能是自制或转载".into());
+            }
+            if *copyright == 2 && source.trim().is_empty() {
+                return Err("转载上传规则需填写来源".into());
+            }
+        }
+        RuleAction::Notify { title_template, body_template } => {
+            if title_template.trim().is_empty() && body_template.trim().is_empty() {
+                return Err("通知的标题和正文模板不能同时为空".into());
+            }
+        }
+    }
+    Ok(())
+}
+
+impl Inner {
+    pub(crate) fn bump(&self) {
+        self.revision.fetch_add(1, Ordering::SeqCst);
+        let notifier = lock(&self.notifier).clone();
+        if let Some(notify) = notifier {
+            notify();
+        }
+    }
+
+    fn note_error(&self, message: String) {
+        *lock(&self.state_error) = Some(message);
+        self.bump();
+    }
+
+    fn persist_tasks(&self, tasks: &[TaskSnapshot]) {
+        if let Err(err) = write_json(&tasks_path(&self.data_dir), &TasksFile { tasks: tasks.to_vec() }) {
+            *lock(&self.state_error) = Some(format!("保存任务状态失败：{err}"));
+        }
+    }
+
+    fn persist_presets(&self, presets: &PresetStore) -> Result<(), String> {
+        write_json(&presets_path(&self.data_dir), presets).map_err(|e| format!("保存预设失败：{e}"))
+    }
+
+    fn persist_live(&self, store: &LiveStore) {
+        if let Err(err) = write_json(&live_path(&self.data_dir), store) {
+            *lock(&self.state_error) = Some(format!("保存直播记录失败：{err}"));
+        }
+    }
+
+    fn persist_automation(&self, store: &AutomationStore) -> Result<(), String> {
+        write_json(&automation_path(&self.data_dir), store).map_err(|e| format!("保存自动化规则失败：{e}"))
+    }
+
+    fn persist_inbox(&self, inbox: &InboxStore) {
+        if let Err(err) = write_json(&inbox_path(&self.data_dir), inbox) {
+            *lock(&self.state_error) = Some(format!("保存通知失败：{err}"));
+        }
+    }
+
+    // ----- task queue -----
+
+    pub(crate) fn add_task_spec(self: &Arc<Self>, spec: TaskSpec, automated: bool) -> Result<TaskSnapshot, String> {
+        self.add_task_spec_with_follow_up(spec, automated, None)
+    }
+
+    pub(crate) fn add_task_spec_with_follow_up(
+        self: &Arc<Self>,
+        spec: TaskSpec,
+        automated: bool,
+        follow_up: Option<TaskSpec>,
+    ) -> Result<TaskSnapshot, String> {
+        validate_spec(&spec)?;
+        validate_io_targets(&spec)?;
+        if let Some(next) = &follow_up {
+            validate_spec(next)?;
+            validate_io_targets(next)?;
+        }
+        let mut snapshot = TaskSnapshot::new(spec, automated);
+        snapshot.follow_up = follow_up.map(Box::new);
+        {
+            let mut state = lock(&self.tasks);
+            // Keep history bounded: drop the oldest terminal tasks when over the cap.
+            while state.tasks.len() >= 300 {
+                if let Some(pos) = state.tasks.iter().position(|t| t.status.is_terminal()) {
+                    state.tasks.remove(pos);
+                } else {
+                    return Err("任务队列已满（300 个进行中/排队任务），请先处理现有任务".into());
+                }
+            }
+            state.tasks.push(snapshot.clone());
+            self.persist_tasks(&state.tasks);
+        }
+        self.bump();
+        self.schedule();
+        Ok(snapshot)
+    }
+
+    pub(crate) fn schedule(self: &Arc<Self>) {
+        let _guard = lock(&self.schedule_lock);
+        loop {
+            if self.queue_paused.load(Ordering::SeqCst) {
+                break;
+            }
+            let max = lock(&self.settings).max_concurrent.clamp(1, 16);
+            let chosen = {
+                let mut state = lock(&self.tasks);
+                if lock(&self.running).len() >= max {
+                    None
+                } else if let Some(idx) = state.tasks.iter().position(|t| t.status == TaskStatus::Queued) {
+                    let task = &mut state.tasks[idx];
+                    task.status = TaskStatus::Running;
+                    task.started_at = Some(now());
+                    task.stage = "准备中".into();
+                    task.progress = 0.0;
+                    let picked = (task.id.clone(), task.spec.clone());
+                    self.persist_tasks(&state.tasks);
+                    Some(picked)
+                } else {
+                    None
+                }
+            };
+            let Some((id, spec)) = chosen else { break };
+            let token = CancelToken::new();
+            lock(&self.running).insert(id.clone(), token.clone());
+            self.bump();
+            let inner = self.clone();
+            let worker_id = id.clone();
+            let worker_spec = spec.clone();
+            let worker_token = token.clone();
+            let thread_name = format!("blt-task-{}", &id[..id.len().min(8)]);
+            let spawned = thread::Builder::new().name(thread_name).spawn(move || {
+                let result = run_task(&inner, &worker_id, &worker_spec, &worker_token);
+                finish_task(&inner, &worker_id, result, &worker_token);
+            });
+            if let Err(err) = spawned {
+                let result = TaskRunResult::failed(format!("无法启动任务线程：{err}"));
+                finish_task(self, &id, result, &token);
+            }
+        }
+    }
+
+    pub(crate) fn progress_task(&self, id: &str, fraction: f64, stage: &str) {
+        let mut should_bump = false;
+        {
+            let mut state = lock(&self.tasks);
+            let Some(task) = state.tasks.iter_mut().find(|t| t.id == id) else { return };
+            if task.status != TaskStatus::Running {
+                return;
+            }
+            let old = task.progress;
+            let new = if fraction.is_finite() { fraction.clamp(0.0, 1.0) } else { old };
+            let stage_changed = task.stage != stage;
+            task.progress = new.max(old.min(1.0));
+            if stage_changed {
+                task.stage = stage.to_string();
+            }
+            let bucket_changed = ((old * 20.0).floor() as i32) != ((new * 20.0).floor() as i32);
+            if stage_changed || bucket_changed {
+                self.persist_tasks(&state.tasks);
+                should_bump = true;
+            }
+        }
+        if should_bump {
+            self.bump();
+        }
+    }
+
+    pub(crate) fn log_task(&self, id: &str, line: &str) {
+        let cleaned = clean_log_line(line);
+        if cleaned.is_empty() {
+            return;
+        }
+        {
+            let mut state = lock(&self.tasks);
+            let Some(task) = state.tasks.iter_mut().find(|t| t.id == id) else { return };
+            if task.logs.len() >= 160 {
+                task.logs.drain(0..20);
+            }
+            task.logs.push(cleaned);
+        }
+        self.bump();
+    }
+
+    fn cancel_task(&self, id: &str) -> Result<(), String> {
+        let mut queued_cancelled = false;
+        let token = {
+            let mut state = lock(&self.tasks);
+            let task = state
+                .tasks
+                .iter_mut()
+                .find(|t| t.id == id)
+                .ok_or_else(|| "任务不存在".to_string())?;
+            match task.status {
+                TaskStatus::Queued => {
+                    task.status = TaskStatus::Cancelled;
+                    task.stage = "已取消".into();
+                    task.finished_at = Some(now());
+                    task.logs.push("[应用] 任务在排队时被取消".into());
+                    self.persist_tasks(&state.tasks);
+                    queued_cancelled = true;
+                    None
+                }
+                TaskStatus::Running => {
+                    task.stage = "正在取消…".into();
+                    lock(&self.running).get(id).cloned()
+                }
+                _ => return Err("任务已经结束，无法取消".into()),
+            }
+        };
+        if let Some(token) = token {
+            token.cancel();
+        }
+        if queued_cancelled {
+            self.bump();
+        }
+        Ok(())
+    }
+
+    fn retry_task(self: &Arc<Self>, id: &str) -> Result<TaskSnapshot, String> {
+        let (spec, automated, follow_up) = {
+            let state = lock(&self.tasks);
+            let task = state.tasks.iter().find(|t| t.id == id).ok_or_else(|| "任务不存在".to_string())?;
+            if !task.status.is_terminal() {
+                return Err("只能重新运行已结束的任务".into());
+            }
+            (task.spec.clone(), task.automated, task.follow_up.as_deref().cloned())
+        };
+        // Retrying a task keeps its "on success" follow-up; otherwise a failed
+        // burn-in with auto-upload would silently lose its upload step.
+        self.add_task_spec_with_follow_up(spec, automated, follow_up)
+    }
+
+    fn remove_task(&self, id: &str) -> Result<(), String> {
+        let mut state = lock(&self.tasks);
+        let Some(pos) = state.tasks.iter().position(|t| t.id == id) else {
+            return Err("任务不存在".into());
+        };
+        if !state.tasks[pos].status.is_terminal() {
+            return Err("进行中或排队中的任务不能移除，请先取消".into());
+        }
+        state.tasks.remove(pos);
+        self.persist_tasks(&state.tasks);
+        drop(state);
+        self.bump();
+        Ok(())
+    }
+
+    fn move_queued_task(&self, id: &str, up: bool) -> Result<(), String> {
+        let mut state = lock(&self.tasks);
+        let Some(pos) = state.tasks.iter().position(|t| t.id == id) else {
+            return Err("任务不存在".into());
+        };
+        if state.tasks[pos].status != TaskStatus::Queued {
+            return Err("只能调整排队中的任务顺序".into());
+        }
+        let other = if up {
+            state.tasks[..pos].iter().rposition(|t| t.status == TaskStatus::Queued)
+        } else {
+            state.tasks[pos + 1..]
+                .iter()
+                .position(|t| t.status == TaskStatus::Queued)
+                .map(|i| pos + 1 + i)
+        };
+        let Some(other) = other else { return Ok(()) };
+        state.tasks.swap(pos, other);
+        self.persist_tasks(&state.tasks);
+        drop(state);
+        self.bump();
+        Ok(())
+    }
+
+    fn clear_finished_tasks(&self) -> Result<usize, String> {
+        let mut state = lock(&self.tasks);
+        let before = state.tasks.len();
+        state.tasks.retain(|t| !t.status.is_terminal());
+        let removed = before - state.tasks.len();
+        self.persist_tasks(&state.tasks);
+        drop(state);
+        self.bump();
+        Ok(removed)
+    }
+
+    // ----- WebHook ingestion -----
+
+    fn ingest_webhook(self: &Arc<Self>, path: &str, payload: serde_json::Value) -> Result<String, String> {
+        let settings = lock(&self.settings).clone();
+        let records_dir = PathBuf::from(&settings.records_dir);
+        let event = if path == CUSTOM_WEBHOOK_PATH {
+            normalize_custom_webhook(payload, &records_dir)?
+        } else if path == BLREC_WEBHOOK_PATH {
+            // Do not make public Bili API calls here: ingestion runs on the
+            // single WebHook thread and must not block other providers behind
+            // a slow/offline metadata lookup. Optional title/uname fields in
+            // the payload are preserved; otherwise they stay empty.
+            normalize_blrec_webhook(payload, &records_dir)?
+        } else {
+            normalize_webhook(payload)?
+        };
+        if webhook_room_blacklisted(&settings.webhook_blacklist, event.room_id) {
+            return Ok("命中 WebHook 黑名单，已忽略".into());
+        }
+        let duplicate;
+        {
+            let mut live = lock(&self.live);
+            if live.events.iter().any(|e| e.id == event.id) {
+                duplicate = true;
+            } else {
+                duplicate = false;
+                apply_event_to_live_store(&mut live, &event, &records_dir);
+                live.events.push(event.clone());
+                if live.events.len() > 600 {
+                    let cut = live.events.len() - 600;
+                    live.events.drain(0..cut);
+                }
+                if live.sessions.len() > 300 {
+                    let mut excess = live.sessions.len() - 300;
+                    let mut i = 0;
+                    while excess > 0 && i < live.sessions.len() {
+                        if !live.sessions[i].active {
+                            live.sessions.remove(i);
+                            excess -= 1;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                }
+                self.persist_live(&live);
+            }
+        }
+        if duplicate {
+            return Ok("重复事件，已幂等忽略".into());
+        }
+        let recorder_source = path == WEBHOOK_PATH || path == LEGACY_WEBHOOK_PATH || path == "/webhook/internal-ffmpeg";
+        if recorder_source && settings.recorder_notify_start && event.event_type == "SessionStarted" {
+            Backend { inner: self.clone() }.notify_recording_event(&event, &settings);
+        }
+        if recorder_source && settings.recorder_notify_end && event.event_type == "FileClosed" {
+            Backend { inner: self.clone() }.notify_recording_event(&event, &settings);
+        }
+        if event.event_type == "FileClosed"
+            && settings.recorder_convert_to_mp4
+            && recorder_source
+        {
+            if let Some(relative) = event.relative_path.as_deref().filter(|s| !s.trim().is_empty()) {
+                self.maybe_convert_to_mp4(records_dir.join(relative));
+            }
+        }
+        self.bump();
+        self.run_rules_for_event(&event);
+        Ok("事件已接收".into())
+    }
+
+    /// Best-effort automatic MP4 remux after a recorder FileClosed event. The
+    /// original file is kept; a failed/partial conversion never replaces an
+    /// existing MP4 (temporary file + rename only on success).
+    fn maybe_convert_to_mp4(&self, source: std::path::PathBuf) {
+        if !source.is_file() || source.extension().and_then(|s| s.to_str()).is_some_and(|s| s.eq_ignore_ascii_case("mp4")) {
+            return;
+        }
+        let target = source.with_extension("mp4");
+        if target.exists() { return; }
+        let settings = lock(&self.settings).clone();
+        let Ok(ffmpeg) = tools::resolve(&settings).ffmpeg().map(|p| p.to_path_buf()) else { return; };
+        let temp = source.with_extension(format!("converting-{}.mp4", uuid::Uuid::new_v4().simple()));
+        let temp_for_thread = temp.clone();
+        let _ = thread::Builder::new().name("blt-remux-after-record".into()).spawn(move || {
+            let mut cmd = Command::new(ffmpeg);
+            cmd.args(["-hide_banner", "-loglevel", "error", "-y", "-i"]).arg(&source)
+                .args(["-map", "0", "-c", "copy", "-movflags", "+faststart", "-f", "mp4"])
+                .arg(&temp_for_thread).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+            crate::process::hide_console(&mut cmd);
+            let ok = cmd.status().is_ok_and(|s| s.success());
+            if ok && !target.exists() {
+                let _ = fs::rename(&temp_for_thread, &target);
+            } else {
+                let _ = fs::remove_file(&temp_for_thread);
+            }
+        });
+    }
+
+    fn run_rules_for_event(self: &Arc<Self>, event: &WebhookEvent) {
+        let rules = lock(&self.automation).rules.clone();
+        if rules.is_empty() {
+            return;
+        }
+        let settings = lock(&self.settings).clone();
+        let records_dir = PathBuf::from(&settings.records_dir);
+        for rule in rules {
+            if !rule_matches(&rule, event) {
+                continue;
+            }
+            let key = format!("{}:{}", rule.id, event.id);
+            let first_time = {
+                let mut store = lock(&self.automation);
+                if store.processed.iter().any(|k| k == &key) {
+                    false
+                } else {
+                    store.processed.push(key);
+                    if store.processed.len() > 3000 {
+                        let cut = store.processed.len() - 3000;
+                        store.processed.drain(0..cut);
+                    }
+                    let _ = self.persist_automation(&store);
+                    true
+                }
+            };
+            if !first_time {
+                continue;
+            }
+            let (status, message, task_id) = match plan_action(&rule, event, &settings, &records_dir) {
+                Ok(RuleEffect::Task(spec)) => match self.add_task_spec(spec, true) {
+                    Ok(task) => ("success".to_string(), format!("已创建任务：{}", task.title), Some(task.id)),
+                    Err(err) => ("failed".to_string(), format!("无法创建任务：{err}"), None),
+                },
+                Ok(RuleEffect::Notify { title, body }) => {
+                    let notification = Notification {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        title: title.clone(),
+                        body: body.clone(),
+                        tone: "info".into(),
+                        created_at: now(),
+                        read: false,
+                    };
+                    let mut inbox = lock(&self.inbox);
+                    inbox.items.push(notification);
+                    if inbox.items.len() > 200 {
+                        let cut = inbox.items.len() - 200;
+                        inbox.items.drain(0..cut);
+                    }
+                    self.persist_inbox(&inbox);
+                    drop(inbox);
+                    let legacy = settings.notify_webhook_url.trim().to_string();
+                    let channels = settings.notification_channels.clone();
+                    let has_targets = !legacy.is_empty() || channels.iter().any(|c| c.enabled);
+                    if has_targets {
+                        // External delivery can be slow or time out; keep the
+                        // WebHook ingestion thread responsive. Failure remains
+                        // visible as an inbox warning with the rule title.
+                        let inner = self.clone();
+                        let title_for_thread = title.clone();
+                        thread::spawn(move || {
+                            if let Err(err) = notifications::send_all(&legacy, &channels, &title_for_thread, &body) {
+                                inner.push_notification(
+                                    "自动化通知未送达",
+                                    &format!("{title_for_thread}：{err}"),
+                                    "warning",
+                                );
+                                inner.bump();
+                            }
+                        });
+                        ("success".to_string(), format!("通知已写入收件箱：{title}（外部渠道后台发送）"), None)
+                    } else {
+                        ("success".to_string(), format!("通知已写入收件箱：{title}"), None)
+                    }
+                }
+                Err(err) => ("failed".to_string(), err, None),
+            };
+            {
+                let mut store = lock(&self.automation);
+                store.runs.push(RuleRun {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    rule_id: rule.id.clone(),
+                    rule_name: rule.name.clone(),
+                    event_id: event.id.clone(),
+                    status,
+                    message,
+                    task_id,
+                    created_at: now(),
+                });
+                if store.runs.len() > 500 {
+                    let cut = store.runs.len() - 500;
+                    store.runs.drain(0..cut);
+                }
+                let _ = self.persist_automation(&store);
+            }
+            self.bump();
+        }
+    }
+
+    fn push_notification(&self, title: &str, body: &str, tone: &str) {
+        let item = Notification {
+            id: uuid::Uuid::new_v4().to_string(),
+            title: title.into(),
+            body: body.into(),
+            tone: tone.into(),
+            created_at: now(),
+            read: false,
+        };
+        let mut inbox = lock(&self.inbox);
+        inbox.items.push(item);
+        if inbox.items.len() > 200 {
+            let cut = inbox.items.len() - 200;
+            inbox.items.drain(0..cut);
+        }
+        self.persist_inbox(&inbox);
+    }
+}
+
+fn finish_task(inner: &Arc<Inner>, id: &str, result: TaskRunResult, _token: &CancelToken) {
+    let finished = {
+        let mut state = lock(&inner.tasks);
+        let Some(task) = state.tasks.iter_mut().find(|t| t.id == id) else {
+            lock(&inner.running).remove(id);
+            return;
+        };
+        if task.status != TaskStatus::Running {
+            // Cancelled before it started or already recovered.
+            lock(&inner.running).remove(id);
+            return;
+        }
+        task.status = result.status;
+        task.finished_at = Some(now());
+        task.outputs = result.outputs;
+        task.error = result.error.clone();
+        task.stage = result.stage.clone();
+        if result.status == TaskStatus::Succeeded {
+            task.progress = 1.0;
+        }
+        let final_line = match result.status {
+            TaskStatus::Succeeded => format!("[完成] {}", result.stage),
+            TaskStatus::Failed => format!("[失败] {}", result.error.clone().unwrap_or_else(|| "未知错误".into())),
+            TaskStatus::Cancelled => "[已取消] 任务被用户取消".into(),
+            _ => String::new(),
+        };
+        if task.logs.len() >= 160 {
+            task.logs.drain(0..20);
+        }
+        task.logs.push(final_line);
+        let info = (task.title.clone(), result.status, result.error.clone(), result.notify, task.spec.kind(), task.follow_up.clone());
+        inner.persist_tasks(&state.tasks);
+        info
+    };
+    lock(&inner.running).remove(id);
+    inner.bump();
+
+    if finished.3 {
+        let (title, status, error, _, kind, _) = &finished;
+        let settings = lock(&inner.settings).clone();
+        let result_selected = match status {
+            TaskStatus::Succeeded => settings.notify_task_success,
+            TaskStatus::Failed => settings.notify_task_failure,
+            TaskStatus::Cancelled => settings.notify_task_cancelled,
+            _ => false,
+        };
+        if settings.notify_task_finished && result_selected && settings.notify_task_kinds.contains(kind) {
+            let (nt, body, tone) = match status {
+                TaskStatus::Succeeded => ("任务完成".to_string(), title.clone(), "success"),
+                TaskStatus::Failed => (
+                    "任务失败".to_string(),
+                    format!("{title}\n{}", error.clone().unwrap_or_default()),
+                    "danger",
+                ),
+                TaskStatus::Cancelled => ("任务已取消".to_string(), title.clone(), "warning"),
+                _ => ("任务状态更新".to_string(), title.clone(), "info"),
+            };
+            inner.push_notification(&nt, &body, tone);
+            let has_target = !settings.notify_webhook_url.trim().is_empty()
+                || settings.notification_channels.iter().any(|c| c.enabled);
+            if has_target {
+                let legacy = settings.notify_webhook_url.trim().to_string();
+                let channels = settings.notification_channels.clone();
+                let inner_notify = inner.clone();
+                // This must be the real task title from `finished`, not the
+                // generic notification headline ("任务完成"/"任务失败").
+                let task_title = title.clone();
+                thread::spawn(move || {
+                    // Failures never fail the task, but they must not be silent:
+                    // record a warning in the inbox so an unreachable remote
+                    // channel is visible without blocking the finished task.
+                    if let Err(err) = notifications::send_all(&legacy, &channels, &nt, &body) {
+                        inner_notify.push_notification(
+                            "外部通知未全部送达",
+                            &format!("任务「{task_title}」的结束通知：{err}"),
+                            "warning",
+                        );
+                        inner_notify.bump();
+                    }
+                });
+            }
+        }
+    }
+    if finished.1 == TaskStatus::Succeeded {
+        if let Some(next) = finished.5.clone() {
+            match inner.add_task_spec(*next, true) {
+                Ok(task) => {
+                    inner.log_task(id, &format!("[后续任务] 已自动创建：{}", task.title));
+                    let state = lock(&inner.tasks);
+                    inner.persist_tasks(&state.tasks);
+                }
+                Err(err) => {
+                    inner.log_task(id, &format!("[后续任务] 创建失败：{err}"));
+                    let state = lock(&inner.tasks);
+                    inner.persist_tasks(&state.tasks);
+                }
+            }
+        }
+    }
+    inner.schedule();
+}
+
+/// Remove ANSI control sequences and collapse overly long tool output.
+pub fn clean_log_line(line: &str) -> String {
+    let mut out = String::new();
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\u{1b}' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                while let Some(c) = chars.next() {
+                    if ('@'..='~').contains(&c) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        if ch == '\r' {
+            continue;
+        }
+        if ch == '\t' {
+            out.push_str("  ");
+        } else if !ch.is_control() {
+            out.push(ch);
+        }
+    }
+    let trimmed = out.trim().to_string();
+    if trimmed.chars().count() > 500 {
+        let mut short: String = trimmed.chars().take(497).collect();
+        short.push_str("...");
+        short
+    } else {
+        trimmed
+    }
+}
+
+/// Public helper for tests and UI: real WebHook URL on a specified port.
+pub fn webhook_url(port: u16) -> String {
+    format!("http://127.0.0.1:{port}{WEBHOOK_PATH}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn backend() -> (Backend, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("blt-backend-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut b = Backend::open(&dir).unwrap();
+        // Disable auto webhook so tests never bind a shared default port unless asked.
+        let mut s = lock(&b.inner.settings).clone();
+        s.auto_start_webhook = false;
+        b.save_settings(s).unwrap();
+        // save_settings may keep server running if it was auto-started; stop it.
+        b.stop_webhook();
+        (b, dir)
+    }
+
+    #[test]
+    fn open_recovers_running_tasks_and_persists_state() {
+        let dir = std::env::temp_dir().join(format!("blt-recover-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Settings::for_dir(&dir);
+        s.auto_start_webhook = false;
+        write_json(&settings_path(&dir), &s).unwrap();
+        let mut task = TaskSnapshot::new(TaskSpec::HotProgress(HotProgressSpec {
+            input: "a.xml".into(), output: "a.png".into(), width: 200, height: 40,
+            interval_seconds: 1.0, duration_seconds: 10.0, color: "#ffffff".into(), fill_color: "#333333".into(), overwrite: false,
+        }), false);
+        task.status = TaskStatus::Running;
+        write_json(&tasks_path(&dir), &TasksFile { tasks: vec![task] }).unwrap();
+        let b = Backend::open(&dir).unwrap();
+        let snap = b.snapshot();
+        assert_eq!(snap.tasks.len(), 1);
+        assert_eq!(snap.tasks[0].status, TaskStatus::Failed);
+        assert!(snap.tasks[0].error.as_deref().unwrap().contains("中断"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_backup_requires_schema_or_raw_settings_and_validates() {
+        let (b, dir) = backend();
+        let exported = b.export_settings().unwrap();
+        let parsed = b.import_settings(&exported).unwrap();
+        assert_eq!(parsed.max_concurrent, 2);
+        assert!(b.import_settings("{\"schema\":\"other\",\"settings\":{}}").is_err());
+        assert!(b.import_settings("{not json").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = b;
+    }
+
+    #[test]
+    fn presets_upsert_by_name_and_delete() {
+        let (b, dir) = backend();
+        let encode = EncodeOptions::default();
+        let p = b.save_encode_preset("测试", encode.clone()).unwrap();
+        let mut changed = encode;
+        changed.quality = QualityMode::Crf { value: 18 };
+        let p2 = b.save_encode_preset("测试", changed.clone()).unwrap();
+        assert_eq!(p.id, p2.id);
+        assert_eq!(b.snapshot().presets.encodes.iter().filter(|p| p.name == "测试").count(), 1);
+        let deleted_id = p.id.clone();
+        b.delete_encode_preset(&deleted_id).unwrap();
+        assert!(b.snapshot().presets.encodes.iter().all(|x| x.id != deleted_id));
+        let dp = b.save_danmaku_preset("我的弹幕", DanmakuOptions::default()).unwrap();
+        b.delete_danmaku_preset(&dp.id).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validation_catches_bad_tasks_and_rules() {
+        let (b, dir) = backend();
+        let bad_audio = TaskSpec::AudioExtract(AudioExtractSpec {
+            input: "a.mp4".into(), output: "b.mp3".into(), format: AudioFormat::Flac, bitrate_kbps: Some(128), overwrite: false,
+        });
+        assert!(b.add_task(bad_audio).is_err());
+        let bad_upload = TaskSpec::Upload(UploadSpec {
+            files: vec![], title: String::new(), desc: String::new(), tags: String::new(), tid: 171, copyright: 1,
+            source: String::new(), cover: String::new(), account: String::new(), submit: "app".into(),
+            dynamic: String::new(), no_reprint: false, only_self: false, dtime: 0, append_to: String::new(), append_only: false, line: String::new(), limit: 3,
+        });
+        assert!(b.add_task(bad_upload).is_err());
+        let rule = AutomationRule {
+            id: String::new(), name: "x".into(), enabled: true, event_type: "FileClosed".into(), room_id: None,
+            title_contains: String::new(), created_at: now(),
+            action: RuleAction::Sync { destination: String::new(), recursive: true, conflict: SyncConflict::Skip },
+        };
+        assert!(b.save_rule(rule).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn successful_task_creates_follow_up_durably() {
+        let (b, dir) = backend();
+        let mut xml = String::from(r#"<?xml version="1.0"?><i>"#);
+        for i in 0..6 {
+            xml.push_str(&format!(r#"<d p="{}.0,1,25,0,0,0,0,0">弹幕</d>"#, i + 1));
+        }
+        xml.push_str("</i>");
+        let input = dir.join("follow.xml");
+        std::fs::write(&input, xml).unwrap();
+        let png = dir.join("follow.png");
+        let sync_dest = dir.join("mirror");
+        std::fs::create_dir_all(&sync_dest).unwrap();
+        let first = TaskSpec::HotProgress(HotProgressSpec {
+            input: input.to_string_lossy().into(), output: png.to_string_lossy().into(),
+            width: 320, height: 40, interval_seconds: 1.0, duration_seconds: 10.0,
+            color: "#ffffff".into(), fill_color: "#333333".into(), overwrite: false,
+        });
+        let next = TaskSpec::Sync(SyncSpec {
+            source: input.to_string_lossy().into(), destination: sync_dest.to_string_lossy().into(),
+            recursive: false, conflict: SyncConflict::Overwrite,
+        });
+        let created = b.add_task_with_follow_up(first, Some(next)).unwrap();
+        let started = std::time::Instant::now();
+        loop {
+            let tasks = b.snapshot().tasks;
+            if tasks.len() == 2 && tasks.iter().all(|t| t.status.is_terminal()) {
+                assert_eq!(tasks[0].status, TaskStatus::Succeeded, "first: {:?}", tasks[0].error);
+                assert_eq!(tasks[1].status, TaskStatus::Succeeded, "follow-up: {:?}", tasks[1].error);
+                assert!(tasks[1].automated, "follow-up should be marked automated");
+                assert_eq!(tasks[1].spec.kind(), TaskKind::Sync);
+                assert!(tasks[0].follow_up.is_some());
+                assert!(png.is_file());
+                assert!(sync_dest.join("follow.xml").is_file());
+                break;
+            }
+            assert!(started.elapsed() < std::time::Duration::from_secs(10), "follow-up chain did not finish: {tasks:?}");
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        }
+        let _ = b;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn upload_templates_upsert_by_name_validate_and_do_not_touch_other_presets() {
+        let (b, dir) = backend();
+        let before_encodes = b.snapshot().presets.encodes.len();
+        let template = UploadTemplate {
+            name: "读评论模板".into(),
+            title: "【录播】{标题}".into(),
+            desc: "简介模板".into(),
+            tags: "录播,读评论".into(),
+            tid: 171,
+            copyright: 1,
+            source: String::new(),
+            submit: "app".into(),
+            dynamic: "今晚读评论".into(),
+            no_reprint: true,
+            only_self: false,
+            limit: 3,
+            ..UploadTemplate::default()
+        };
+        let saved = b.save_upload_template(" 读评论模板 ", template.clone()).unwrap();
+        assert_eq!(saved.name, "读评论模板");
+        assert!(!saved.id.is_empty());
+        assert!(saved.created_at.timestamp() > 0);
+        let mut changed = saved.clone();
+        changed.tags = "录播,读评论,新版".into();
+        let updated = b.save_upload_template("读评论模板", changed).unwrap();
+        assert_eq!(updated.id, saved.id, "same name must upsert instead of duplicating");
+        assert_eq!(updated.tags, "录播,读评论,新版");
+        {
+            let snap = b.snapshot();
+            assert_eq!(snap.presets.uploads.len(), 1);
+            assert_eq!(snap.presets.encodes.len(), before_encodes);
+            assert_eq!(snap.presets.danmakus.len(), 1);
+        }
+        // Persisted across reopen.
+        drop(b);
+        let reopened = Backend::open(&dir).unwrap();
+        assert_eq!(reopened.snapshot().presets.uploads[0].tags, "录播,读评论,新版");
+        assert!(reopened.save_upload_template("", template.clone()).is_err());
+        let mut bad = template.clone();
+        bad.copyright = 2;
+        bad.source.clear();
+        assert!(reopened.save_upload_template("转载缺来源", bad).unwrap_err().contains("来源"));
+        let mut too_long = template;
+        too_long.dynamic = "长".repeat(2001);
+        assert!(reopened.save_upload_template("超长动态", too_long).unwrap_err().contains("2000"));
+        reopened.delete_upload_template(&saved.id).unwrap();
+        assert!(reopened.snapshot().presets.uploads.is_empty());
+        assert!(reopened.delete_upload_template(&saved.id).is_err());
+        reopened.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_start_transition_ignores_baseline_and_already_live_rooms() {
+        let room = |id: u32, live_status: u8| LiveRoomInfo {
+            room_id: id, short_id: 0, uid: 100 + id as u64, uname: format!("主播{id}"),
+            title: format!("标题{id}"), area: "电台".into(), live_status, online: 1, cover: String::new(),
+        };
+        let mut previous = HashMap::new();
+        previous.insert(1, room(1, 0)); // round/off -> live below: notify
+        previous.insert(2, room(2, 1)); // was live, stays live: no
+        previous.insert(4, room(4, 1)); // ends below: no
+        let mut current = previous.clone();
+        current.insert(1, room(1, 1));
+        current.insert(3, room(3, 1)); // first seen (baseline): no
+        current.insert(4, room(4, 0));
+        let transitions = live_start_transitions(&previous, &current);
+        assert_eq!(transitions.len(), 1);
+        assert_eq!(transitions[0].room_id, 1);
+        assert_eq!(transitions[0].uname, "主播1");
+        // Missed polls: previously seen not-live, now live still notifies.
+        let mut later = current.clone();
+        later.insert(1, room(1, 2));
+        later.insert(2, room(2, 0));
+        let transitions = live_start_transitions(&current, &later);
+        assert!(transitions.is_empty());
+        let mut next = later.clone();
+        next.insert(2, room(2, 1));
+        let transitions = live_start_transitions(&later, &next);
+        assert_eq!(transitions.iter().map(|r| r.room_id).collect::<Vec<_>>(), vec![2]);
+    }
+
+    #[test]
+    fn old_settings_json_defaults_new_notification_result_filters_to_enabled() {
+        let old: Settings = serde_json::from_str(
+            r#"{"output_dir":"C:/out","records_dir":"C:/rec","downloads_dir":"C:/dl"}"#,
+        )
+        .unwrap();
+        assert!(old.notify_task_success && old.notify_task_failure && old.notify_task_cancelled);
+        assert!(!old.notify_live_start);
+        assert!(!old.notify_subscription_new);
+        assert_eq!(old.notify_task_kinds.len(), 12, "old settings default to all task kinds");
+        assert!(!old.notify_task_finished, "master switch keeps its old default (off)");
+    }
+
+    #[test]
+    fn subscription_new_items_notification_lists_titles_and_is_capped() {
+        let (b, dir) = backend();
+        let mut settings = b.snapshot().settings;
+        settings.notification_channels.clear();
+        let items: Vec<crate::subscription::ArchiveItem> = (1..=9)
+            .map(|i| crate::subscription::ArchiveItem {
+                bvid: format!("BV10000000{i:02}"),
+                title: format!("第{i}期 · 读评论"),
+                ctime: 0,
+                duration: 0,
+            })
+            .collect();
+        b.notify_new_subscription_items("读评论合集", &items, &settings);
+        let snap = b.snapshot();
+        let n = snap.inbox.items.last().expect("subscription notification in inbox");
+        assert_eq!(n.tone, "info");
+        assert_eq!(n.title, "订阅更新 · 读评论合集 · 9 个新稿已加入下载");
+        assert!(n.body.contains("1. 第1期 · 读评论（BV1000000001）"), "{}", n.body);
+        assert!(n.body.contains("8. 第8期 · 读评论（BV1000000008）"), "{}", n.body);
+        assert!(!n.body.contains("第9期"), "body should cap the item list at 8: {}", n.body);
+        assert!(n.body.contains("…另有 1 个新稿"), "{}", n.body);
+        // Empty batches (baseline/failed queue) must never create a notification.
+        let before = b.snapshot().inbox.items.len();
+        b.notify_new_subscription_items("读评论合集", &[], &settings);
+        assert_eq!(b.snapshot().inbox.items.len(), before);
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn paused_queue_holds_new_tasks_until_resumed() {
+        let (b, dir) = backend();
+        b.set_queue_paused(true);
+        assert!(b.queue_paused());
+        let xml = dir.join("paused.xml");
+        let mut body = String::from("<?xml version=\"1.0\"?><i>");
+        for i in 1..=6 {
+            body.push_str(&format!("<d p=\"{}.0,1,25,0,0,0,0,0\">弹幕</d>", i));
+        }
+        body.push_str("</i>");
+        std::fs::write(&xml, body).unwrap();
+        let png = dir.join("paused.png");
+        let task = b
+            .add_task(TaskSpec::HotProgress(HotProgressSpec {
+                input: xml.to_string_lossy().into(), output: png.to_string_lossy().into(),
+                width: 320, height: 40, interval_seconds: 1.0, duration_seconds: 10.0,
+                color: "#ffffff".into(), fill_color: "#333333".into(), overwrite: false,
+            }))
+            .unwrap();
+        assert_eq!(task.status, TaskStatus::Queued);
+        thread::sleep(Duration::from_millis(300));
+        let held = b.snapshot().tasks.into_iter().find(|t| t.id == task.id).unwrap();
+        assert_eq!(held.status, TaskStatus::Queued, "paused queue must not launch queued work");
+        assert!(!png.exists(), "paused task must not have produced output");
+        // Pausing again while already paused is a no-op and must not resume.
+        b.set_queue_paused(true);
+        assert!(b.queue_paused());
+        b.set_queue_paused(false);
+        assert!(!b.queue_paused());
+        let started = std::time::Instant::now();
+        loop {
+            let status = b.snapshot().tasks.into_iter().find(|t| t.id == task.id).map(|t| t.status);
+            if status == Some(TaskStatus::Succeeded) {
+                break;
+            }
+            assert!(started.elapsed() < Duration::from_secs(10), "resumed task did not finish: {status:?}");
+            thread::sleep(Duration::from_millis(30));
+        }
+        assert!(png.exists() && std::fs::metadata(&png).unwrap().len() > 0);
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn custom_webhook_route_ingests_workspace_file_and_unknown_providers_are_rejected() {
+        let (b, dir) = backend();
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let mut settings = b.snapshot().settings;
+        settings.webhook_port = port;
+        settings.auto_start_webhook = false;
+        b.save_settings(settings).unwrap();
+        let status = b.start_webhook().unwrap();
+        assert!(status.running);
+        let addr: std::net::SocketAddr = status.address.trim_start_matches("http://").split('/').next().unwrap().parse().unwrap();
+        let records_dir = PathBuf::from(b.snapshot().settings.records_dir);
+        let inside = records_dir.join("custom").join("part.mp4");
+        let payload = json!({
+            "event":"FileClosed", "filePath": inside.to_string_lossy(), "roomId": "5440",
+            "time":"2026-12-26T12:00:00Z", "title":"自定义事件", "username":"测试主播"
+        });
+        let (code, body) = crate::webhook::post_local(addr, crate::webhook::CUSTOM_WEBHOOK_PATH, &payload).unwrap();
+        assert_eq!(code, 200, "{body}");
+        assert_eq!(body["ok"], true);
+        let snap = b.snapshot();
+        let ev = snap.live.events.last().expect("custom event recorded");
+        assert_eq!(ev.event_type, "FileClosed");
+        assert_eq!(ev.room_id, Some(5440));
+        assert_eq!(ev.room_name, "测试主播");
+        assert_eq!(ev.title, "自定义事件");
+        assert_eq!(ev.relative_path.as_deref(), Some("custom/part.mp4"));
+        assert_eq!(ev.absolute_path.as_deref().map(Path::new), Some(inside.as_path()));
+        // A blrec payload with an unsupported event type is rejected cleanly (no metadata fetch).
+        let (code, body) = crate::webhook::post_local(addr, crate::webhook::BLREC_WEBHOOK_PATH, &json!({"type":"OtherEvent","data":{}})).unwrap();
+        assert_eq!(code, 400, "{body}");
+        assert_eq!(body["ok"], false);
+        // Unknown paths stay 404.
+        let (code, _) = crate::webhook::post_local(addr, "/webhook/ddtv", &json!({})).unwrap();
+        assert_eq!(code, 404);
+        b.stop_webhook();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn automation_notify_external_send_is_background_and_failure_becomes_inbox_warning() {
+        use std::io::{Read, Write};
+        let (b, dir) = backend();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let receiver = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
+            // Read the complete request (headers + content-length body) before
+            // replying; dropping the socket with unread request bytes can turn
+            // the response into a connection reset on Windows and flake.
+            let mut data = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                let n = stream.read(&mut chunk).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                data.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&data[..pos]);
+                    let content_length = headers.lines().find_map(|line| {
+                        line.to_ascii_lowercase().strip_prefix("content-length:").and_then(|v| v.trim().parse::<usize>().ok())
+                    }).unwrap_or(0);
+                    if data.len() >= pos + 4 + content_length {
+                        break;
+                    }
+                }
+            }
+            // Keep the request in flight longer than the test's immediate
+            // post-ingest assertions to prove ingestion does not wait for it.
+            thread::sleep(Duration::from_millis(450));
+            let body = "{\"ok\":false}";
+            let _ = write!(stream, "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            let _ = stream.flush();
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+        });
+        let mut settings = b.snapshot().settings;
+        settings.notify_webhook_url.clear();
+        settings.notification_channels = vec![NotificationChannel::create(
+            NotificationChannelKind::Wecom, "自动化失败渠道", &format!("http://{addr}/fail"), "", "",
+        )];
+        b.save_settings(settings).unwrap();
+        let rule = AutomationRule {
+            id: String::new(), name: "通知规则".into(), enabled: true, event_type: "FileClosed".into(),
+            room_id: None, title_contains: String::new(), created_at: now(),
+            action: RuleAction::Notify { title_template: "规则通知".into(), body_template: "{title}".into() },
+        };
+        b.save_rule(rule).unwrap();
+        let started = std::time::Instant::now();
+        let result = b.inner.ingest_webhook("/webhook/biloliverecorder", json!({
+            "version":3, "id":"evt-auto-notify-1", "type":"recording.output.closed",
+            "occurredAt":"2026-12-26T12:00:00Z",
+            "room":{"number":5440,"name":"主播","title":"标题"},
+            "data":{"RelativePath":"5440/a.flv"}
+        }));
+        assert!(result.is_ok(), "webhook ingest failed: {result:?}");
+        let elapsed = started.elapsed();
+        assert!(elapsed < Duration::from_millis(350), "ingest blocked on slow external channel: {elapsed:?}");
+        let immediate = b.snapshot();
+        assert!(immediate.inbox.items.iter().any(|n| n.title == "规则通知"), "inbox notification missing: {:?}", immediate.inbox.items.iter().map(|n| &n.title).collect::<Vec<_>>());
+        assert!(!immediate.inbox.items.iter().any(|n| n.title == "自动化通知未送达"), "failure warning must arrive asynchronously");
+        let started = std::time::Instant::now();
+        loop {
+            if let Some(warning) = b.snapshot().inbox.items.into_iter().find(|n| n.title == "自动化通知未送达") {
+                assert_eq!(warning.tone, "warning");
+                assert!(warning.body.contains("规则通知") && warning.body.contains("自动化失败渠道") && warning.body.contains("HTTP 500"), "warning body: {}", warning.body);
+                break;
+            }
+            assert!(started.elapsed() < Duration::from_secs(4), "automation failure warning did not appear");
+            thread::sleep(Duration::from_millis(30));
+        }
+        receiver.join().unwrap();
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn subscription_options_update_without_resetting_baseline_or_seen_ids() {
+        let (b, dir) = backend();
+        let old_dir = dir.join("old download");
+        let sub = Subscription {
+            id: "sub-edit-test".into(), name: "测试合集".into(), url: "https://space.bilibili.com/1/lists/2?type=series".into(),
+            kind: "series".into(), mid: 1, sub_id: 2, quality: "best".into(), download_dir: old_dir.to_string_lossy().into(),
+            enabled: true, baseline_done: true, seen: vec!["BV1".into(), "BV2".into()], last_checked: None,
+            last_error: None, last_found: 2, created_at: now(),
+        };
+        {
+            let mut store = lock(&b.inner.subscriptions);
+            store.subscriptions.push(sub);
+            let _ = b.persist_subscriptions(&store);
+        }
+        let new_dir = dir.join("new download");
+        let new_display = new_dir.to_string_lossy().into_owned();
+        b.set_subscription_options("sub-edit-test", "1080p", &new_display).unwrap();
+        let snap = b.snapshot();
+        let edited = snap.subscriptions.iter().find(|s| s.id == "sub-edit-test").expect("edited subscription");
+        assert_eq!(edited.quality, "1080p");
+        assert_eq!(edited.download_dir, new_display);
+        assert_eq!(edited.seen, vec!["BV1".to_string(), "BV2".to_string()], "editing options must not forget seen BVIDs");
+        assert!(edited.baseline_done && edited.enabled && edited.last_found == 2 && edited.name == "测试合集");
+        assert!(new_dir.is_dir(), "new download directory should be created");
+        assert!(b.set_subscription_options("sub-edit-test", "lowest", &new_display).unwrap_err().contains("清晰度"));
+        assert!(b.set_subscription_options("sub-edit-test", "720p", "  ").unwrap_err().contains("不能为空"));
+        assert!(b.set_subscription_options("missing-id", "720p", &new_display).is_err());
+        assert_eq!(b.snapshot().subscriptions.iter().find(|s| s.id == "sub-edit-test").unwrap().quality, "1080p", "failed validation must not partially update");
+        b.set_subscription_options("sub-edit-test", "highest", &new_display).unwrap();
+        assert_eq!(b.snapshot().subscriptions.iter().find(|s| s.id == "sub-edit-test").unwrap().quality, "best", "highest normalizes to best");
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn subscription_option_persist_failure_rolls_back_memory_and_returns_error() {
+        let (b, dir) = backend();
+        let old_dir = dir.join("old download");
+        let sub = Subscription {
+            id: "sub-persist-fail".into(), name: "持久化失败".into(), url: "https://space.bilibili.com/1/lists/2?type=series".into(),
+            kind: "series".into(), mid: 1, sub_id: 2, quality: "best".into(), download_dir: old_dir.to_string_lossy().into(),
+            enabled: true, baseline_done: true, seen: vec!["BV1".into()], last_checked: None,
+            last_error: None, last_found: 0, created_at: now(),
+        };
+        {
+            let mut store = lock(&b.inner.subscriptions);
+            store.subscriptions.push(sub);
+            let _ = b.persist_subscriptions(&store);
+        }
+        let path = subscriptions_path(&dir);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap(); // force the next persist to fail (directory in place of file)
+        let new_dir = dir.join("new download");
+        let err = b.set_subscription_options("sub-persist-fail", "1080p", &new_dir.to_string_lossy()).unwrap_err();
+        assert!(err.contains("保存订阅失败"), "{err}");
+        let snap = b.snapshot();
+        let unchanged = snap.subscriptions.iter().find(|s| s.id == "sub-persist-fail").unwrap();
+        assert_eq!(unchanged.quality, "best", "failed persist must roll back quality");
+        assert_eq!(unchanged.download_dir, old_dir.to_string_lossy(), "failed persist must roll back download_dir");
+        let _ = std::fs::remove_dir(&path);
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn library_rename_moves_one_file_and_never_overwrites_or_escapes_directory() {
+        let (b, dir) = backend();
+        let first = dir.join("clip.mp4");
+        let second = dir.join("other.mp4");
+        std::fs::write(&first, b"first").unwrap();
+        std::fs::write(&second, b"second").unwrap();
+        let renamed = b.rename_library_file(&first.to_string_lossy(), " 新 名字.mp4 ").unwrap();
+        assert_eq!(PathBuf::from(&renamed), dir.join("新 名字.mp4"));
+        assert!(!first.exists() && std::fs::read(dir.join("新 名字.mp4")).unwrap() == b"first");
+        assert!(b.rename_library_file(&renamed, "other.mp4").unwrap_err().contains("存在"));
+        assert_eq!(std::fs::read(&second).unwrap(), b"second", "collision must leave both files intact");
+        for bad in ["", "  ", "..", "sub/evil.mp4", "sub\\evil.mp4", "bad\nname.mp4", "C:escaped.mp4", "c:..\\x.mp4", "foo:stream.mp4"] {
+            assert!(b.rename_library_file(&second.to_string_lossy(), bad).is_err(), "invalid name accepted: {bad:?}");
+        }
+        assert!(b.rename_library_file(&second.to_string_lossy(), "other.mp4").unwrap_err().contains("相同"));
+        assert!(b.rename_library_file(&dir.to_string_lossy(), "newdir").is_err(), "directories must not be renamed");
+        assert!(b.rename_library_file(&dir.join("missing.mp4").to_string_lossy(), "x.mp4").is_err());
+        assert!(second.is_file() && std::fs::read(&second).unwrap() == b"second");
+        // Extension changes are allowed because this is a plain file rename.
+        let converted = b.rename_library_file(&second.to_string_lossy(), "renamed.flv").unwrap();
+        assert_eq!(PathBuf::from(converted), dir.join("renamed.flv"));
+        assert!(!second.exists());
+        #[cfg(windows)]
+        {
+            let cased = b.rename_library_file(&dir.join("renamed.flv").to_string_lossy(), "RENAMED.FLV").unwrap();
+            assert_eq!(PathBuf::from(&cased), dir.join("RENAMED.FLV"));
+            assert!(dir.join("RENAMED.FLV").is_file());
+        }
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn library_trash_moves_bytes_to_unique_app_trash_entries_and_rejects_directories() {
+        let (b, dir) = backend();
+        let clips = dir.join("clips");
+        std::fs::create_dir_all(&clips).unwrap();
+        let source = clips.join("clip.mp4");
+        std::fs::write(&source, b"trash-bytes").unwrap();
+        let first = b.trash_library_file(&source.to_string_lossy()).unwrap();
+        let first_path = PathBuf::from(&first);
+        assert!(first_path.starts_with(dir.join("library-trash")), "{first}");
+        assert!(first_path.file_name().unwrap().to_string_lossy().ends_with("-clip.mp4"));
+        assert!(!source.exists(), "source must leave the library after trash move");
+        assert_eq!(std::fs::read(&first_path).unwrap(), b"trash-bytes");
+        // A second file with the same name must not overwrite the first trash entry.
+        std::fs::write(&source, b"second-copy").unwrap();
+        let second = b.trash_library_file(&source.to_string_lossy()).unwrap();
+        assert_ne!(first, second);
+        assert!(PathBuf::from(&second).is_file());
+        assert_eq!(std::fs::read(&first_path).unwrap(), b"trash-bytes");
+        assert!(b.trash_library_file(&clips.to_string_lossy()).unwrap_err().contains("普通素材文件"));
+        assert!(b.trash_library_file(&clips.join("missing.mp4").to_string_lossy()).is_err());
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn library_restore_returns_bytes_without_overwriting_and_rejects_foreign_paths() {
+        let (b, dir) = backend();
+        let clips = dir.join("clips");
+        std::fs::create_dir_all(&clips).unwrap();
+        let source = clips.join("clip.mp4");
+        std::fs::write(&source, b"original-bytes").unwrap();
+        let trashed = b.trash_library_file(&source.to_string_lossy()).unwrap();
+        b.restore_library_file(&trashed, &source.to_string_lossy()).unwrap();
+        assert_eq!(std::fs::read(&source).unwrap(), b"original-bytes");
+        assert!(!Path::new(&trashed).exists(), "restored entry must leave the trash");
+        // Conflict: a new file at the original path is never overwritten.
+        let trashed = b.trash_library_file(&source.to_string_lossy()).unwrap();
+        std::fs::write(&source, b"new-current").unwrap();
+        assert!(b.restore_library_file(&trashed, &source.to_string_lossy()).unwrap_err().contains("已存在"));
+        assert_eq!(std::fs::read(&source).unwrap(), b"new-current");
+        assert_eq!(std::fs::read(&trashed).unwrap(), b"original-bytes");
+        // Only direct children of library-trash may be restored.
+        let foreign = dir.join("outside.mp4");
+        std::fs::write(&foreign, b"outside").unwrap();
+        assert!(b.restore_library_file(&foreign.to_string_lossy(), &clips.join("restored.mp4").to_string_lossy()).unwrap_err().contains("library-trash"));
+        assert_eq!(std::fs::read(&foreign).unwrap(), b"outside");
+        // Once the conflicting file is removed, restoring succeeds.
+        std::fs::remove_file(&source).unwrap();
+        b.restore_library_file(&trashed, &source.to_string_lossy()).unwrap();
+        assert_eq!(std::fs::read(&source).unwrap(), b"original-bytes");
+        assert!(b.restore_library_file(&trashed, &source.to_string_lossy()).is_err(), "already restored entry is missing");
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn library_trash_list_roundtrip_uses_metadata_and_tolerates_legacy_entries() {
+        let (b, dir) = backend();
+        let clips = dir.join("clips");
+        std::fs::create_dir_all(&clips).unwrap();
+        let source = clips.join("listed.mp4");
+        std::fs::write(&source, b"listed-bytes").unwrap();
+        let trashed = b.trash_library_file(&source.to_string_lossy()).unwrap();
+        let entries = b.list_library_trash();
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0].trashed_path, trashed);
+        assert_eq!(entries[0].name, "listed.mp4");
+        assert_eq!(entries[0].original_path.as_deref(), Some(source.to_string_lossy().as_ref()));
+        assert_eq!(entries[0].size_bytes, 12);
+        b.restore_library_file(&entries[0].trashed_path, entries[0].original_path.as_deref().unwrap()).unwrap();
+        assert!(b.list_library_trash().is_empty(), "sidecars must not be listed as trash items");
+        assert!(source.is_file());
+        // A hand-copied/legacy entry without a metadata sidecar is listed but
+        // has no automatic original path; the UI requires manual handling.
+        let trash_dir = dir.join("library-trash");
+        std::fs::create_dir_all(&trash_dir).unwrap();
+        let legacy = trash_dir.join("1700000000000-deadbeef-legacy clip.mp4");
+        std::fs::write(&legacy, b"legacy").unwrap();
+        let entries = b.list_library_trash();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "legacy clip.mp4");
+        assert_eq!(entries[0].original_path, None);
+        assert_eq!(entries[0].size_bytes, 6);
+        b.restore_library_file(&entries[0].trashed_path, &clips.join("manual-restore.mp4").to_string_lossy()).unwrap();
+        assert_eq!(std::fs::read(clips.join("manual-restore.mp4")).unwrap(), b"legacy");
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn move_no_replace_fails_without_changing_source_or_existing_target() {
+        let dir = std::env::temp_dir().join(format!("blt-move-no-replace-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("source.bin");
+        let target = dir.join("target.bin");
+        std::fs::write(&source, b"new-from-trash").unwrap();
+        std::fs::write(&target, b"existing-original").unwrap();
+        let err = move_no_replace(&source, &target).unwrap_err();
+        assert!(err.contains("存在"), "unexpected no-replace error: {err}");
+        assert_eq!(std::fs::read(&source).unwrap(), b"new-from-trash", "source must survive a refused move");
+        assert_eq!(std::fs::read(&target).unwrap(), b"existing-original", "existing target must never be replaced");
+        // With a free destination the same helper moves the bytes atomically.
+        let free = dir.join("moved.bin");
+        move_no_replace(&source, &free).unwrap();
+        assert!(!source.exists());
+        assert_eq!(std::fs::read(&free).unwrap(), b"new-from-trash");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn move_no_replace_supports_paths_longer_than_max_path() {
+        let root = std::env::temp_dir().join(format!("blt-long-move-{}", uuid::Uuid::new_v4()));
+        let mut dir = root.clone();
+        for i in 0..12 {
+            dir = dir.join(format!("segment-{i:02}-padding-abcdefgh"));
+        }
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("source.bin");
+        let target = dir.join("target.bin");
+        assert!(source.to_string_lossy().len() > 260, "test path should exceed MAX_PATH: {}", source.display());
+        std::fs::write(&source, b"long-path-bytes").unwrap();
+        move_no_replace(&source, &target).unwrap();
+        assert!(!source.exists());
+        assert_eq!(std::fs::read(&target).unwrap(), b"long-path-bytes");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn webhook_blacklist_matches_room_ids_wildcards_and_separators() {
+        assert!(!webhook_room_blacklisted("", Some(5440)));
+        assert!(webhook_room_blacklisted("123, 5440；999", Some(5440)));
+        assert!(webhook_room_blacklisted("123，5440;999", Some(5440)));
+        assert!(!webhook_room_blacklisted("123,5441", Some(5440)));
+        assert!(webhook_room_blacklisted("*", Some(5440)));
+        assert!(webhook_room_blacklisted("*", None), "wildcard also ignores room-less events");
+        assert!(!webhook_room_blacklisted("5440", None));
+    }
+
+    #[test]
+    fn webhook_blacklist_drops_event_before_ledger_and_rules() {
+        let (b, dir) = backend();
+        let mut settings = b.snapshot().settings;
+        settings.webhook_blacklist = "5440, 6000".into();
+        b.save_settings(settings).unwrap();
+        let payload = |id: &str, room: u32| json!({
+            "version": 3, "id": id, "type": "recording.output.closed",
+            "occurredAt": "2026-12-26T12:00:00Z",
+            "room": {"number": room, "name": "主播", "title": "标题"},
+            "data": {"RelativePath": format!("{room}/a.flv")}
+        });
+        let result = b.inner.clone().ingest_webhook(crate::webhook::WEBHOOK_PATH, payload("evt-blacklisted", 5440));
+        assert!(result.unwrap().contains("黑名单"));
+        assert!(b.snapshot().live.events.is_empty(), "blacklisted events must not enter the ledger");
+        let result = b.inner.clone().ingest_webhook(crate::webhook::LEGACY_WEBHOOK_PATH, payload("evt-allowed", 5441));
+        assert!(result.is_ok());
+        assert_eq!(b.snapshot().live.events.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ffmpeg_managed_rooms_persist_auto_toggle_and_removal() {
+        let dir = std::env::temp_dir().join(format!("blt-ffmpeg-rooms-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut settings = Settings::for_dir(&dir);
+        settings.auto_start_webhook = false;
+        settings.recorder_engine = RecorderEngine::Ffmpeg;
+        write_json(&settings_path(&dir), &settings).unwrap();
+        write_json(&ffmpeg_rooms_path(&dir), &vec![FfmpegManagedRoom { room_id: 7777, auto_record: true, name: "主播".into(), title: "原标题".into() }]).unwrap();
+        let b = Backend::open(&dir).unwrap();
+        assert_eq!(b.recorder_engine(), RecorderEngine::Ffmpeg);
+        b.set_room_auto_record(7777, false).unwrap();
+        let stored: Vec<FfmpegManagedRoom> = read_json_or_default(&ffmpeg_rooms_path(&dir));
+        assert_eq!(stored.len(), 1);
+        assert!(!stored[0].auto_record);
+        b.remove_room(7777).unwrap();
+        let stored: Vec<FfmpegManagedRoom> = read_json_or_default(&ffmpeg_rooms_path(&dir));
+        assert!(stored.is_empty());
+        assert!(b.remove_room(7777).is_err());
+        assert_eq!(crate::webhook::WEBHOOK_PATH, "/webhook/bililiverecorder");
+        assert_eq!(crate::webhook::LEGACY_WEBHOOK_PATH, "/webhook/biloliverecorder");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recording_notifications_follow_started_and_closed_events() {
+        let (b, dir) = backend();
+        let mut settings = b.snapshot().settings;
+        settings.notify_webhook_url.clear();
+        settings.notification_channels.clear();
+        settings.recorder_notify_start = true;
+        settings.recorder_notify_end = true;
+        b.save_settings(settings).unwrap();
+        let started = json!({
+            "version": 3, "id": "evt-rec-notify-start", "type": "recording.started",
+            "occurredAt": "2026-12-26T12:00:00Z",
+            "room": {"number": 5440, "name": "测试主播", "title": "开始标题"},
+            "data": {"SessionId": "notify-session"}
+        });
+        b.inner.clone().ingest_webhook("/webhook/internal-ffmpeg", started).unwrap();
+        let inbox = b.snapshot().inbox.items;
+        assert!(inbox.iter().any(|n| n.title.contains("测试主播") && n.title.contains("开始录制")), "missing started notification: {:?}", inbox.iter().map(|n| &n.title).collect::<Vec<_>>());
+        let closed = json!({
+            "version": 3, "id": "evt-rec-notify-end", "type": "recording.output.closed",
+            "occurredAt": "2026-12-26T12:05:00Z",
+            "room": {"number": 5440, "name": "测试主播", "title": "结束标题"},
+            "data": {"SessionId": "notify-session", "RelativePath": "5440/test.flv", "FileSize": 12345}
+        });
+        b.inner.clone().ingest_webhook("/webhook/internal-ffmpeg", closed).unwrap();
+        let inbox = b.snapshot().inbox.items;
+        let end = inbox.iter().find(|n| n.title.contains("录制文件已完成")).expect("missing closed notification");
+        assert!(end.body.contains("5440/test.flv") && end.body.contains("12345"), "unexpected body: {}", end.body);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

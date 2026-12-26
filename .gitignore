@@ -1,0 +1,40 @@
+# Rust build output
+/target/
+
+# Local release packages and packaging staging
+/dist/
+
+# Local offline toolchain override (machine-specific; never commit)
+/.cargo/
+
+# Design/review tooling cache
+/.impeccable/
+
+# Local logs, temp files and runtime data
+*.tmp
+*.log
+*.part
+/BiliLive-Tools.exe
+
+# Local secrets / settings / tool binaries (download separately or use Releases)
+.env
+.env.*
+settings.json
+tasks.json
+presets.json
+automation.json
+inbox.json
+subscriptions.json
+live.json
+cookies.json
+*.pem
+*.key
+*.pfx
+*.p12
+
+# IDE / OS junk
+.vscode/
+.idea/
+*.swp
+Thumbs.db
+desktop.ini

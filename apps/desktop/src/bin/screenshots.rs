@@ -1,0 +1,884 @@
+//! Offscreen screenshot harness for design review. It renders the exact CPUI
+//! interface into PNG files using CPUI's CPU renderer, so it also works when
+//! desktop automation approval is unavailable.
+//!
+//! Run: `cargo run -p blt-desktop --bin screenshots`
+
+#[path = "../app.rs"]
+mod app;
+#[path = "../async_rt.rs"]
+mod async_rt;
+#[path = "../forms.rs"]
+mod forms;
+#[path = "../pages/mod.rs"]
+mod pages;
+#[path = "../theme.rs"]
+mod theme;
+#[path = "../tray.rs"]
+mod tray;
+#[path = "../widgets.rs"]
+mod widgets;
+
+use app::{DesktopApp, Page};
+use blt_core::biliup::AuthStatus;
+use blt_core::models::*;
+use blt_core::MediaInfo;
+use chrono::{Duration as ChronoDuration, Utc};
+use cpui::{Context, Offscreen, Theme};
+use forms::*;
+use serde_json::json;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+fn main() {
+    if let Err(err) = run() {
+        eprintln!("screenshots failed: {err}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<(), String> {
+    let project = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap().to_path_buf();
+    let out_dir = std::env::var("BLT_SCREENSHOT_DIR").map(PathBuf::from).unwrap_or_else(|_| project.join("docs").join("screenshots"));
+    let data_dir = std::env::var("BLT_SCREENSHOT_DATA_DIR").map(PathBuf::from).unwrap_or_else(|_| project.join("target").join("ui-shots").join("data"));
+    let _ = fs::remove_dir_all(&data_dir);
+    fs::create_dir_all(&data_dir).map_err(|e| e.to_string())?;
+    fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
+
+    // Prepare a clean workspace before opening the app.
+    let mut settings = Settings::for_dir(&data_dir);
+    settings.auto_start_webhook = false;
+    settings.auto_start_recorder = false;
+    settings.max_concurrent = 2;
+    settings.recorder_api_port = 23971;
+    settings.webhook_port = 23972;
+    settings.appearance = AppearancePref::Light;
+    fs::write(data_dir.join("settings.json"), serde_json::to_vec_pretty(&settings).unwrap()).map_err(|e| e.to_string())?;
+    unsafe { std::env::set_var("BLT_DATA_DIR", &data_dir); }
+    unsafe { std::env::set_var("BLT_NO_AUTO_RECORDER", "1"); }
+    let mut app = DesktopApp::new()?;
+    let (light, dark) = theme::themes();
+
+    // Warm up the CPUI context (layout cache, fonts) before patching display state.
+    {
+        let mut target = Offscreen::new(1440.0, 900.0, 1.0).map_err(|e| e.to_string())?;
+        let mut ctx = Context::new(light);
+        ctx.frame(&mut target, &mut app);
+        ctx.frame(&mut target, &mut app);
+    }
+    let base = app.snapshot.clone();
+    let records = PathBuf::from(&base.settings.records_dir);
+    let outputs = PathBuf::from(&base.settings.output_dir);
+    // A placeholder output file lets the synthetic upload draft show a real
+    // non-empty local size; it is deliberately not a valid video.
+    let _ = fs::create_dir_all(&outputs);
+    let _ = fs::write(outputs.join("深夜电台_成片.mp4"), vec![0u8; 96 * 1024]);
+
+    // Bring up the real recorder + one real room for an honest engine-state screenshot.
+    // If a host cannot start it, visuals still fall back to synthetic room data below.
+    let _ = app.backend.start_webhook();
+    if app.backend.start_recorder().is_ok() {
+        let _ = app.backend.add_room("5440", true);
+        let _ = app.backend.refresh_recorder();
+    }
+    app.refresh_snapshot();
+    let recorder_base = app.snapshot.recorder.clone();
+    let webhook_base = app.snapshot.webhook.clone();
+    let tools_base = app.snapshot.tools.clone();
+    let rev = app.backend.revision();
+
+    // Seed library display data (actual files are not needed for the screenshot).
+    app.library.root = records.to_string_lossy().into_owned();
+    app.library.loaded = true;
+    app.library.files = synthetic_media(&records);
+    app.library.selected_path = Some(app.library.files[0].path.clone());
+    app.library.notes = "扫描了 3 个子目录；仅显示前 500 个支持的媒体文件".into();
+
+    // 01 / 02 dashboard in both themes.
+    for (name, pref, theme) in [
+        ("01-dashboard-light.png", AppearancePref::Light, light),
+        ("02-dashboard-dark.png", AppearancePref::Dark, dark),
+    ] {
+        let mut snap = base.clone();
+        apply_display(&mut snap, pref, &records, &outputs, &recorder_base, &webhook_base, &tools_base, true);
+        app.snapshot = snap;
+        app.last_rev = rev;
+        app.applied_appearance = pref;
+        app.settings.draft.appearance = pref;
+        app.page = Page::Dashboard;
+        app.async_rt.last_live_sync = Instant::now();
+        capture(&mut app, theme, &out_dir.join(name))?;
+    }
+
+    // 03 Create page (light) with an honest auto-upload draft.
+    {
+        let snap = display_snapshot(&base, AppearancePref::Light, &records, &outputs, &recorder_base, &webhook_base, &tools_base);
+        app.snapshot = snap.clone();
+        app.last_rev = rev;
+        app.applied_appearance = AppearancePref::Light;
+        app.page = Page::Create;
+        app.create.video = records.join("5440").join("深夜电台_20261226.mp4").to_string_lossy().into_owned();
+        app.create.subtitle = records.join("5440").join("深夜电台_20261226.xml").to_string_lossy().into_owned();
+        app.create.output = outputs.join("深夜电台_成片.mp4").to_string_lossy().into_owned();
+        app.create.output_edited = true;
+        app.create.encode = EncodeOptions { encoder: Encoder::H264, quality: QualityMode::Crf { value: 23 }, audio: AudioCodec::Aac, preset: "medium".into(), resolution: None, hardware_decode: false, fps: 0, audio_bitrate_kbps: 0 };
+        app.create.auto_upload = true;
+        app.create.upload_title = "【弹幕版】深夜电台：把这一年聊完".into();
+        app.create.upload_tags = "录播,电台,弹幕版".into();
+        app.create.upload_tid = 171;
+        app.create.tab = CreateTab::Encode;
+        capture(&mut app, light, &out_dir.join("03-create-light.png"))?;
+        // 26 Burn advanced options: hot-progress overlay enabled.
+        app.create.tab = CreateTab::Range;
+        app.create.burn_hot_progress = true;
+        app.create.burn_hot_progress_interval = 10.0;
+        app.create.burn_hot_progress_height = 60;
+        capture(&mut app, light, &out_dir.join("26-create-burn-overlay-light.png"))?;
+        app.create.burn_hot_progress = false;
+    }
+
+    // 04 Tools / hot-progress (dark).
+    {
+        let mut snap = display_snapshot(&base, AppearancePref::Dark, &records, &outputs, &recorder_base, &webhook_base, &tools_base);
+        app.snapshot = snap.clone();
+        app.last_rev = rev;
+        app.applied_appearance = AppearancePref::Dark;
+        app.settings.draft.appearance = AppearancePref::Dark;
+        app.page = Page::Tools;
+        app.tools.tab = ToolsTab::HotProgress;
+        app.tools.last_tab = ToolsTab::HotProgress;
+        app.tools.input = records.join("5440").join("深夜电台_20261226.xml").to_string_lossy().into_owned();
+        app.tools.output = outputs.join("深夜电台_高能进度.png").to_string_lossy().into_owned();
+        app.tools.output_edited = true;
+        app.tools.hot_width = 1280;
+        app.tools.hot_height = 60;
+        app.tools.hot_interval = 10.0;
+        app.tools.hot_duration = 4521.0;
+        app.tools.overwrite = false;
+        capture(&mut app, dark, &out_dir.join("04-tools-hotprogress-dark.png"))?;
+    }
+
+    // 05 Library (dark).
+    {
+        let mut snap = display_snapshot(&base, AppearancePref::Dark, &records, &outputs, &recorder_base, &webhook_base, &tools_base);
+        app.snapshot = snap;
+        app.last_rev = rev;
+        app.applied_appearance = AppearancePref::Dark;
+        app.page = Page::Library;
+        app.library.query.clear();
+        app.library.filter = LibKindFilter::All;
+        capture(&mut app, dark, &out_dir.join("05-library-dark.png"))?;
+        // 27 Restore banner for the most recent app-trash move (synthetic state).
+        app.library.last_trash = Some(crate::forms::TrashUndo {
+            original: outputs.join("已移除示例.mp4").to_string_lossy().into_owned(),
+            trashed: std::path::Path::new(&app.snapshot.data_dir).join("library-trash").join("demo-00000000-已移除示例.mp4").to_string_lossy().into_owned(),
+        });
+        capture_sized(&mut app, dark, &out_dir.join("27-library-restore-banner-dark.png"), 1440.0, 1000.0)?;
+        app.library.last_trash = None;
+        // 28 Cross-restart trash list, including one legacy entry without metadata.
+        let shots_data = app.snapshot.data_dir.clone();
+        app.library.trash_list_open = true;
+        app.library.trash_entries = vec![
+            TrashEntry {
+                trashed_path: std::path::Path::new(&shots_data).join("library-trash").join("demo-00000001-已移除示例.mp4").to_string_lossy().into_owned(),
+                name: "已移除示例.mp4".into(),
+                original_path: Some(outputs.join("已移除示例.mp4").to_string_lossy().into_owned()),
+                size_bytes: 1_920_000_000,
+                trashed_at_ms: 1_790_000_000_000,
+            },
+            TrashEntry {
+                trashed_path: std::path::Path::new(&shots_data).join("library-trash").join("1700000000000-deadbeef-legacy clip.mp4").to_string_lossy().into_owned(),
+                name: "legacy clip.mp4".into(),
+                original_path: None,
+                size_bytes: 64_000_000,
+                trashed_at_ms: 1_700_000_000_000,
+            },
+        ];
+        capture_sized(&mut app, dark, &out_dir.join("28-library-trash-list-dark.png"), 1440.0, 1200.0)?;
+        app.library.trash_list_open = false;
+        app.library.trash_entries.clear();
+    }
+
+    // 06–08 Live page tabs.
+    {
+        let mut snap = display_snapshot(&base, AppearancePref::Dark, &records, &outputs, &recorder_base, &webhook_base, &tools_base);
+        app.snapshot = snap.clone();
+        app.last_rev = rev;
+        app.applied_appearance = AppearancePref::Dark;
+        app.live.tab = LiveTab::Rooms;
+        app.page = Page::Live;
+        app.async_rt.last_live_sync = Instant::now();
+        capture(&mut app, dark, &out_dir.join("06-live-rooms-dark.png"))?;
+
+        app.live.tab = LiveTab::Monitor;
+        app.page = Page::Live;
+        let mut light_snap = display_snapshot(&base, AppearancePref::Light, &records, &outputs, &recorder_base, &webhook_base, &tools_base);
+        light_snap.settings.appearance = AppearancePref::Light;
+        app.snapshot = light_snap;
+        app.applied_appearance = AppearancePref::Light;
+        app.settings.draft.appearance = AppearancePref::Light;
+        app.async_rt.last_live_sync = Instant::now();
+        capture(&mut app, light, &out_dir.join("07-live-monitor-light.png"))?;
+
+        let mut dark_snap = display_snapshot(&base, AppearancePref::Dark, &records, &outputs, &recorder_base, &webhook_base, &tools_base);
+        dark_snap.settings.appearance = AppearancePref::Dark;
+        app.snapshot = dark_snap;
+        app.applied_appearance = AppearancePref::Dark;
+        app.settings.draft.appearance = AppearancePref::Dark;
+        app.live.tab = LiveTab::History;
+        app.live.selected_session = Some("sess-live-1226".into());
+        app.page = Page::Live;
+        capture(&mut app, dark, &out_dir.join("08-live-history-dark.png"))?;
+    }
+
+    // 09 Tasks (dark).
+    {
+        let mut snap = display_snapshot(&base, AppearancePref::Dark, &records, &outputs, &recorder_base, &webhook_base, &tools_base);
+        app.snapshot = snap;
+        app.last_rev = rev;
+        app.applied_appearance = AppearancePref::Dark;
+        app.tasks.group = TaskGroup::All;
+        app.tasks.kind_filter = None;
+        app.tasks.search.clear();
+        app.tasks.selected_id = Some("t-burn-0001".into());
+        app.page = Page::Tasks;
+        capture(&mut app, dark, &out_dir.join("09-tasks-dark.png"))?;
+    }
+
+    // 10 Automation rules (light) and 11 events (dark).
+    {
+        let mut snap = display_snapshot(&base, AppearancePref::Light, &records, &outputs, &recorder_base, &webhook_base, &tools_base);
+        app.snapshot = snap;
+        app.last_rev = rev;
+        app.applied_appearance = AppearancePref::Light;
+        app.settings.draft.appearance = AppearancePref::Light;
+        app.automation.tab = AutomationTab::Rules;
+        app.page = Page::Automation;
+        capture(&mut app, light, &out_dir.join("10-automation-rules-light.png"))?;
+
+        let mut snap = display_snapshot(&base, AppearancePref::Dark, &records, &outputs, &recorder_base, &webhook_base, &tools_base);
+        app.snapshot = snap;
+        app.applied_appearance = AppearancePref::Dark;
+        app.settings.draft.appearance = AppearancePref::Dark;
+        app.automation.tab = AutomationTab::Events;
+        app.automation.selected_event = Some("evt-0004".into());
+        app.page = Page::Automation;
+        capture(&mut app, dark, &out_dir.join("11-automation-events-dark.png"))?;
+    }
+
+    // 12 Publish upload (light), honest not-logged-in state.
+    {
+        let mut snap = display_snapshot(&base, AppearancePref::Light, &records, &outputs, &recorder_base, &webhook_base, &tools_base);
+        app.snapshot = snap;
+        app.last_rev = rev;
+        app.applied_appearance = AppearancePref::Light;
+        app.settings.draft.appearance = AppearancePref::Light;
+        app.publish.tab = PublishTab::Upload;
+        app.publish.upload_files = vec![
+            outputs.join("深夜电台_成片.mp4").to_string_lossy().into_owned(),
+        ];
+        app.publish.upload_title = "【弹幕版】深夜电台：把这一年聊完".into();
+        app.publish.upload_desc = "录播原片加了弹幕，留作这一年的结尾。\n\n时间轴：00:00 开场 · 12:30 读评论 · 38:10 晚安".into();
+        app.publish.upload_tags = "录播,电台,弹幕版".into();
+        app.publish.upload_tid = 171;
+        app.publish.upload_copyright = 1;
+        app.publish.upload_cover.clear();
+        app.publish.upload_submit_pref = 0;
+        app.publish.upload_template_id = "tpl-readcomments-demo".into();
+        app.publish.upload_template_name.clear();
+        app.publish.upload_dynamic = "今晚八点，读评论见。".into();
+        app.publish.upload_no_reprint = true;
+        app.publish.upload_only_self = false;
+        app.publish.preflight = None;
+        app.publish.auth = Some(AuthStatus { logged_in: false, nickname: String::new(), uid: None, status: "missing".into(), expires_at_iso: String::new(), account: String::new(), credential_file: String::new(), message: "请在终端登录 B 站账号".into() });
+        app.page = Page::Publish;
+        capture(&mut app, light, &out_dir.join("12-publish-upload-light.png"))?;
+    }
+
+    // 13 Settings tools (light).
+    {
+        apply_base(&mut app, &base, AppearancePref::Light);
+        app.last_rev = rev;
+        app.page = Page::Settings;
+        app.settings.tab = SettingsTab::Tools;
+        app.settings.load(&app.snapshot.settings);
+        capture(&mut app, light, &out_dir.join("13-settings-tools-light.png"))?;
+    }
+
+    // 14 About (dark).
+    {
+        let mut snap = display_snapshot(&base, AppearancePref::Dark, &records, &outputs, &recorder_base, &webhook_base, &tools_base);
+        snap.tools = tools_base.clone();
+        app.snapshot = snap;
+        app.last_rev = rev;
+        app.applied_appearance = AppearancePref::Dark;
+        app.settings.draft.appearance = AppearancePref::Dark;
+        app.page = Page::About;
+        capture(&mut app, dark, &out_dir.join("14-about-dark.png"))?;
+    }
+
+    // 15 Rule editor sheet (light) – exercises the modal editing form.
+    {
+        let mut snap = display_snapshot(&base, AppearancePref::Light, &records, &outputs, &recorder_base, &webhook_base, &tools_base);
+        snap.webhook = webhook_base.clone();
+        app.snapshot = snap;
+        app.last_rev = rev;
+        app.applied_appearance = AppearancePref::Light;
+        app.settings.draft.appearance = AppearancePref::Light;
+        app.page = Page::Automation;
+        app.automation.tab = AutomationTab::Rules;
+        let rule = app.snapshot.automation.rules.iter().find(|r| r.id == "rule-upload").cloned().unwrap();
+        app.automation.draft = RuleDraft::from_rule(&rule);
+        app.automation.editing_id = Some(rule.id.clone());
+        app.sheet_rule_open = true;
+        capture(&mut app, light, &out_dir.join("15-rule-editor-light.png"))?;
+    }
+
+    // 16–17 Compact 1180×720 captures at the minimum supported window size.
+    {
+        let mut snap = display_snapshot(&base, AppearancePref::Light, &records, &outputs, &recorder_base, &webhook_base, &tools_base);
+        app.snapshot = snap;
+        app.last_rev = rev;
+        app.applied_appearance = AppearancePref::Light;
+        app.settings.draft.appearance = AppearancePref::Light;
+        app.page = Page::Dashboard;
+        app.async_rt.last_live_sync = Instant::now();
+        capture_sized(&mut app, light, &out_dir.join("16-dashboard-compact.png"), 1180.0, 720.0)?;
+        app.page = Page::Tasks;
+        app.tasks.selected_id = Some("t-burn-0001".into());
+        capture_sized(&mut app, light, &out_dir.join("17-tasks-compact.png"), 1180.0, 720.0)?;
+    }
+
+    // 18–19 Subscriptions and the expanded download options (new in 0.2).
+    {
+        let mut snap = display_snapshot(&base, AppearancePref::Light, &records, &outputs, &recorder_base, &webhook_base, &tools_base);
+        snap.settings.subscription_check_minutes = 60;
+        app.snapshot = snap;
+        app.last_rev = rev;
+        app.applied_appearance = AppearancePref::Light;
+        app.settings.draft.appearance = AppearancePref::Light;
+        app.page = Page::Publish;
+        app.publish.tab = PublishTab::Subscribe;
+        app.publish.sub_dir = outputs.to_string_lossy().into_owned();
+        capture(&mut app, light, &out_dir.join("18-publish-subscriptions-light.png"))?;
+        // 25 Subscription inline editor: quality/download directory only; baseline/seen stay intact.
+        app.publish.sub_edit_id = Some("sub-season-demo".into());
+        app.publish.sub_edit_quality = 2;
+        app.publish.sub_edit_dir = outputs.join("订阅新目录").to_string_lossy().into_owned();
+        capture(&mut app, light, &out_dir.join("25-publish-subscription-edit-light.png"))?;
+        app.publish.sub_edit_id = None;
+        app.publish.tab = PublishTab::Download;
+        app.publish.download_url = "https://www.bilibili.com/video/BV1demo0000001".into();
+        app.publish.download_dir = outputs.to_string_lossy().into_owned();
+        app.publish.download_mode = 0;
+        app.publish.download_pages = "1-3,5".into();
+        app.publish.download_all_pages = false;
+        app.applied_appearance = AppearancePref::Dark;
+        app.settings.draft.appearance = AppearancePref::Dark;
+        app.snapshot.settings.appearance = AppearancePref::Dark;
+        capture(&mut app, dark, &out_dir.join("19-publish-download-dark.png"))?;
+    }
+
+    // 20 WebDAV remote sync tab (dark).
+    {
+        let mut snap = display_snapshot(&base, AppearancePref::Dark, &records, &outputs, &recorder_base, &webhook_base, &tools_base);
+        app.snapshot = snap;
+        app.last_rev = rev;
+        app.applied_appearance = AppearancePref::Dark;
+        app.settings.draft.appearance = AppearancePref::Dark;
+        app.page = Page::Publish;
+        app.publish.tab = PublishTab::Webdav;
+        app.publish.webdav_source = records.to_string_lossy().into_owned();
+        app.publish.webdav_url = "https://dav.example.com/dav/backup".into();
+        app.publish.webdav_username = "recorder".into();
+        app.publish.webdav_password.clear();
+        app.publish.webdav_remote_dir = "BiliLiveTools/录播".into();
+        capture(&mut app, dark, &out_dir.join("20-publish-webdav-dark.png"))?;
+    }
+
+    // 21 Settings → notification channels (light, first separate tab).
+    {
+        let mut snap = display_snapshot(&base, AppearancePref::Light, &records, &outputs, &recorder_base, &webhook_base, &tools_base);
+        snap.settings.notify_task_finished = true;
+        app.snapshot = snap;
+        app.last_rev = rev;
+        app.applied_appearance = AppearancePref::Light;
+        app.settings.load(&app.snapshot.settings);
+        app.settings.tab = SettingsTab::Notifications;
+        app.page = Page::Settings;
+        app.settings.notify_new_kind = NotificationChannelKind::Telegram;
+        app.settings.notify_new_name = "录播告警 · Telegram".into();
+        app.settings.notify_new_url.clear();
+        app.settings.notify_new_token = "placeholder-token".into();
+        app.settings.notify_new_target = "123456789".into();
+        capture(&mut app, light, &out_dir.join("21-settings-notifications-light.png"))?;
+    }
+
+    // 29 Settings → General with the per-user autostart card (light).
+    {
+        let mut snap = display_snapshot(&base, AppearancePref::Light, &records, &outputs, &recorder_base, &webhook_base, &tools_base);
+        app.snapshot = snap;
+        app.last_rev = rev;
+        app.applied_appearance = AppearancePref::Light;
+        app.settings.load(&app.snapshot.settings);
+        app.settings.tab = SettingsTab::General;
+        app.page = Page::Settings;
+        app.settings.autostart_enabled = false;
+        app.settings.autostart_notice = None;
+        capture_sized(&mut app, light, &out_dir.join("29-settings-autostart-light.png"), 1440.0, 1200.0)?;
+    }
+
+    // 30 Settings → Recorder with FFmpeg engine options and WebHook card.
+    {
+        let mut snap = display_snapshot(&base, AppearancePref::Light, &records, &outputs, &recorder_base, &webhook_base, &tools_base);
+        snap.settings.recorder_engine = RecorderEngine::Ffmpeg;
+        snap.settings.recorder_quality = 25000;
+        snap.settings.recorder_stream_format = RecorderStreamFormat::Fmp4;
+        snap.settings.recorder_stream_codec = RecorderStreamCodec::Av1;
+        snap.settings.auto_start_webhook = true;
+        snap.settings.webhook_blacklist.clear();
+        app.snapshot = snap;
+        app.last_rev = rev;
+        app.applied_appearance = AppearancePref::Light;
+        app.settings.load(&app.snapshot.settings);
+        app.settings.tab = SettingsTab::Recorder;
+        app.page = Page::Settings;
+        capture_sized(&mut app, light, &out_dir.join("30-recorder-settings-light.png"), 1440.0, 2200.0)?;
+    }
+
+    // 31 Live recording page with the FFmpeg engine selected (no global start button).
+    {
+        let mut snap = display_snapshot(&base, AppearancePref::Dark, &records, &outputs, &recorder_base, &webhook_base, &tools_base);
+        snap.settings.recorder_engine = RecorderEngine::Ffmpeg;
+        snap.recorder.engine = RecorderEngine::Ffmpeg;
+        snap.recorder.version = "FFmpeg 直播录制".into();
+        snap.settings.auto_start_webhook = true;
+        app.snapshot = snap;
+        app.last_rev = rev;
+        app.applied_appearance = AppearancePref::Dark;
+        app.settings.load(&app.snapshot.settings);
+        app.page = Page::Live;
+        app.live.tab = LiveTab::Rooms;
+        capture(&mut app, dark, &out_dir.join("31-live-ffmpeg-dark.png"))?;
+    }
+
+    // 22 Upload page at the 1180×720 minimum window (template row wraps).
+    {
+        let mut snap = display_snapshot(&base, AppearancePref::Light, &records, &outputs, &recorder_base, &webhook_base, &tools_base);
+        snap.settings.appearance = AppearancePref::Light;
+        app.snapshot = snap;
+        app.last_rev = rev;
+        app.applied_appearance = AppearancePref::Light;
+        app.settings.draft.appearance = AppearancePref::Light;
+        app.page = Page::Publish;
+        app.publish.tab = PublishTab::Upload;
+        app.publish.upload_files = vec![outputs.join("深夜电台_成片.mp4").to_string_lossy().into_owned()];
+        app.publish.upload_title = "【弹幕版】深夜电台：把这一年聊完".into();
+        app.publish.upload_desc = "录播原片加了弹幕，留作这一年的结尾。\n\n时间轴：00:00 开场 · 12:30 读评论 · 38:10 晚安".into();
+        app.publish.upload_tags = "录播,电台,弹幕版".into();
+        app.publish.upload_tid = 171;
+        app.publish.upload_copyright = 1;
+        app.publish.upload_source.clear();
+        app.publish.upload_cover.clear();
+        app.publish.upload_submit_pref = 0;
+        app.publish.upload_dynamic = "今晚八点，读评论见。".into();
+        app.publish.upload_no_reprint = true;
+        app.publish.upload_only_self = false;
+        app.publish.upload_template_id = "tpl-readcomments-demo".into();
+        app.publish.upload_template_name.clear();
+        app.publish.preflight = None;
+        app.publish.auth = Some(AuthStatus { logged_in: false, nickname: String::new(), uid: None, status: "missing".into(), expires_at_iso: String::new(), account: String::new(), credential_file: String::new(), message: "请在终端登录 B 站账号".into() });
+        capture_sized(&mut app, light, &out_dir.join("22-publish-upload-compact.png"), 1180.0, 720.0)?;
+    }
+
+    // 23 Append parts to an existing submission (light): only target/account/submit matter.
+    {
+        let mut snap = display_snapshot(&base, AppearancePref::Light, &records, &outputs, &recorder_base, &webhook_base, &tools_base);
+        snap.settings.appearance = AppearancePref::Light;
+        app.snapshot = snap;
+        app.last_rev = rev;
+        app.applied_appearance = AppearancePref::Light;
+        app.settings.draft.appearance = AppearancePref::Light;
+        app.page = Page::Publish;
+        app.publish.tab = PublishTab::Upload;
+        app.publish.upload_files = vec![outputs.join("深夜电台_成片.mp4").to_string_lossy().into_owned()];
+        app.publish.upload_title = "【弹幕版】深夜电台：把这一年聊完".into();
+        app.publish.upload_append_mode = true;
+        app.publish.upload_append_to = "BV1GJ411x7h7".into();
+        app.publish.upload_account.clear();
+        app.publish.upload_submit_pref = 0;
+        app.publish.upload_submit = "app".into();
+        app.publish.preflight = None;
+        app.publish.auth = Some(AuthStatus { logged_in: false, nickname: String::new(), uid: None, status: "missing".into(), expires_at_iso: String::new(), account: String::new(), credential_file: String::new(), message: "请在终端登录 B 站账号".into() });
+        capture(&mut app, light, &out_dir.join("23-publish-append-light.png"))?;
+    }
+
+    // 24 Tasks page while the queue is paused (light): running work continues, queued work waits.
+    {
+        app.backend.set_queue_paused(true);
+        let paused_rev = app.backend.revision();
+        let mut snap = display_snapshot(&base, AppearancePref::Light, &records, &outputs, &recorder_base, &webhook_base, &tools_base);
+        snap.settings.appearance = AppearancePref::Light;
+        app.snapshot = snap;
+        app.last_rev = paused_rev;
+        app.applied_appearance = AppearancePref::Light;
+        app.settings.draft.appearance = AppearancePref::Light;
+        app.page = Page::Tasks;
+        app.tasks.selected_id = Some("t-burn-0001".into());
+        capture(&mut app, light, &out_dir.join("24-tasks-paused-light.png"))?;
+        app.backend.set_queue_paused(false);
+    }
+
+    app.backend.shutdown();
+    println!("Screenshots written to {}", out_dir.display());
+    Ok(())
+}
+
+fn apply_base(app: &mut DesktopApp, base: &AppSnapshot, pref: AppearancePref) {
+    app.snapshot = base.clone();
+    app.snapshot.settings.appearance = pref;
+    app.applied_appearance = pref;
+    app.settings.draft.appearance = pref;
+}
+
+fn display_snapshot(
+    base: &AppSnapshot,
+    pref: AppearancePref,
+    records: &Path,
+    outputs: &Path,
+    recorder: &RecorderCached,
+    webhook: &WebhookStatus,
+    tools: &ToolsStatus,
+) -> AppSnapshot {
+    let mut snap = base.clone();
+    apply_display(&mut snap, pref, records, outputs, recorder, webhook, tools, true);
+    snap
+}
+
+fn apply_display(
+    snap: &mut AppSnapshot,
+    pref: AppearancePref,
+    records: &Path,
+    outputs: &Path,
+    recorder: &RecorderCached,
+    webhook: &WebhookStatus,
+    tools: &ToolsStatus,
+    _with_recorder: bool,
+) {
+    snap.settings.appearance = pref;
+    snap.settings.notification_channels = synthetic_notification_channels();
+    snap.presets.uploads = synthetic_upload_templates();
+    snap.tools = tools.clone();
+    snap.webhook = webhook.clone();
+    snap.tasks = synthetic_tasks(records, outputs);
+    snap.live = synthetic_live(records);
+    snap.automation = synthetic_automation();
+    snap.inbox = synthetic_inbox();
+    snap.subscriptions = synthetic_subscriptions(outputs);
+    snap.room_cache = synthetic_rooms();
+    snap.recorder = synthetic_recorder(recorder);
+    snap.stats = dashboard_stats(&snap);
+    snap.state_error = None;
+    snap.recorder_log = vec![
+        "[INF] WebHook endpoint configured: http://127.0.0.1:23972/webhook/biloliverecorder".into(),
+        "[INF] Room 5440 refreshed".into(),
+    ];
+}
+
+fn synthetic_notification_channels() -> Vec<NotificationChannel> {
+    vec![
+        NotificationChannel {
+            id: "notify-tg-demo".into(), name: "主力 Telegram".into(), kind: NotificationChannelKind::Telegram,
+            enabled: true, url: String::new(), token: "demo-telegram-token".into(), target: "123456789".into(), username: String::new(),
+        },
+        NotificationChannel {
+            id: "notify-ntfy-demo".into(), name: "手机上追录播".into(), kind: NotificationChannelKind::Ntfy,
+            enabled: true, url: "https://ntfy.sh".into(), token: String::new(), target: "blt-demo-topic".into(), username: String::new(),
+        },
+        NotificationChannel {
+            id: "notify-wecom-demo".into(), name: "录播组群通知".into(), kind: NotificationChannelKind::Wecom,
+            enabled: false, url: "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=demo".into(), token: String::new(), target: String::new(), username: String::new(),
+        },
+    ]
+}
+
+fn synthetic_upload_templates() -> Vec<UploadTemplate> {
+    vec![
+        UploadTemplate {
+            id: "tpl-readcomments-demo".into(), name: "读评论 · 周四夜谈".into(),
+            title: "【弹幕版】周五夜谈 · 读评论".into(),
+            desc: "由 BiliLive Tools 自动投稿。\n评论区精选合辑".into(),
+            tags: "录播,读评论,杂谈".into(), tid: 171, copyright: 1, source: String::new(), submit: "app".into(),
+            dynamic: "今晚八点，读评论见。".into(), no_reprint: true, only_self: false, line: String::new(), limit: 3, created_at: Utc::now(),
+        },
+        UploadTemplate {
+            id: "tpl-daily-demo".into(), name: "日常录播 · 自制".into(),
+            title: "【录播】日常直播回放".into(), desc: "录播原片弹幕版".into(), tags: "录播,弹幕版".into(),
+            tid: 171, copyright: 1, source: String::new(), submit: "app".into(),
+            dynamic: String::new(), no_reprint: false, only_self: false, line: String::new(), limit: 3, created_at: Utc::now(),
+        },
+    ]
+}
+
+fn synthetic_subscriptions(outputs: &Path) -> Vec<Subscription> {
+    let now = Utc::now();
+    let dir = outputs.to_string_lossy().into_owned();
+    vec![
+        Subscription {
+            id: "sub-season-demo".into(),
+            name: "深夜电台 · 完整录播".into(),
+            url: "https://space.bilibili.com/2132180406/lists/576913?type=season".into(),
+            kind: "season".into(), mid: 2132180406, sub_id: 576913,
+            quality: "1080p".into(), download_dir: dir.clone(),
+            enabled: true, baseline_done: true, seen: (0..6).map(|i| format!("BV1demo{i:07}")).collect(),
+            last_checked: Some(now - chrono::Duration::minutes(12)), last_error: None, last_found: 2,
+            created_at: now - chrono::Duration::days(4),
+        },
+        Subscription {
+            id: "sub-series-demo".into(),
+            name: "周五夜谈 · 切片系列".into(),
+            url: "https://space.bilibili.com/1891335475/lists/5157111?type=series".into(),
+            kind: "series".into(), mid: 1891335475, sub_id: 5157111,
+            quality: "best".into(), download_dir: dir,
+            enabled: true, baseline_done: true, seen: (0..128).map(|i| format!("BV1series{i:06}")).collect(),
+            last_checked: Some(now - chrono::Duration::minutes(28)), last_error: Some("读取 B 站合集/系列失败：请求超时（下轮会自动重试）".into()),
+            last_found: 0, created_at: now - chrono::Duration::days(12),
+        },
+    ]
+}
+
+fn dashboard_stats(snap: &AppSnapshot) -> DashboardStats {
+    let mut s = DashboardStats::default();
+    for t in &snap.tasks {
+        match t.status {
+            TaskStatus::Queued => s.queued += 1,
+            TaskStatus::Running => s.running += 1,
+            TaskStatus::Failed => s.failed += 1,
+            TaskStatus::Succeeded => s.completed += 1,
+            TaskStatus::Cancelled => {}
+        }
+    }
+    s.recordings = snap.live.sessions.len();
+    s.active_recordings = snap.live.sessions.iter().filter(|x| x.active).count();
+    s.recorded_bytes = snap.live.sessions.iter().map(|x| x.total_bytes()).sum();
+    s.recordings_duration = snap.live.sessions.iter().map(|x| x.total_duration()).sum();
+    s.unread_notifications = snap.inbox.items.iter().filter(|n| !n.read).count();
+    s
+}
+
+fn synthetic_recorder(base: &RecorderCached) -> RecorderCached {
+    let mut rec = base.clone();
+    rec.running = true;
+    rec.pid = rec.pid.or(Some(48216));
+    rec.version = if rec.version.trim().is_empty() { "BililiveRecorder.Cli 0.0.0".into() } else { rec.version.clone() };
+    let mut rooms = vec![
+        RecorderRoom {
+            id: "01KFR7A2".into(), room_id: 5440, short_id: 5440, uid: 123456, group_id: None,
+            name: "阿岚的测试频道".into(), title: "晚安，明天见".into(),
+            parent_area_name: Some("生活".into()), area_name: Some("电台".into()),
+            is_streaming: false, is_recording: false, auto_record: true, danmaku_status: "connected".into(),
+        },
+        RecorderRoom {
+            id: "01KFR7A3".into(), room_id: 223344, short_id: 0, uid: 778899, group_id: None,
+            name: "星野记录员".into(), title: "周五夜谈 · 读评论".into(),
+            parent_area_name: Some("虚拟主播".into()), area_name: Some("杂谈".into()),
+            is_streaming: true, is_recording: true, auto_record: true, danmaku_status: "connected".into(),
+        },
+    ];
+    if base.rooms.iter().any(|r| r.room_id == 5440) {
+        // keep synthetic metadata deterministic
+    }
+    rooms.dedup_by_key(|r| r.room_id);
+    rec.rooms = rooms;
+    rec.error = None;
+    rec.last_sync = Some(Utc::now());
+    rec
+}
+
+fn synthetic_rooms() -> Vec<(u32, LiveRoomInfo)> {
+    vec![
+        (5440, LiveRoomInfo { room_id: 5440, short_id: 5440, uid: 123456, uname: "阿岚的测试频道".into(), title: "晚安，明天见".into(), area: "生活 · 电台".into(), live_status: 0, online: 0, cover: String::new() }),
+        (223344, LiveRoomInfo { room_id: 223344, short_id: 0, uid: 778899, uname: "星野记录员".into(), title: "周五夜谈 · 读评论，以及一些没来得及回答的问题".into(), area: "虚拟主播 · 杂谈".into(), live_status: 1, online: 18420, cover: String::new() }),
+    ]
+}
+
+fn item_relative(room: &str, name: &str) -> String {
+    format!("{room}\\{name}")
+}
+
+fn synthetic_media(records: &Path) -> Vec<MediaInfo> {
+    let base = records.to_string_lossy().into_owned();
+    vec![
+        MediaInfo { path: format!("{base}\\5440\\深夜电台_20261226.mp4"), name: "深夜电台_20261226.mp4".into(), extension: "mp4".into(), kind: "video".into(), size_bytes: 1_842_331_648, duration_seconds: Some(4521.0), width: Some(1920), height: Some(1080), video_codec: "h264".into(), audio_codec: "aac".into(), fps: Some(60.0), bit_rate: Some(3_260_000), modified_epoch_ms: Some(1_798_200_000_000), probe_error: None },
+        MediaInfo { path: format!("{base}\\5440\\深夜电台_20261226.xml"), name: "深夜电台_20261226.xml".into(), extension: "xml".into(), kind: "danmaku".into(), size_bytes: 8_438_112, modified_epoch_ms: Some(1_798_200_100_000), ..Default::default() },
+        MediaInfo { path: format!("{base}\\223344\\周五夜谈_20261225.flv"), name: "周五夜谈_20261225.flv".into(), extension: "flv".into(), kind: "video".into(), size_bytes: 2_106_667_212, duration_seconds: Some(5412.0), width: Some(1920), height: Some(1080), video_codec: "h264".into(), audio_codec: "aac".into(), fps: Some(30.0), bit_rate: Some(3_110_000), modified_epoch_ms: Some(1_798_200_200_000), probe_error: None },
+        MediaInfo { path: format!("{base}\\223344\\周五夜谈_20261225.ass"), name: "周五夜谈_20261225.ass".into(), extension: "ass".into(), kind: "subtitle".into(), size_bytes: 1_204_320, modified_epoch_ms: Some(1_798_200_300_000), ..Default::default() },
+    ]
+}
+
+fn synthetic_tasks(records: &Path, outputs: &Path) -> Vec<TaskSnapshot> {
+    let now = Utc::now();
+    let rec = records.to_string_lossy().into_owned();
+    let out = outputs.to_string_lossy().into_owned();
+    let mut tasks = Vec::new();
+    let add = |id: &str, spec: TaskSpec, status: TaskStatus, progress: f64, stage: &str, ago_min: i64, logs: Vec<&str>| -> TaskSnapshot {
+        let mut t = TaskSnapshot::new(spec.clone(), false);
+        t.id = id.into();
+        t.created_at = now - ChronoDuration::minutes(ago_min);
+        t.started_at = if status == TaskStatus::Queued { None } else { Some(now - ChronoDuration::minutes(ago_min - 1)) };
+        t.finished_at = if status.is_terminal() { Some(now - ChronoDuration::minutes((ago_min - 3).max(0))) } else { None };
+        t.status = status;
+        t.progress = progress;
+        t.stage = stage.into();
+        t.logs = logs.into_iter().map(str::to_string).collect();
+        if status == TaskStatus::Succeeded {
+            if let Some(o) = t.spec.output_path() { t.outputs = vec![o.to_string()]; }
+        }
+        t
+    };
+
+    let burn = BurnSpec {
+        input: format!("{rec}\\5440\\深夜电台_20261226.mp4"),
+        subtitle: format!("{rec}\\5440\\深夜电台_20261226.xml"),
+        output: format!("{out}\\深夜电台_成片.mp4"),
+        encode: EncodeOptions::default(),
+        danmaku: DanmakuOptions::default(),
+        subtitle_offset_seconds: 0.0, trim_start: 0.0, trim_duration: None, fonts_dir: String::new(), overwrite: false,
+    
+        hot_progress_overlay: None,};
+    let mut t1 = add("t-burn-0001", TaskSpec::Burn(burn), TaskStatus::Running, 0.46, "压制中 · 1.8x · 已处理 00:05:42 / 00:12:24", 2, vec![
+        "[开始] 弹幕压制 深夜电台_20261226.mp4（深夜电台_20261226.xml）→ 深夜电台_成片.mp4",
+        "[命令] C:\\BiliLive\\tools\\ffmpeg.exe -hide_banner -nostdin -y -loglevel warning -nostats -progress pipe:1 -i 深夜电台_20261226.mp4 -map 0:v:0 -map 0:a:0? -vf ass=filename=sub.ass -c:v libx264 -crf 23 -preset medium -c:a aac -b:a 192k -movflags +faststart 深夜电台_成片.mp4",
+        "[弹幕] DanmakuFactory 2.1.2 · XML → ASS 完成（31,842 个事件）",
+        "[压制] 正在编码视频帧，已处理 00:05:42，速度 1.8x",
+    ]);
+    t1.follow_up = Some(Box::new(TaskSpec::Upload(UploadSpec {
+        files: vec![format!("{out}\\深夜电台_成片.mp4")],
+        title: "【弹幕版】深夜电台：把这一年聊完".into(), desc: String::new(),
+        tags: "录播,电台,弹幕版".into(), tid: 171, copyright: 1, source: String::new(),
+        cover: String::new(), account: String::new(), submit: "app".into(),
+        dynamic: String::new(), no_reprint: false, only_self: false, dtime: 0, append_to: String::new(), append_only: false, line: String::new(), limit: 3,
+    })));
+    tasks.push(t1);
+    let upload = UploadSpec { files: vec![format!("{out}\\周五夜谈_成片.mp4")], title: "【弹幕版】周五夜谈 · 读评论".into(), desc: "由 BiliLive Tools 自动投稿。".into(), tags: "录播,杂谈".into(), tid: 171, copyright: 1, source: String::new(), cover: String::new(), account: String::new(), submit: "app".into(), dynamic: String::new(), no_reprint: false, only_self: false, dtime: 0, append_to: String::new(), append_only: false, line: String::new(), limit: 3 };
+    let mut t2 = add("t-upload-0002", TaskSpec::Upload(upload), TaskStatus::Queued, 0.0, "等待执行", 1, vec!["[排队] 等待可用并发槽位"]);
+    t2.automated = true;
+    t2.follow_up = None;
+    tasks.push(t2);
+    tasks.push(add("t-ass-0003", TaskSpec::DanmakuConvert(DanmakuConvertSpec { input: format!("{rec}\\5440\\深夜电台_20261226.xml"), output: format!("{out}\\深夜电台_20261226.ass"), options: DanmakuOptions::default(), overwrite: false }), TaskStatus::Succeeded, 1.0, "已完成", 14, vec!["[开始] XML 弹幕转 ASS", "[命令] DanmakuFactory -i xml 深夜电台_20261226.xml -o ass 深夜电台_20261226.ass", "[完成] 已生成 ASS 字幕（12.6 MB）"]));
+    tasks.push(add("t-hot-0004", TaskSpec::HotProgress(HotProgressSpec { input: format!("{rec}\\5440\\深夜电台_20261226.xml"), output: format!("{out}\\深夜电台_高能进度.png"), width: 1280, height: 60, interval_seconds: 10.0, duration_seconds: 4521.0, color: "#F9F5F3".into(), fill_color: "#333333".into(), overwrite: false }), TaskStatus::Succeeded, 1.0, "已完成", 26, vec!["[开始] 生成高能进度 PNG", "[输出] 深夜电台_高能进度.png（1280×120，透明）"]));
+    let mut failed = add("t-clip-0005", TaskSpec::Clip(ClipSpec { input: format!("{rec}\\5440\\深夜电台_20261226.mp4"), output: format!("{out}\\切片_等等这段太好笑了.mp4"), start_seconds: 1830.0, duration_seconds: Some(18.0), encode: None, overwrite: false }), TaskStatus::Failed, 0.12, "失败", 42, vec!["[开始] 切片 深夜电台_20261226.mp4（起点 1830.00s）", "[命令] ffmpeg -hide_banner -ss 1830.000 -i 深夜电台_20261226.mp4 -t 18.000 -map 0:v:0 -map 0:a:0? -c copy ...", "[失败] FFmpeg 切片失败（退出码 1）：Invalid data found when processing input"]);
+    failed.error = Some("FFmpeg 切片失败（退出码 1）：Invalid data found when processing input".into());
+    tasks.push(failed);
+    tasks.push(add("t-transcode-0006", TaskSpec::Transcode(TranscodeSpec { input: format!("{rec}\\223344\\周五夜谈_20261225.flv"), output: format!("{out}\\周五夜谈_转码.mp4"), encode: EncodeOptions { encoder: Encoder::H264, quality: QualityMode::Crf { value: 24 }, audio: AudioCodec::Aac, preset: "medium".into(), resolution: Some([1920, 1080]), hardware_decode: false, fps: 0, audio_bitrate_kbps: 0 }, trim_start: 0.0, trim_duration: None, overwrite: false }), TaskStatus::Succeeded, 1.0, "已完成", 68, vec!["[开始] 转码 周五夜谈_20261225.flv → 周五夜谈_转码.mp4", "[完成] libx264 / CRF 24 / AAC 192k，输出 2.0 GB"]));
+    tasks.push(add("t-sync-0007", TaskSpec::Sync(SyncSpec { source: format!("{rec}\\5440"), destination: "D:\\录播归档\\阿岚".into(), recursive: true, conflict: SyncConflict::Skip }), TaskStatus::Succeeded, 1.0, "同步完成", 128, vec!["[计划] 共 5 项：复制 4 项（2.6 GB），跳过 1 项", "[同步完成] 复制 4 个，跳过 1 个"]));
+    tasks
+}
+
+fn synthetic_live(records: &Path) -> LiveStore {
+    let rec = records.to_string_lossy().into_owned();
+    let now = Utc::now();
+    let s1 = LiveSession {
+        id: "sess-live-1226".into(), room_id: 5440, room_name: "阿岚的测试频道".into(),
+        title: "深夜电台：把这一年聊完".into(),
+        started_at: Some(now - ChronoDuration::minutes(126)),
+        ended_at: None, active: true, updated_at: now - ChronoDuration::seconds(12),
+        files: vec![
+            RecordedFile { relative_path: "5440\\深夜电台_20261226_2100.flv".into(), full_path: format!("{rec}\\5440\\深夜电台_20261226_2100.flv"), size_bytes: 1_842_331_648, duration_seconds: Some(2538.0), opened_at: Some(now - ChronoDuration::minutes(126)), closed_at: Some(now - ChronoDuration::minutes(42)), status: "closed".into() },
+            RecordedFile { relative_path: "5440\\深夜电台_20261226_2142.flv".into(), full_path: format!("{rec}\\5440\\深夜电台_20261226_2142.flv"), size_bytes: 946_339_840, duration_seconds: Some(1983.0), opened_at: Some(now - ChronoDuration::minutes(42)), closed_at: None, status: "recording".into() },
+        ],
+    };
+    let s2 = LiveSession {
+        id: "sess-live-1225".into(), room_id: 223344, room_name: "星野记录员".into(),
+        title: "周五夜谈 · 读评论".into(),
+        started_at: Some(now - ChronoDuration::days(1) - ChronoDuration::minutes(92)),
+        ended_at: Some(now - ChronoDuration::days(1)),
+        active: false, updated_at: now - ChronoDuration::days(1),
+        files: vec![RecordedFile { relative_path: "223344\\周五夜谈_20261225.flv".into(), full_path: format!("{rec}\\223344\\周五夜谈_20261225.flv"), size_bytes: 2_106_667_212, duration_seconds: Some(5412.0), opened_at: Some(now - ChronoDuration::days(1) - ChronoDuration::minutes(90)), closed_at: Some(now - ChronoDuration::days(1)), status: "closed".into() }],
+    };
+    let events = vec![
+        WebhookEvent { id: "evt-0004".into(), event_type: "FileClosed".into(), raw_type: "recording.output.closed".into(), occurred_at: Some(now - ChronoDuration::minutes(121)), received_at: now - ChronoDuration::minutes(121), room_id: Some(223344), room_name: "星野记录员".into(), title: "周五夜谈 · 读评论".into(), session_id: Some("sess-live-1225".into()), relative_path: Some("223344\\周五夜谈_20261225.flv".into()), absolute_path: None, file_size: Some(2_106_667_212), duration_seconds: Some(5412.0), raw: json!({"version":3,"id":"evt-0004","type":"recording.output.closed","occurredAt":(now - ChronoDuration::minutes(121)).to_rfc3339(),"room":{"number":223344,"name":"星野记录员","title":"周五夜谈 · 读评论"},"data":{"SessionId":"sess-live-1225","RelativePath":"223344\\周五夜谈_20261225.flv","FileSize":2106667212,"MediaDurationSeconds":5412.0}}) },
+        WebhookEvent { id: "evt-0003".into(), event_type: "FileOpening".into(), raw_type: "recording.output.opened".into(), occurred_at: Some(now - ChronoDuration::minutes(42)), received_at: now - ChronoDuration::minutes(42), room_id: Some(5440), room_name: "阿岚的测试频道".into(), title: "深夜电台：把这一年聊完".into(), session_id: Some("sess-live-1226".into()), relative_path: Some("5440\\深夜电台_20261226_2142.flv".into()), absolute_path: None, file_size: None, duration_seconds: None, raw: json!({"version":3,"id":"evt-0003","type":"recording.output.opened","room":{"number":5440,"name":"阿岚的测试频道","title":"深夜电台：把这一年聊完"},"data":{"SessionId":"sess-live-1226","RelativePath":"5440\\深夜电台_20261226_2142.flv"}}) },
+        WebhookEvent { id: "evt-0002".into(), event_type: "FileClosed".into(), raw_type: "recording.output.closed".into(), occurred_at: Some(now - ChronoDuration::minutes(42)), received_at: now - ChronoDuration::minutes(42), room_id: Some(5440), room_name: "阿岚的测试频道".into(), title: "深夜电台：把这一年聊完".into(), session_id: Some("sess-live-1226".into()), relative_path: Some("5440\\深夜电台_20261226_2100.flv".into()), absolute_path: None, file_size: Some(1_842_331_648), duration_seconds: Some(2538.0), raw: json!({"version":3,"id":"evt-0002","type":"recording.output.closed","room":{"number":5440,"name":"阿岚的测试频道","title":"深夜电台：把这一年聊完"},"data":{"SessionId":"sess-live-1226","RelativePath":"5440\\深夜电台_20261226_2100.flv","FileSize":1842331648,"MediaDurationSeconds":2538.0}}) },
+        WebhookEvent { id: "evt-0001".into(), event_type: "SessionStarted".into(), raw_type: "recording.started".into(), occurred_at: Some(now - ChronoDuration::minutes(126)), received_at: now - ChronoDuration::minutes(126), room_id: Some(5440), room_name: "阿岚的测试频道".into(), title: "深夜电台：把这一年聊完".into(), session_id: Some("sess-live-1226".into()), relative_path: None, absolute_path: None, file_size: None, duration_seconds: None, raw: json!({"version":3,"id":"evt-0001","type":"recording.started","room":{"number":5440},"data":{"SessionId":"sess-live-1226"}}) },
+    ];
+    LiveStore { sessions: vec![s1, s2], events }
+}
+
+fn synthetic_automation() -> AutomationStore {
+    let now = Utc::now();
+    let rules = vec![
+        AutomationRule {
+            id: "rule-transcode".into(), name: "录播完成后转成 MP4".into(), enabled: true,
+            event_type: "FileClosed".into(), room_id: None, title_contains: String::new(),
+            action: RuleAction::Transcode { encode: EncodeOptions { encoder: Encoder::H264, quality: QualityMode::Crf { value: 24 }, audio: AudioCodec::Aac, preset: "medium".into(), resolution: Some([1920, 1080]), hardware_decode: false, fps: 0, audio_bitrate_kbps: 0 } },
+            created_at: now - ChronoDuration::days(6),
+        },
+        AutomationRule {
+            id: "rule-upload".into(), name: "阿岚的电台 · 压制后自动投稿".into(), enabled: true,
+            event_type: "FileClosed".into(), room_id: Some(5440), title_contains: "电台".into(),
+            action: RuleAction::Upload { title_template: "【弹幕版】{title}".into(), tid: 171, tags: "录播,电台,弹幕版".into(), copyright: 1, source: String::new(), account: String::new() },
+            created_at: now - ChronoDuration::days(4),
+        },
+        AutomationRule {
+            id: "rule-sync".into(), name: "归档到 D 盘（已暂时停用）".into(), enabled: false,
+            event_type: "StreamEnded".into(), room_id: None, title_contains: String::new(),
+            action: RuleAction::Sync { destination: "D:\\录播归档\\阿岚".into(), recursive: true, conflict: SyncConflict::Skip },
+            created_at: now - ChronoDuration::days(2),
+        },
+    ];
+    let runs = vec![
+        RuleRun { id: "run-1".into(), rule_id: "rule-transcode".into(), rule_name: "录播完成后转成 MP4".into(), event_id: "evt-0004".into(), status: "success".into(), message: "已创建任务：转码 · 周五夜谈_20261225.flv".into(), task_id: Some("t-transcode-0006".into()), created_at: now - ChronoDuration::minutes(121) },
+        RuleRun { id: "run-2".into(), rule_id: "rule-upload".into(), rule_name: "阿岚的电台 · 压制后自动投稿".into(), event_id: "evt-0002".into(), status: "failed".into(), message: "无法创建任务：未检测到 biliup 登录凭据".into(), task_id: None, created_at: now - ChronoDuration::minutes(42) },
+    ];
+    AutomationStore { rules, runs, processed: vec!["rule-transcode:evt-0004".into()] }
+}
+
+fn synthetic_inbox() -> InboxStore {
+    let now = Utc::now();
+    InboxStore { items: vec![
+        Notification { id: "n-1".into(), title: "任务失败".into(), body: "切片 · 深夜电台_20261226.mp4\nFFmpeg 切片失败：Invalid data found when processing input".into(), tone: "danger".into(), created_at: now - ChronoDuration::minutes(40), read: false },
+        Notification { id: "n-2".into(), title: "录播文件已完成".into(), body: "星野记录员 · 周五夜谈 · 读评论 · 周五夜谈_20261225.flv".into(), tone: "info".into(), created_at: now - ChronoDuration::minutes(121), read: false },
+        Notification { id: "n-3".into(), title: "任务完成".into(), body: "高能进度 · 深夜电台_20261226.xml".into(), tone: "success".into(), created_at: now - ChronoDuration::minutes(26), read: true },
+    ] }
+}
+
+fn capture(app: &mut DesktopApp, theme: Theme, path: &Path) -> Result<(), String> {
+    capture_sized(app, theme, path, 1440.0, 900.0)
+}
+
+fn capture_sized(app: &mut DesktopApp, theme: Theme, path: &Path, width: f32, height: f32) -> Result<(), String> {
+    let mut target = Offscreen::new(width, height, 1.0).map_err(|e| e.to_string())?;
+    let mut ctx = Context::new(theme);
+    ctx.frame(&mut target, app);
+    ctx.frame(&mut target, app);
+    // Let CPUI's time-based open/selected/progress transitions settle.
+    std::thread::sleep(std::time::Duration::from_millis(900));
+    ctx.frame(&mut target, app);
+    ctx.frame(&mut target, app);
+    // One more frame lets the first declarative pass settle scrolling and list virtualization.
+    ctx.frame(&mut target, app);
+    let snap = target.snapshot();
+    let (w, h) = (snap.width, snap.height);
+    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+    for px in &snap.pixels {
+        let a = ((px >> 24) & 0xff) as u8;
+        let r = ((px >> 16) & 0xff) as u8;
+        let g = ((px >> 8) & 0xff) as u8;
+        let b = (px & 0xff) as u8;
+        rgba.extend_from_slice(&[r, g, b, a]);
+    }
+    let mut out = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut out, w, h);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().map_err(|e| e.to_string())?;
+        writer.write_image_data(&rgba).map_err(|e| e.to_string())?;
+        writer.finish().map_err(|e| e.to_string())?;
+    }
+    fs::write(path, out).map_err(|e| format!("write {}: {e}", path.display()))?;
+    println!("wrote {} ({}×{})", path.display(), w, h);
+    Ok(())
+}

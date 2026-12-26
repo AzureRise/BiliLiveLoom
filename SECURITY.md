@@ -1,0 +1,25 @@
+# 安全策略
+
+## 支持范围
+
+当前安全更新以最新发布版本（**0.59.x**，Windows x64）为准。更早版本请先升级再报告。
+
+## 私下报告
+
+请不要在公开 Issue 中披露未修复漏洞、真实 B 站 Cookie、上传/通知 Token、WebDAV 密码或包含这些信息的日志/设置文件。
+
+请通过 GitHub 仓库的 **Security → Report a vulnerability**（私密漏洞报告）提交，注明：
+
+- 受影响版本/提交与 Windows 版本
+- 复现步骤、影响、所需前置条件
+- 如可能，提供一个最小化且已移除个人数据的样例
+
+请在修复发布后再公开细节。
+
+## 安全模型要点
+
+- 应用是单用户本地桌面程序，监听地址仅 `127.0.0.1`，不提供公网服务。
+- WebHook 接收器（`/webhook/bililiverecorder`、`/webhook/blrec`、`/webhook/custom`）接受本地 JSON；`custom`/`blrec` 引用录制目录之外的绝对路径默认被拒绝。请仅在信任本机来源时开启 `webhook_allow_external_files`。
+- B 站登录、上传由 biliup CLI 管理；本应用不保存 B 站 Cookie。通知渠道凭据、WebDAV 密码保存在本机数据目录（`%APPDATA%\BiliLive-Tools-CPUI`），不会发送到本应用以外的位置，但设置备份会包含它们——请妥善保管，不要上传到公开仓库/Issue。
+- 自动化规则可以对事件中的文件执行转码、压制、同步、投稿等操作；不要将 WebHook 端口暴露到公网或转发不可信事件。
+- 系统截图中的账号名、房间、路径都属于演示/用户数据，发布前请自行清理。

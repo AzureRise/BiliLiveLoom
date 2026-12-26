@@ -1,0 +1,362 @@
+//! Filesystem helpers: atomic publication, collision handling and shell actions.
+
+use serde::de::DeserializeOwned;
+use serde::Serialize;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+pub fn ensure_dir(path: &Path) -> io::Result<()> {
+    fs::create_dir_all(path)
+}
+
+/// Move `from` onto `to`, replacing an existing destination on Windows without
+/// deleting the old file first. `MoveFileExW(..., REPLACE_EXISTING | WRITE_THROUGH)`
+/// keeps the old file intact when the move cannot be performed.
+pub fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
+    if !from.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("待发布的文件不存在：{}", from.display()),
+        ));
+    }
+    if let Some(parent) = to.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW};
+        let wide = |p: &Path| -> Vec<u16> {
+            p.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
+        };
+        let src = wide(from);
+        let dst = wide(to);
+        let flags = MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH;
+        let ok = unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), flags) };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        return Ok(());
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(from, to)
+    }
+}
+
+/// Write a file by creating a sibling temp file and atomically replacing the target.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".into());
+    let temp = parent.join(format!(".{name}.tmp-{}", uuid::Uuid::new_v4().simple()));
+    let result = (|| {
+        use std::io::Write;
+        let mut file = fs::File::create(&temp)?;
+        file.write_all(bytes)?;
+        file.sync_all().ok();
+        drop(file);
+        replace_file(&temp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+
+pub fn write_json<T: Serialize + ?Sized>(path: &Path, value: &T) -> io::Result<()> {
+    let text = serde_json::to_vec_pretty(value)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    write_atomic(path, &text)
+}
+
+/// Load JSON. Missing or corrupt files yield `default`; a corrupt file is kept
+/// beside the original with a timestamp so user data is never silently destroyed.
+pub fn read_json_or_default<T: DeserializeOwned + Default>(path: &Path) -> T {
+    let Ok(text) = fs::read_to_string(path) else {
+        return T::default();
+    };
+    match serde_json::from_str(&text) {
+        Ok(value) => value,
+        Err(_) => {
+            let backup = path.with_extension(format!(
+                "{}corrupt-{}",
+                path.extension().and_then(|e| e.to_str()).map(|e| format!("{e}.")).unwrap_or_default(),
+                chrono::Utc::now().format("%Y%m%d-%H%M%S")
+            ));
+            let _ = fs::copy(path, backup);
+            T::default()
+        }
+    }
+}
+
+/// Return `path` if it does not exist, otherwise `name (2).ext`, `name (3).ext`, ...
+pub fn unique_path(path: &Path) -> PathBuf {
+    if !path.exists() {
+        return path.to_path_buf();
+    }
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "output".into());
+    let ext = path.extension().map(|e| e.to_string_lossy().into_owned());
+    for n in 2..=9999 {
+        let name = match &ext {
+            Some(ext) if !ext.is_empty() => format!("{stem} ({n}).{ext}"),
+            _ => format!("{stem} ({n})"),
+        };
+        let candidate = parent.join(name);
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    parent.join(format!("{stem} (copy).{}", ext.unwrap_or_else(|| "bin".into())))
+}
+
+/// Sibling task-specific temp path preserving the final extension so FFmpeg can
+/// infer its muxer from the file name. Hidden dot prefix avoids visual clutter.
+pub fn task_temp_for(final_path: &Path, task_id: &str) -> PathBuf {
+    let parent = final_path.parent().unwrap_or_else(|| Path::new("."));
+    let name = final_path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "output".into());
+    let short: String = task_id.chars().filter(|c| c.is_ascii_alphanumeric()).take(8).collect();
+    parent.join(format!(".blt-{short}-{name}"))
+}
+
+pub fn check_source(path: &Path, label: &str) -> Result<(), String> {
+    if path.as_os_str().is_empty() {
+        return Err(format!("{label}未设置"));
+    }
+    if !path.is_file() {
+        return Err(format!("{label}不存在或不是文件：{}", path.display()));
+    }
+    Ok(())
+}
+
+/// Check that a task may publish to `destination`. `overwrite=false` refuses an
+/// existing file; `overwrite=true` allows replacement only after a new output
+/// has succeeded and passed validation.
+pub fn check_destination(destination: &Path, overwrite: bool) -> Result<(), String> {
+    if destination.as_os_str().is_empty() {
+        return Err("输出路径为空".into());
+    }
+    if destination.is_dir() {
+        return Err(format!("输出路径是一个目录：{}", destination.display()));
+    }
+    if destination.exists() && !overwrite {
+        return Err(format!(
+            "输出文件已存在：{}。请改用不冲突的名称，或显式勾选“覆盖已有输出”。",
+            destination.display()
+        ));
+    }
+    Ok(())
+}
+
+pub fn verify_output(path: &Path) -> Result<u64, String> {
+    let meta = fs::metadata(path).map_err(|e| format!("未找到任务输出 {}：{e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("任务输出不是文件：{}", path.display()));
+    }
+    if meta.len() == 0 {
+        return Err(format!("任务输出为空文件：{}", path.display()));
+    }
+    Ok(meta.len())
+}
+
+pub fn into_string(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+/// Copy a single file to `destination` via a sibling temp file and atomic publish.
+pub fn copy_file_atomic(source: &Path, destination: &Path) -> io::Result<u64> {
+    let parent = destination.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let temp = parent.join(format!(
+        ".blt-copy-{}.tmp",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let result = (|| {
+        let bytes = fs::copy(source, &temp)?;
+        replace_file(&temp, destination)?;
+        Ok(bytes)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+
+fn comparable_absolute(path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon;
+    }
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    if let (Some(parent), Some(name)) = (abs.parent(), abs.file_name()) {
+        if let Ok(canon_parent) = fs::canonicalize(parent) {
+            return canon_parent.join(name);
+        }
+    }
+    abs
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    let a = comparable_absolute(a).to_string_lossy().replace('/', "\\").to_lowercase();
+    let b = comparable_absolute(b).to_string_lossy().replace('/', "\\").to_lowercase();
+    a == b
+}
+
+/// Refuse an output path that refers to one of the task's inputs. Without this,
+/// `overwrite=true` on a long transcode would complete and then atomically
+/// replace the original source file with the derived output.
+pub fn check_output_not_input(output: &Path, inputs: &[&Path]) -> Result<(), String> {
+    if output.as_os_str().is_empty() {
+        return Ok(());
+    }
+    for input in inputs {
+        if input.as_os_str().is_empty() {
+            continue;
+        }
+        if same_path(output, input) {
+            return Err(format!(
+                "输出路径不能与输入文件相同：{}。请另选输出位置，避免覆盖原始素材。",
+                input.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub fn is_dangerous_sync(source: &Path, destination: &Path) -> Result<(), String> {
+    let src = fs::canonicalize(source).unwrap_or_else(|_| source.to_path_buf());
+    let dst = fs::canonicalize(destination).unwrap_or_else(|_| destination.to_path_buf());
+    if src == dst {
+        return Err("同步目标不能与源相同".into());
+    }
+    if source.is_dir() && dst.starts_with(&src) {
+        return Err("同步目标不能位于源目录内部".into());
+    }
+    Ok(())
+}
+
+/// Open a directory or select a file in Windows Explorer. Other platforms fall
+/// back to their usual file manager if available.
+pub fn reveal_path(path: &Path) -> Result<(), String> {
+    if !path.exists() {
+        return Err(format!("路径不存在：{}", path.display()));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut cmd = std::process::Command::new("explorer.exe");
+        if path.is_file() {
+            cmd.arg(format!("/select,{}", path.display()));
+        } else {
+            cmd.arg(path);
+        }
+        cmd.creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("无法打开资源管理器：{e}"))?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let target = if path.is_file() { path.parent().unwrap_or(path) } else { path };
+        std::process::Command::new("xdg-open")
+            .arg(target)
+            .spawn()
+            .map_err(|e| format!("无法打开文件管理器：{e}"))?;
+        Ok(())
+    }
+}
+
+pub fn open_external(url: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        std::process::Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", url])
+            .spawn()
+            .map_err(|e| format!("无法打开链接：{e}"))?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(url)
+            .spawn()
+            .map_err(|e| format!("无法打开链接：{e}"))?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn atomic_write_replaces_existing_and_leaves_no_temp() {
+        let dir = std::env::temp_dir().join(format!("blt-fs-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("state.json");
+        write_atomic(&target, b"old").unwrap();
+        write_atomic(&target, b"new").unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "new");
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unique_path_never_clobbers() {
+        let dir = std::env::temp_dir().join(format!("blt-unique-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("clip.mp4");
+        fs::write(&a, b"a").unwrap();
+        let b = unique_path(&a);
+        assert_eq!(b.file_name().unwrap().to_string_lossy(), "clip (2).mp4");
+        fs::write(&b, b"b").unwrap();
+        assert_eq!(unique_path(&a).file_name().unwrap().to_string_lossy(), "clip (3).mp4");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn destination_guard_requires_explicit_overwrite() {
+        let dir = std::env::temp_dir().join(format!("blt-dst-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("existing.txt");
+        fs::write(&f, b"keep").unwrap();
+        assert!(check_destination(&f, false).is_err());
+        assert!(check_destination(&f, true).is_ok());
+        assert_eq!(fs::read_to_string(&f).unwrap(), "keep");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn output_equal_to_input_is_rejected_even_with_overwrite() {
+        let dir = std::env::temp_dir().join(format!("blt-same-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("source.mp4");
+        fs::write(&file, b"keep me").unwrap();
+        assert!(check_output_not_input(&file, &[&file]).is_err());
+        assert!(check_output_not_input(&dir.join("other.mp4"), &[&file]).is_ok());
+        assert_eq!(fs::read(&file).unwrap(), b"keep me");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_json_is_preserved_for_recovery() {
+        let dir = std::env::temp_dir().join(format!("blt-json-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("settings.json");
+        fs::write(&f, b"{broken").unwrap();
+        let value: crate::models::Settings = read_json_or_default(&f);
+        assert_eq!(value.max_concurrent, 2);
+        assert!(fs::read_dir(&dir).unwrap().filter_map(Result::ok).count() >= 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
