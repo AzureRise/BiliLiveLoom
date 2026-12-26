@@ -1,8 +1,10 @@
 # BiliLiveLoom
 
+>早期版本，功能不全面且未经验证，仅作测试用
+
  B 站录播与后处理工作台：直播录制、弹幕压制、转码切片、素材管理、B 站投稿
 
-> 功能范围与部分默认值参考了 [BiliLive-Tools](https://github.com/renmu123/biliLive-tools) 与 [BililiveRecorder](https://github.com/BililiveRecorder/BililiveRecorder)；第三方程序与许可证见 [docs/THIRD_PARTY.md](docs/THIRD_PARTY.md)。
+> 功能参考了 [BiliLive-Tools](https://github.com/renmu123/biliLive-tools) 与 [BililiveRecorder](https://github.com/BililiveRecorder/BililiveRecorder)；第三方程序与许可证见 [docs/THIRD_PARTY.md](docs/THIRD_PARTY.md)。
 
 ## 功能概览
 
