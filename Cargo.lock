@@ -419,8 +419,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "blt-core"
-version = "0.59.0"
+name = "bililiveloom-core"
+version = "0.1.1-Beta-1226"
 dependencies = [
  "base64",
  "chrono",
@@ -437,10 +437,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "blt-desktop"
-version = "0.59.0"
+name = "bililiveloom-desktop"
+version = "0.1.1-Beta-1226"
 dependencies = [
- "blt-core",
+ "bililiveloom-core",
  "chrono",
  "cpui",
  "png",

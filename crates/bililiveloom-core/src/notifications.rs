@@ -20,7 +20,7 @@ fn agent() -> ureq::Agent {
         .timeout(Duration::from_secs(12))
         // Do not forward credentials/webhook paths to a redirect target.
         .redirects(0)
-        .user_agent("BiliLiveTools-CPUI/0.3 notifications")
+        .user_agent("BiliLiveLoom/0.1.1-Beta-1226 notifications")
         .build()
 }
 
@@ -108,7 +108,7 @@ pub fn send_generic_webhook(url: &str, title: &str, body: &str) -> Result<(), St
         .post(url)
         .set("Content-Type", "application/json")
         .send_json(WebhookPayload {
-            source: "BiliLive Tools",
+            source: "BiliLiveLoom",
             title,
             body,
             occurred_at: chrono::Utc::now(),
@@ -261,7 +261,7 @@ fn send_bark(channel: &NotificationChannel, title: &str, body: &str) -> Result<(
             "device_key": channel.token.trim(),
             "title": title,
             "body": body,
-            "group": "BiliLive Tools",
+            "group": "BiliLiveLoom",
         }))
         .map_err(|e| describe_request_error("Bark 请求失败", e))?;
     ensure_2xx(&response, "Bark 请求失败")?;
@@ -675,7 +675,7 @@ mod tests {
         let find = |path: &str| captured.iter().find(|c| c.target == path).unwrap_or_else(|| panic!("missing request {path}; got {:?}", captured.iter().map(|c| &c.target).collect::<Vec<_>>()));
         let hook = find("/hook");
         assert_eq!(hook.method, "POST");
-        assert!(hook.body.contains("\"title\":\"标题\"") && hook.body.contains("\"body\":\"内容 body\"") && hook.body.contains("\"source\":\"BiliLive Tools\""));
+        assert!(hook.body.contains("\"title\":\"标题\"") && hook.body.contains("\"body\":\"内容 body\"") && hook.body.contains("\"source\":\"BiliLiveLoom\""));
         let tg = find("/botTG_TOKEN/sendMessage");
         assert!(tg.body.contains("\"chat_id\":\"12345\"") && tg.body.contains("标题\\n内容 body"));
         let sc = find("/send/SC_KEY.send");
@@ -688,7 +688,7 @@ mod tests {
         assert!(wecom.body.contains("\"msgtype\":\"text\"") && wecom.body.contains("标题\\n内容 body"));
         assert!(find("/ding").body.contains("\"msgtype\":\"text\""));
         let bark = find("/push");
-        assert!(bark.body.contains("\"device_key\":\"BARK_KEY\"") && bark.body.contains("\"group\":\"BiliLive Tools\""));
+        assert!(bark.body.contains("\"device_key\":\"BARK_KEY\"") && bark.body.contains("\"group\":\"BiliLiveLoom\""));
         assert!(!captured.iter().any(|c| c.target == "/disabled"));
     }
 

@@ -1,11 +1,11 @@
 //! Worker → UI communication. Background threads never touch UI state: they
 //! return a payload, send it through a channel, then wake the event loop.
 
-use blt_core::biliup::AuthStatus;
-use blt_core::models::SyncSpec;
-use blt_core::sync::SyncPlan;
-use blt_core::Backend;
-use blt_core::MediaInfo;
+use bililiveloom_core::biliup::AuthStatus;
+use bililiveloom_core::models::SyncSpec;
+use bililiveloom_core::sync::SyncPlan;
+use bililiveloom_core::Backend;
+use bililiveloom_core::MediaInfo;
 use cpui::Waker;
 use std::collections::{HashSet, VecDeque};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -42,11 +42,11 @@ pub enum Payload {
     Auth(AuthStatus),
     Room,
     SyncPreview { spec: SyncSpec, plan: SyncPlan },
-    Subscription(blt_core::models::Subscription),
-    SubscriptionCheck(blt_core::models::SubscriptionCheck),
-    SubscriptionsChecked(Vec<blt_core::models::SubscriptionCheck>),
-    Preview { spec: blt_core::models::PreviewSpec, path: String },
-    Preflight { spec: blt_core::models::UploadSpec, text: String },
+    Subscription(bililiveloom_core::models::Subscription),
+    SubscriptionCheck(bililiveloom_core::models::SubscriptionCheck),
+    SubscriptionsChecked(Vec<bililiveloom_core::models::SubscriptionCheck>),
+    Preview { spec: bililiveloom_core::models::PreviewSpec, path: String },
+    Preflight { spec: bililiveloom_core::models::UploadSpec, text: String },
 }
 
 pub struct Completed {

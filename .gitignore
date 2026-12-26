@@ -14,7 +14,7 @@
 *.tmp
 *.log
 *.part
-/BiliLive-Tools.exe
+/BiliLiveLoom.exe
 
 # Local secrets / settings / tool binaries (download separately or use Releases)
 .env

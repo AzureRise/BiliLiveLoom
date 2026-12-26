@@ -4,7 +4,7 @@ use crate::forms::{LiveTab, SettingsTab, ToolsTab};
 use crate::pages;
 use crate::theme;
 use crate::widgets;
-use blt_core::models::*;
+use bililiveloom_core::models::*;
 use cpui::{IconName, Ui};
 
 enum LiveAct {
@@ -191,7 +191,7 @@ fn apply_live_action(app: &mut DesktopApp, act: LiveAct) {
             app.live.selected_session = Some(id);
         }
         LiveAct::OpenPath(path) => {
-            if let Err(err) = blt_core::fsutil::reveal_path(std::path::Path::new(&path)) {
+            if let Err(err) = bililiveloom_core::fsutil::reveal_path(std::path::Path::new(&path)) {
                 app.async_rt.toast("无法打开位置", err, crate::async_rt::ToastTone::Warning);
             }
         }
@@ -388,7 +388,7 @@ fn history_tab(
             }
             for file in &session.files {
                 let ext = extension_lower(&file.full_path);
-                let is_video = blt_core::media::VIDEO_EXTENSIONS.contains(&ext.as_str());
+                let is_video = bililiveloom_core::media::VIDEO_EXTENSIONS.contains(&ext.as_str());
                 let exists = std::path::Path::new(&file.full_path).is_file();
                 widgets::card(ui, |ui| {
                     ui.row().w_fill().gap(10).items_start().children(|ui| {

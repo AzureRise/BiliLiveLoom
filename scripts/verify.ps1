@@ -11,17 +11,17 @@ Set-Location $root
 # and biliup. Put them in .\tools\ next to the built exe, or set BLT_FFMPEG,
 # BLT_FFPROBE, BLT_DANMAKU, BLT_BILIREC_V2, BLT_BILIUP in the environment.
 Write-Host "== core unit tests ==" -ForegroundColor Cyan
-cargo test -p blt-core --lib
+cargo test -p bililiveloom-core --lib
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 if ($E2E -or $env:BLT_E2E -eq "1") {
     $env:BLT_E2E = "1"
     if ($Network) { $env:BLT_E2E_NETWORK = "1" }
     Write-Host "== real-tool end-to-end tests ==" -ForegroundColor Cyan
-    cargo test -p blt-core --test e2e_tools -- --test-threads=1 --nocapture
+    cargo test -p bililiveloom-core --test e2e_tools -- --test-threads=1 --nocapture
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 
 Write-Host "== desktop compile check ==" -ForegroundColor Cyan
-cargo check -p blt-desktop --bins
+cargo check -p bililiveloom-desktop --bins
 exit $LASTEXITCODE

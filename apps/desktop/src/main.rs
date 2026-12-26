@@ -14,11 +14,11 @@ fn main() {
     let silent_start = std::env::args().skip(1).any(|arg| arg.eq_ignore_ascii_case("--silent"));
     // Kernel-level safety net: every recorder/tool child belongs to this job
     // and is terminated when the app's job handle closes (normal exit/crash).
-    let _ = blt_core::process::init_process_tree_cleanup();
+    let _ = bililiveloom_core::process::init_process_tree_cleanup();
     let application = match DesktopApp::new_with_startup(silent_start) {
         Ok(app) => app,
         Err(err) => {
-            eprintln!("BiliLive Tools 无法启动：{err}");
+            eprintln!("BiliLiveLoom 无法启动：{err}");
             // Keep a visible signal even when launched from a windowed shortcut.
             #[cfg(windows)]
             {
@@ -30,7 +30,7 @@ fn main() {
                         "Hidden",
                         "-Command",
                         &format!(
-                            "Add-Type -AssemblyName PresentationFramework; [System.Windows.MessageBox]::Show('{}', 'BiliLive Tools')",
+                            "Add-Type -AssemblyName PresentationFramework; [System.Windows.MessageBox]::Show('{}', 'BiliLiveLoom')",
                             err.replace('\'', "''")
                         ),
                     ])
@@ -41,7 +41,7 @@ fn main() {
         }
     };
     if let Err(err) = cpui::run(app::options(!silent_start), application) {
-        eprintln!("BiliLive Tools 窗口退出：{err}");
+        eprintln!("BiliLiveLoom 窗口退出：{err}");
         std::process::exit(2);
     }
 }

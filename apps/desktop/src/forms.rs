@@ -1,11 +1,11 @@
 //! Durable UI drafts. Nothing here performs I/O; page code turns these drafts
 //! into core task specs and validates them through the same backend as the CLI.
 
-use blt_core::biliup::AuthStatus;
-use blt_core::models::*;
-use blt_core::sync::SyncPlan;
-use blt_core::Backend;
-use blt_core::MediaInfo;
+use bililiveloom_core::biliup::AuthStatus;
+use bililiveloom_core::models::*;
+use bililiveloom_core::sync::SyncPlan;
+use bililiveloom_core::Backend;
+use bililiveloom_core::MediaInfo;
 use cpui::Bitmap;
 use std::path::Path;
 
@@ -197,7 +197,7 @@ impl CreateForm {
         UploadSpec {
             files: vec![self.output.trim().to_string()],
             title,
-            desc: format!("由 BiliLive Tools 压制并投稿。\n源素材：{}", stem),
+            desc: format!("由 BiliLiveLoom 压制并投稿。\n源素材：{}", stem),
             tags: self.upload_tags.trim().to_string(),
             tid: self.upload_tid,
             copyright: 1,
@@ -575,7 +575,7 @@ impl PublishForm {
             webdav_url: String::new(),
             webdav_username: String::new(),
             webdav_password: String::new(),
-            webdav_remote_dir: "BiliLiveTools".into(),
+            webdav_remote_dir: "BiliLiveLoom".into(),
             webdav_recursive: true,
             webdav_skip_existing: true,
             sync_source: settings.records_dir.clone(),
@@ -634,7 +634,7 @@ impl PublishForm {
     /// sentinel in `UploadSpec` so `validate_spec` blocks instead of silently
     /// publishing immediately.
     pub fn upload_schedule_preview(&self) -> Result<i64, String> {
-        blt_core::biliup::parse_upload_dtime(&self.upload_dtime)
+        bililiveloom_core::biliup::parse_upload_dtime(&self.upload_dtime)
     }
 
     fn parse_upload_dtime_or_sentinel(&self) -> i64 {

@@ -1,10 +1,10 @@
-# BiliLive-Tools-CPUI
+# BiliLiveLoom
 
 用 **Rust + CPUI** 构建的 Windows 原生 B 站录播与后处理工作台：直播录制、弹幕压制、转码切片、素材管理、B 站投稿与录播订阅，都放在同一个本地桌面应用里。
 
 - 无 Electron / WebView；界面由 CPUI CPU 渲染器直接绘制
 - 本地数据与工具，当前仅支持 Windows 10/11 x64
-- 版本：**0.59.0**（仍在持续完善，范围与限制见下文）
+- 版本：**0.1.1-Beta-1226**（仍在持续完善，范围与限制见下文）
 - 许可证：[GPL-3.0-or-later](LICENSE)
 
 > 这是独立实现的项目，不是 BiliLive-Tools 官方发行版。功能范围与部分默认值参考了 [BiliLive-Tools](https://github.com/renmu123/biliLive-tools) 与 [BililiveRecorder](https://github.com/BililiveRecorder/BililiveRecorder)；第三方程序与许可证见 [docs/THIRD_PARTY.md](docs/THIRD_PARTY.md)。
@@ -29,11 +29,11 @@
 
 预编译便携包会发布在 GitHub Releases（不提交到仓库）：
 
-1. 下载并解压 `BiliLive-Tools-0.59.0-win-x64.zip`。
-2. 保持 `tools/` 与 `BiliLive-Tools.exe` 在同一个文件夹：
+1. 下载并解压 `BiliLiveLoom-0.1.1-Beta-1226-win-x64.zip`。
+2. 保持 `tools/` 与 `BiliLiveLoom.exe` 在同一个文件夹：
 
    ```text
-   BiliLive-Tools.exe
+   BiliLiveLoom.exe
    tools/
      ffmpeg.exe
      ffprobe.exe
@@ -44,7 +44,7 @@
        ...
    ```
 
-3. 双击运行。首次启动会在 `%APPDATA%\BiliLive-Tools-CPUI` 创建数据目录，可在设置里修改目录、端口和工具路径。
+3. 双击运行。首次启动会在 `%APPDATA%\BiliLiveLoom` 创建数据目录，可在设置里修改目录、端口和工具路径。
 
 外部工具也可以不放进 `tools/`，而在设置页指定，或使用环境变量：
 `BLT_FFMPEG`、`BLT_FFPROBE`、`BLT_DANMAKU`、`BLT_BILIREC_V2`、`BLT_BILIUP`。
@@ -61,16 +61,16 @@
 - 可访问 crates.io（或你自己的 Cargo 镜像）；`Cargo.lock` 已提交，CPUI 固定为 `=0.4.3`
 
 ```powershell
-cargo build --release -p blt-desktop --bin BiliLive-Tools
-# 产物：target\release\BiliLive-Tools.exe
+cargo build --release -p bililiveloom-desktop --bin BiliLiveLoom
+# 产物：target\release\BiliLiveLoom.exe
 ```
 
 运行测试（默认不需要外部工具）：
 
 ```powershell
-cargo test -p blt-core --lib
-cargo test -p blt-desktop --bin BiliLive-Tools
-cargo check -p blt-desktop --bins
+cargo test -p bililiveloom-core --lib
+cargo test -p bililiveloom-desktop --bin BiliLiveLoom
+cargo check -p bililiveloom-desktop --bins
 ```
 
 可选的集成测试需要本机有 FFmpeg / FFprobe / DanmakuFactory / 录播姬 v2 CLI / biliup，且显式开启：
@@ -78,9 +78,9 @@ cargo check -p blt-desktop --bins
 ```powershell
 $env:BLT_E2E="1"
 $env:BLT_E2E_NETWORK="1"   # 需要联网（下载、订阅、直播探针）
-cargo test -p blt-core --test e2e_tools -- --test-threads=1 --nocapture
-cargo test -p blt-core --test bililive_v2_probe -- --nocapture
-cargo test -p blt-core --test ffmpeg_engine_probe -- --nocapture
+cargo test -p bililiveloom-core --test e2e_tools -- --test-threads=1 --nocapture
+cargo test -p bililiveloom-core --test bililive_v2_probe -- --nocapture
+cargo test -p bililiveloom-core --test ffmpeg_engine_probe -- --nocapture
 ```
 
 `ffmpeg_engine_probe` 与 `bililive_v2_probe` 依赖当时 B 站有直播间开播/可访问，不是离线确定性测试；`BLT_E2E_NETWORK=1` 才会真正访问网络。
@@ -88,7 +88,7 @@ cargo test -p blt-core --test ffmpeg_engine_probe -- --nocapture
 离屏重新渲染界面截图（写入 `docs/screenshots`）：
 
 ```powershell
-cargo run -p blt-desktop --bin screenshots
+cargo run -p bililiveloom-desktop --bin screenshots
 ```
 
 制作便携包（需自备 `tools/` 目录或 `-ToolsDir`）：
@@ -99,7 +99,7 @@ pwsh -File scripts\package.ps1 -ToolsDir tools
 
 ## 配置与安全
 
-- 数据默认保存在 `%APPDATA%\BiliLive-Tools-CPUI`：`settings.json`、任务/规则/通知/订阅等 JSON；可用 `BLT_DATA_DIR` 隔离测试。
+- 数据默认保存在 `%APPDATA%\BiliLiveLoom`：`settings.json`、任务/规则/通知/订阅等 JSON；可用 `BLT_DATA_DIR` 隔离测试。
 - 应用**不保存 B 站 Cookie**，登录/上传凭据由 biliup 管理；设置备份也不包含 biliup 登录态。
 - 通知渠道 Token、WebDAV 密码等配置属于本机私密数据；**不要提交 `settings.json`、日志或带凭据的截图**。
 - WebHook 只监听 `127.0.0.1`，仅接受本地 JSON POST，不提供公网暴露或签名。`custom` / `blrec` 的外部绝对路径默认被拒绝。
@@ -109,7 +109,7 @@ pwsh -File scripts\package.ps1 -ToolsDir tools
 
 ```text
 apps/desktop/        桌面界面（CPUI、托盘、窗口生命周期、设置、页面）
-crates/blt-core/     纯 Rust 核心：录制器、FFmpeg 参数、任务、通知、WebHook、biliup、同步等
+crates/bililiveloom-core/     纯 Rust 核心：录制器、FFmpeg 参数、任务、通知、WebHook、biliup、同步等
 docs/                设计/产品说明、第三方许可、界面截图
 scripts/             打包与本地验证脚本
 .github/workflows/   Windows CI

@@ -3,7 +3,7 @@ use crate::async_rt::{Payload, ToastTone};
 use crate::forms::{PublishTab, DOWNLOAD_QUALITIES, DOWNLOAD_QUALITY_LABELS, SUB_QUALITIES};
 use crate::pages;
 use crate::widgets;
-use blt_core::models::*;
+use bililiveloom_core::models::*;
 use cpui::{FileDialog, IconName, Style, Ui};
 
 pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
@@ -275,14 +275,14 @@ fn upload_tab(
                     info_changed |= ui.text_input(&mut app.publish.upload_dtime).w_fill().placeholder("留空立即发布；例如 2026-12-27 20:00，须至少提前 4 小时").changed();
                     match app.publish.upload_schedule_preview() {
                         Ok(0) => {}
-                        Ok(ts) => { widgets::hint(ui, format!("将于本地时间 {} 定时发布；若不足 4 小时会在预检前拦截。", blt_core::biliup::format_upload_dtime(ts))); }
+                        Ok(ts) => { widgets::hint(ui, format!("将于本地时间 {} 定时发布；若不足 4 小时会在预检前拦截。", bililiveloom_core::biliup::format_upload_dtime(ts))); }
                         Err(err) => { widgets::inline_error(ui, &err); }
                     }
                 });
                 ui.grid(230.0).w_fill().gap(12).children(|ui| {
                     ui.field("上传线路（可选）").children(|ui| {
                         let mut line_options: Vec<(String, &str)> = vec![(String::new(), "自动（不传 --line）")];
-                        for line in blt_core::models::UPLOAD_LINES {
+                        for line in bililiveloom_core::models::UPLOAD_LINES {
                             line_options.push(((*line).to_string(), *line));
                         }
                         info_changed |= ui.select(&mut app.publish.upload_line, &line_options).w_fill().changed();
@@ -339,7 +339,7 @@ fn upload_tab(
                     ui.grid(230.0).w_fill().gap(12).children(|ui| {
                         ui.field("上传线路（可选）").children(|ui| {
                             let mut line_options: Vec<(String, &str)> = vec![(String::new(), "自动（不传 --line）")];
-                            for line in blt_core::models::UPLOAD_LINES {
+                            for line in bililiveloom_core::models::UPLOAD_LINES {
                                 line_options.push(((*line).to_string(), *line));
                             }
                             info_changed |= ui.select(&mut app.publish.upload_line, &line_options).w_fill().changed();
@@ -368,7 +368,7 @@ fn upload_tab(
                     widgets::summary_row(ui, "文件数量", app.publish.upload_files.len());
                     widgets::summary_row(ui, "本地体积", if issues.is_empty() { human_size(total_bytes) } else { "—（有文件不可读取）".into() });
                     widgets::summary_row(ui, "登录态", app.publish.auth.as_ref().map(|a| a.display()).unwrap_or_else(|| "尚未检查".into()));
-                    widgets::summary_row(ui, "发布时间", if spec.dtime > 0 { blt_core::biliup::format_upload_dtime(spec.dtime) } else if spec.dtime < 0 { "定时格式有误".into() } else { "立即发布".into() });
+                    widgets::summary_row(ui, "发布时间", if spec.dtime > 0 { bililiveloom_core::biliup::format_upload_dtime(spec.dtime) } else if spec.dtime < 0 { "定时格式有误".into() } else { "立即发布".into() });
                 } else {
                     let target_label = if spec.append_to.trim().is_empty() { "待填写目标稿件".to_string() } else { format!("追加分 P → {}", spec.append_to) };
                     widgets::summary_row(ui, "投稿方式", target_label);
@@ -531,7 +531,7 @@ fn sync_tab(app: &mut DesktopApp, ui: &mut Ui<'_>, do_preview: &mut bool, do_syn
                     });
                     for item in plan.items.iter().take(10) {
                         ui.row().w_fill().gap(8).items_center().children(|ui| {
-                            let (label, tone) = match item.action { blt_core::sync::SyncAction::Copy => ("复制", widgets::Tone::Accent), blt_core::sync::SyncAction::Skip => ("跳过", widgets::Tone::Neutral) };
+                            let (label, tone) = match item.action { bililiveloom_core::sync::SyncAction::Copy => ("复制", widgets::Tone::Accent), bililiveloom_core::sync::SyncAction::Skip => ("跳过", widgets::Tone::Neutral) };
                             widgets::badge(ui, label, tone);
                             ui.text(item.source.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()).w_fill().truncate();
                             ui.text(human_size(item.bytes)).text_sm().muted();
@@ -694,7 +694,7 @@ fn subscribe_tab(
                     *do_remove = Some(sub.id.clone());
                 }
             });
-            ui.text(format!("下载到：{} / <BV号>（每个视频独立子目录）", std::path::Path::new(&sub.download_dir).join(blt_core::subscription::safe_folder_name(&sub.name)).display())).text_sm().mono().muted().w_fill().truncate();
+            ui.text(format!("下载到：{} / <BV号>（每个视频独立子目录）", std::path::Path::new(&sub.download_dir).join(bililiveloom_core::subscription::safe_folder_name(&sub.name)).display())).text_sm().mono().muted().w_fill().truncate();
             if editing {
                 widgets::inset(ui, |ui| {
                     ui.grid(260.0).w_fill().gap(12).children(|ui| {
@@ -770,7 +770,7 @@ fn webdav_tab(app: &mut DesktopApp, ui: &mut Ui<'_>, do_webdav: &mut bool) {
                     ui.text_input(&mut app.publish.webdav_url).w_fill().placeholder("https://dav.example.com/dav/backup（已存在的集合）").icon(IconName::Link);
                 });
                 ui.field("远端子目录（可选）").children(|ui| {
-                    ui.text_input(&mut app.publish.webdav_remote_dir).w_fill().placeholder("BiliLiveTools/录播；会按需创建");
+                    ui.text_input(&mut app.publish.webdav_remote_dir).w_fill().placeholder("BiliLiveLoom/录播；会按需创建");
                 });
                 ui.grid(240.0).w_fill().gap(12).children(|ui| {
                     ui.field("用户名").children(|ui| {

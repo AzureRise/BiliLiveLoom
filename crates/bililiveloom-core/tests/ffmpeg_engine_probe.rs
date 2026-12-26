@@ -1,5 +1,5 @@
-use blt_core::models::{RecorderEngine, Settings};
-use blt_core::Backend;
+use bililiveloom_core::models::{RecorderEngine, Settings};
+use bililiveloom_core::Backend;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -24,10 +24,10 @@ fn probe_ffmpeg_engine_real_recording() {
     let cached = backend.start_recorder().expect("start ffmpeg engine");
     println!("engine cached running={} version={} rooms={}", cached.running, cached.version, cached.rooms.len());
     let mut room = None;
-    let mut candidates = blt_core::bili_api::fetch_live_recommendations().unwrap_or_default();
+    let mut candidates = bililiveloom_core::bili_api::fetch_live_recommendations().unwrap_or_default();
     candidates.extend([7777u32, 545068, 21452505, 6, 1, 22637261]);
     for candidate in candidates {
-        match blt_core::bili_api::fetch_room_info(candidate) {
+        match bililiveloom_core::bili_api::fetch_room_info(candidate) {
             Ok(info) if info.live_status == 1 => { println!("live room {}: {} {}", candidate, info.uname, info.title); room = Some(candidate); break; }
             Ok(info) => println!("room {} offline/replay: {} live={}", candidate, info.uname, info.live_status),
             Err(err) => println!("room {} info error: {err}", candidate),
@@ -73,7 +73,7 @@ fn probe_ffmpeg_engine_real_recording() {
     let snap = backend.snapshot();
     println!("events={:?} sessions={:?}", snap.live.events.iter().map(|e| (e.event_type.clone(), e.room_id, e.relative_path.clone(), e.file_size)).collect::<Vec<_>>(), snap.live.sessions.len());
     if let Some(ffprobe) = std::env::var("BLT_FFPROBE").ok().filter(|s| !s.is_empty()) {
-        for f in &files { println!("PROBE {:?}", blt_core::media::probe_media(Path::new(&ffprobe), f).map(|i| (i.duration_seconds, i.width, i.height, i.video_codec, i.audio_codec))); }
+        for f in &files { println!("PROBE {:?}", bililiveloom_core::media::probe_media(Path::new(&ffprobe), f).map(|i| (i.duration_seconds, i.width, i.height, i.video_codec, i.audio_codec))); }
     }
     if let Ok(rd) = std::fs::read_dir(dir.join("logs")) {
         for e in rd.flatten() {

@@ -3,8 +3,8 @@ use crate::async_rt::{Payload, ToastTone};
 use crate::forms::{LibKindFilter, ToolsTab};
 use crate::pages;
 use crate::widgets;
-use blt_core::models::*;
-use blt_core::MediaInfo;
+use bililiveloom_core::models::*;
+use bililiveloom_core::MediaInfo;
 use cpui::{Align, FileDialog, IconName, TableColumn, Ui};
 
 pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
@@ -47,7 +47,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                 }
             }
             if ui.button("打开素材目录").icon(IconName::FolderOpen).ghost().clicked() {
-                let _ = blt_core::fsutil::reveal_path(std::path::Path::new(&root));
+                let _ = bililiveloom_core::fsutil::reveal_path(std::path::Path::new(&root));
             }
             let label = if scanning { "扫描中…" } else { "扫描目录" };
             if ui.button(label).icon(IconName::Refresh).primary().disabled(scanning).clicked() {
@@ -66,7 +66,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                     if ui.button("打开回收目录").ghost().small().clicked() {
                         let dir = std::path::Path::new(&app.snapshot.data_dir).join("library-trash");
                         let _ = std::fs::create_dir_all(&dir);
-                        let _ = blt_core::fsutil::reveal_path(&dir);
+                        let _ = bililiveloom_core::fsutil::reveal_path(&dir);
                     }
                 });
                 if trash_entries.is_empty() {
@@ -91,7 +91,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                                 if ui.button("打开目录").icon(IconName::FolderOpen).ghost().small().clicked() {
                                     let dir = std::path::Path::new(&app.snapshot.data_dir).join("library-trash");
                                     let _ = std::fs::create_dir_all(&dir);
-                                    let _ = blt_core::fsutil::reveal_path(&dir);
+                                    let _ = bililiveloom_core::fsutil::reveal_path(&dir);
                                 }
                             }
                         });
@@ -118,7 +118,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                     if ui.button("打开回收目录").ghost().small().clicked() {
                         let dir = std::path::Path::new(&app.snapshot.data_dir).join("library-trash");
                         let _ = std::fs::create_dir_all(&dir);
-                        let _ = blt_core::fsutil::reveal_path(&dir);
+                        let _ = bililiveloom_core::fsutil::reveal_path(&dir);
                     }
                     if ui.button("关闭").ghost().small().clicked() {
                         dismiss_undo = true;
@@ -239,7 +239,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                     table.show(|row, i| {
                         let f = &filtered[i];
                         row.text(&f.name);
-                        row.text(blt_core::media::kind_label(&f.kind)).muted();
+                        row.text(bililiveloom_core::media::kind_label(&f.kind)).muted();
                         row.text(f.duration_seconds.map(human_duration).unwrap_or_else(|| "—".into())).muted();
                         row.text(human_size(f.size_bytes)).muted();
                         let brief = match f.kind.as_str() {
@@ -292,7 +292,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                             ui.row().w_fill().items_start().gap(8).children(|ui| {
                                 ui.heading(f.name.clone());
                                 ui.spacer();
-                                widgets::badge(ui, blt_core::media::kind_label(&f.kind), widgets::Tone::Accent);
+                                widgets::badge(ui, bililiveloom_core::media::kind_label(&f.kind), widgets::Tone::Accent);
                             });
                             ui.text(&f.path).text_sm().mono().muted().w_fill();
                             if let Some(err) = &f.probe_error {
@@ -359,7 +359,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                             ui.separator();
                             ui.flow().gap(7).children(|ui| {
                                 if ui.button("打开位置").icon(IconName::FolderOpen).outline().small().clicked() {
-                                    let _ = blt_core::fsutil::reveal_path(std::path::Path::new(&f.path));
+                                    let _ = bililiveloom_core::fsutil::reveal_path(std::path::Path::new(&f.path));
                                 }
                                 match f.kind.as_str() {
                                     "video" => {

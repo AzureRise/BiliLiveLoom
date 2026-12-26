@@ -4,7 +4,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-pub const APP_NAME: &str = "BiliLive Tools";
+pub const APP_NAME: &str = "BiliLiveLoom";
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub fn now() -> DateTime<Utc> {

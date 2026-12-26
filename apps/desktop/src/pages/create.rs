@@ -3,7 +3,7 @@ use crate::async_rt::ToastTone;
 use crate::forms::{CreateTab, ToolsTab};
 use crate::pages;
 use crate::widgets;
-use blt_core::models::*;
+use bililiveloom_core::models::*;
 use cpui::{FileDialog, IconName, Ui};
 
 pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {

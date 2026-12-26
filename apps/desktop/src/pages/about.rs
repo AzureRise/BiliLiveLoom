@@ -1,13 +1,13 @@
 use crate::app::DesktopApp;
 use crate::pages;
 use crate::widgets;
-use blt_core::fsutil;
+use bililiveloom_core::fsutil;
 use cpui::{IconName, Style, Ui};
 
 const CREDITS: [(&str, &str, &str); 8] = [
     ("BiliLive-Tools", "功能范围与交互语义的上游参照（GPL-3.0）", "https://github.com/renmu123/biliLive-tools"),
     ("CPUI", "Rust 原生 CPU 渲染界面框架（Apache-2.0）", "https://github.com/DEEIX-AI/cpui"),
-    ("BililiveRecorder", "B 站直播录制引擎；v3 CLI 与 v2 修复工具", "https://github.com/BililiveRecorder/BililiveRecorder"),
+    ("BililiveRecorder", "B 站直播录制引擎（v2 CLI）与 FLV 修复工具", "https://github.com/BililiveRecorder/BililiveRecorder"),
     ("DanmakuFactory", "XML 弹幕转 ASS 与样式排版", "https://github.com/hihkm/DanmakuFactory"),
     ("biliup-rs", "B 站账号、上传与下载的命令行引擎", "https://github.com/biliup/biliup-rs"),
     ("FFmpeg", "转码、压制、音频、切片、合并与重封装", "https://ffmpeg.org/"),
@@ -17,14 +17,14 @@ const CREDITS: [(&str, &str, &str); 8] = [
 
 pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
     pages::page_scroll(ui, |ui| {
-        pages::page_header(ui, &format!("BiliLive Tools {}", env!("CARGO_PKG_VERSION")), app.page.subtitle(), |_ui| {});
+        pages::page_header(ui, &format!("BiliLiveLoom {}", env!("CARGO_PKG_VERSION")), app.page.subtitle(), |_ui| {});
 
         widgets::card(ui, |ui| {
             ui.row().w_fill().gap(16).items_center().children(|ui| {
                 widgets::brand_mark(ui, 52.0);
                 ui.column().w_fill().gap(4).children(|ui| {
                     ui.heading("一个安静、能干的录播工位");
-                    ui.text("从录制、弹幕压制到切片与发布，都放在同一张桌面完成；FFmpeg、DanmakuFactory、录播姬与 biliup 在后台工作，进度与结果会如实显示在这里。")
+                    ui.text("从录制、弹幕压制到切片与发布，都放在同一张桌面完成；FFmpeg、DanmakuFactory、录播姬 v2 与 biliup 在后台工作，进度与结果会如实显示在这里。")
                         .muted().w_fill();
                 });
                 ui.badge("GPL-3.0-or-later").primary();
@@ -36,7 +36,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                 widgets::card(ui, |ui| {
                     widgets::section_header(ui, "可以交给它做的事", "录制、弹幕、成片与发布，都在同一张桌面完成");
                     for line in [
-                        "B 站直播录制：启动/停止录播姬，管理直播间与自动录制，接收 WebHook 并归档场次与文件。",
+                        "B 站直播录制：选择 FFmpeg 或录播姬 v2 引擎自动运行，管理直播间与自动录制，接收 WebHook 并归档场次与文件。",
                         "创作台：XML 弹幕转 ASS、FFmpeg 压制、字幕偏移、区间裁剪，完成后可自动投稿。",
                         "画面预览：用同一套 DanmakuFactory / libass / FFmpeg 链路取一帧成片画面，不写最终输出。",
                         "媒体工具：转码、音频提取、弹幕转换、高能进度 PNG、切片、合并、FLV 修复。",
@@ -60,7 +60,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                     widgets::section_header(ui, "尚未加入这一版", "这些能力目前不在界面里，需要时请继续使用原版或对应工具");
                     for line in [
                         "AI 相关能力（ASR、总结/翻译、歌曲识别、歌切、模型管理）暂不做。",
-                        "直播录制只做 B 站，使用外部录播姬；不内置多平台录制器。",
+                        "直播录制只做 B 站，可使用内置 FFmpeg 引擎或外部录播姬 v2；不内置多平台录制器。",
                         "没有百度、夸克、123、阿里等云盘的专有 SDK；远端同步目前只支持标准 WebDAV 上传。",
                         "监控室是状态墙，不含视频播放器；监控数据来自 B 站公开接口。",
                         "没有实时视频播放器、复杂时间线剪辑与合集投稿；画面预览是单帧静态图。",

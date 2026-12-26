@@ -4,7 +4,7 @@ use crate::forms::{AutomationTab, LiveTab, SettingsTab, TaskGroup};
 use crate::pages;
 use crate::theme;
 use crate::widgets;
-use blt_core::models::*;
+use bililiveloom_core::models::*;
 use chrono::NaiveDate;
 use cpui::{IconName, Style, Ui};
 

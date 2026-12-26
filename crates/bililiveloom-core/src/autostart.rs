@@ -5,7 +5,10 @@
 
 use std::path::Path;
 
-pub const AUTOSTART_VALUE_NAME: &str = "BiliLiveToolsCPUI";
+pub const AUTOSTART_VALUE_NAME: &str = "BiliLiveLoom";
+/// Pre-rename registry value. Removed whenever the new value is written or
+/// cleared so an old `BiliLive-Tools-CPUI` entry cannot keep launching a stale exe.
+pub const LEGACY_AUTOSTART_VALUE_NAME: &str = "BiliLiveToolsCPUI";
 /// Command-line flag written to the autostart entry for silent sign-in launch.
 pub const AUTOSTART_SILENT_ARG: &str = "--silent";
 
@@ -89,8 +92,24 @@ mod win {
             let status = unsafe { RegDeleteValueW(key, name.as_ptr()) };
             if status == ERROR_SUCCESS || status == ERROR_FILE_NOT_FOUND { Ok(()) } else { Err(format!("删除开机自启项失败（错误 {status}）")) }
         };
+        if result.is_ok() {
+            // Best-effort cleanup of the pre-BiliLiveLoom Run value so it does
+            // not keep launching an old executable after rename/uninstall.
+            let legacy = wide(LEGACY_AUTOSTART_VALUE_NAME);
+            unsafe { RegDeleteValueW(key, legacy.as_ptr()); }
+        }
         unsafe { RegCloseKey(key); }
         result
+    }
+
+    pub fn legacy_present() -> bool {
+        let Ok(key) = open_run(KEY_QUERY_VALUE) else { return false; };
+        let name = wide(LEGACY_AUTOSTART_VALUE_NAME);
+        let mut kind: REG_VALUE_TYPE = 0;
+        let mut bytes: u32 = 0;
+        let status = unsafe { RegQueryValueExW(key, name.as_ptr(), std::ptr::null(), &mut kind, std::ptr::null_mut(), &mut bytes) };
+        unsafe { RegCloseKey(key); }
+        status == ERROR_SUCCESS
     }
 }
 
@@ -100,7 +119,7 @@ pub fn enabled() -> bool {
     #[cfg(windows)]
     {
         // Either command (plain or --silent) means autostart is registered.
-        win::enabled(false) || win::enabled(true)
+        win::enabled(false) || win::enabled(true) || win::legacy_present()
     }
     #[cfg(not(windows))]
     {
@@ -132,8 +151,9 @@ mod tests {
 
     #[test]
     fn autostart_command_quotes_paths_with_spaces() {
-        assert_eq!(autostart_command(Path::new("C:\\Program Files\\BiliLive Tools\\BiliLive-Tools.exe")), "\"C:\\Program Files\\BiliLive Tools\\BiliLive-Tools.exe\"");
-        assert_eq!(autostart_command_for(Path::new("C:\\Program Files\\BiliLive Tools\\BiliLive-Tools.exe"), true), "\"C:\\Program Files\\BiliLive Tools\\BiliLive-Tools.exe\" --silent");
-        assert_eq!(AUTOSTART_VALUE_NAME, "BiliLiveToolsCPUI");
+        assert_eq!(autostart_command(Path::new("C:\\Program Files\\BiliLiveLoom\\BiliLiveLoom.exe")), "\"C:\\Program Files\\BiliLiveLoom\\BiliLiveLoom.exe\"");
+        assert_eq!(autostart_command_for(Path::new("C:\\Program Files\\BiliLiveLoom\\BiliLiveLoom.exe"), true), "\"C:\\Program Files\\BiliLiveLoom\\BiliLiveLoom.exe\" --silent");
+        assert_eq!(AUTOSTART_VALUE_NAME, "BiliLiveLoom");
+        assert_eq!(LEGACY_AUTOSTART_VALUE_NAME, "BiliLiveToolsCPUI");
     }
 }

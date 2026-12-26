@@ -71,7 +71,7 @@ fn agent() -> ureq::Agent {
         .timeout_read(Duration::from_secs(120))
         .timeout_write(Duration::from_secs(120))
         .redirects(0)
-        .user_agent("BiliLiveTools-CPUI/0.2 WebDAV upload")
+        .user_agent("BiliLiveLoom-CPUI/0.2 WebDAV upload")
         .build()
 }
 

@@ -1,7 +1,7 @@
 //! Small shared presentation pieces built only from CPUI primitives.
 
 use crate::theme;
-use blt_core::models::*;
+use bililiveloom_core::models::*;
 use cpui::{
     Color, FileDialog, IconName, Rect, Style, Ui,
 };

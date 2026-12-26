@@ -1,4 +1,4 @@
-//! Core services for BiliLive Tools CPUI.
+//! Core services for BiliLiveLoom.
 //!
 //! This crate has no UI dependency. Every user-visible operation is exposed
 //! here so the same behavior can be exercised without a window in tests.

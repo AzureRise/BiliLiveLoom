@@ -3,7 +3,7 @@ use crate::async_rt::ToastTone;
 use crate::forms::{AutomationTab, RuleActionKind, RuleDraft};
 use crate::pages;
 use crate::widgets;
-use blt_core::models::*;
+use bililiveloom_core::models::*;
 use cpui::{FileDialog, IconName, Style, Ui};
 
 pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
@@ -496,7 +496,7 @@ fn rule_sheet(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                     let preview = draft.to_rule(app.automation.editing_id.clone().unwrap_or_default());
                     match &preview {
                         Ok(rule) => {
-                            let ok = blt_core::backend::validate_rule(rule);
+                            let ok = bililiveloom_core::backend::validate_rule(rule);
                             widgets::validation_message(ui, &ok);
                         }
                         Err(err) => widgets::inline_error(ui, err),

@@ -3,7 +3,7 @@ use crate::async_rt::{Payload, ToastTone};
 use crate::forms::SettingsTab;
 use crate::pages;
 use crate::widgets;
-use blt_core::models::*;
+use bililiveloom_core::models::*;
 use cpui::{FileDialog, IconName, Style, Ui};
 
 pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
@@ -48,12 +48,12 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                     widgets::section_header(ui, "开机自动启动", "仅当前用户，免管理员权限；立即生效，不需要点击“保存并应用”");
                     let mut enabled = app.settings.autostart_enabled;
                     let mut silent = app.settings.draft.autostart_silent;
-                    let changed_enabled = ui.switch(&mut enabled, "登录 Windows 后自动启动 BiliLive Tools").changed();
+                    let changed_enabled = ui.switch(&mut enabled, "登录 Windows 后自动启动 BiliLiveLoom").changed();
                     let changed_silent = ui.switch(&mut silent, "静默自启：启动后只驻留系统托盘/后台，不显示主窗口").changed();
                     if changed_enabled || changed_silent {
                         app.settings.draft.autostart_silent = silent;
                         if enabled || changed_enabled {
-                            match blt_core::autostart::set_enabled_with_silent(enabled, silent) {
+                            match bililiveloom_core::autostart::set_enabled_with_silent(enabled, silent) {
                                 Ok(()) => {
                                     app.settings.autostart_enabled = enabled;
                                     app.settings.autostart_notice = Some(if enabled {
@@ -63,7 +63,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                                 }
                                 Err(err) => {
                                     app.settings.autostart_notice = Some(format!("操作失败：{err}"));
-                                    app.settings.autostart_enabled = blt_core::autostart::enabled();
+                                    app.settings.autostart_enabled = bililiveloom_core::autostart::enabled();
                                 }
                             }
                         } else {
@@ -77,15 +77,15 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                             widgets::hint(ui, &notice);
                         }
                     }
-                    widgets::hint(ui, "只写当前用户 HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run 的 BiliLiveToolsCPUI 字符串值（exe 路径加引号；静默自启追加 --silent）；不安装服务/计划任务、不提权。登录启动后仍会按当前引擎设置自动启动 FFmpeg/录播姬 v2 与 WebHook；静默自启以隐藏窗口启动，只显示托盘图标，不闪现主窗口。");
+                    widgets::hint(ui, "只写当前用户 HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run 的 BiliLiveLoom 字符串值（exe 路径加引号；静默自启追加 --silent）；不安装服务/计划任务、不提权。登录启动后仍会按当前引擎设置自动启动 FFmpeg/录播姬 v2 与 WebHook；静默自启以隐藏窗口启动，只显示托盘图标，不闪现主窗口。");
                 });
                 widgets::card(ui, |ui| {
                     widgets::section_header(ui, "窗口与后台运行", "关闭主窗口/最小化时是退出、留在任务栏还是隐藏到系统托盘；保存后生效");
                     ui.field("点击主窗口关闭按钮时").children(|ui| {
-                        ui.select(&mut app.settings.draft.close_behavior, &blt_core::models::CloseBehavior::ALL).w_fill();
+                        ui.select(&mut app.settings.draft.close_behavior, &bililiveloom_core::models::CloseBehavior::ALL).w_fill();
                     });
                     ui.field("点击最小化按钮时").children(|ui| {
-                        ui.select(&mut app.settings.draft.minimize_behavior, &blt_core::models::MinimizeBehavior::ALL).w_fill();
+                        ui.select(&mut app.settings.draft.minimize_behavior, &bililiveloom_core::models::MinimizeBehavior::ALL).w_fill();
                     });
                     widgets::hint(ui, "默认：关闭=直接退出，最小化=最小化到任务栏。“隐藏到系统托盘并后台运行”只隐藏主窗口，录制引擎、WebHook、通知与后台任务继续运行；托盘左键/双击或菜单“显示主窗口”恢复，托盘菜单“退出”才真正退出。任何真正退出都会先取消任务、优雅停止录制器与子进程，并在进程级 Job Object 关闭时兜底清理。");
                 });
@@ -381,7 +381,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                     ui.row().w_fill().gap(8).items_center().children(|ui| {
                         ui.text(app.snapshot.data_dir.clone()).text_sm().mono().w_fill();
                         if ui.button("打开数据目录").icon(IconName::FolderOpen).outline().small().clicked() {
-                            let _ = blt_core::fsutil::reveal_path(std::path::Path::new(&app.snapshot.data_dir));
+                            let _ = bililiveloom_core::fsutil::reveal_path(std::path::Path::new(&app.snapshot.data_dir));
                         }
                         if ui.button("复制路径").icon(IconName::Copy).ghost().small().clicked() {
                             ui.copy_text(app.snapshot.data_dir.clone());
@@ -407,7 +407,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
             }
         }
 
-        let validation = blt_core::validate_settings(&app.settings.draft);
+        let validation = bililiveloom_core::validate_settings(&app.settings.draft);
         if let Err(err) = &validation {
             ui.alert(err.clone()).title("当前草稿还不能保存").warning();
         } else if dirty {
@@ -439,7 +439,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                 if app.settings.autostart_enabled {
                     // The silent switch is persisted in Settings; keep the
                     // HKCU Run command in sync after save/import too.
-                    if let Err(err) = blt_core::autostart::set_enabled_with_silent(true, app.settings.draft.autostart_silent) {
+                    if let Err(err) = bililiveloom_core::autostart::set_enabled_with_silent(true, app.settings.draft.autostart_silent) {
                         app.async_rt.toast("自启动参数更新失败", err, ToastTone::Warning);
                     }
                 }

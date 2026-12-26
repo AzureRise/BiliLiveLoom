@@ -8,7 +8,7 @@ adaptive
 Windows 10/11 x64 原生桌面应用优先（CPUI 0.4.3，CPU 软件渲染、原生 winit 窗口，无 WebView、无浏览器运行时）。其他平台未验证。
 
 ## Stack
-用户明确指定 Rust + CPUI。业务核心位于 `crates/blt-core`，界面位于 `apps/desktop`。FFmpeg、DanmakuFactory、录播姬 CLI、biliup 作为可替换的本机外部引擎，由 Rust 负责参数构建、进程生命周期、进度、原子发布、失败恢复与持久化。
+用户明确指定 Rust + CPUI。业务核心位于 `crates/bililiveloom-core`，界面位于 `apps/desktop`。FFmpeg、DanmakuFactory、录播姬 CLI、biliup 作为可替换的本机外部引擎，由 Rust 负责参数构建、进程生命周期、进度、原子发布、失败恢复与持久化。
 
 ## Users
 主要用户是录播man、切片man 和需要把 B 站直播/录播整理为投稿视频的个人创作者。他们在 Windows 桌面上长时间运行：先添加 B 站直播间并录制，随后把录播、XML 弹幕、字幕、封面、标题和分区整理成可投稿文件，再上传或同步到本地/其他位置。用户不是开发者时，也应能看清下一步、当前状态和出错后的恢复路径。
@@ -38,7 +38,7 @@ Windows 10/11 x64 原生桌面应用优先（CPUI 0.4.3，CPU 软件渲染、原
 - 排除/未决：百度/夸克/123/阿里等专有云盘与 OAuth 暂不做，只提供本地同步与通用 WebDAV 上传；监控室不内嵌实时视频播放器，创作台提供单帧预览；原版复杂时间线编辑器与自定义 JS 弹幕脚本不承诺等价。
 
 ## Brand Commitments
-名称沿用 “BiliLive Tools”。不复制原版 UI 或素材；不伪造原版背书。界面语言为简体中文。所有界面图标使用 CPUI 内置几何图标或自绘标记，不使用 emoji 充当图标。
+项目名称为 “BiliLiveLoom”。不复制原版 UI 或素材；不伪造原版背书。界面语言为简体中文。所有界面图标使用 CPUI 内置几何图标或自绘标记，不使用 emoji 充当图标。
 
 ## Evidence on Hand
 - 行为参照：上游 BiliLive-Tools 的公开功能范围与界面约定，BililiveRecorder v2 CLI、FFmpeg、DanmakuFactory、biliup 等独立工具的公开 CLI/API。

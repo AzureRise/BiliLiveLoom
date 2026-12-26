@@ -317,7 +317,7 @@ pub fn plan_action(
             Ok(RuleEffect::Task(TaskSpec::Upload(UploadSpec {
                 files: vec![video.to_string_lossy().into_owned()],
                 title,
-                desc: format!("由 BiliLive Tools 自动投稿。\n录制文件：{file_name}"),
+                desc: format!("由 BiliLiveLoom 自动投稿。\n录制文件：{file_name}"),
                 tags: if tags.trim().is_empty() { settings.default_upload.tags.clone() } else { tags.clone() },
                 tid: if *tid == 0 { settings.default_upload.tid } else { *tid },
                 copyright: *copyright,

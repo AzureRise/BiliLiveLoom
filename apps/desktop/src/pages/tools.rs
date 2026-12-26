@@ -3,7 +3,7 @@ use crate::async_rt::ToastTone;
 use crate::forms::{ToolsTab, ToolsForm};
 use crate::pages;
 use crate::widgets;
-use blt_core::models::*;
+use bililiveloom_core::models::*;
 use cpui::{FileDialog, IconName, Ui};
 
 pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
@@ -342,7 +342,7 @@ fn task_badge(status: TaskStatus, _t: &cpui::Theme) -> (&'static str, widgets::T
     (status.label(), tone)
 }
 
-fn merge_inputs_ui(ui: &mut Ui<'_>, tools: &mut ToolsForm, backend: &blt_core::Backend) {
+fn merge_inputs_ui(ui: &mut Ui<'_>, tools: &mut ToolsForm, backend: &bililiveloom_core::Backend) {
     ui.row().w_fill().items_center().children(|ui| {
         ui.text("输入视频（按合并顺序）").font_medium();
         ui.spacer();

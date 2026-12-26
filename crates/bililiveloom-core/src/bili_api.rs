@@ -4,7 +4,7 @@ use crate::models::LiveRoomInfo;
 use serde_json::Value;
 use std::time::Duration;
 
-const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) BiliLiveTools/0.1";
+const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) BiliLiveLoom/0.1";
 
 pub(crate) fn get_json_with_referer(url: &str, referer: &str) -> Result<Value, String> {
     let agent = ureq::AgentBuilder::new()

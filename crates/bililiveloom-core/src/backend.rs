@@ -254,7 +254,7 @@ fn ffmpeg_rooms_path(data_dir: &Path) -> PathBuf { data_dir.join("ffmpeg-rooms.j
 fn v2_rooms_path(data_dir: &Path) -> PathBuf { data_dir.join("v2-rooms.json") }
 
 /// Resolve the application data directory. `BLT_DATA_DIR` overrides the normal
-/// `%APPDATA%/BiliLive-Tools-CPUI` location, which makes tests and portable
+/// `%APPDATA%/BiliLiveLoom` location, which makes tests and portable
 /// verification isolated from the user's real state.
 pub fn default_data_dir() -> PathBuf {
     if let Some(dir) = std::env::var_os("BLT_DATA_DIR") {
@@ -262,15 +262,27 @@ pub fn default_data_dir() -> PathBuf {
             return PathBuf::from(dir);
         }
     }
-    if cfg!(windows) {
-        if let Some(appdata) = std::env::var_os("APPDATA") {
-            return PathBuf::from(appdata).join("BiliLive-Tools-CPUI");
+    let base = if cfg!(windows) {
+        std::env::var_os("APPDATA").map(PathBuf::from)
+    } else {
+        std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share"))
+    };
+    if let Some(base) = base {
+        let next = base.join("BiliLiveLoom");
+        let legacy = base.join("BiliLive-Tools-CPUI");
+        if !next.exists() && legacy.is_dir() {
+            // One-time rename-in-place preserves settings, task history,
+            // subscriptions and recordings from the old BiliLive-Tools-CPUI
+            // data directory. If a file is locked, fall back to the legacy
+            // location rather than starting with an empty profile.
+            if std::fs::rename(&legacy, &next).is_ok() {
+                return next;
+            }
+            return legacy;
         }
+        return next;
     }
-    if let Some(home) = std::env::var_os("HOME") {
-        return PathBuf::from(home).join(".local/share/BiliLive-Tools-CPUI");
-    }
-    std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")).join("blt-data")
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")).join("bililive-loom-data")
 }
 
 pub fn validate_settings(settings: &Settings) -> Result<(), String> {
@@ -695,7 +707,7 @@ impl Backend {
     pub fn export_settings(&self) -> Result<String, String> {
         let settings = lock(&self.inner.settings).clone();
         serde_json::to_string_pretty(&json!({
-            "schema": "bili-live-tools-cpui/settings",
+            "schema": "bililiveloom/settings",
             "version": 1,
             "exported_at": now(),
             "settings": settings,
@@ -705,10 +717,11 @@ impl Backend {
 
     pub fn import_settings(&self, text: &str) -> Result<Settings, String> {
         let value: serde_json::Value = serde_json::from_str(text).map_err(|e| format!("设置备份不是有效 JSON：{e}"))?;
-        let maybe = if value.get("schema").and_then(|s| s.as_str()) == Some("bili-live-tools-cpui/settings") {
+        let schema = value.get("schema").and_then(|s| s.as_str());
+        let maybe = if matches!(schema, Some("bililiveloom/settings" | "bili-live-tools-cpui/settings")) {
             value.get("settings").cloned().ok_or_else(|| "设置备份缺少 settings 字段".to_string())?
         } else if value.get("schema").is_some() {
-            return Err("不是 BiliLive Tools CPUI 的设置备份".into());
+            return Err("不是 BiliLiveLoom 的设置备份".into());
         } else {
             value
         };
@@ -2211,7 +2224,7 @@ impl Backend {
         let count = notifications::send_all(
             legacy_webhook,
             channels,
-            "BiliLive Tools 测试通知",
+            "BiliLiveLoom 测试通知",
             "如果你看到这条消息，说明通知渠道配置可用。",
         )?;
         if count == 0 {

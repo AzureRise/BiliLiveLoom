@@ -1,5 +1,5 @@
 ﻿param(
-    [string]$Version = "0.59.0",
+    [string]$Version = "0.1.1-Beta-1226",
     [string]$ToolsDir = "",
     [switch]$SkipBuild
 )
@@ -10,11 +10,11 @@ $buildDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Pat
 Set-Location $root
 
 if (-not $SkipBuild) {
-    cargo build --release -p blt-desktop --bin BiliLive-Tools
+    cargo build --release -p bililiveloom-desktop --bin BiliLiveLoom
     if ($LASTEXITCODE -ne 0) { throw "release build failed" }
 }
 
-$name = "BiliLive-Tools-$Version-win-x64"
+$name = "BiliLiveLoom-$Version-win-x64"
 $dist = Join-Path $root "dist"
 $stage = Join-Path $dist $name
 $zip = Join-Path $dist "$name.zip"
@@ -25,7 +25,7 @@ New-Item -ItemType Directory -Force -Path $stage | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $stage "tools") | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $stage "docs") | Out-Null
 
-Copy-Item (Join-Path $buildDir "release\BiliLive-Tools.exe") (Join-Path $stage "BiliLive-Tools.exe")
+Copy-Item (Join-Path $buildDir "release\BiliLiveLoom.exe") (Join-Path $stage "BiliLiveLoom.exe")
 foreach ($file in @("LICENSE", "README.md")) {
     Copy-Item (Join-Path $root $file) (Join-Path $stage $file)
 }
@@ -43,11 +43,11 @@ if ($ToolsDir) {
 }
 
 $readme = @"
-BiliLive Tools $Version - Windows x64 便携版
+BiliLiveLoom $Version - Windows x64 便携版
 
-运行 BiliLive-Tools.exe。tools/ 中的 FFmpeg、FFprobe、DanmakuFactory、录播姬与 biliup 会被自动发现。
+运行 BiliLiveLoom.exe。tools/ 中的 FFmpeg、FFprobe、DanmakuFactory、录播姬与 biliup 会被自动发现。
 
-- 首次使用的数据目录：%APPDATA%\BiliLive-Tools-CPUI（可用 BLT_DATA_DIR 覆盖）。
+- 首次使用的数据目录：%APPDATA%\BiliLiveLoom（可用 BLT_DATA_DIR 覆盖）。
 - 直播录制只支持 B 站。录制器为 FFmpeg 内置引擎或录播姬 v2 CLI（tools\bililive-v2\BililiveRecorder.Cli.exe），v3 brec 已移除。在 设置 -> 直播录制 选择并保存后应用会自动运行所选引擎，无需手动启动录制器；两引擎共用同一个“直播录制”设置页的统一录制参数。录播姬 v2 是整个 .NET 目录，必须保留 bililive-v2 下所有文件。
 - 登录/上传由 biliup 管理，本应用不保存 Cookie；请先在 发布中心 -> 打开登录终端 完成扫码，再刷新登录态、只读预检并上传。
 - 架构、设计取舍、第三方组件与已知边界见 docs/DESIGN.md、docs/PRODUCT.md、docs/THIRD_PARTY.md。

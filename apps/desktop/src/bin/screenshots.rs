@@ -2,7 +2,7 @@
 //! interface into PNG files using CPUI's CPU renderer, so it also works when
 //! desktop automation approval is unavailable.
 //!
-//! Run: `cargo run -p blt-desktop --bin screenshots`
+//! Run: `cargo run -p bililiveloom-desktop --bin screenshots`
 
 #[path = "../app.rs"]
 mod app;
@@ -20,9 +20,9 @@ mod tray;
 mod widgets;
 
 use app::{DesktopApp, Page};
-use blt_core::biliup::AuthStatus;
-use blt_core::models::*;
-use blt_core::MediaInfo;
+use bililiveloom_core::biliup::AuthStatus;
+use bililiveloom_core::models::*;
+use bililiveloom_core::MediaInfo;
 use chrono::{Duration as ChronoDuration, Utc};
 use cpui::{Context, Offscreen, Theme};
 use forms::*;
@@ -393,7 +393,7 @@ fn run() -> Result<(), String> {
         app.publish.webdav_url = "https://dav.example.com/dav/backup".into();
         app.publish.webdav_username = "recorder".into();
         app.publish.webdav_password.clear();
-        app.publish.webdav_remote_dir = "BiliLiveTools/录播".into();
+        app.publish.webdav_remote_dir = "BiliLiveLoom/录播".into();
         capture(&mut app, dark, &out_dir.join("20-publish-webdav-dark.png"))?;
     }
 
@@ -608,7 +608,7 @@ fn synthetic_upload_templates() -> Vec<UploadTemplate> {
         UploadTemplate {
             id: "tpl-readcomments-demo".into(), name: "读评论 · 周四夜谈".into(),
             title: "【弹幕版】周五夜谈 · 读评论".into(),
-            desc: "由 BiliLive Tools 自动投稿。\n评论区精选合辑".into(),
+            desc: "由 BiliLiveLoom 自动投稿。\n评论区精选合辑".into(),
             tags: "录播,读评论,杂谈".into(), tid: 171, copyright: 1, source: String::new(), submit: "app".into(),
             dynamic: "今晚八点，读评论见。".into(), no_reprint: true, only_self: false, line: String::new(), limit: 3, created_at: Utc::now(),
         },
@@ -761,7 +761,7 @@ fn synthetic_tasks(records: &Path, outputs: &Path) -> Vec<TaskSnapshot> {
         dynamic: String::new(), no_reprint: false, only_self: false, dtime: 0, append_to: String::new(), append_only: false, line: String::new(), limit: 3,
     })));
     tasks.push(t1);
-    let upload = UploadSpec { files: vec![format!("{out}\\周五夜谈_成片.mp4")], title: "【弹幕版】周五夜谈 · 读评论".into(), desc: "由 BiliLive Tools 自动投稿。".into(), tags: "录播,杂谈".into(), tid: 171, copyright: 1, source: String::new(), cover: String::new(), account: String::new(), submit: "app".into(), dynamic: String::new(), no_reprint: false, only_self: false, dtime: 0, append_to: String::new(), append_only: false, line: String::new(), limit: 3 };
+    let upload = UploadSpec { files: vec![format!("{out}\\周五夜谈_成片.mp4")], title: "【弹幕版】周五夜谈 · 读评论".into(), desc: "由 BiliLiveLoom 自动投稿。".into(), tags: "录播,杂谈".into(), tid: 171, copyright: 1, source: String::new(), cover: String::new(), account: String::new(), submit: "app".into(), dynamic: String::new(), no_reprint: false, only_self: false, dtime: 0, append_to: String::new(), append_only: false, line: String::new(), limit: 3 };
     let mut t2 = add("t-upload-0002", TaskSpec::Upload(upload), TaskStatus::Queued, 0.0, "等待执行", 1, vec!["[排队] 等待可用并发槽位"]);
     t2.automated = true;
     t2.follow_up = None;

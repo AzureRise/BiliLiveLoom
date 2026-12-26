@@ -1,15 +1,15 @@
 [package]
-name = "blt-desktop"
+name = "bililiveloom-desktop"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "BiliLive-Tools"
+name = "BiliLiveLoom"
 path = "src/main.rs"
 
 [dependencies]
-blt-core = { path = "../../crates/blt-core" }
+bililiveloom-core = { path = "../../crates/bililiveloom-core" }
 chrono.workspace = true
 cpui.workspace = true
 serde.workspace = true

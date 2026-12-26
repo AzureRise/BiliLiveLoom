@@ -6,9 +6,9 @@ use crate::pages;
 use crate::theme;
 use crate::tray::{Tray, TrayEvent};
 use crate::widgets;
-use blt_core::models::*;
-use blt_core::sync::plan_sync;
-use blt_core::{fsutil, Backend};
+use bililiveloom_core::models::*;
+use bililiveloom_core::sync::plan_sync;
+use bililiveloom_core::{fsutil, Backend};
 use cpui::{
     Appearance, App, AppControl, Bitmap, Color, IconName, Locale, Style, Ui, Waker, Window,
 };
@@ -124,7 +124,7 @@ impl DesktopApp {
     /// `start_hidden` is true for a silent autostart launch: the main window is
     /// created with `Options::visible(false)` and only the tray icon is shown.
     pub fn new_with_startup(start_hidden: bool) -> Result<Self, String> {
-        let data_dir = blt_core::default_data_dir();
+        let data_dir = bililiveloom_core::default_data_dir();
         let backend = Backend::open(&data_dir)?;
         let snapshot = backend.snapshot();
         let mut library = LibraryForm::new(&snapshot.settings);
@@ -174,7 +174,7 @@ impl DesktopApp {
             shutdown_started: false,
             started_hidden: start_hidden,
         };
-        app.settings.autostart_enabled = blt_core::autostart::enabled();
+        app.settings.autostart_enabled = bililiveloom_core::autostart::enabled();
         // Record from the engine selected in Settings as soon as the app opens;
         // there is no separate global start switch. Screenshots/tests may opt out.
         if std::env::var("BLT_NO_AUTO_RECORDER").ok().as_deref() != Some("1") {
@@ -214,7 +214,7 @@ impl DesktopApp {
                 self.tray_error = None;
             }
             Err(err) => {
-                eprintln!("BiliLive Tools 系统托盘初始化失败：{err}");
+                eprintln!("BiliLiveLoom 系统托盘初始化失败：{err}");
                 self.tray_error = Some(err);
             }
         }
@@ -508,7 +508,7 @@ impl DesktopApp {
             self.async_rt.last_subscription_tick = Instant::now();
             let minutes = self.snapshot.settings.subscription_check_minutes.max(1);
             let now = chrono::Utc::now();
-            if enabled_subs.iter().any(|s| blt_core::subscription::is_due(s, minutes, now)) {
+            if enabled_subs.iter().any(|s| bililiveloom_core::subscription::is_due(s, minutes, now)) {
                 self.async_rt.spawn(self.backend.clone(), "publish.sub.auto", true, None, |b| {
                     Ok(Payload::SubscriptionsChecked(b.check_due_subscriptions(false)))
                 });
@@ -699,7 +699,7 @@ impl DesktopApp {
         let task = task.redacted_for_export();
         let settings = self.snapshot.settings.redacted_for_export();
         let doc = serde_json::json!({
-            "schema": "bili-live-tools-cpui/task-diagnostics",
+            "schema": "bililiveloom/task-diagnostics",
             "version": 1,
             "exported_at": chrono::Utc::now(),
             "application_version": env!("CARGO_PKG_VERSION"),
@@ -1021,7 +1021,7 @@ impl DesktopApp {
         let url = self.publish.sub_url.trim().to_string();
         let quality = self.publish.sub_quality().to_string();
         let dir = self.publish.sub_dir.trim().to_string();
-        if let Err(err) = blt_core::subscription::parse_subscription_url(&url) {
+        if let Err(err) = bililiveloom_core::subscription::parse_subscription_url(&url) {
             self.toast("订阅链接不正确", err, ToastTone::Warning);
             return;
         }
@@ -1143,7 +1143,7 @@ impl DesktopApp {
 }
 
 fn is_video_ext(ext: &str) -> bool {
-    blt_core::media::VIDEO_EXTENSIONS.contains(&ext)
+    bililiveloom_core::media::VIDEO_EXTENSIONS.contains(&ext)
 }
 
 fn is_subtitle_ext(ext: &str) -> bool {
@@ -1322,7 +1322,7 @@ fn sidebar(app: &mut DesktopApp, ui: &mut Ui<'_>) {
         ui.container(Style::row().w_fill().gap(10).items_center().px(6).pt(8).pb(16)).children(|ui| {
             widgets::brand_mark(ui, 34.0);
             ui.column().gap(0).children(|ui| {
-                ui.text("BiliLive Tools").font_semibold().text_size(15.0);
+                ui.text("BiliLiveLoom").font_semibold().text_size(15.0);
                 ui.text("本地录播工位").text_sm().muted();
             });
         });
@@ -1802,13 +1802,13 @@ pub fn plan_minimize(behavior: MinimizeBehavior, tray_ready: bool) -> WindowMini
 
 pub fn options(visible: bool) -> cpui::Options {
     let (light, dark) = theme::themes();
-    cpui::Options::new("BiliLive Tools")
+    cpui::Options::new("BiliLiveLoom")
         .size(1440, 900)
         .min_size(1180, 720)
         .centered()
         .locale(Locale::zh_cn())
         .themes(light, dark)
-        .app_id("io.github.bilitools.cpui")
+        .app_id("io.github.bililiveloom.desktop")
         .visible(visible)
 }
 

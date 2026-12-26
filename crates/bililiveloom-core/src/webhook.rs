@@ -260,7 +260,7 @@ where
             "OK",
             &json!({
                 "ok": true,
-                "service": "BiliLive Tools WebHook",
+                "service": "BiliLiveLoom WebHook",
                 "received": counters.received.load(Ordering::SeqCst),
                 "rejected": counters.rejected.load(Ordering::SeqCst)
             }),

@@ -119,7 +119,7 @@ mod imp {
         nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         nid.uCallbackMessage = WM_TRAY;
         nid.hIcon = icon;
-        let tip = wide("BiliLive Tools");
+        let tip = wide("BiliLiveLoom");
         for (i, ch) in tip.iter().take(nid.szTip.len() - 1).enumerate() {
             nid.szTip[i] = *ch;
         }
@@ -132,7 +132,7 @@ mod imp {
             return;
         }
         let show = wide("显示主窗口");
-        let exit = wide("退出 BiliLive Tools");
+        let exit = wide("退出 BiliLiveLoom");
         AppendMenuW(menu, MF_STRING, 1, show.as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         AppendMenuW(menu, MF_STRING, 2, exit.as_ptr());
@@ -197,7 +197,7 @@ mod imp {
                 return;
             }
             let icon = LoadIconW(instance, 32512 as *const u16); // IDI_APPLICATION
-            let class_name = wide("BiliLiveToolsTrayWindow");
+            let class_name = wide("BiliLiveLoomTrayWindow");
             let class = WNDCLASSW {
                 style: 0,
                 lpfnWndProc: Some(wnd_proc),
@@ -216,7 +216,7 @@ mod imp {
                 let _ = ready.send(Err(format!("无法注册托盘窗口（Windows 错误 {err}）")));
                 return;
             }
-            let title = wide("BiliLive Tools Tray");
+            let title = wide("BiliLiveLoom Tray");
             let hwnd = CreateWindowExW(
                 0,
                 class_name.as_ptr(),

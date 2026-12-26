@@ -5,8 +5,8 @@
 //! clean CI checkout without 400 MB of engine binaries can still run unit tests;
 //! the delivery verification script always sets BLT_E2E=1.
 
-use blt_core::models::*;
-use blt_core::{Backend, MediaInfo, fsutil, tasks, webhook};
+use bililiveloom_core::models::*;
+use bililiveloom_core::{Backend, MediaInfo, fsutil, tasks, webhook};
 use serde_json::json;
 use std::fs;
 use std::net::TcpListener;
@@ -112,7 +112,7 @@ fn submit_and_wait(backend: &Backend, spec: TaskSpec, timeout: Duration) -> Task
 
 fn probe(backend: &Backend, path: &Path) -> MediaInfo {
     let ffprobe = backend.resolved_tools().ffprobe.expect("ffprobe required for E2E");
-    blt_core::media::probe_media(&ffprobe, path).expect("probe generated output")
+    bililiveloom_core::media::probe_media(&ffprobe, path).expect("probe generated output")
 }
 
 fn encode(encoder: Encoder, crf: i32) -> EncodeOptions {
@@ -299,7 +299,7 @@ fn real_ffmpeg_danmaku_and_queue_pipeline() {
         danmaku: DanmakuOptions { resolution: [640, 360], font_size: 24, ..DanmakuOptions::default() },
         subtitle_offset_seconds: 0.0, trim_start: 0.0, trim_duration: None,
         fonts_dir: String::new(), overwrite: false,
-        hot_progress_overlay: Some(blt_core::models::HotProgressOverlayOptions { interval_seconds: 0.5, height: 48, ..Default::default() }),
+        hot_progress_overlay: Some(bililiveloom_core::models::HotProgressOverlayOptions { interval_seconds: 0.5, height: 48, ..Default::default() }),
     }), Duration::from_secs(120));
     assert!(t.outputs[0].ends_with("弹幕压制 高能.mp4"));
     let progress_info = probe(&backend, &burned_progress);
@@ -325,7 +325,7 @@ fn real_ffmpeg_danmaku_and_queue_pipeline() {
         danmaku: DanmakuOptions::default(),
         subtitle_offset_seconds: 0.0, trim_start: 0.0, trim_duration: None,
         fonts_dir: String::new(), overwrite: false,
-        hot_progress_overlay: Some(blt_core::models::HotProgressOverlayOptions::default()),
+        hot_progress_overlay: Some(bililiveloom_core::models::HotProgressOverlayOptions::default()),
     }), Duration::from_secs(120));
     assert!(t.outputs[0].ends_with("弹幕压制 SRT高能.mp4"));
     assert!(probe(&backend, &burned_srt).duration_seconds.unwrap_or(0.0) > 2.0);
@@ -338,7 +338,7 @@ fn real_ffmpeg_danmaku_and_queue_pipeline() {
         danmaku: DanmakuOptions { resolution: [640, 360], font_size: 24, ..DanmakuOptions::default() },
         subtitle_offset_seconds: 0.0, trim_start: 1.0, trim_duration: Some(1.2),
         fonts_dir: String::new(), overwrite: false,
-        hot_progress_overlay: Some(blt_core::models::HotProgressOverlayOptions { interval_seconds: 0.5, height: 40, ..Default::default() }),
+        hot_progress_overlay: Some(bililiveloom_core::models::HotProgressOverlayOptions { interval_seconds: 0.5, height: 40, ..Default::default() }),
     }), Duration::from_secs(120));
     assert!(t.outputs[0].ends_with("弹幕压制 裁剪高能.mp4"));
     let trim_info = probe(&backend, &burned_trim_overlay);
@@ -355,7 +355,7 @@ fn real_ffmpeg_danmaku_and_queue_pipeline() {
         danmaku: DanmakuOptions { resolution: [640, 360], font_size: 24, ..DanmakuOptions::default() },
         subtitle_offset_seconds: 0.0, trim_start: 1.5, trim_duration: Some(5.0),
         fonts_dir: String::new(), overwrite: false,
-        hot_progress_overlay: Some(blt_core::models::HotProgressOverlayOptions { interval_seconds: 0.5, height: 40, ..Default::default() }),
+        hot_progress_overlay: Some(bililiveloom_core::models::HotProgressOverlayOptions { interval_seconds: 0.5, height: 40, ..Default::default() }),
     }), Duration::from_secs(120));
     assert!(t.outputs[0].ends_with("弹幕压制 裁剪超长高能.mp4"));
     let over_duration = probe(&backend, &burned_trim_over).duration_seconds.unwrap_or(0.0);
@@ -368,7 +368,7 @@ fn real_ffmpeg_danmaku_and_queue_pipeline() {
         danmaku: DanmakuOptions { resolution: [640, 360], font_size: 24, ..DanmakuOptions::default() },
         subtitle_offset_seconds: 0.0, trim_start: 10.0, trim_duration: None,
         fonts_dir: String::new(), overwrite: false,
-        hot_progress_overlay: Some(blt_core::models::HotProgressOverlayOptions::default()),
+        hot_progress_overlay: Some(bililiveloom_core::models::HotProgressOverlayOptions::default()),
     })).expect("enqueue out-of-range overlay task");
     let done = wait_task(&backend, &task.id, Duration::from_secs(30));
     assert_eq!(done.status, TaskStatus::Failed, "out-of-range trim must fail the task");
@@ -552,7 +552,7 @@ fn real_recorder_process_webhook_and_automation_loop() {
     backend.refresh_room(5440).ok(); // network refresh may fail offline; the call must not crash
 
     // Public Bilibili metadata fetch (uses rustls; verified live in this environment).
-    let info = blt_core::bili_api::fetch_room_info(5440).expect("Bilibili public room API");
+    let info = bililiveloom_core::bili_api::fetch_room_info(5440).expect("Bilibili public room API");
     assert_eq!(info.room_id, 5440);
     assert!(!info.title.is_empty());
     assert!(!info.uname.is_empty());
@@ -575,7 +575,7 @@ fn real_recorder_process_webhook_and_automation_loop() {
             "MediaDurationSeconds": 1.0
         }
     });
-    let (status, body) = webhook::post_local(format!("127.0.0.1:{port}").parse().unwrap(), blt_core::webhook::WEBHOOK_PATH, &payload).unwrap();
+    let (status, body) = webhook::post_local(format!("127.0.0.1:{port}").parse().unwrap(), bililiveloom_core::webhook::WEBHOOK_PATH, &payload).unwrap();
     assert_eq!(status, 200, "webhook reply: {body}");
     assert_eq!(body["ok"], true);
 
@@ -601,7 +601,7 @@ fn real_recorder_process_webhook_and_automation_loop() {
 
     // Replay the same event id: receiver returns 200 idempotently and no extra task/run appears.
     let task_count_before = backend.snapshot().tasks.len();
-    let (status2, body2) = webhook::post_local(format!("127.0.0.1:{port}").parse().unwrap(), blt_core::webhook::WEBHOOK_PATH, &payload).unwrap();
+    let (status2, body2) = webhook::post_local(format!("127.0.0.1:{port}").parse().unwrap(), bililiveloom_core::webhook::WEBHOOK_PATH, &payload).unwrap();
     assert_eq!(status2, 200);
     assert_eq!(body2["ok"], true);
     thread::sleep(Duration::from_millis(200));
@@ -635,7 +635,7 @@ fn biliup_offline_auth_and_upload_validation_are_real() {
         eprintln!("skip: no biliup binary discovered");
         return;
     };
-    let auth = blt_core::biliup::check_auth(&binary, "").expect("offline auth status");
+    let auth = bililiveloom_core::biliup::check_auth(&binary, "").expect("offline auth status");
     assert!(!auth.logged_in, "test assumes no ambient Bilibili login; remove ambient cookies.json if this is now logged in");
     assert!(auth.status == "missing" || auth.status == "expired" || !auth.status.is_empty());
 
@@ -667,12 +667,12 @@ fn biliup_offline_auth_and_upload_validation_are_real() {
         line: "tx".into(),
         limit: 5,
     };
-    let args = blt_core::biliup::upload_args(&dry_spec, true).expect("dry-run args");
+    let args = bililiveloom_core::biliup::upload_args(&dry_spec, true).expect("dry-run args");
     let output = Command::new(&binary).args(&args).output().expect("run biliup dry-run");
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "biliup dry-run failed: {stdout}\n{stderr}");
-    let envelope = blt_core::biliup::parse_envelope(&stdout).expect("dry-run JSON envelope");
+    let envelope = bililiveloom_core::biliup::parse_envelope(&stdout).expect("dry-run JSON envelope");
     assert_eq!(envelope.get("success").and_then(|v| v.as_bool()), Some(true), "{stdout}");
     assert!(stdout.contains("\"dry_run\":true"), "dry-run marker missing: {stdout}");
     println!("biliup dry-run accepted --dynamic/--no-reprint/--is-only-self/--dtime: {}", stdout.lines().last().unwrap_or(""));
@@ -684,13 +684,13 @@ fn biliup_offline_auth_and_upload_validation_are_real() {
     append_spec.title = String::new();
     append_spec.dtime = -1;
     append_spec.dynamic = "ignored in append mode".into();
-    blt_core::models::validate_spec(&blt_core::models::TaskSpec::Upload(append_spec.clone())).expect("append spec validation ignores new-post metadata");
-    let append_args = blt_core::biliup::upload_args(&append_spec, true).expect("append dry-run args");
+    bililiveloom_core::models::validate_spec(&bililiveloom_core::models::TaskSpec::Upload(append_spec.clone())).expect("append spec validation ignores new-post metadata");
+    let append_args = bililiveloom_core::biliup::upload_args(&append_spec, true).expect("append dry-run args");
     let output = Command::new(&binary).args(&append_args).output().expect("run biliup append dry-run");
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "biliup append dry-run failed: {stdout}\n{stderr}");
-    let envelope = blt_core::biliup::parse_envelope(&stdout).expect("append dry-run JSON envelope");
+    let envelope = bililiveloom_core::biliup::parse_envelope(&stdout).expect("append dry-run JSON envelope");
     assert_eq!(envelope.get("success").and_then(|v| v.as_bool()), Some(true), "{stdout}");
     assert!(stdout.contains("\"dry_run\":true") && stdout.contains("video.append"), "append dry-run envelope unexpected: {stdout}");
     assert!(!append_args.iter().any(|a| a == "--title" || a == "--dtime" || a == "--cover"), "append mode leaked new-submission flags: {append_args:?}");
@@ -705,18 +705,18 @@ fn biliup_offline_auth_and_upload_validation_are_real() {
         append_to: String::new(), append_only: false, line: String::new(), limit: 3,
     };
     let precheck_cli = |spec: &UploadSpec| -> (String, String, Option<i32>) {
-        let args = blt_core::biliup::precheck_args(spec, false).expect("precheck args");
+        let args = bililiveloom_core::biliup::precheck_args(spec, false).expect("precheck args");
         let out = Command::new(&binary).args(&args).output().expect("run biliup video precheck");
         (String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned(), out.status.code())
     };
     let (stdout, stderr, code) = precheck_cli(&precheck_spec);
-    let message = blt_core::biliup::format_precheck(&stdout, &stderr, code).expect("local precheck should pass");
+    let message = bililiveloom_core::biliup::format_precheck(&stdout, &stderr, code).expect("local precheck should pass");
     assert!(message.contains("biliup 视频预检通过"), "{message}");
     println!("biliup local video precheck: {message}");
     let mut too_many_tags = precheck_spec.clone();
     too_many_tags.tags = (1..=13).map(|i| format!("标签{i}")).collect::<Vec<_>>().join(",");
     let (stdout, stderr, code) = precheck_cli(&too_many_tags);
-    let err = blt_core::biliup::format_precheck(&stdout, &stderr, code).expect_err("13 tags must be rejected by precheck");
+    let err = bililiveloom_core::biliup::format_precheck(&stdout, &stderr, code).expect_err("13 tags must be rejected by precheck");
     assert!(err.contains("12 个上限"), "unexpected precheck error: {err}");
     println!("biliup local video precheck rejected 13 tags: {err}");
     backend.shutdown();

@@ -23,10 +23,10 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
       - name: Core unit tests
-        run: cargo test -p blt-core --lib
+        run: cargo test -p bililiveloom-core --lib
       - name: Desktop unit tests
-        run: cargo test -p blt-desktop --bin BiliLive-Tools
+        run: cargo test -p bililiveloom-desktop --bin BiliLiveLoom
       - name: Compile desktop binaries
-        run: cargo check -p blt-desktop --bins
+        run: cargo check -p bililiveloom-desktop --bins
       - name: Build release executable
-        run: cargo build --release --locked -p blt-desktop --bin BiliLive-Tools
+        run: cargo build --release --locked -p bililiveloom-desktop --bin BiliLiveLoom

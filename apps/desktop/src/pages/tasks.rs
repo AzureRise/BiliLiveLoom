@@ -3,7 +3,7 @@ use crate::async_rt::ToastTone;
 use crate::forms::{TaskGroup, ToolsTab};
 use crate::pages;
 use crate::widgets;
-use blt_core::models::*;
+use bililiveloom_core::models::*;
 use cpui::{Align, FileDialog, IconName, Style, TableColumn, Ui};
 
 enum TaskOp {
@@ -363,7 +363,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
         }
     }
     if let Some(path) = open_path {
-        if let Err(err) = blt_core::fsutil::reveal_path(std::path::Path::new(&path)) {
+        if let Err(err) = bililiveloom_core::fsutil::reveal_path(std::path::Path::new(&path)) {
             app.async_rt.toast("无法打开位置", err, ToastTone::Warning);
         }
     }
