@@ -1,5 +1,5 @@
 ﻿param(
-    [string]$Version = "0.1.1-Beta-1226",
+    [string]$Version = "0.1.0-alpha-1226",
     [string]$ToolsDir = "",
     [switch]$SkipBuild
 )

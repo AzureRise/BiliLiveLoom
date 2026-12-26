@@ -420,7 +420,7 @@ dependencies = [
 
 [[package]]
 name = "bililiveloom-core"
-version = "0.1.1-Beta-1226"
+version = "0.1.0-alpha-1226"
 dependencies = [
  "base64",
  "chrono",
@@ -438,7 +438,7 @@ dependencies = [
 
 [[package]]
 name = "bililiveloom-desktop"
-version = "0.1.1-Beta-1226"
+version = "0.1.0-alpha-1226"
 dependencies = [
  "bililiveloom-core",
  "chrono",

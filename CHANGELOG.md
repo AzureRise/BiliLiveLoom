@@ -2,18 +2,18 @@
 
 所有重要更改都记录在此文件。版本号遵循工作区 `Cargo.toml` 的 `0.x` 序列。
 
-## [0.1.1-Beta-1226] - 2026-12-26
+## [0.1.0-alpha-1226] - 2026-12-26
 
 ### Changed
 - **项目更名为 BiliLiveLoom**：仓库目录、README/文档标题、窗口标题与侧栏品牌、关于页、托盘提示/窗口类、错误对话框、日志、User-Agent、通知来源/分组全部更新。
 - 可执行文件改为 `BiliLiveLoom.exe`；Cargo 包/库名改为 `bililiveloom-desktop` / `bililiveloom-core` / `bililiveloom_core`，CI、脚本与文档命令同步。
-- 版本号由 `0.59.0` 切换为 **`0.1.1-Beta-1226`**（新的公开 Beta 版本线）。
+- 版本号由 `0.59.0` 切换为 **`0.1.0-alpha-1226`**（新的公开 Alpha 版本线）。
 - 默认数据目录改为 `%APPDATA%\BiliLiveLoom`；首次启动若仅存在旧 `%APPDATA%\BiliLive-Tools-CPUI` 会自动原地改名迁移，失败则回退使用旧目录避免空配置。
 - 开机自启动注册表值改为 `BiliLiveLoom`；写入/清除时顺带删除旧 `BiliLiveToolsCPUI` 值；旧值存在时仍视为已启用。
 - 应用 ID 改为 `io.github.bililiveloom.desktop`；设置导出 schema 改为 `bililiveloom/settings`（仍能导入旧 `bili-live-tools-cpui/settings` 备份）；任务诊断 schema 同步。
 
 ### Tests
-- 重新运行核心单测、desktop 单测、可选 E2E / 录制探针；重新生成 31 张截图并检查品牌一致；重新打包 `BiliLiveLoom-0.1.1-Beta-1226-win-x64.zip`。
+- 重新运行核心单测、desktop 单测、可选 E2E / 录制探针；重新生成 31 张截图并检查品牌一致；重新打包 `BiliLiveLoom-0.1.0-alpha-1226-win-x64.zip`。
 
 ## [0.59.0] - 2026-12-26
 
@@ -52,4 +52,4 @@
 
 ## 更早版本
 
-0.55.0 及之前的开发记录保留在本地维护归档中。以上旧版本号属于更名前（BiliLive-Tools-CPUI）阶段的 Beta 开发历史；公开版本从 **BiliLiveLoom 0.1.1-Beta-1226** 重新起算。
+0.55.0 及之前的开发记录保留在本地维护归档中。以上旧版本号属于更名前（BiliLive-Tools-CPUI）阶段的 Beta 开发历史；公开版本从 **BiliLiveLoom 0.1.0-alpha-1226** 重新起算。

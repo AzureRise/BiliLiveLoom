@@ -20,7 +20,7 @@ fn agent() -> ureq::Agent {
         .timeout(Duration::from_secs(12))
         // Do not forward credentials/webhook paths to a redirect target.
         .redirects(0)
-        .user_agent("BiliLiveLoom/0.1.1-Beta-1226 notifications")
+        .user_agent("BiliLiveLoom/0.1.0-alpha-1226 notifications")
         .build()
 }
 
