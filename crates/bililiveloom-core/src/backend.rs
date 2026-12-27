@@ -95,6 +95,28 @@ struct DanmakuHandle {
     stop_reason: Arc<Mutex<recording::DanmakuStopReason>>,
 }
 
+/// Processed-event claim for one automation rule. The claim is removed again
+/// if rule processing unwinds (panic), so a crashing action cannot consume the
+/// event silently; `committed` is set once the run record has been stored.
+struct AutomationClaim<'a> {
+    inner: &'a Arc<Inner>,
+    key: String,
+    committed: bool,
+}
+
+impl Drop for AutomationClaim<'_> {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        let mut store = lock(&self.inner.automation);
+        if let Some(position) = store.processed.iter().position(|key| key == &self.key) {
+            store.processed.remove(position);
+            let _ = self.inner.persist_automation(&store);
+        }
+    }
+}
+
 impl Default for RecorderRuntime {
     fn default() -> Self {
         Self {
@@ -5281,9 +5303,14 @@ impl Inner {
             event: event.clone(),
         }));
         if publish.failed > 0 {
+            let detail = publish
+                .failures
+                .first()
+                .map(|message| format!("；首个异常：{message}"))
+                .unwrap_or_default();
             self.note_error(format!(
-                "事件 {}（{}）分发时有 {} 个订阅者异常（成功 {} / {}），请查看任务与自动化状态",
-                event.id, event.event_type, publish.failed, publish.delivered, publish.attempted
+                "事件 {}（{}）分发时有 {} 个订阅者异常（成功 {} / {}），请查看任务与自动化状态{detail}",
+                event.id, event.event_type, publish.failed, publish.delivered, publish.attempted,
             ));
         }
         Ok("事件已接收".into())
@@ -5306,7 +5333,7 @@ impl Inner {
                 if store.processed.iter().any(|k| k == &key) {
                     false
                 } else {
-                    store.processed.push(key);
+                    store.processed.push(key.clone());
                     if store.processed.len() > 3000 {
                         let cut = store.processed.len() - 3000;
                         store.processed.drain(0..cut);
@@ -5318,6 +5345,14 @@ impl Inner {
             if !first_time {
                 continue;
             }
+            // Keep the claim released if any part of planning/execution
+            // panics; the EventHub still reports the failure, but the event is
+            // not silently marked as handled.
+            let mut claim = AutomationClaim {
+                inner: self,
+                key: key.clone(),
+                committed: false,
+            };
             let (status, message, task_id) = match plan_action(&rule, event, &settings, &records_dir) {
                 Ok(RuleEffect::Task(spec)) => match self.add_task_spec(spec, true) {
                     Ok(task) => ("success".to_string(), format!("已创建任务：{}", task.title), Some(task.id)),
@@ -5384,6 +5419,7 @@ impl Inner {
                 }
                 let _ = self.persist_automation(&store);
             }
+            claim.committed = true;
             self.bump();
         }
     }
@@ -6294,6 +6330,39 @@ mod tests {
     }
 
     #[test]
+    fn automation_claim_is_released_when_rule_processing_panics() {
+        let (b, dir) = backend();
+        let key = "rule-1:event-1".to_string();
+        lock(&b.inner.automation).processed.push(key.clone());
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _claim = AutomationClaim {
+                inner: &b.inner,
+                key: key.clone(),
+                committed: false,
+            };
+            panic!("rule processing panic");
+        }));
+        assert!(result.is_err());
+        assert!(
+            !lock(&b.inner.automation).processed.contains(&key),
+            "unwinding must release the processed-event claim so the event is not silently consumed"
+        );
+        // A claim marked committed after a recorded run stays stored.
+        lock(&b.inner.automation).processed.push(key.clone());
+        {
+            let mut claim = AutomationClaim {
+                inner: &b.inner,
+                key: key.clone(),
+                committed: false,
+            };
+            claim.committed = true;
+        }
+        assert!(lock(&b.inner.automation).processed.contains(&key));
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn panicking_event_subscriber_surfaces_the_event_id_in_state_error() {
         let (b, dir) = backend();
         let _subscription = b.subscribe_events(|_| panic!("subscriber boom"));
@@ -6313,6 +6382,7 @@ mod tests {
         assert!(error.contains("panic-event-1"), "{error}");
         assert!(error.contains("分发时"), "{error}");
         assert!(error.contains("SessionStarted"), "{error}");
+        assert!(error.contains("subscriber boom"), "panic payload should be surfaced: {error}");
         b.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }

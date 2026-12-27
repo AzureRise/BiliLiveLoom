@@ -59,12 +59,28 @@ struct Entry {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SubscriptionId(u64);
 
-/// Result of one synchronous fan-out.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// Result of one synchronous fan-out. `failures` holds a short message for each
+/// handler that panicked so callers can surface actionable diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PublishReport {
     pub attempted: usize,
     pub delivered: usize,
     pub failed: usize,
+    pub failures: Vec<String>,
+}
+
+fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    let message = payload
+        .downcast_ref::<&str>()
+        .map(|text| (*text).to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "未知 panic".to_string());
+    let trimmed = message.trim();
+    if trimmed.is_empty() {
+        "未知 panic".into()
+    } else {
+        trimmed.chars().take(200).collect()
+    }
 }
 
 /// Small synchronous fan-out hub. Publication never happens while the
@@ -125,7 +141,10 @@ impl EventHub {
         for handler in &handlers {
             match catch_unwind(AssertUnwindSafe(|| handler(event))) {
                 Ok(()) => report.delivered += 1,
-                Err(_) => report.failed += 1,
+                Err(payload) => {
+                    report.failed += 1;
+                    report.failures.push(panic_message(payload));
+                }
             }
         }
         report
@@ -200,6 +219,7 @@ mod tests {
         });
         let report = hub.publish(&recording("e"));
         assert_eq!((report.attempted, report.delivered, report.failed), (2, 1, 1));
+        assert_eq!(report.failures, vec!["intentional subscriber failure".to_string()]);
         assert_eq!(delivered.load(Ordering::SeqCst), 1);
     }
 }
