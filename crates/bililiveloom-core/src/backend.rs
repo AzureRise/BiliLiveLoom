@@ -954,6 +954,11 @@ impl Backend {
             || next.recorder_v2_path != previous.recorder_v2_path
             || next.biliup_path != previous.biliup_path;
         *lock(&self.inner.settings) = next.clone();
+        if next.recorder_danmaku && !previous.recorder_danmaku {
+            // Explicitly turning danmaku recording back on is a user intent to
+            // resume automatic captures for currently live rooms.
+            lock(&self.inner.danmaku_manual_stop).clear();
+        }
         if next.recorder_engine != previous.recorder_engine
             && previous.recorder_engine == RecorderEngine::Ffmpeg
         {
