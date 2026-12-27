@@ -477,13 +477,11 @@ fn attempts_tab(ui: &mut Ui<'_>, app: &mut DesktopApp, _act: &mut LiveAct) {
         .attempts
         .iter()
         .filter(|attempt| !attempt.state.is_terminal())
-        .cloned()
         .collect();
     let mut finished: Vec<_> = store
         .attempts
         .iter()
         .filter(|attempt| attempt.state.is_terminal())
-        .cloned()
         .collect();
     active.sort_by(|left, right| right.created_at.cmp(&left.created_at));
     finished.sort_by(|left, right| right.created_at.cmp(&left.created_at));
@@ -501,11 +499,11 @@ fn attempts_tab(ui: &mut Ui<'_>, app: &mut DesktopApp, _act: &mut LiveAct) {
     }
     let shown_finished = finished.len().min(80);
     widgets::hint(ui, format!(
-        "共 {total} 次录制尝试 · 进行中的 {} 次始终显示，已完成显示最近 {shown_finished} 次 · 最旧的已结束会话会自动清理",
+        "共 {total} 次录制尝试 · 进行中的 {} 次始终显示，已结束显示最近 {shown_finished} 次 · 最旧的已结束会话会自动清理",
         active.len()
     ));
     let attempts: Vec<_> = active.into_iter().chain(finished.into_iter().take(shown_finished)).collect();
-    for attempt in &attempts {
+    for attempt in attempts {
         let session = store.sessions.iter().find(|session| session.id == attempt.session_id);
         let room_name = session
             .map(|session| session.room_name.clone())
