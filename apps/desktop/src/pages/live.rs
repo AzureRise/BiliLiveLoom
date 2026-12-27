@@ -24,6 +24,8 @@ enum LiveAct {
     UploadFrom(String),
     SwitchTab(LiveTab),
     ConfigRoom(u32),
+    StartDanmaku(u32),
+    StopDanmaku(u32),
 }
 
 pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
@@ -144,6 +146,8 @@ fn apply_live_action(app: &mut DesktopApp, act: LiveAct) {
             app.live.room_config_id = Some(room_id);
             app.sheet_room_open = true;
         }
+        LiveAct::StartDanmaku(room_id) => app.start_danmaku_capture(room_id),
+        LiveAct::StopDanmaku(room_id) => app.stop_danmaku_capture(room_id),
     }
 }
 
@@ -219,6 +223,17 @@ fn rooms_tab(
         matches_query && matches_record && matches_live
     });
     rooms.sort_by_key(|r| (!r.is_recording, !r.is_streaming, !r.auto_record, r.room_id));
+    let danmaku_active_rooms: Vec<u32> = app
+        .snapshot
+        .recording
+        .danmaku_captures
+        .iter()
+        .filter(|capture| {
+            capture.session_id.is_empty()
+                && capture.state != bililiveloom_core::recording::DanmakuCaptureState::Stopped
+        })
+        .map(|capture| capture.room_id)
+        .collect();
 
     if rooms.is_empty() {
         widgets::inset(ui, |ui| {
@@ -259,6 +274,7 @@ fn rooms_tab(
                 .max_by_key(|s| s.updated_at)
                 .map(|s| format!("上次录制：{}", widgets::ago(s.updated_at)))
                 .unwrap_or_else(|| "上次录制：暂无".into());
+            let danmaku_active = danmaku_active_rooms.contains(&room.room_id);
             let cover_bg = if room.is_recording {
                 theme::live_bg(&t)
             } else if live_now {
@@ -297,6 +313,9 @@ fn rooms_tab(
                         }
                         if room.auto_record {
                             widgets::badge(ui, "自动", widgets::Tone::Success);
+                        }
+                        if danmaku_active {
+                            widgets::badge(ui, "弹幕", widgets::Tone::Accent);
                         }
                     });
                     ui.spacer();
@@ -345,6 +364,37 @@ fn rooms_tab(
                         .clicked()
                     {
                         *act = LiveAct::ConfigRoom(room.room_id);
+                    }
+                    if recorder.engine == RecorderEngine::Ffmpeg {
+                        let key = if danmaku_active {
+                            format!("live.danmaku.stop.{}", room.room_id)
+                        } else {
+                            format!("live.danmaku.start.{}", room.room_id)
+                        };
+                        if ui.button(if danmaku_active { "停止弹幕" } else { "录制弹幕" })
+                            .icon(IconName::MessageSquare)
+                            .ghost()
+                            .small()
+                            .icon_only()
+                            .disabled(
+                                app.async_rt.is_pending(&key)
+                                    || (!danmaku_active && (!live_now || !recorder.running)),
+                            )
+                            .tooltip(if danmaku_active {
+                                "停止这个直播间的独立弹幕录制"
+                            } else if !recorder.running {
+                                "请先启动 FFmpeg 录制引擎"
+                            } else {
+                                "独立录制弹幕 XML（不依赖视频录制，仅开播后可手动启动）"
+                            })
+                            .clicked()
+                        {
+                            *act = if danmaku_active {
+                                LiveAct::StopDanmaku(room.room_id)
+                            } else {
+                                LiveAct::StartDanmaku(room.room_id)
+                            };
+                        }
                     }
                     if ui.button("刷新").icon(IconName::Refresh).ghost().small().icon_only().tooltip("刷新直播间").clicked() {
                         *act = LiveAct::RefreshRoom(room.room_id);
@@ -470,8 +520,65 @@ fn history_tab(
     });
 }
 
-fn attempts_tab(ui: &mut Ui<'_>, app: &mut DesktopApp, _act: &mut LiveAct) {
+fn attempts_tab(ui: &mut Ui<'_>, app: &mut DesktopApp, act: &mut LiveAct) {
     let store = &app.snapshot.recording;
+    let mut captures: Vec<_> = store
+        .danmaku_captures
+        .iter()
+        .filter(|capture| capture.session_id.is_empty())
+        .collect();
+    captures.sort_by(|left, right| right.started_at.cmp(&left.started_at));
+    if !captures.is_empty() {
+        widgets::section_header(ui, "独立弹幕捕获", "与视频尝试相互独立；视频失败或结束不会停止它");
+        for capture in captures.iter().take(80) {
+            let (label, tone) = match capture.state {
+                bililiveloom_core::recording::DanmakuCaptureState::Connecting => ("连接中", widgets::Tone::Accent),
+                bililiveloom_core::recording::DanmakuCaptureState::Receiving => ("弹幕接收中", widgets::Tone::Live),
+                bililiveloom_core::recording::DanmakuCaptureState::Reconnecting => ("重连中", widgets::Tone::Warning),
+                bililiveloom_core::recording::DanmakuCaptureState::Stopped => ("已停止", widgets::Tone::Neutral),
+            };
+            widgets::card(ui, |ui| {
+                ui.row().w_fill().items_center().gap(8).children(|ui| {
+                    widgets::badge(ui, label, tone);
+                    ui.text(format!("直播间 {}", capture.room_id)).font_medium();
+                    if capture.reconnect_count > 0 {
+                        widgets::hint(ui, format!("重连 {} 次", capture.reconnect_count));
+                    }
+                    ui.spacer();
+                    if let Some(started) = capture.started_at {
+                        widgets::hint(ui, widgets::ago(started));
+                    }
+                });
+                if let Some(error) = &capture.last_error {
+                    widgets::inline_error(ui, error);
+                }
+                for media_id in &capture.media_files {
+                    if let Some(media) = store.media_files.iter().find(|media| &media.id == media_id) {
+                        ui.row().w_fill().items_center().gap(6).children(|ui| {
+                            let media_label = match media.state {
+                                MediaFileState::Opening | MediaFileState::Writing => "写入中",
+                                MediaFileState::Finalizing => "收尾中",
+                                MediaFileState::Closed => "已关闭",
+                                MediaFileState::Failed => "失败",
+                                MediaFileState::Missing => "文件缺失",
+                            };
+                            ui.text(format!("XML · {media_label}")).text_sm().muted();
+                            ui.text(std::path::Path::new(&media.path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| media.path.clone()))
+                                .text_sm()
+                                .w_fill()
+                                .truncate();
+                            if media.size_bytes > 0 {
+                                widgets::hint(ui, human_size(media.size_bytes));
+                            }
+                            if ui.button("打开位置").ghost().small().clicked() {
+                                *act = LiveAct::OpenPath(media.path.clone());
+                            }
+                        });
+                    }
+                }
+            });
+        }
+    }
     let total = store.attempts.len();
     let mut active: Vec<_> = store
         .attempts
@@ -486,6 +593,9 @@ fn attempts_tab(ui: &mut Ui<'_>, app: &mut DesktopApp, _act: &mut LiveAct) {
     active.sort_by(|left, right| right.created_at.cmp(&left.created_at));
     finished.sort_by(|left, right| right.created_at.cmp(&left.created_at));
     if total == 0 {
+        if !captures.is_empty() {
+            return;
+        }
         widgets::inset(ui, |ui| {
             widgets::empty_block(
                 ui,
@@ -751,6 +861,12 @@ fn room_config_sheet(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                         "仅录制音频",
                         &mut draft.only_audio,
                         base.as_ref().map(|c| c.only_audio.value).unwrap_or(settings.recorder_only_audio),
+                    );
+                    override_bool(
+                        ui,
+                        "同时独立录制弹幕（XML）",
+                        &mut draft.danmaku_enabled,
+                        base.as_ref().map(|c| c.danmaku_enabled.value).unwrap_or(settings.recorder_danmaku),
                     );
                     override_text(
                         ui,

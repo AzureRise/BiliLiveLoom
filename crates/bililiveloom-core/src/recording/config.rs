@@ -128,6 +128,11 @@ pub struct RoomOverrides {
     /// Audio-only recording. Maps to `Settings::recorder_only_audio`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub only_audio: Option<bool>,
+    /// Independent Bilibili danmaku capture for FFmpeg-managed rooms. Inherits
+    /// the existing global `Settings::recorder_danmaku` flag. The standalone
+    /// engine starts/stops independently of video attempts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub danmaku_enabled: Option<bool>,
     /// Custom CDN host for the resolved stream. Maps to
     /// `Settings::recorder_custom_host`; an explicit empty string disables a
     /// global host.
@@ -170,6 +175,7 @@ pub struct EffectiveConfig {
     pub quality_retry: Resolved<u32>,
     pub record_retry_immediately: Resolved<bool>,
     pub only_audio: Resolved<bool>,
+    pub danmaku_enabled: Resolved<bool>,
     pub custom_host: Resolved<String>,
     pub title_keywords: Resolved<String>,
     pub handle_time_start: Resolved<String>,
@@ -261,6 +267,7 @@ impl EffectiveConfig {
                 overrides.record_retry_immediately,
             ),
             only_audio: pick(settings.recorder_only_audio, None, overrides.only_audio),
+            danmaku_enabled: pick(settings.recorder_danmaku, None, overrides.danmaku_enabled),
             custom_host: pick(
                 settings.recorder_custom_host.trim().to_string(),
                 None,
@@ -478,6 +485,7 @@ mod tests {
             quality_retry: Some(0),
             record_retry_immediately: Some(false),
             only_audio: Some(false),
+            danmaku_enabled: Some(false),
             custom_host: Some(String::new()),
             title_keywords: Some(String::new()),
             handle_time_start: None,
@@ -510,6 +518,7 @@ mod tests {
             Resolved::new(false, ConfigSource::Room)
         );
         assert_eq!(effective.only_audio, Resolved::new(false, ConfigSource::Room));
+        assert_eq!(effective.danmaku_enabled, Resolved::new(false, ConfigSource::Room));
         assert_eq!(
             effective.custom_host,
             Resolved::new(String::new(), ConfigSource::Room)

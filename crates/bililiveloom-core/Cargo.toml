@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 base64.workspace = true
+bililiveloom-danmaku = { path = "../bililiveloom-danmaku" }
 chrono.workspace = true
 png.workspace = true
 ring.workspace = true

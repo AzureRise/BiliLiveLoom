@@ -468,7 +468,9 @@ impl RecordingStore {
 
     /// Bound the durable history by dropping the oldest ended sessions together
     /// with their attempts, media files and danmaku captures. Active sessions
-    /// are never removed. Returns the number of sessions removed.
+    /// are never removed. Standalone stopped danmaku captures are bounded by
+    /// the same `keep_recent` value. Returns the total number of removed
+    /// sessions/captures so callers can decide whether to persist.
     ///
     /// Callers that mutate a live store should invoke this before `save`.
     pub fn prune_finished_sessions(&mut self, keep_recent: usize) -> usize {
@@ -483,20 +485,57 @@ impl RecordingStore {
                 )
             })
             .collect();
-        if ended.len() <= keep_recent {
+        let session_removed = if ended.len() > keep_recent {
+            ended.sort_by(|left, right| left.0.cmp(&right.0));
+            let remove_count = ended.len() - keep_recent;
+            let remove: std::collections::HashSet<String> = ended
+                .into_iter()
+                .take(remove_count)
+                .map(|(_, id)| id)
+                .collect();
+            self.sessions.retain(|session| !remove.contains(&session.id));
+            self.attempts.retain(|attempt| !remove.contains(&attempt.session_id));
+            self.media_files.retain(|media| !remove.contains(&media.session_id));
+            self.danmaku_captures.retain(|capture| !remove.contains(&capture.session_id));
+            remove_count
+        } else {
+            0
+        };
+        session_removed + self.prune_finished_standalone_danmaku(keep_recent)
+    }
+
+    /// Bound standalone (no-session) danmaku captures. Linked captures are
+    /// removed with their owning session by `prune_finished_sessions`.
+    pub fn prune_finished_standalone_danmaku(&mut self, keep_recent: usize) -> usize {
+        let mut stopped: Vec<(DateTime<Utc>, String)> = self
+            .danmaku_captures
+            .iter()
+            .filter(|capture| {
+                capture.session_id.is_empty()
+                    && capture.state == DanmakuCaptureState::Stopped
+            })
+            .map(|capture| {
+                (
+                    capture.ended_at.unwrap_or_else(Utc::now),
+                    capture.id.clone(),
+                )
+            })
+            .collect();
+        if stopped.len() <= keep_recent {
             return 0;
         }
-        ended.sort_by(|left, right| left.0.cmp(&right.0));
-        let remove_count = ended.len() - keep_recent;
-        let remove: std::collections::HashSet<String> = ended
+        stopped.sort_by(|left, right| left.0.cmp(&right.0));
+        let remove_count = stopped.len() - keep_recent;
+        let remove: HashSet<String> = stopped
             .into_iter()
             .take(remove_count)
             .map(|(_, id)| id)
             .collect();
-        self.sessions.retain(|session| !remove.contains(&session.id));
-        self.attempts.retain(|attempt| !remove.contains(&attempt.session_id));
-        self.media_files.retain(|media| !remove.contains(&media.session_id));
-        self.danmaku_captures.retain(|capture| !remove.contains(&capture.session_id));
+        self.danmaku_captures.retain(|capture| !remove.contains(&capture.id));
+        self.media_files.retain(|media| match &media.owner {
+            MediaFileOwner::DanmakuCapture(id) => !remove.contains(id),
+            MediaFileOwner::Attempt(_) => true,
+        });
         remove_count
     }
 
@@ -780,15 +819,6 @@ impl RecordingStore {
                     format!("MediaFile {} 缺少非空 path", file.id),
                 ));
             }
-            if !session_by_id.contains_key(file.session_id.as_str()) {
-                violations.push(StoreViolation::new(
-                    "dangling_session_reference",
-                    format!(
-                        "MediaFile {} 引用了不存在的 LiveSession {}",
-                        file.id, file.session_id
-                    ),
-                ));
-            }
         }
 
         let mut capture_by_id: HashMap<&str, &DanmakuCapture> = HashMap::new();
@@ -813,6 +843,10 @@ impl RecordingStore {
                     "invalid_room_id",
                     format!("DanmakuCapture {} 的 room_id 为 0", capture.id),
                 ));
+            }
+            if capture.session_id.is_empty() {
+                // Standalone independent capture: no video session exists.
+                continue;
             }
             match session_by_id.get(capture.session_id.as_str()) {
                 None => violations.push(StoreViolation::new(
@@ -858,6 +892,17 @@ impl RecordingStore {
                         }
                         Some(_) => {}
                     }
+                    if !file.session_id.is_empty()
+                        && !session_by_id.contains_key(file.session_id.as_str())
+                    {
+                        violations.push(StoreViolation::new(
+                            "dangling_session_reference",
+                            format!(
+                                "MediaFile {} 引用了不存在的 LiveSession {}",
+                                file.id, file.session_id
+                            ),
+                        ));
+                    }
                 }
                 MediaFileOwner::DanmakuCapture(capture_id) => {
                     match capture_by_id.get(capture_id.as_str()) {
@@ -877,7 +922,30 @@ impl RecordingStore {
                                 ),
                             ));
                         }
-                        Some(_) => {}
+                        Some(capture) if capture.session_id.is_empty() => {
+                            // Standalone capture + independent file: both
+                            // session ids are empty by construction.
+                            if !file.session_id.is_empty() {
+                                violations.push(StoreViolation::new(
+                                    "mismatched_session",
+                                    format!(
+                                        "MediaFile {} 的会话 {} 与独立 DanmakuCapture {} 不一致",
+                                        file.id, file.session_id, capture.id
+                                    ),
+                                ));
+                            }
+                        }
+                        Some(_) => {
+                            if !session_by_id.contains_key(file.session_id.as_str()) {
+                                violations.push(StoreViolation::new(
+                                    "dangling_session_reference",
+                                    format!(
+                                        "MediaFile {} 引用了不存在的 LiveSession {}",
+                                        file.id, file.session_id
+                                    ),
+                                ));
+                            }
+                        }
                     }
                 }
             }
@@ -1324,6 +1392,45 @@ mod tests {
         assert!(loaded.store.validate().is_empty());
         let persisted = RecordingStore::load(dir.path(), EngineKind::Ffmpeg).unwrap();
         assert_eq!(persisted.store.sessions.len(), loaded.store.sessions.len());
+    }
+
+    #[test]
+    fn standalone_danmaku_capture_and_media_validate_and_prune_without_a_session() {
+        let mut store = RecordingStore {
+            legacy_rooms_imported: true,
+            ..RecordingStore::default()
+        };
+        let mut capture = DanmakuCapture::independent("d-standalone", 5440, at(0));
+        capture.mark_connected().unwrap();
+        capture.media_files.push("f-standalone".into());
+        let mut media = MediaFile::new(
+            "f-standalone",
+            "",
+            MediaFileOwner::danmaku_capture("d-standalone"),
+            MediaFileKind::Danmaku,
+            "C:/rec/danmaku/5440/a.xml",
+            "danmaku/5440/a.xml",
+            at(0),
+        );
+        media.mark_writing().unwrap();
+        media.begin_finalizing().unwrap();
+        media.close(at(1), 512, None).unwrap();
+        capture.stop(DanmakuStopReason::Disabled, at(1)).unwrap();
+        store.danmaku_captures.push(capture);
+        store.media_files.push(media);
+        assert!(
+            store.validate().is_empty(),
+            "standalone capture must not require a session: {:?}",
+            store.validate()
+        );
+        assert_eq!(
+            store.prune_finished_sessions(0),
+            1,
+            "standalone history must be pruned even when session history is already below its limit"
+        );
+        assert!(store.danmaku_captures.is_empty());
+        assert!(store.media_files.is_empty());
+        assert!(store.validate().is_empty());
     }
 
     #[test]

@@ -989,7 +989,8 @@ impl DanmakuStopReason {
 }
 
 /// Danmaku capture lifecycle, independent of video attempts. It may be
-/// associated with a live session, but it starts/stops on its own schedule.
+/// associated with a live session, or have an empty `session_id` when the
+/// standalone danmaku engine runs without any video attempt/session.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DanmakuCapture {
@@ -1038,6 +1039,23 @@ impl DanmakuCapture {
         Self {
             id: id.into(),
             session_id: session_id.into(),
+            room_id,
+            state: DanmakuCaptureState::Connecting,
+            started_at: Some(now),
+            ..Self::default()
+        }
+    }
+
+    /// A capture started by the independent danmaku engine. It deliberately
+    /// has no LiveSession reference, so video failure/shutdown cannot stop or
+    /// orphan it, and it does not block the video engine for the same room.
+    pub fn independent(
+        id: impl Into<String>,
+        room_id: u32,
+        now: DateTime<Utc>,
+    ) -> Self {
+        Self {
+            id: id.into(),
             room_id,
             state: DanmakuCaptureState::Connecting,
             started_at: Some(now),

@@ -856,6 +856,28 @@ impl DesktopApp {
         });
     }
 
+    pub fn start_danmaku_capture(&mut self, room_id: u32) {
+        let key = format!("live.danmaku.start.{room_id}");
+        self.async_rt.spawn(
+            self.backend.clone(),
+            key,
+            false,
+            Some("独立弹幕录制已启动"),
+            move |b| b.start_danmaku_capture(room_id).map(|_| Payload::None),
+        );
+    }
+
+    pub fn stop_danmaku_capture(&mut self, room_id: u32) {
+        let key = format!("live.danmaku.stop.{room_id}");
+        self.async_rt.spawn(
+            self.backend.clone(),
+            key,
+            false,
+            Some("正在结束独立弹幕录制"),
+            move |b| b.stop_danmaku_capture(room_id).map(|_| Payload::None),
+        );
+    }
+
     pub fn refresh_accounts(&mut self, silent: bool) {
         if self.async_rt.is_pending("accounts.refresh") {
             return;

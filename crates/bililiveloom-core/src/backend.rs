@@ -15,7 +15,7 @@ use crate::recorder::{self, RecorderClient};
 use crate::recording;
 use crate::tasks::{run_task, validate_io_targets, TaskRunResult};
 use crate::tools::{self, ResolvedTools};
-use crate::webhook::{BLREC_WEBHOOK_PATH, CUSTOM_WEBHOOK_PATH, WEBHOOK_PATH, WebhookServer};
+use crate::webhook::{BLREC_WEBHOOK_PATH, CUSTOM_WEBHOOK_PATH, WebhookServer};
 use crate::webhook_events::{normalize_blrec_webhook, normalize_custom_webhook, normalize_webhook};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -23,7 +23,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -58,6 +58,39 @@ struct FfmpegActive {
     /// Absolute output root captured when this attempt started. Events for
     /// this attempt must use it even if the room config changes meanwhile.
     records_root: PathBuf,
+}
+
+/// Start-up gate: the recorder worker may emit `Connecting` immediately from
+/// its thread, before the backend has persisted the capture/media entities.
+/// Its callback waits here until those rows exist, then continues in order.
+struct DanmakuStartGate {
+    ready: Mutex<bool>,
+    wake: Condvar,
+}
+
+impl DanmakuStartGate {
+    fn new() -> Self {
+        Self { ready: Mutex::new(false), wake: Condvar::new() }
+    }
+
+    fn wait(&self) {
+        let mut guard = self.ready.lock().unwrap_or_else(|p| p.into_inner());
+        while !*guard {
+            guard = self.wake.wait(guard).unwrap_or_else(|p| p.into_inner());
+        }
+    }
+
+    fn release(&self) {
+        let mut guard = self.ready.lock().unwrap_or_else(|p| p.into_inner());
+        *guard = true;
+        self.wake.notify_all();
+    }
+}
+
+struct DanmakuHandle {
+    recorder: bililiveloom_danmaku::Recorder,
+    automatic: bool,
+    stop_reason: Arc<Mutex<recording::DanmakuStopReason>>,
 }
 
 impl Default for RecorderRuntime {
@@ -128,6 +161,13 @@ pub(crate) struct Inner {
     /// Last live-status poll per room, used to honor longer per-room monitor
     /// intervals on top of the global supervisor cadence.
     room_last_poll: Mutex<HashMap<u32, Instant>>,
+    /// Independent danmaku recorders, keyed by live room id. Lifecycle is
+    /// independent of FFmpeg attempts; entries are removed by `reap_danmaku`.
+    danmaku_handles: Mutex<HashMap<u32, DanmakuHandle>>,
+    danmaku_op_lock: Mutex<()>,
+    /// User-requested manual danmaku stops suppress automatic restart for the
+    /// current live session until the room goes offline or the user starts it.
+    danmaku_manual_stop: Mutex<HashMap<u32, ()>>,
     tools: Mutex<ToolsStatus>,
     webhook: Mutex<Option<WebhookServer>>,
     webhook_stopped: Mutex<WebhookStatus>,
@@ -704,6 +744,9 @@ impl Backend {
             shutting_down: AtomicBool::new(false),
             room_cache: Mutex::new(HashMap::new()),
             room_last_poll: Mutex::new(HashMap::new()),
+            danmaku_handles: Mutex::new(HashMap::new()),
+            danmaku_op_lock: Mutex::new(()),
+            danmaku_manual_stop: Mutex::new(HashMap::new()),
             tools: Mutex::new(tools_status),
             webhook: Mutex::new(None),
             webhook_stopped: Mutex::new(WebhookStatus::default()),
@@ -885,7 +928,8 @@ impl Backend {
         if auto_engine && engine_restart_needed {
             // Engine options are live-applied: stop the old engine with the old
             // settings, persist, then start the selected engine again below.
-            self.stop_recorder();
+            let stop_danmaku = next.recorder_engine != previous.recorder_engine;
+            self.stop_recorder_inner(true, stop_danmaku);
         } else if lock(&self.inner.recorder).cached.running {
             if next.recorder_api_port != previous.recorder_api_port {
                 return Err("录播姬正在运行，请先停止录播姬再修改接口端口".into());
@@ -910,6 +954,12 @@ impl Backend {
             || next.recorder_v2_path != previous.recorder_v2_path
             || next.biliup_path != previous.biliup_path;
         *lock(&self.inner.settings) = next.clone();
+        if next.recorder_engine != previous.recorder_engine
+            && previous.recorder_engine == RecorderEngine::Ffmpeg
+        {
+            self.request_stop_all_danmaku(recording::DanmakuStopReason::Disabled);
+            lock(&self.inner.danmaku_manual_stop).clear();
+        }
         if next.recorder_engine != previous.recorder_engine {
             self.recording_adopt_engine_rooms(next.recorder_engine);
         }
@@ -1800,6 +1850,7 @@ impl Backend {
         let max_concurrent = timing.max_concurrent.max(1) as usize;
         let mut active_count = lock(&self.inner.ffmpeg_active).len();
         let mut start_errors = Vec::new();
+        start_errors.extend(self.sync_danmaku_captures(&managed, &cache, &settings));
         for room in &managed {
             if !room.auto_record { continue; }
             if !cache.get(&room.room_id).is_some_and(|i| i.live_status == 1) {
@@ -2051,10 +2102,10 @@ impl Backend {
     }
 
     pub fn stop_recorder(&self) -> RecorderCached {
-        self.stop_recorder_inner(true)
+        self.stop_recorder_inner(true, true)
     }
 
-    fn stop_recorder_inner(&self, emit_events: bool) -> RecorderCached {
+    fn stop_recorder_inner(&self, emit_events: bool, stop_danmaku: bool) -> RecorderCached {
         let generation = self.inner.engine_generation.fetch_add(1, Ordering::SeqCst) + 1;
         let _ = generation;
         let engine = self.recorder_engine();
@@ -2081,6 +2132,15 @@ impl Backend {
         rec.cached.engine = engine;
         let cached = rec.cached.clone();
         drop(rec);
+        if stop_danmaku {
+            let reason = if self.inner.shutting_down.load(Ordering::SeqCst) {
+                recording::DanmakuStopReason::Interrupted
+            } else {
+                recording::DanmakuStopReason::Disabled
+            };
+            self.request_stop_all_danmaku(reason);
+            lock(&self.inner.danmaku_manual_stop).clear();
+        }
         if engine == RecorderEngine::Bililive {
             let reason = if self.inner.shutting_down.load(Ordering::SeqCst) {
                 recording::LiveEndReason::Interrupted
@@ -2254,6 +2314,7 @@ impl Backend {
         overrides: recording::RoomOverrides,
     ) -> Result<(), String> {
         let settings = lock(&self.inner.settings).clone();
+        let reenable_danmaku = overrides.danmaku_enabled == Some(true);
         recording::EffectiveConfig::resolve(&settings, &overrides).map_err(|errors| {
             format!(
                 "录制配置无效：{}",
@@ -2299,6 +2360,9 @@ impl Backend {
         };
         if let Some(err) = persist_error {
             return Err(format!("保存房间配置失败：{err}"));
+        }
+        if reenable_danmaku {
+            lock(&self.inner.danmaku_manual_stop).remove(&room_id);
         }
         self.inner.bump();
         Ok(())
@@ -2562,6 +2626,563 @@ impl Backend {
         Ok(count)
     }
 
+    /// Remove recorder handles whose worker ended naturally (retry exhaustion
+    /// or fatal error) and reap their thread. Their domain capture was already
+    /// finalized by the callback.
+    fn reap_danmaku(&self) {
+        let finished: Vec<DanmakuHandle> = {
+            let mut handles = lock(&self.inner.danmaku_handles);
+            let done: Vec<u32> = handles
+                .iter()
+                .filter(|(_, handle)| !handle.recorder.is_running())
+                .map(|(room_id, _)| *room_id)
+                .collect();
+            done.into_iter().filter_map(|room_id| handles.remove(&room_id)).collect()
+        };
+        for handle in finished {
+            let _ = handle.recorder.join();
+        }
+    }
+
+    /// Public manual start. The selected engine must be FFmpeg; v2 owns its
+    /// own danmaku capture and must not be doubled by the independent engine.
+    pub fn start_danmaku_capture(&self, room_id: u32) -> Result<String, String> {
+        if self.recorder_engine() != RecorderEngine::Ffmpeg {
+            return Err("独立弹幕引擎当前用于 FFmpeg 录制房间；录播姬请在引擎设置中启用其自带弹幕".into());
+        }
+        self.reap_danmaku();
+        if let Err(err) = self.recording_reconcile_orphaned_danmaku() {
+            self.inner.note_error(err);
+        }
+        let capture = self.start_danmaku_capture_inner(room_id, false)?;
+        lock(&self.inner.danmaku_manual_stop).remove(&room_id);
+        Ok(capture)
+    }
+
+    fn start_danmaku_capture_inner(&self, room_id: u32, automatic: bool) -> Result<String, String> {
+        self.reap_danmaku();
+        let _op = lock(&self.inner.danmaku_op_lock);
+        if self.inner.shutting_down.load(Ordering::SeqCst) {
+            return Err("应用正在退出，不能开始独立弹幕录制".into());
+        }
+        {
+            let runtime = lock(&self.inner.recorder);
+            if self.recorder_engine() != RecorderEngine::Ffmpeg
+                || !runtime.cached.running
+                || runtime.cached.engine != RecorderEngine::Ffmpeg
+            {
+                return Err("FFmpeg 录制引擎当前未运行，不能开始独立弹幕录制".into());
+            }
+        }
+        if lock(&self.inner.danmaku_handles).contains_key(&room_id) {
+            return Err(format!("直播间 {room_id} 已有弹幕录制在进行"));
+        }
+        let managed = lock(&self.inner.ffmpeg_rooms)
+            .iter()
+            .find(|room| room.room_id == room_id)
+            .cloned()
+            .ok_or_else(|| format!("FFmpeg 录制房间中没有直播间 {room_id}"))?;
+        let info = lock(&self.inner.room_cache).get(&room_id).cloned().unwrap_or_default();
+        if info.live_status != 1 {
+            return Err(format!("直播间 {room_id} 当前未开播，无法开始录制弹幕"));
+        }
+        let settings = lock(&self.inner.settings).clone();
+        let effective = recording::EffectiveConfig::resolve(
+            &settings,
+            &self.inner.recording_room_overrides(room_id),
+        )
+        .map_err(|errors| {
+            format!(
+                "直播间 {room_id} 的录制配置无效：{}",
+                errors.iter().map(ToString::to_string).collect::<Vec<_>>().join("；")
+            )
+        })?;
+        if automatic
+            && (!managed.auto_record
+                || info.live_status != 1
+                || !effective.danmaku_enabled.value
+                || lock(&self.inner.danmaku_manual_stop).contains_key(&room_id))
+        {
+            return Err("自动弹幕录制条件已变化".into());
+        }
+        let configured_root = PathBuf::from(&effective.records_dir.value);
+        let records_root = std::path::absolute(&configured_root).unwrap_or(configured_root);
+        // Danmaku output never shares a directory with video outputs, so file
+        // names cannot collide and users can locate XML separately.
+        let output_dir = records_root.join("danmaku").join(room_id.to_string());
+        ensure_dir(&output_dir).map_err(|err| format!("无法创建弹幕输出目录 {}：{err}", output_dir.display()))?;
+        {
+            let guard = lock(&self.inner.recording_store);
+            if let Some(store) = guard.as_ref() {
+                if store.danmaku_captures.iter().any(|capture| {
+                    capture.room_id == room_id
+                        && capture.session_id.is_empty()
+                        && capture.state != recording::DanmakuCaptureState::Stopped
+                }) {
+                    return Err(format!("直播间 {room_id} 已有弹幕捕获正在启动或进行，请稍候"));
+                }
+            }
+        }
+        let room_name = if !info.uname.trim().is_empty() {
+            info.uname.trim().to_string()
+        } else if !managed.name.trim().is_empty() {
+            managed.name.trim().to_string()
+        } else {
+            format!("直播间 {room_id}")
+        };
+        let title = if !info.title.trim().is_empty() { info.title.clone() } else { managed.title.clone() };
+        let capture_id = uuid::Uuid::new_v4().to_string();
+        let media_id = uuid::Uuid::new_v4().to_string();
+        let started_at = now();
+        // The release gate is opened only after the domain rows and runtime
+        // handle exist. A fast failing recorder therefore cannot race startup.
+        let gate = Arc::new(DanmakuStartGate::new());
+        let stop_reason = Arc::new(Mutex::new(recording::DanmakuStopReason::Disabled));
+        let weak = Arc::downgrade(&self.inner);
+        let callback_gate = gate.clone();
+        let callback_capture = capture_id.clone();
+        let callback_media = media_id.clone();
+        let callback_reason = stop_reason.clone();
+        let on_event = move |event: bililiveloom_danmaku::RecorderEvent| {
+            callback_gate.wait();
+            if let Some(inner) = weak.upgrade() {
+                Backend { inner }.recording_on_danmaku_event(
+                    &callback_capture,
+                    &callback_media,
+                    &callback_reason,
+                    &event,
+                );
+            }
+        };
+        let config = bililiveloom_danmaku::RecorderConfig::new(
+            room_id as u64,
+            room_name.clone(),
+            output_dir.clone(),
+        );
+        let recorder = bililiveloom_danmaku::Recorder::start_with_callback(config, on_event)
+            .map_err(|err| format!("无法启动独立弹幕录制：{err}"))?;
+        let file_path = recorder.output_path().to_path_buf();
+        let persist_error = {
+            let mut guard = lock(&self.inner.recording_store);
+            match guard.as_mut() {
+                None => Some("录制领域存储未加载，无法登记弹幕捕获".to_string()),
+                Some(store) => {
+                    let mut next = store.clone();
+                    if !next.rooms.iter().any(|room| room.room_id == room_id) {
+                        let mut room = recording::Room::new(room_id, managed.auto_record, started_at);
+                        room.name = managed.name.clone();
+                        room.title = title.clone();
+                        next.rooms.push(room);
+                    }
+                    let mut capture = recording::DanmakuCapture::independent(
+                        capture_id.clone(),
+                        room_id,
+                        started_at,
+                    );
+                    capture.media_files.push(media_id.clone());
+                    let relative = file_path
+                        .strip_prefix(&records_root)
+                        .unwrap_or(&file_path)
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    let media = recording::MediaFile::new(
+                        media_id.clone(),
+                        String::new(),
+                        recording::MediaFileOwner::danmaku_capture(capture_id.clone()),
+                        recording::MediaFileKind::Danmaku,
+                        file_path.to_string_lossy().into_owned(),
+                        relative,
+                        started_at,
+                    );
+                    next.danmaku_captures.push(capture);
+                    next.media_files.push(media);
+                    next.prune_finished_sessions(recording::store::FINISHED_SESSION_HISTORY_LIMIT);
+                    match next.save(&self.inner.data_dir) {
+                        Ok(()) => {
+                            *store = next;
+                            None
+                        }
+                        Err(err) => Some(format!("保存弹幕捕获记录失败：{err}")),
+                    }
+                }
+            }
+        };
+        if let Some(err) = persist_error {
+            gate.release();
+            recorder.stop();
+            let _ = recorder.join();
+            return Err(err);
+        }
+        let handle = DanmakuHandle {
+            recorder,
+            automatic,
+            stop_reason,
+        };
+        lock(&self.inner.danmaku_handles).insert(room_id, handle);
+        gate.release();
+        self.inner.bump();
+        Ok(capture_id)
+    }
+
+    /// Request a non-blocking stop. The handle stays in the map until
+    /// `reap_danmaku` observes that the worker has finished, so another start
+    /// cannot race finalization and no per-stop thread is created.
+    pub fn stop_danmaku_capture(&self, room_id: u32) -> Result<(), String> {
+        lock(&self.inner.danmaku_manual_stop).insert(room_id, ());
+        match self.request_stop_danmaku(room_id, recording::DanmakuStopReason::Disabled) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                lock(&self.inner.danmaku_manual_stop).remove(&room_id);
+                Err(err)
+            }
+        }
+    }
+
+    fn request_stop_danmaku(&self, room_id: u32, reason: recording::DanmakuStopReason) -> Result<(), String> {
+        let _op = lock(&self.inner.danmaku_op_lock);
+        let handles = lock(&self.inner.danmaku_handles);
+        let Some(handle) = handles.get(&room_id) else {
+            return Err(format!("直播间 {room_id} 没有正在进行的独立弹幕录制"));
+        };
+        *handle.stop_reason.lock().unwrap_or_else(|p| p.into_inner()) = reason;
+        if !handle.recorder.is_stop_requested() {
+            handle.recorder.stop();
+        }
+        self.inner.bump();
+        Ok(())
+    }
+
+    fn request_stop_all_danmaku(&self, reason: recording::DanmakuStopReason) {
+        let _op = lock(&self.inner.danmaku_op_lock);
+        let handles = lock(&self.inner.danmaku_handles);
+        if handles.is_empty() {
+            return;
+        }
+        for handle in handles.values() {
+            *handle.stop_reason.lock().unwrap_or_else(|p| p.into_inner()) = reason;
+            if !handle.recorder.is_stop_requested() {
+                handle.recorder.stop();
+            }
+        }
+        drop(handles);
+        self.inner.bump();
+    }
+
+    /// Shutdown path: request stop and wait briefly for XML finalization. If a
+    /// worker is stuck in the documented non-interruptible OS DNS lookup, the
+    /// join continues on a detached thread and shutdown is not hung forever.
+    fn stop_all_danmaku_and_wait(
+        &self,
+        reason: recording::DanmakuStopReason,
+        wait: Duration,
+    ) {
+        let handles: Vec<DanmakuHandle> = {
+            let _op = lock(&self.inner.danmaku_op_lock);
+            lock(&self.inner.danmaku_handles)
+                .drain()
+                .map(|(_, handle)| handle)
+                .collect()
+        };
+        if handles.is_empty() {
+            return;
+        }
+        let mut stopping = Vec::with_capacity(handles.len());
+        for handle in handles {
+            *handle.stop_reason.lock().unwrap_or_else(|p| p.into_inner()) = reason;
+            handle.recorder.stop();
+            stopping.push(handle);
+        }
+        let (done, wait_for_done) = std::sync::mpsc::channel::<()>();
+        let _ = thread::Builder::new()
+            .name("blt-danmaku-shutdown".into())
+            .spawn(move || {
+                for handle in stopping {
+                    let _ = handle.recorder.join();
+                }
+                let _ = done.send(());
+            });
+        let _ = wait_for_done.recv_timeout(wait);
+    }
+
+    /// Keep independent captures aligned with live state and automatic room
+    /// settings. Video attempt success/failure is deliberately irrelevant.
+    fn sync_danmaku_captures(
+        &self,
+        managed: &[FfmpegManagedRoom],
+        cache: &HashMap<u32, LiveRoomInfo>,
+        settings: &Settings,
+    ) -> Vec<String> {
+        self.reap_danmaku();
+        let active: Vec<(u32, bool, bool)> = lock(&self.inner.danmaku_handles)
+            .iter()
+            .map(|(room_id, handle)| {
+                (
+                    *room_id,
+                    handle.automatic,
+                    handle.recorder.is_stop_requested(),
+                )
+            })
+            .collect();
+        let mut errors = Vec::new();
+        for (room_id, automatic, stopping) in active {
+            if stopping {
+                continue;
+            }
+            let Some(room) = managed.iter().find(|room| room.room_id == room_id) else {
+                let _ = self.request_stop_danmaku(room_id, recording::DanmakuStopReason::Disabled);
+                continue;
+            };
+            let live = cache.get(&room_id).is_some_and(|info| info.live_status == 1);
+            if !live {
+                let _ = self.request_stop_danmaku(room_id, recording::DanmakuStopReason::Offline);
+                lock(&self.inner.danmaku_manual_stop).remove(&room_id);
+                continue;
+            }
+            if automatic {
+                let enabled = recording::EffectiveConfig::resolve(
+                    settings,
+                    &self.inner.recording_room_overrides(room_id),
+                )
+                .map(|config| config.danmaku_enabled.value)
+                .unwrap_or(false);
+                if !room.auto_record || !enabled {
+                    let _ = self.request_stop_danmaku(room_id, recording::DanmakuStopReason::Disabled);
+                }
+            }
+        }
+        for room in managed {
+            if !room.auto_record
+                || lock(&self.inner.recorder).cached.running == false
+                || self.inner.shutting_down.load(Ordering::SeqCst)
+            {
+                continue;
+            }
+            if !cache.get(&room.room_id).is_some_and(|info| info.live_status == 1) {
+                lock(&self.inner.danmaku_manual_stop).remove(&room.room_id);
+                continue;
+            }
+            let enabled = recording::EffectiveConfig::resolve(
+                settings,
+                &self.inner.recording_room_overrides(room.room_id),
+            )
+            .map(|config| config.danmaku_enabled.value)
+            .unwrap_or(false);
+            if !enabled
+                || lock(&self.inner.danmaku_handles).contains_key(&room.room_id)
+                || lock(&self.inner.danmaku_manual_stop).contains_key(&room.room_id)
+            {
+                continue;
+            }
+            if let Err(err) = self.start_danmaku_capture_inner(room.room_id, true) {
+                // A previous capture may still be finalizing; retry next tick.
+                if !err.contains("已有弹幕捕获") {
+                    errors.push(format!("直播间 {}：{err}", room.room_id));
+                }
+            }
+        }
+        if let Err(err) = self.recording_reconcile_orphaned_danmaku() {
+            errors.push(err);
+        }
+        errors
+    }
+
+    /// A stopped worker whose final "Stopped" callback could not be persisted
+    /// has no further event to retry. Once its handle is gone, reconcile that
+    /// capture to a failed terminal state so the room can start again without
+    /// an application restart.
+    fn recording_reconcile_orphaned_danmaku(&self) -> Result<(), String> {
+        let _op = lock(&self.inner.danmaku_op_lock);
+        let live_rooms: std::collections::HashSet<u32> =
+            lock(&self.inner.danmaku_handles).keys().copied().collect();
+        let stamp = now();
+        let error = {
+            let mut guard = lock(&self.inner.recording_store);
+            let Some(store) = guard.as_mut() else { return Ok(()) };
+            let mut next = store.clone();
+            let mut changed = false;
+            let orphan_captures: Vec<(String, Vec<String>)> = next
+                .danmaku_captures
+                .iter()
+                .filter(|capture| {
+                    capture.session_id.is_empty()
+                        && capture.state != recording::DanmakuCaptureState::Stopped
+                        && !live_rooms.contains(&capture.room_id)
+                })
+                .map(|capture| (capture.id.clone(), capture.media_files.clone()))
+                .collect();
+            for (capture_id, media_ids) in orphan_captures {
+                if let Some(capture) = next.danmaku_captures.iter_mut().find(|capture| capture.id == capture_id) {
+                    capture.last_error = Some("弹幕进程未回报可持久化的结束状态，已按中断收尾".into());
+                    if capture.stop(recording::DanmakuStopReason::Error, stamp).is_ok() {
+                        changed = true;
+                    }
+                }
+                for media_id in media_ids {
+                    if let Some(media) = next.media_files.iter_mut().find(|media| media.id == media_id) {
+                        if !media.state.is_terminal() {
+                            if matches!(
+                                media.state,
+                                recording::MediaFileState::Opening | recording::MediaFileState::Writing
+                            ) {
+                                let _ = media.begin_finalizing();
+                            }
+                            if media.state == recording::MediaFileState::Finalizing
+                                && media.fail(stamp, "未能确认该弹幕 XML 已完整关闭").is_ok()
+                            {
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if changed {
+                next.prune_finished_standalone_danmaku(
+                    recording::store::FINISHED_SESSION_HISTORY_LIMIT,
+                );
+                match next.save(&self.inner.data_dir) {
+                    Ok(()) => {
+                        *store = next;
+                        None
+                    }
+                    Err(err) => Some(format!("保存弹幕捕获恢复状态失败：{err}")),
+                }
+            } else {
+                None
+            }
+        };
+        drop(_op);
+        if error.is_none() {
+            self.inner.bump();
+        }
+        error.map_or(Ok(()), Err)
+    }
+
+    fn recording_on_danmaku_event(
+        &self,
+        capture_id: &str,
+        media_id: &str,
+        stop_reason: &Arc<Mutex<recording::DanmakuStopReason>>,
+        event: &bililiveloom_danmaku::RecorderEvent,
+    ) {
+        use bililiveloom_danmaku::RecorderEvent;
+        let mut guard = lock(&self.inner.recording_store);
+        let Some(store) = guard.as_mut() else { return };
+        let mut next = store.clone();
+        let mut changed = false;
+        let mut error = None;
+        let finished_at = now();
+        match event {
+            RecorderEvent::Connecting { .. } => {}
+            RecorderEvent::Connected { .. } => {
+                if let Some(capture) = next.danmaku_captures.iter_mut().find(|capture| capture.id == capture_id) {
+                    if capture.state != recording::DanmakuCaptureState::Receiving {
+                        if let Err(err) = capture.mark_connected() {
+                            error = Some(format!("弹幕捕获状态更新失败：{err}"));
+                        } else {
+                            changed = true;
+                        }
+                    }
+                }
+                if let Some(media) = next.media_files.iter_mut().find(|media| media.id == media_id) {
+                    if media.state == recording::MediaFileState::Opening {
+                        if let Err(err) = media.mark_writing() {
+                            error = Some(format!("弹幕文件状态更新失败：{err}"));
+                        } else {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            RecorderEvent::Disconnected { reason, .. } => {
+                if let Some(capture) = next.danmaku_captures.iter_mut().find(|capture| capture.id == capture_id) {
+                    if !matches!(
+                        capture.state,
+                        recording::DanmakuCaptureState::Reconnecting
+                            | recording::DanmakuCaptureState::Stopped
+                    ) {
+                        if let Err(err) = capture.begin_reconnecting(reason.to_string()) {
+                            error = Some(format!("弹幕重连状态更新失败：{err}"));
+                        } else {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            RecorderEvent::Stopped { reason, last_error, .. } => {
+                let finalization_failed = matches!(reason, bililiveloom_danmaku::StopReason::Fatal);
+                let mapped = match reason {
+                    bililiveloom_danmaku::StopReason::Requested => {
+                        *stop_reason.lock().unwrap_or_else(|p| p.into_inner())
+                    }
+                    bililiveloom_danmaku::StopReason::RetriesExhausted
+                    | bililiveloom_danmaku::StopReason::Fatal => recording::DanmakuStopReason::Error,
+                };
+                if let Some(capture) = next.danmaku_captures.iter_mut().find(|capture| capture.id == capture_id) {
+                    if capture.state != recording::DanmakuCaptureState::Stopped {
+                        if let Some(message) = last_error {
+                            capture.last_error = Some(message.clone());
+                        }
+                        if let Err(err) = capture.stop(mapped, finished_at) {
+                            error = Some(format!("弹幕捕获收尾失败：{err}"));
+                        } else {
+                            changed = true;
+                        }
+                    }
+                }
+                if let Some(media) = next.media_files.iter_mut().find(|media| media.id == media_id) {
+                    if !media.state.is_terminal() {
+                        if matches!(
+                            media.state,
+                            recording::MediaFileState::Opening | recording::MediaFileState::Writing
+                        ) {
+                            if let Err(err) = media.begin_finalizing() {
+                                error = Some(format!("弹幕文件无法进入校验：{err}"));
+                            }
+                        }
+                        if media.state == recording::MediaFileState::Finalizing {
+                            let size = fs::metadata(&media.path).ok().map(|meta| meta.len()).unwrap_or(0);
+                            let outcome = if finalization_failed {
+                                media.fail(
+                                    finished_at,
+                                    last_error
+                                        .clone()
+                                        .unwrap_or_else(|| "弹幕 XML 最终写入失败".into()),
+                                )
+                            } else if size > 0 {
+                                media.close(finished_at, size, None)
+                            } else {
+                                media.fail(finished_at, "弹幕录制结束时没有生成有效 XML 文件")
+                            };
+                            if let Err(err) = outcome {
+                                error = Some(format!("弹幕文件收尾失败：{err}"));
+                            } else {
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                next.prune_finished_standalone_danmaku(
+                    recording::store::FINISHED_SESSION_HISTORY_LIMIT,
+                );
+            }
+        }
+        if changed && error.is_none() {
+            match next.save(&self.inner.data_dir) {
+                Ok(()) => {
+                    *store = next;
+                    drop(guard);
+                    self.inner.bump();
+                    return;
+                }
+                Err(err) => error = Some(format!("保存弹幕捕获状态失败：{err}")),
+            }
+        }
+        drop(guard);
+        if let Some(err) = error {
+            self.inner.note_error(err);
+        }
+    }
+
     fn ffmpeg_add_room(&self, reference: &str, auto_record: bool) -> Result<RecorderRoom, String> {
         let room_id = parse_room_reference(reference)?;
         let info = fetch_room_info(room_id).ok();
@@ -2629,6 +3250,8 @@ impl Backend {
         if !lock(&self.inner.v2_rooms).iter().any(|room| room.room_id == room_id) {
             self.recording_remove_room(room_id);
         }
+        let _ = self.request_stop_danmaku(room_id, recording::DanmakuStopReason::Disabled);
+        lock(&self.inner.danmaku_manual_stop).remove(&room_id);
         let _ = self.ffmpeg_stop_active(Some(room_id));
         lock(&self.inner.ffmpeg_manual_stop).remove(&room_id);
         lock(&self.inner.room_cache).remove(&room_id);
@@ -2645,6 +3268,7 @@ impl Backend {
             let _ = write_json(&ffmpeg_rooms_path(&self.inner.data_dir), &*rooms);
         }
         if auto_record { lock(&self.inner.ffmpeg_manual_stop).remove(&room_id); }
+        if auto_record { lock(&self.inner.danmaku_manual_stop).remove(&room_id); }
         self.recording_upsert_room(room_id, auto_record, None, None);
         self.ffmpeg_update_cached();
         self.inner.bump();
@@ -3727,7 +4351,11 @@ impl Backend {
         while started.elapsed() < Duration::from_millis(1200) && !lock(&self.inner.running).is_empty() {
             thread::sleep(Duration::from_millis(40));
         }
-        let _ = self.stop_recorder_inner(false);
+        self.stop_all_danmaku_and_wait(
+            recording::DanmakuStopReason::Interrupted,
+            Duration::from_secs(3),
+        );
+        let _ = self.stop_recorder_inner(false, true);
         let _ = self.stop_webhook();
     }
 }
@@ -5560,6 +6188,319 @@ mod tests {
     }
 
     #[test]
+    fn independent_danmaku_callbacks_update_standalone_capture_and_xml_media() {
+        let (b, dir) = backend();
+        let capture_id = "capture-callback-test".to_string();
+        let media_id = "media-callback-test".to_string();
+        let xml = dir.join("danmaku.xml");
+        std::fs::write(&xml, b"<i></i>").unwrap();
+        {
+            let mut guard = lock(&b.inner.recording_store);
+            let store = guard.as_mut().unwrap();
+            let mut capture = recording::DanmakuCapture::independent(&capture_id, 5440, now());
+            capture.media_files.push(media_id.clone());
+            let media = recording::MediaFile::new(
+                &media_id,
+                "",
+                recording::MediaFileOwner::danmaku_capture(&capture_id),
+                recording::MediaFileKind::Danmaku,
+                xml.to_string_lossy().into_owned(),
+                "danmaku.xml",
+                now(),
+            );
+            store.danmaku_captures.push(capture);
+            store.media_files.push(media);
+            store.save(&b.inner.data_dir).unwrap();
+        }
+        let stop_reason = Arc::new(Mutex::new(recording::DanmakuStopReason::Disabled));
+        use bililiveloom_danmaku::{DisconnectReason, RecorderEvent, StopReason};
+        b.recording_on_danmaku_event(
+            &capture_id,
+            &media_id,
+            &stop_reason,
+            &RecorderEvent::Connected {
+                room_id: 5440,
+                attempt: 1,
+                endpoint: "wss://example.invalid/sub".into(),
+                file_path: xml.clone(),
+                origin_unix_ms: 1_700_000_000_000,
+            },
+        );
+        let snap = b.snapshot();
+        assert_eq!(snap.recording.danmaku_captures[0].state, recording::DanmakuCaptureState::Receiving);
+        assert_eq!(snap.recording.media_files[0].state, recording::MediaFileState::Writing);
+        b.recording_on_danmaku_event(
+            &capture_id,
+            &media_id,
+            &stop_reason,
+            &RecorderEvent::Disconnected {
+                room_id: 5440,
+                attempt: 1,
+                reason: DisconnectReason::UpstreamClosed,
+                retry_in: Some(Duration::from_secs(1)),
+            },
+        );
+        let snap = b.snapshot();
+        assert_eq!(snap.recording.danmaku_captures[0].state, recording::DanmakuCaptureState::Reconnecting);
+        assert_eq!(snap.recording.danmaku_captures[0].reconnect_count, 1);
+        b.recording_on_danmaku_event(
+            &capture_id,
+            &media_id,
+            &stop_reason,
+            &RecorderEvent::Stopped {
+                room_id: 5440,
+                file_path: xml.clone(),
+                origin_unix_ms: 1_700_000_000_000,
+                messages: 1,
+                reason: StopReason::Requested,
+                attempts: 1,
+                last_error: None,
+            },
+        );
+        let snap = b.snapshot();
+        assert_eq!(snap.recording.danmaku_captures[0].state, recording::DanmakuCaptureState::Stopped);
+        assert_eq!(snap.recording.danmaku_captures[0].stop_reason, Some(recording::DanmakuStopReason::Disabled));
+        assert_eq!(snap.recording.media_files[0].state, recording::MediaFileState::Closed);
+        assert_eq!(snap.recording.media_files[0].size_bytes, 7);
+        assert!(b.snapshot().recording.validate().is_empty());
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn independent_danmaku_start_is_guarded_by_engine_room_and_live_state() {
+        let (b, dir) = backend();
+        let mut settings = b.snapshot().settings;
+        settings.recorder_engine = RecorderEngine::Bililive;
+        b.save_settings(settings.clone()).unwrap();
+        let err = b.start_danmaku_capture(5440).unwrap_err();
+        assert!(err.contains("FFmpeg"), "{err}");
+        settings.recorder_engine = RecorderEngine::Ffmpeg;
+        b.save_settings(settings).unwrap();
+        {
+            let mut runtime = lock(&b.inner.recorder);
+            runtime.cached.running = true;
+            runtime.cached.engine = RecorderEngine::Ffmpeg;
+        }
+        lock(&b.inner.ffmpeg_rooms).push(FfmpegManagedRoom {
+            room_id: 5440,
+            auto_record: true,
+            name: "主播".into(),
+            title: "标题".into(),
+        });
+        let err = b.start_danmaku_capture(5440).unwrap_err();
+        assert!(err.contains("未开播"), "{err}");
+        let err = b.stop_danmaku_capture(5440).unwrap_err();
+        assert!(err.contains("没有正在进行的独立弹幕录制"), "{err}");
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn independent_danmaku_start_rechecks_that_ffmpeg_is_actually_running() {
+        let (b, dir) = backend();
+        let mut settings = b.snapshot().settings;
+        settings.recorder_engine = RecorderEngine::Ffmpeg;
+        b.save_settings(settings).unwrap();
+        lock(&b.inner.ffmpeg_rooms).push(FfmpegManagedRoom {
+            room_id: 5440,
+            auto_record: true,
+            name: "主播".into(),
+            title: "标题".into(),
+        });
+        let mut info = LiveRoomInfo::default();
+        info.room_id = 5440;
+        info.live_status = 1;
+        lock(&b.inner.room_cache).insert(5440, info);
+        let err = b.start_danmaku_capture(5440).unwrap_err();
+        assert!(err.contains("未运行"), "public guard passes but in-lock check must fail: {err}");
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn same_engine_ffmpeg_restart_preserves_independent_danmaku_state() {
+        let (b, dir) = backend();
+        let mut settings = b.snapshot().settings;
+        settings.recorder_engine = RecorderEngine::Ffmpeg;
+        b.save_settings(settings).unwrap();
+        lock(&b.inner.danmaku_manual_stop).insert(5440, ());
+        // Unrelated recording-setting changes restart FFmpeg but must not stop
+        // or resurrect independent danmaku captures.
+        b.stop_recorder_inner(true, false);
+        assert!(
+            lock(&b.inner.danmaku_manual_stop).contains_key(&5440),
+            "manual stop suppression survives a same-engine restart"
+        );
+        // An explicit engine switch/user stop still clears suppression.
+        b.stop_recorder_inner(true, true);
+        assert!(!lock(&b.inner.danmaku_manual_stop).contains_key(&5440));
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn orphaned_danmaku_capture_is_reconciled_without_restart() {
+        let (b, dir) = backend();
+        let xml = dir.join("orphan.xml");
+        std::fs::write(&xml, b"<i>partial").unwrap();
+        {
+            let mut guard = lock(&b.inner.recording_store);
+            let store = guard.as_mut().unwrap();
+            let mut capture = recording::DanmakuCapture::independent("orphan-capture", 5440, now());
+            capture.media_files.push("orphan-media".into());
+            store.danmaku_captures.push(capture);
+            store.media_files.push(recording::MediaFile::new(
+                "orphan-media",
+                "",
+                recording::MediaFileOwner::danmaku_capture("orphan-capture"),
+                recording::MediaFileKind::Danmaku,
+                xml.to_string_lossy().into_owned(),
+                "orphan.xml",
+                now(),
+            ));
+            store.save(&b.inner.data_dir).unwrap();
+        }
+        b.recording_reconcile_orphaned_danmaku().unwrap();
+        let snap = b.snapshot();
+        assert_eq!(snap.recording.danmaku_captures[0].state, recording::DanmakuCaptureState::Stopped);
+        assert_eq!(snap.recording.danmaku_captures[0].stop_reason, Some(recording::DanmakuStopReason::Error));
+        assert!(snap.recording.danmaku_captures[0].last_error.is_some());
+        assert_eq!(snap.recording.media_files[0].state, recording::MediaFileState::Failed);
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fatal_danmaku_xml_finalization_does_not_mark_media_closed() {
+        let (b, dir) = backend();
+        let xml = dir.join("fatal.xml");
+        std::fs::write(&xml, b"<i><d>partial").unwrap();
+        {
+            let mut guard = lock(&b.inner.recording_store);
+            let store = guard.as_mut().unwrap();
+            let capture_id = "fatal-capture";
+            let media_id = "fatal-media";
+            let mut capture = recording::DanmakuCapture::independent(capture_id, 5440, now());
+            capture.media_files.push(media_id.into());
+            capture.mark_connected().unwrap();
+            store.danmaku_captures.push(capture);
+            let mut media = recording::MediaFile::new(
+                media_id,
+                "",
+                recording::MediaFileOwner::danmaku_capture(capture_id),
+                recording::MediaFileKind::Danmaku,
+                xml.to_string_lossy().into_owned(),
+                "fatal.xml",
+                now(),
+            );
+            media.mark_writing().unwrap();
+            store.media_files.push(media);
+            store.save(&b.inner.data_dir).unwrap();
+        }
+        let stop_reason = Arc::new(Mutex::new(recording::DanmakuStopReason::Disabled));
+        b.recording_on_danmaku_event(
+            "fatal-capture",
+            "fatal-media",
+            &stop_reason,
+            &bililiveloom_danmaku::RecorderEvent::Stopped {
+                room_id: 5440,
+                file_path: xml.clone(),
+                origin_unix_ms: 1,
+                messages: 0,
+                reason: bililiveloom_danmaku::StopReason::Fatal,
+                attempts: 1,
+                last_error: Some("closing tag flush failed".into()),
+            },
+        );
+        let snap = b.snapshot();
+        assert_eq!(snap.recording.danmaku_captures[0].stop_reason, Some(recording::DanmakuStopReason::Error));
+        assert_eq!(snap.recording.media_files[0].state, recording::MediaFileState::Failed);
+        assert!(std::fs::metadata(&xml).unwrap().len() > 0, "a non-empty but unfinalized XML must still be Failed");
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "requires a live public room; set BLT_LIVE_DANMAKU_ROOM to its real room id"]
+    fn live_independent_danmaku_capture_roundtrip_against_public_room() {
+        let Ok(room_id) = std::env::var("BLT_LIVE_DANMAKU_ROOM")
+            .ok()
+            .and_then(|value| value.trim().parse::<u32>().ok())
+            .filter(|room_id| *room_id > 0)
+            .ok_or(())
+        else {
+            eprintln!("skip: set BLT_LIVE_DANMAKU_ROOM to a currently live public room id");
+            return;
+        };
+        let (b, dir) = backend();
+        let mut settings = b.snapshot().settings;
+        settings.recorder_engine = RecorderEngine::Ffmpeg;
+        b.save_settings(settings).unwrap();
+        lock(&b.inner.ffmpeg_rooms).push(FfmpegManagedRoom {
+            room_id,
+            auto_record: true,
+            name: "弹幕联调".into(),
+            title: String::new(),
+        });
+        let mut info = LiveRoomInfo::default();
+        info.room_id = room_id;
+        info.uname = "弹幕联调".into();
+        info.live_status = 1;
+        lock(&b.inner.room_cache).insert(room_id, info);
+        b.start_danmaku_capture(room_id).expect("start independent danmaku capture");
+        let mut connected = false;
+        for _ in 0..600 {
+            let snap = b.snapshot();
+            if snap.recording.danmaku_captures.iter().any(|capture| {
+                capture.room_id == room_id
+                    && capture.state == recording::DanmakuCaptureState::Receiving
+            }) {
+                connected = true;
+                break;
+            }
+            if snap.recording.danmaku_captures.iter().any(|capture| {
+                capture.room_id == room_id
+                    && capture.state == recording::DanmakuCaptureState::Stopped
+            }) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        let before_stop = b.snapshot();
+        if !connected {
+            b.shutdown();
+            let _ = std::fs::remove_dir_all(&dir);
+            panic!(
+                "independent danmaku did not connect: {:?}",
+                before_stop.recording.danmaku_captures
+            );
+        }
+        b.stop_danmaku_capture(room_id).unwrap();
+        let mut stopped = false;
+        for _ in 0..300 {
+            if b.snapshot().recording.danmaku_captures.iter().any(|capture| {
+                capture.room_id == room_id
+                    && capture.state == recording::DanmakuCaptureState::Stopped
+            }) {
+                stopped = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(stopped, "stop request must finalize the capture");
+        let snap = b.snapshot();
+        let capture = snap.recording.danmaku_captures.iter().find(|capture| capture.room_id == room_id).unwrap();
+        assert!(capture.session_id.is_empty(), "independent capture must not depend on a video session");
+        let media = snap.recording.media_files.iter().find(|media| capture.media_files.contains(&media.id)).unwrap();
+        assert!(std::path::Path::new(&media.path).is_file());
+        assert!(std::fs::metadata(&media.path).unwrap().len() > 0);
+        assert_eq!(media.state, recording::MediaFileState::Closed);
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn second_backend_on_same_data_dir_is_rejected_and_lock_is_released_on_drop() {
         let (b, dir) = backend();
         let err = Backend::open(&dir).err().expect("second instance must be rejected");
@@ -5601,7 +6542,7 @@ mod tests {
         external["type"] = json!("recording.output.closed");
         b.inner
             .clone()
-            .ingest_webhook(WEBHOOK_PATH, external)
+            .ingest_webhook(crate::webhook::WEBHOOK_PATH, external)
             .unwrap();
         let external_event = b.snapshot().live.events.last().cloned().unwrap();
         assert_eq!(external_event.records_root, None);

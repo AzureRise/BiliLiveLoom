@@ -389,6 +389,7 @@ name = "bililiveloom-core"
 version = "0.1.0-alpha-1227"
 dependencies = [
  "base64",
+ "bililiveloom-danmaku",
  "chrono",
  "png",
  "ring",
