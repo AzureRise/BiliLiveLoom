@@ -50,7 +50,16 @@ pub fn merge_listed_accounts(
         let previous = by_key
             .get(&(name, platform.key()))
             .copied()
-            .filter(|account| item.uid.is_some() && account.uid == item.uid);
+            .filter(|account| match (account.uid, item.uid) {
+                // A proven match needs a UID on both sides.
+                (Some(previous_uid), Some(uid)) => previous_uid == uid,
+                // Two listings without UIDs keep the same unusable placeholder
+                // id instead of rotating it on every task-start refresh. It
+                // can never satisfy account validation because its status is
+                // "unverified" and is_usable() requires a known UID.
+                (None, None) => true,
+                _ => false,
+            });
         accounts.push(Account {
             id: previous
                 .map(|account| account.id.clone())
@@ -60,8 +69,16 @@ pub fn merge_listed_accounts(
             backend_key: name.to_string(),
             uid: item.uid,
             nickname: item.nickname.clone().unwrap_or_default(),
-            avatar: previous.map(|account| account.avatar.clone()).unwrap_or_default(),
-            status: item.status.clone(),
+            avatar: if item.uid.is_some() {
+                previous.map(|account| account.avatar.clone()).unwrap_or_default()
+            } else {
+                String::new()
+            },
+            status: if item.uid.is_some() {
+                item.status.clone()
+            } else {
+                "unverified".into()
+            },
             expires_at: item.expires_at,
             expires_at_iso: item.expires_at_iso.clone(),
             active: item.active,
@@ -176,6 +193,13 @@ mod tests {
         unknown_uid_listing.uid = None;
         let unknown = merge_listed_accounts(&existing.accounts, &[unknown_uid_listing], false, now);
         assert_ne!(unknown.accounts[0].id, old_id, "missing UID must not preserve an unproven identity");
+        assert_eq!(unknown.accounts[0].status, "unverified");
+        assert!(!unknown.accounts[0].is_usable(), "an account without a verified UID must never run account-bound work");
+        let mut still_unknown = listed("main", "original", "valid");
+        still_unknown.uid = None;
+        let repeated = merge_listed_accounts(&unknown.accounts, &[still_unknown], false, now);
+        assert_eq!(repeated.accounts[0].id, unknown.accounts[0].id, "a repeated uid-less listing must not rotate the unusable placeholder id");
+        assert!(!repeated.accounts[0].is_usable());
         existing.accounts[0].uid = Some(42);
         let unchanged = merge_listed_accounts(&existing.accounts, &[listed("main", "renamed", "valid")], false, now);
         assert_eq!(unchanged.accounts[0].id, old_id, "same key and UID keep the id");

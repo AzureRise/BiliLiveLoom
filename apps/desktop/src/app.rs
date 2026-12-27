@@ -69,6 +69,9 @@ pub struct DesktopApp {
     pub backend: Backend,
     pub snapshot: AppSnapshot,
     pub last_rev: u64,
+    /// Last backend-level warning already shown, so a persistent condition
+    /// does not spam toasts every frame.
+    pub last_state_error: Option<String>,
     pub page: Page,
     pub previous_page: Page,
     pub sidebar_media_open: bool,
@@ -136,6 +139,7 @@ impl DesktopApp {
             backend,
             snapshot,
             last_rev: 0,
+            last_state_error: None,
             page: Page::Dashboard,
             previous_page: Page::Dashboard,
             sidebar_media_open: false,
@@ -231,8 +235,16 @@ impl DesktopApp {
     pub fn refresh_snapshot(&mut self) -> bool {
         let rev = self.backend.revision();
         if rev != self.last_rev {
-            self.snapshot = self.backend.snapshot();
+            let snapshot = self.backend.snapshot();
+            let state_error = snapshot.state_error.clone();
+            self.snapshot = snapshot;
             self.last_rev = rev;
+            if state_error.is_some() && state_error != self.last_state_error {
+                if let Some(message) = &state_error {
+                    self.async_rt.toast("后台状态提醒", message.clone(), ToastTone::Danger);
+                }
+            }
+            self.last_state_error = state_error;
             return true;
         }
         false

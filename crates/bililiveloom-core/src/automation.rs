@@ -98,6 +98,16 @@ pub fn event_file_path(event: &WebhookEvent, records_dir: &Path) -> Option<PathB
 /// to absolute files outside the recorder workspace. Paths with `..` are
 /// always rejected, and inside-workspace paths are accepted regardless.
 pub fn event_file_path_with_policy(event: &WebhookEvent, records_dir: &Path, allow_external: bool) -> Option<PathBuf> {
+    // In-process FFmpeg events may come from a room-specific recording root.
+    // That root is set by our own emitter (never by an external payload); use
+    // it as the base for this event so an override outside the global records
+    // directory remains usable. External events leave it empty.
+    let event_root = event
+        .records_root
+        .as_deref()
+        .filter(|root| !root.trim().is_empty())
+        .map(PathBuf::from);
+    let root = event_root.as_deref().unwrap_or(records_dir);
     // WebHook payloads are untrusted input. A relative path must stay inside
     // the configured recorder workspace: no absolute/root/prefix components and
     // no `..` traversal. This blocks a forged event from turning an automation
@@ -117,11 +127,11 @@ pub fn event_file_path_with_policy(event: &WebhookEvent, records_dir: &Path, all
         if !p.is_absolute() || p.components().any(|c| matches!(c, Component::ParentDir)) {
             return None;
         }
-        let inside = p.strip_prefix(records_dir).is_ok();
+        let inside = p.strip_prefix(root).is_ok() || p.strip_prefix(records_dir).is_ok();
         return (inside || allow_external).then_some(p);
     }
     if let Some(rel) = event.relative_path.as_deref().filter(|s| !s.trim().is_empty()) {
-        return safe_relative(rel).map(|p| records_dir.join(p));
+        return safe_relative(rel).map(|p| root.join(p));
     }
     for key in ["FullPath", "fullPath", "full_path", "FilePath", "filePath", "Path"] {
         if let Some(value) = event.raw.get("data").and_then(|d| d.get(key)).and_then(Value::as_str) {
@@ -130,14 +140,14 @@ pub fn event_file_path_with_policy(event: &WebhookEvent, records_dir: &Path, all
                 if p.is_absolute() {
                     // A full path from a WebHook is only accepted when it is
                     // lexically inside the recorder workspace.
-                    if p.strip_prefix(records_dir).is_ok()
+                    if (p.strip_prefix(root).is_ok() || p.strip_prefix(records_dir).is_ok())
                         && p.components().all(|c| !matches!(c, Component::ParentDir))
                     {
                         return Some(p);
                     }
                     return None;
                 }
-                return safe_relative(value).map(|p| records_dir.join(p));
+                return safe_relative(value).map(|p| root.join(p));
             }
         }
     }
@@ -496,10 +506,40 @@ mod tests {
             session_id: Some("sess-1".into()),
             relative_path: Some(relative.into()),
             absolute_path: None,
+            records_root: None,
             file_size: Some(1234),
             duration_seconds: Some(20.0),
             raw: json!({"type":"recording.output.closed","data":{"RelativePath":relative}}),
         }
+    }
+
+    #[test]
+    fn internal_event_records_root_keeps_room_specific_outputs_accessible() {
+        let global = temp("records-global");
+        let room_root = temp("records-room");
+        let relative = "5440/night.flv";
+        let mut ev = event(relative);
+        ev.records_root = Some(room_root.to_string_lossy().into_owned());
+        assert_eq!(
+            event_file_path_with_policy(&ev, &global, false),
+            Some(room_root.join(relative)),
+            "trusted room root must drive relative path resolution"
+        );
+        let absolute = room_root.join("5440").join("absolute.flv");
+        ev.relative_path = None;
+        ev.absolute_path = Some(absolute.to_string_lossy().into_owned());
+        assert_eq!(
+            event_file_path_with_policy(&ev, &global, false),
+            Some(absolute),
+            "an internal event may target the room's own root outside the global directory"
+        );
+        ev.records_root = None;
+        assert!(
+            event_file_path_with_policy(&ev, &global, false).is_none(),
+            "the same external path stays rejected without the trusted root"
+        );
+        let _ = std::fs::remove_dir_all(global);
+        let _ = std::fs::remove_dir_all(room_root);
     }
 
     fn rule(action: RuleAction) -> AutomationRule {

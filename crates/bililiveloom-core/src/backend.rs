@@ -49,6 +49,9 @@ struct FfmpegActive {
     /// Recording-domain entity ids for this process attempt.
     attempt_id: String,
     media_id: String,
+    /// Absolute output root captured when this attempt started. Events for
+    /// this attempt must use it even if the room config changes meanwhile.
+    records_root: PathBuf,
 }
 
 impl Default for RecorderRuntime {
@@ -65,6 +68,10 @@ impl Default for RecorderRuntime {
 /// closing the last Backend can tear the listener down.
 pub(crate) struct Inner {
     pub(crate) data_dir: PathBuf,
+    /// Exclusive OS-level lock on the data directory for this Backend's
+    /// lifetime. A second process must not run startup recovery against live
+    /// files or overwrite the domain store.
+    _instance_lock: fs::File,
     revision: AtomicU64,
     notifier: Mutex<Option<Notifier>>,
     pub(crate) settings: Mutex<Settings>,
@@ -112,6 +119,9 @@ pub(crate) struct Inner {
     /// after the window has closed.
     shutting_down: AtomicBool,
     room_cache: Mutex<HashMap<u32, LiveRoomInfo>>,
+    /// Last live-status poll per room, used to honor longer per-room monitor
+    /// intervals on top of the global supervisor cadence.
+    room_last_poll: Mutex<HashMap<u32, Instant>>,
     tools: Mutex<ToolsStatus>,
     webhook: Mutex<Option<WebhookServer>>,
     webhook_stopped: Mutex<WebhookStatus>,
@@ -518,6 +528,18 @@ impl Backend {
     pub fn open(data_dir: impl AsRef<Path>) -> Result<Self, String> {
         let data_dir = data_dir.as_ref().to_path_buf();
         fs::create_dir_all(&data_dir).map_err(|e| format!("无法创建数据目录 {}：{e}", data_dir.display()))?;
+        let instance_lock = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .open(data_dir.join("instance.lock"))
+            .map_err(|err| format!("无法创建数据目录实例锁：{err}"))?;
+        if let Err(err) = instance_lock.try_lock() {
+            return Err(format!(
+                "数据目录 {} 已被另一个 BiliLiveLoom 实例占用，请先关闭该实例（{err}）。",
+                data_dir.display()
+            ));
+        }
         let mut settings: Settings = read_json_or_default(&settings_path(&data_dir));
         settings.fill_missing(&data_dir);
         validate_settings(&settings)?;
@@ -612,7 +634,7 @@ impl Backend {
                 Err(err) => account_bootstrap_error = Some(err),
             }
         }
-        let (recording_store, recording_startup_error) = match recording::RecordingStore::open(
+        let (recording_store, recording_startup_error, recording_recovery_note) = match recording::RecordingStore::open(
             &data_dir,
             recording::EngineKind::from(settings.recorder_engine),
             now(),
@@ -620,8 +642,7 @@ impl Backend {
             Ok(outcome) => {
                 let report = &outcome.recovery;
                 let mut notes = Vec::new();
-                if report.changed() {
-                    notes.push(format!(
+                let recovery_note = report.changed().then(|| format!(
                         "录制存储已完成上次异常退出的恢复：结束会话 {} 个、中断尝试 {} 个，恢复媒体文件 {} 个。",
                         report.sessions_ended,
                         report.attempts_interrupted,
@@ -629,7 +650,6 @@ impl Backend {
                             + report.media_files_failed
                             + report.media_files_missing
                     ));
-                }
                 if report.media_files_unresolved > 0 {
                     notes.push(format!(
                         "有 {} 个媒体文件因暂时无法访问而未判定状态，将在下次启动时重试。",
@@ -643,13 +663,14 @@ impl Backend {
                 }
                 notes.extend(outcome.import.warnings.iter().cloned());
                 let error = (!notes.is_empty()).then(|| notes.join(" | "));
-                (Some(outcome.store), error)
+                (Some(outcome.store), error, recovery_note)
             }
-            Err(err) => (None, Some(format!("录制领域存储未加载，旧引擎将继续运行：{err}"))),
+            Err(err) => (None, Some(format!("录制领域存储未加载，旧引擎将继续运行：{err}")), None),
         };
 
         let inner = Arc::new(Inner {
             data_dir: data_dir.clone(),
+            _instance_lock: instance_lock,
             revision: AtomicU64::new(1),
             notifier: Mutex::new(None),
             settings: Mutex::new(settings),
@@ -676,6 +697,7 @@ impl Backend {
             auto_engine: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
             room_cache: Mutex::new(HashMap::new()),
+            room_last_poll: Mutex::new(HashMap::new()),
             tools: Mutex::new(tools_status),
             webhook: Mutex::new(None),
             webhook_stopped: Mutex::new(WebhookStatus::default()),
@@ -686,6 +708,9 @@ impl Backend {
             state_error: Mutex::new(None),
         });
         let backend = Self { inner };
+        if let Some(note) = recording_recovery_note {
+            backend.inner.push_notification("录制历史已恢复", &note, "info");
+        }
         let auto_webhook = lock(&backend.inner.settings).auto_start_webhook;
         if auto_webhook {
             if let Err(err) = backend.start_webhook() {
@@ -779,6 +804,40 @@ impl Backend {
         let root = self.inner.data_dir.clone();
         next.fill_missing(&root);
         validate_settings(&next)?;
+        {
+            let guard = lock(&self.inner.recording_store);
+            if let Some(store) = guard.as_ref() {
+                let base = recording::EffectiveConfig::resolve(
+                    &next,
+                    &recording::RoomOverrides::default(),
+                )
+                .ok();
+                for room in &store.rooms {
+                    if let Err(errors) = recording::EffectiveConfig::resolve(&next, &room.overrides) {
+                        return Err(format!(
+                            "保存设置会使直播间 {} 的继承录制配置无效：{}",
+                            room.room_id,
+                            errors
+                                .iter()
+                                .map(ToString::to_string)
+                                .collect::<Vec<_>>()
+                            .join("；")
+                        ));
+                    }
+                    if let (Some(interval), Some(base)) = (
+                        room.overrides.monitor_interval_secs,
+                        base.as_ref(),
+                    ) {
+                        if interval < base.monitor_interval_secs.value {
+                            return Err(format!(
+                                "保存设置会使直播间 {} 的房间检查间隔 {} 秒短于全局/平台间隔 {} 秒；请先调整该房间的覆盖值。",
+                                room.room_id, interval, base.monitor_interval_secs.value
+                            ));
+                        }
+                    }
+                }
+            }
+        }
         let previous = lock(&self.inner.settings).clone();
         let auto_engine = self.inner.auto_engine.load(Ordering::SeqCst);
         let engine_restart_needed = next.recorder_engine != previous.recorder_engine
@@ -1475,6 +1534,7 @@ impl Backend {
             let _ = write_json(&v2_rooms_path(&self.inner.data_dir), &mirrors);
             *lock(&self.inner.v2_rooms) = mirrors;
         }
+        self.recording_adopt_engine_rooms(RecorderEngine::Bililive);
         let rooms = client.rooms().unwrap_or_default();
         let cached = RecorderCached {
             running: true,
@@ -1521,9 +1581,16 @@ impl Backend {
         rec.cached.last_sync = Some(now());
     }
 
-    fn ffmpeg_emit_event(&self, room_id: u32, event_type: &str, session_id: &str, output: Option<&Path>, duration: Option<f64>, size: Option<u64>) {
-        let settings = lock(&self.inner.settings).clone();
-        let records_dir = PathBuf::from(&settings.records_dir);
+    fn ffmpeg_emit_event(
+        &self,
+        room_id: u32,
+        event_type: &str,
+        session_id: &str,
+        records_root: &Path,
+        output: Option<&Path>,
+        duration: Option<f64>,
+        size: Option<u64>,
+    ) {
         let info = lock(&self.inner.room_cache).get(&room_id).cloned();
         let managed = lock(&self.inner.ffmpeg_rooms).iter().find(|r| r.room_id == room_id).cloned().unwrap_or_default();
         let name = info.as_ref().map(|i| i.uname.clone()).filter(|s| !s.trim().is_empty()).unwrap_or(managed.name);
@@ -1531,7 +1598,9 @@ impl Backend {
         let mut data = serde_json::Map::new();
         data.insert("SessionId".into(), json!(session_id));
         if let Some(output) = output {
-            let relative = output.strip_prefix(&records_dir).unwrap_or(output);
+            let relative = output
+                .strip_prefix(records_root)
+                .unwrap_or(output);
             data.insert("RelativePath".into(), json!(relative.to_string_lossy().replace('\\', "/")));
             if let Some(size) = size { data.insert("FileSize".into(), json!(size)); }
             if let Some(duration) = duration { data.insert("Duration".into(), json!(duration)); }
@@ -1543,6 +1612,9 @@ impl Backend {
             "occurredAt": now().to_rfc3339(),
             "room": {"number": room_id, "name": name, "title": title},
             "data": Value::Object(data),
+            // Internal-only trusted marker; the public webhook server does not
+            // accept this path, and external normalizers ignore this field.
+            "_loomRecordsRoot": records_root.to_string_lossy(),
         });
         let _ = self.inner.clone().ingest_webhook("/webhook/internal-ffmpeg", payload);
     }
@@ -1588,7 +1660,7 @@ impl Backend {
                 continue;
             }
             closed_ids.push(id);
-            self.ffmpeg_emit_event(id, "recording.output.closed", &proc.session_id, Some(&proc.output), Some(duration), size);
+            self.ffmpeg_emit_event(id, "recording.output.closed", &proc.session_id, &proc.records_root, Some(&proc.output), Some(duration), size);
         }
         for id in retry_ids {
             if let Err(err) = self.ffmpeg_start_recording_mode(id, true, recording::AttemptTrigger::Fallback) {
@@ -1636,17 +1708,17 @@ impl Backend {
         self.ffmpeg_reap_finished();
         {
             let mut active = lock(&self.inner.ffmpeg_active);
-            let mut ready: Vec<(u32, String, std::path::PathBuf, String)> = Vec::new();
+            let mut ready: Vec<(u32, String, std::path::PathBuf, String, std::path::PathBuf)> = Vec::new();
             for (id, proc) in active.iter_mut() {
                 if !proc.started_emitted && fs::metadata(&proc.output).map(|m| m.len() > 0).unwrap_or(false) {
                     proc.started_emitted = true;
-                    ready.push((*id, proc.session_id.clone(), proc.output.clone(), proc.media_id.clone()));
+                    ready.push((*id, proc.session_id.clone(), proc.output.clone(), proc.media_id.clone(), proc.records_root.clone()));
                 }
             }
             drop(active);
-            for (id, session_id, output, media_id) in ready {
+            for (id, session_id, output, media_id, records_root) in ready {
                 self.recording_mark_ffmpeg_writing(&media_id);
-                self.ffmpeg_emit_event(id, "recording.started", &session_id, None, None, None);
+                self.ffmpeg_emit_event(id, "recording.started", &session_id, &records_root, None, None, None);
                 let save_cover = recording::EffectiveConfig::resolve(
                     &settings,
                     &self.inner.recording_room_overrides(id),
@@ -1670,10 +1742,33 @@ impl Backend {
         let previous = lock(&self.inner.room_cache).clone();
         let mut cache = previous.clone();
         let mut fetch_errors = Vec::new();
+        let timing = resolve_recorder_timing(&settings);
+        let poll_started = Instant::now();
+        let previous_polls = lock(&self.inner.room_last_poll).clone();
+        let mut polled_now = Vec::new();
         for room in &managed {
+            let interval = recording::EffectiveConfig::resolve(
+                &settings,
+                &self.inner.recording_room_overrides(room.room_id),
+            )
+            .map(|config| config.monitor_interval_secs.value)
+            .unwrap_or(timing.interval_secs);
+            if previous_polls.get(&room.room_id).is_some_and(|last| {
+                poll_started.duration_since(*last) < Duration::from_secs(interval)
+            }) {
+                continue;
+            }
+            polled_now.push(room.room_id);
             match fetch_room_info(room.room_id) {
                 Ok(info) => { cache.insert(room.room_id, info); }
                 Err(err) => fetch_errors.push(format!("直播间 {}：{err}", room.room_id)),
+            }
+        }
+        {
+            let mut last = lock(&self.inner.room_last_poll);
+            last.retain(|room_id, _| managed.iter().any(|room| room.room_id == *room_id));
+            for room_id in polled_now {
+                last.insert(room_id, poll_started);
             }
         }
         *lock(&self.inner.room_cache) = cache.clone();
@@ -1688,9 +1783,11 @@ impl Backend {
             }
             if metadata_changed { let _ = write_json(&ffmpeg_rooms_path(&self.inner.data_dir), &*rooms); }
         }
+        if metadata_changed {
+            self.recording_adopt_engine_rooms(RecorderEngine::Ffmpeg);
+        }
         let transitions = live_start_transitions(&previous, &cache);
         if settings.notify_live_start && !transitions.is_empty() { self.notify_live_start(&transitions, &settings); }
-        let timing = resolve_recorder_timing(&settings);
         let max_concurrent = timing.max_concurrent.max(1) as usize;
         let mut active_count = lock(&self.inner.ffmpeg_active).len();
         let mut start_errors = Vec::new();
@@ -1806,8 +1903,9 @@ impl Backend {
             title: if info.title.trim().is_empty() { managed.title.clone() } else { info.title.clone() },
             remarks: managed.name.clone(),
         };
-        let base = Path::new(&effective.records_dir.value);
-        let output = crate::fsutil::unique_path(&ffmpeg_recorder::recording_output_path(base, &effective.name_rule.value, &ctx, chrono::Local::now(), ext));
+        let configured_base = PathBuf::from(&effective.records_dir.value);
+        let records_root = std::path::absolute(&configured_base).unwrap_or(configured_base);
+        let output = crate::fsutil::unique_path(&ffmpeg_recorder::recording_output_path(&records_root, &effective.name_rule.value, &ctx, chrono::Local::now(), ext));
         if let Some(parent) = output.parent() { ensure_dir(parent).map_err(|err| format!("无法创建录制子目录：{err}"))?; }
         let args = ffmpeg_recorder::build_record_args_with_options(&choice, &output, effective.only_audio.value);
         let log_dir = self.inner.data_dir.join("logs");
@@ -1827,7 +1925,7 @@ impl Backend {
             room_id,
             &session_id,
             &output,
-            Path::new(&effective.records_dir.value),
+            &records_root,
             &room_name,
             &title,
             trigger,
@@ -1851,6 +1949,7 @@ impl Backend {
                 started_emitted: false,
                 attempt_id,
                 media_id,
+                records_root,
             });
         }
         self.ffmpeg_update_cached();
@@ -1875,7 +1974,7 @@ impl Backend {
             self.recording_finish_ffmpeg_attempt(&proc, true);
             let duration = (now() - proc.started_at).num_milliseconds().max(0) as f64 / 1000.0;
             let size = fs::metadata(&proc.output).ok().map(|m| m.len());
-            self.ffmpeg_emit_event(id, "recording.output.closed", &proc.session_id, Some(&proc.output), Some(duration), size);
+            self.ffmpeg_emit_event(id, "recording.output.closed", &proc.session_id, &proc.records_root, Some(&proc.output), Some(duration), size);
         }
         count
     }
@@ -2046,8 +2145,9 @@ impl Backend {
         let persist_error = {
             let mut guard = lock(&self.inner.recording_store);
             let Some(store) = guard.as_mut() else { return };
+            let mut next = store.clone();
             let stamp = now();
-            if let Some(room) = store.rooms.iter_mut().find(|room| room.room_id == room_id) {
+            if let Some(room) = next.rooms.iter_mut().find(|room| room.room_id == room_id) {
                 room.auto_record = auto_record;
                 if let Some(name) = name.filter(|name| !name.trim().is_empty()) {
                     room.name = name.to_string();
@@ -2060,9 +2160,15 @@ impl Backend {
                 let mut room = recording::Room::new(room_id, auto_record, stamp);
                 room.name = name.unwrap_or_default().to_string();
                 room.title = title.unwrap_or_default().to_string();
-                store.rooms.push(room);
+                next.rooms.push(room);
             }
-            store.save(&self.inner.data_dir).err().map(|err| err.to_string())
+            match next.save(&self.inner.data_dir) {
+                Ok(()) => {
+                    *store = next;
+                    None
+                }
+                Err(err) => Some(err.to_string()),
+            }
         };
         if let Some(err) = persist_error {
             self.inner.note_error(format!("保存录制房间池失败：{err}"));
@@ -2073,12 +2179,19 @@ impl Backend {
         let persist_error = {
             let mut guard = lock(&self.inner.recording_store);
             let Some(store) = guard.as_mut() else { return };
-            let before = store.rooms.len();
-            store.rooms.retain(|room| room.room_id != room_id);
-            if store.rooms.len() == before {
+            let mut next = store.clone();
+            let before = next.rooms.len();
+            next.rooms.retain(|room| room.room_id != room_id);
+            if next.rooms.len() == before {
                 return;
             }
-            store.save(&self.inner.data_dir).err().map(|err| err.to_string())
+            match next.save(&self.inner.data_dir) {
+                Ok(()) => {
+                    *store = next;
+                    None
+                }
+                Err(err) => Some(err.to_string()),
+            }
         };
         if let Some(err) = persist_error {
             self.inner.note_error(format!("保存录制房间池失败：{err}"));
@@ -2125,19 +2238,44 @@ impl Backend {
                 errors.iter().map(ToString::to_string).collect::<Vec<_>>().join("；")
             )
         })?;
+        if let Some(interval) = overrides.monitor_interval_secs {
+            let base = recording::EffectiveConfig::resolve(
+                &settings,
+                &recording::RoomOverrides::default(),
+            )
+            .map_err(|errors| {
+                format!(
+                    "全局录制设置无效：{}",
+                    errors.iter().map(ToString::to_string).collect::<Vec<_>>().join("；")
+                )
+            })?;
+            if interval < base.monitor_interval_secs.value {
+                return Err(format!(
+                    "房间检查间隔不能短于全局/平台检查间隔 {} 秒；当前调度器按该最小间隔唤醒，较长的房间间隔会按字段生效。",
+                    base.monitor_interval_secs.value
+                ));
+            }
+        }
         let persist_error = {
             let mut guard = lock(&self.inner.recording_store);
             let Some(store) = guard.as_mut() else {
                 return Err("录制领域存储未加载，无法保存房间配置".into());
             };
-            let Some(room) = store.rooms.iter_mut().find(|room| room.room_id == room_id) else {
+            let mut next = store.clone();
+            let Some(room) = next.rooms.iter_mut().find(|room| room.room_id == room_id) else {
                 return Err(format!("录制房间池中没有直播间 {room_id}"));
             };
             room.overrides = overrides;
             room.updated_at = now();
-            store.save(&self.inner.data_dir).map_err(|err| err.to_string())
+            match next.save(&self.inner.data_dir) {
+                Ok(()) => {
+                    *store = next;
+                    None
+                }
+                Err(err) => Some(err.to_string()),
+            }
         };
-        if let Err(err) = persist_error {
+        if let Some(err) = persist_error {
             return Err(format!("保存房间配置失败：{err}"));
         }
         self.inner.bump();
@@ -2161,7 +2299,10 @@ impl Backend {
     ) -> Result<(String, String), String> {
         let mut guard = lock(&self.inner.recording_store);
         let Some(store) = guard.as_mut() else {
-            return Err("录制领域存储未加载".into());
+            // The domain store is an additive durability layer. If it could
+            // not be loaded, keep the legacy FFmpeg recorder available rather
+            // than turning one corrupt store into a recording outage.
+            return Ok((String::new(), String::new()));
         };
         if store
             .sessions
@@ -2244,6 +2385,9 @@ impl Backend {
     /// Finish the domain entities for an exited/stopped FFmpeg process. File
     /// size decides between a completed attempt and a no-media failure.
     fn recording_finish_ffmpeg_attempt(&self, proc: &FfmpegActive, user_stopped: bool) {
+        if proc.attempt_id.is_empty() || proc.media_id.is_empty() {
+            return;
+        }
         let stamp = now();
         let size = fs::metadata(&proc.output).ok().map(|meta| meta.len()).unwrap_or(0);
         let duration = (stamp - proc.started_at).num_milliseconds().max(0) as f64 / 1000.0;
@@ -2331,10 +2475,10 @@ impl Backend {
             problems.push("找不到本次录制会话记录".into());
         }
         if problems.is_empty() {
-            if let Err(err) = next.save(&self.inner.data_dir) {
-                problems.push(format!("保存录制实体失败：{err}"));
+            match next.save(&self.inner.data_dir) {
+                Ok(()) => *store = next,
+                Err(err) => problems.push(format!("保存录制实体失败：{err}")),
             }
-            *store = next;
         }
         drop(guard);
         if !problems.is_empty() {
@@ -2410,7 +2554,9 @@ impl Backend {
             removed
         };
         if !removed { return Err(format!("FFmpeg 录制引擎中没有直播间 {room_id}")); }
-        self.recording_remove_room(room_id);
+        if !lock(&self.inner.v2_rooms).iter().any(|room| room.room_id == room_id) {
+            self.recording_remove_room(room_id);
+        }
         let _ = self.ffmpeg_stop_active(Some(room_id));
         lock(&self.inner.ffmpeg_manual_stop).remove(&room_id);
         lock(&self.inner.room_cache).remove(&room_id);
@@ -2485,7 +2631,9 @@ impl Backend {
             rooms.retain(|r| r.room_id != room_id);
             let _ = write_json(&v2_rooms_path(&self.inner.data_dir), &*rooms);
         }
-        self.recording_remove_room(room_id);
+        if !lock(&self.inner.ffmpeg_rooms).iter().any(|room| room.room_id == room_id) {
+            self.recording_remove_room(room_id);
+        }
         lock(&self.inner.room_cache).remove(&room_id);
         let _ = self.refresh_recorder();
         Ok(())
@@ -2509,9 +2657,24 @@ impl Backend {
 
     pub fn refresh_room(&self, room_id: u32) -> Result<(), String> {
         if self.recorder_engine() == RecorderEngine::Ffmpeg {
-            match fetch_room_info(room_id) {
-                Ok(info) => { lock(&self.inner.room_cache).insert(room_id, info); }
+            let info = match fetch_room_info(room_id) {
+                Ok(info) => {
+                    lock(&self.inner.room_cache).insert(room_id, info.clone());
+                    info
+                }
                 Err(err) => return Err(err),
+            };
+            let auto = lock(&self.inner.ffmpeg_rooms)
+                .iter()
+                .find(|room| room.room_id == room_id)
+                .map(|room| room.auto_record);
+            if let Some(auto) = auto {
+                self.recording_upsert_room(
+                    room_id,
+                    auto,
+                    (!info.uname.trim().is_empty()).then_some(info.uname.as_str()),
+                    (!info.title.trim().is_empty()).then_some(info.title.as_str()),
+                );
             }
             self.ffmpeg_update_cached();
             self.inner.bump();
@@ -2850,10 +3013,18 @@ impl Backend {
                     (new_id, new_key) != (&before.0, &before.1)
                 }
                 Err(err) => {
-                    if legacy_blank || (account_store_empty && provider_error.is_some()) {
-                        *blocked = true;
-                        warnings.push(format!("旧任务账户迁移失败：{err}"));
-                    }
+                    // An empty account id must be upgraded before this task can
+                    // run. Otherwise an alias-only legacy task could bind to a
+                    // replacement account after the pre-run refresh.
+                    *blocked = true;
+                    warnings.push(format!(
+                        "旧任务账户迁移失败：{err}{}",
+                        if account_store_empty && provider_error.is_some() {
+                            "（账户列表读取失败）"
+                        } else {
+                            ""
+                        }
+                    ));
                     false
                 }
             }
@@ -3310,11 +3481,15 @@ impl Backend {
         let mut errors: Vec<String> = Vec::new();
         let mut resolved_account_id = current.account_id.clone();
         let mut resolved_account = current.account.clone();
-        let account_ready = match self.inner.normalize_account_ref(
-            &mut resolved_account_id,
-            &mut resolved_account,
-            true,
-        ) {
+        let account_ready = if current.account_id.trim().is_empty() {
+            errors.push("订阅未绑定稳定账户 ID；请编辑订阅重新选择下载账户".into());
+            false
+        } else {
+            match self.inner.normalize_account_ref(
+                &mut resolved_account_id,
+                &mut resolved_account,
+                true,
+            ) {
             Ok(()) => {
                 if resolved_account_id != current.account_id || resolved_account != current.account {
                     if let Some(sub) = store.subscriptions.iter_mut().find(|s| s.id == id) {
@@ -3324,9 +3499,10 @@ impl Backend {
                 }
                 true
             }
-            Err(err) => {
-                errors.push(err);
-                false
+                Err(err) => {
+                    errors.push(err);
+                    false
+                }
             }
         };
         if account_ready && !plan.baseline && !plan.new_items.is_empty() {
@@ -3589,7 +3765,16 @@ pub fn validate_rule(rule: &AutomationRule) -> Result<(), String> {
             if *copyright == 2 && source.trim().is_empty() {
                 return Err("转载上传规则需填写来源".into());
             }
-            if account.trim().is_empty() && account_id.trim().is_empty() {
+            if account_id.trim().is_empty() {
+                if account.trim().is_empty() {
+                    return Err("上传动作需要选择 B 站账户".into());
+                }
+                return Err("上传规则未绑定稳定账户 ID，请重新选择账户".into());
+            }
+            if account_id.trim() == ANONYMOUS_ACCOUNT_ID {
+                return Err("上传动作不能使用匿名下载账户".into());
+            }
+            if account.trim().is_empty() {
                 return Err("上传动作需要选择 B 站账户".into());
             }
         }
@@ -3759,6 +3944,9 @@ impl Inner {
     pub(crate) fn validate_task_account(&self, spec: &TaskSpec) -> Result<(), String> {
         match spec {
             TaskSpec::Upload(spec) => {
+                if spec.account_id.trim().is_empty() {
+                    return Err("上传任务未绑定稳定账户 ID；请在任务中重新选择账户。".into());
+                }
                 let key = self.resolve_account(&spec.account_id, &spec.account)?;
                 if spec.account.trim() != key {
                     return Err("B 站账户引用不完整，请在任务中重新选择账户。".into());
@@ -3773,6 +3961,8 @@ impl Inner {
                     && spec.account.trim().is_empty()
                 {
                     Ok(())
+                } else if spec.account_id.trim().is_empty() {
+                    Err("下载任务未绑定稳定账户 ID；请重新选择账户或明确选择匿名下载。".into())
                 } else {
                     let key = self.resolve_account(&spec.account_id, &spec.account)?;
                     if spec.account.trim() != key {
@@ -4046,7 +4236,15 @@ impl Inner {
     fn ingest_webhook(self: &Arc<Self>, path: &str, payload: serde_json::Value) -> Result<String, String> {
         let settings = lock(&self.settings).clone();
         let records_dir = PathBuf::from(&settings.records_dir);
-        let event = if path == CUSTOM_WEBHOOK_PATH {
+        let internal_root = (path == "/webhook/internal-ffmpeg")
+            .then(|| {
+                payload
+                    .get("_loomRecordsRoot")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .flatten();
+        let mut event = if path == CUSTOM_WEBHOOK_PATH {
             normalize_custom_webhook(payload, &records_dir)?
         } else if path == BLREC_WEBHOOK_PATH {
             // Do not make public Bili API calls here: ingestion runs on the
@@ -4057,6 +4255,9 @@ impl Inner {
         } else {
             normalize_webhook(payload)?
         };
+        if path == "/webhook/internal-ffmpeg" {
+            event.records_root = internal_root;
+        }
         if webhook_room_blacklisted(&settings.webhook_blacklist, event.room_id) {
             return Ok("命中 WebHook 黑名单，已忽略".into());
         }
@@ -4896,6 +5097,7 @@ mod tests {
             started_emitted: true,
             attempt_id: attempt_id.clone(),
             media_id: media_id.clone(),
+            records_root: records.clone(),
         };
         let _ = proc.child.wait();
         b.recording_finish_ffmpeg_attempt(&proc, false);
@@ -4941,6 +5143,7 @@ mod tests {
             started_emitted: true,
             attempt_id: failed_attempt.clone(),
             media_id: failed_media.clone(),
+            records_root: records.clone(),
         };
         let _ = failed_proc.child.wait();
         b.recording_finish_ffmpeg_attempt(&failed_proc, false);
@@ -4952,6 +5155,122 @@ mod tests {
         assert_eq!(failed_attempt_record.end_cause, Some(recording::AttemptEndCause::NoMedia));
         let failed_media_record = snap.recording.media_files.iter().find(|media| media.id == failed_media).unwrap();
         assert_eq!(failed_media_record.state, recording::MediaFileState::Failed);
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unavailable_domain_store_does_not_block_legacy_ffmpeg_recording() {
+        let (b, dir) = backend();
+        *lock(&b.inner.recording_store) = None;
+        let started = now();
+        let (attempt_id, media_id) = b
+            .recording_begin_ffmpeg_attempt(
+                5440,
+                "legacy-only-session",
+                &dir.join("legacy.mp4"),
+                &dir,
+                "主播",
+                "标题",
+                recording::AttemptTrigger::Auto,
+                started,
+            )
+            .expect("legacy recorder should continue without the additive store");
+        assert!(attempt_id.is_empty() && media_id.is_empty());
+        // Mode switches adopt the newly active engine's pre-existing rooms.
+        lock(&b.inner.v2_rooms).push(FfmpegManagedRoom {
+            room_id: 7777,
+            auto_record: true,
+            name: "V2 room".into(),
+            title: "title".into(),
+        });
+        *lock(&b.inner.recording_store) = Some(recording::RecordingStore::default());
+        b.recording_adopt_engine_rooms(RecorderEngine::Bililive);
+        let snap = b.snapshot();
+        assert!(snap.recording.rooms.iter().any(|room| room.room_id == 7777 && room.auto_record));
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn second_backend_on_same_data_dir_is_rejected_and_lock_is_released_on_drop() {
+        let (b, dir) = backend();
+        let err = Backend::open(&dir).err().expect("second instance must be rejected");
+        assert!(err.contains("占用") || err.contains("另一个"), "{err}");
+        b.shutdown();
+        drop(b);
+        let reopened = Backend::open(&dir).expect("lock must be released with the first Backend");
+        reopened.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_the_internal_ffmpeg_path_carries_a_trusted_records_root() {
+        let (b, dir) = backend();
+        let room_root = dir.join("room-output");
+        let payload = json!({
+            "version": 3,
+            "type": "recording.output.closed",
+            "id": "internal-root-event",
+            "room": {"number": 5440, "name": "test", "title": "title"},
+            "data": {"SessionId": "sess-root", "RelativePath": "5440/a.flv", "FileSize": 10},
+            "_loomRecordsRoot": room_root.to_string_lossy(),
+        });
+        b.inner
+            .clone()
+            .ingest_webhook("/webhook/internal-ffmpeg", payload.clone())
+            .unwrap();
+        let event = b.snapshot().live.events.last().cloned().unwrap();
+        assert_eq!(event.records_root.as_deref(), Some(room_root.to_string_lossy().as_ref()));
+        let global = PathBuf::from(&b.snapshot().settings.records_dir);
+        assert_eq!(
+            crate::automation::event_file_path(&event, &global),
+            Some(room_root.join("5440").join("a.flv"))
+        );
+        // A public webhook with the same reserved key must not gain the
+        // trusted root and falls back to the global records directory.
+        let mut external = payload;
+        external["id"] = json!("external-root-event");
+        external["type"] = json!("recording.output.closed");
+        b.inner
+            .clone()
+            .ingest_webhook(WEBHOOK_PATH, external)
+            .unwrap();
+        let external_event = b.snapshot().live.events.last().cloned().unwrap();
+        assert_eq!(external_event.records_root, None);
+        assert_eq!(
+            crate::automation::event_file_path(&external_event, &global),
+            Some(global.join("5440").join("a.flv"))
+        );
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn global_settings_cannot_silently_invalidate_a_room_time_window() {
+        let (b, dir) = backend();
+        let mut initial = b.snapshot().settings;
+        initial.recorder_handle_time_start = "00:00".into();
+        initial.recorder_handle_time_end = "23:59".into();
+        b.save_settings(initial).unwrap();
+        {
+            let mut guard = lock(&b.inner.recording_store);
+            let store = guard.as_mut().unwrap();
+            store.rooms.push(recording::Room::new(5440, true, now()));
+            store.save(&b.inner.data_dir).unwrap();
+        }
+        b.set_room_overrides(5440, recording::RoomOverrides {
+            handle_time_start: Some("01:00".into()),
+            ..Default::default()
+        }).unwrap();
+        let mut cleared = b.snapshot().settings;
+        cleared.recorder_handle_time_start.clear();
+        cleared.recorder_handle_time_end.clear();
+        let err = b.save_settings(cleared).unwrap_err();
+        assert!(err.contains("5440"), "{err}");
+        assert!(err.contains("配置无效") || err.contains("时段"), "{err}");
+        // The rejected settings were not applied.
+        assert_eq!(b.snapshot().settings.recorder_handle_time_start, "00:00");
         b.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }

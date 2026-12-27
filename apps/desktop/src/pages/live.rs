@@ -553,7 +553,6 @@ fn room_config_sheet(app: &mut DesktopApp, ui: &mut Ui<'_>) {
         .find(|room| room.room_id == room_id)
         .map(|room| room.display_name())
         .unwrap_or_else(|| format!("直播间 {room_id}"));
-    let mut draft = app.live.room_overrides.clone();
     let previous_error = app.live.room_config_error.clone();
     let mut save = false;
     let mut cancel = false;
@@ -564,6 +563,10 @@ fn room_config_sheet(app: &mut DesktopApp, ui: &mut Ui<'_>) {
         .children(|ui| {
             ui.scroll().fill().children(|ui| {
                 ui.column().w_fill().gap(10).children(|ui| {
+                    // Bind directly to the persistent form draft: CPUI is
+                    // immediate-mode, so a per-frame local clone would discard
+                    // every edit before Save can be pressed.
+                    let draft = &mut app.live.room_overrides;
                     if let Some(err) = &previous_error {
                         widgets::inline_error(ui, err);
                     }
@@ -571,7 +574,7 @@ fn room_config_sheet(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                         widgets::hint(ui, "开关“覆盖”后该字段才使用房间值；关闭后恢复继承。");
                         ui.spacer();
                         if ui.button("全部恢复继承").ghost().small().clicked() {
-                            draft = bililiveloom_core::recording::RoomOverrides::default();
+                            *draft = bililiveloom_core::recording::RoomOverrides::default();
                         }
                     });
                     override_text(
@@ -664,12 +667,12 @@ fn room_config_sheet(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                     );
                     override_u64(
                         ui,
-                        "直播间状态检查间隔（秒，5–3600）",
+                        "直播间状态检查间隔（秒，不小于全局频率）",
                         &mut draft.monitor_interval_secs,
                         base.as_ref().map(|c| c.monitor_interval_secs.value).unwrap_or(settings.monitor_interval_secs),
-                        5..=3600,
+                        base.as_ref().map(|c| c.monitor_interval_secs.value).unwrap_or(settings.monitor_interval_secs)..=3600,
                     );
-                    let validation = bililiveloom_core::recording::resolve_effective_config(&settings, &draft);
+                    let validation = bililiveloom_core::recording::resolve_effective_config(&settings, draft);
                     match &validation {
                         Ok(_) => widgets::hint(ui, "配置有效。未覆盖字段的来源由运行时逐项解析。"),
                         Err(errors) => {
@@ -696,7 +699,7 @@ fn room_config_sheet(app: &mut DesktopApp, ui: &mut Ui<'_>) {
         ui.close_dialog("room.config");
     }
     if save {
-        app.live.room_overrides = draft.clone();
+        let draft = app.live.room_overrides.clone();
         match app.backend.set_room_overrides(room_id, draft) {
             Ok(()) => {
                 app.live.room_config_id = None;

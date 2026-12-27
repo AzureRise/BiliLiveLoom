@@ -158,6 +158,7 @@ fn status_style(status: &str) -> (&'static str, Tone) {
         "expired" => ("已过期", Tone::Danger),
         "missing_file" => ("凭据缺失", Tone::Danger),
         "invalid" => ("凭据无效", Tone::Danger),
+        "unverified" => ("UID 未验证", Tone::Warning),
         _ => ("状态未知", Tone::Neutral),
     }
 }

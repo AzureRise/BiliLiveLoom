@@ -567,7 +567,7 @@ impl Account {
     }
 
     pub fn is_usable(&self) -> bool {
-        matches!(self.status.as_str(), "valid" | "expiring_soon")
+        self.uid.is_some() && matches!(self.status.as_str(), "valid" | "expiring_soon")
     }
 }
 
@@ -2735,6 +2735,10 @@ pub struct WebhookEvent {
     pub session_id: Option<String>,
     #[serde(default)]
     pub relative_path: Option<String>,
+    /// Trusted recording root for in-process FFmpeg events when a room has its
+    /// own output directory. External webhook normalizers leave this empty.
+    #[serde(default)]
+    pub records_root: Option<String>,
     /// Absolute file path reported by custom/blrec WebHooks. Trusted only
     /// inside the recorder workspace unless `webhook_allow_external_files` is
     /// explicitly enabled in Settings.

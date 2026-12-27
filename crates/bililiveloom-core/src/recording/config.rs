@@ -262,9 +262,9 @@ impl EffectiveConfig {
             ),
             only_audio: pick(settings.recorder_only_audio, None, overrides.only_audio),
             custom_host: pick(
-                settings.recorder_custom_host.clone(),
+                settings.recorder_custom_host.trim().to_string(),
                 None,
-                overrides.custom_host.clone(),
+                overrides.custom_host.as_ref().map(|host| host.trim().to_string()),
             ),
             title_keywords: pick(
                 settings.recorder_title_keywords.clone(),
@@ -359,7 +359,7 @@ impl EffectiveConfig {
                 "开始录制前等待需在 0–10000 毫秒之间",
             ));
         }
-        let host = &self.custom_host.value;
+        let host = self.custom_host.value.trim();
         if host.chars().any(char::is_whitespace) || host.chars().count() > 255 {
             errors.push(ConfigError::new(
                 "custom_host",
