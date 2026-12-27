@@ -531,7 +531,18 @@ mod tests {
         assert!(RecorderEngine::Ffmpeg.is_managed_process());
         assert!(!RecorderEngine::Bililive.is_managed_process());
         assert!(RecorderEngine::Mesio.label().starts_with("mesio"));
-        assert_eq!(RecorderEngine::ALL.len(), 3);
+        assert_eq!(RecorderEngine::ALL.len(), 4);
         assert_eq!(crate::recording::EngineKind::from(RecorderEngine::Mesio), crate::recording::EngineKind::Mesio);
+    }
+
+    #[test]
+    fn bililive_flv_is_a_managed_flv_only_engine_with_its_own_kind() {
+        let engine = RecorderEngine::BililiveFlv;
+        assert!(engine.is_managed_process());
+        assert!(engine.is_flv_only());
+        assert!(!RecorderEngine::Bililive.is_flv_only());
+        assert!(!RecorderEngine::Ffmpeg.is_flv_only());
+        assert!(engine.label().contains("FLV"));
+        assert_eq!(crate::recording::EngineKind::from(engine), crate::recording::EngineKind::BililiveFlv);
     }
 }

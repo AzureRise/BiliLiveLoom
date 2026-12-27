@@ -8,6 +8,7 @@ pub mod accounts;
 pub mod autostart;
 pub mod backend;
 pub mod bili_api;
+pub mod bililive_flv;
 pub mod biliup;
 pub mod danmaku;
 pub mod events;

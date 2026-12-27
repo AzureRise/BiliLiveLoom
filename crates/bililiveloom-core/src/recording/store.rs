@@ -277,7 +277,7 @@ impl Default for RecordingStore {
 /// same legacy roster.
 fn legacy_room_file(engine: EngineKind) -> Option<&'static str> {
     match engine {
-        EngineKind::Ffmpeg | EngineKind::Mesio => Some(FFMPEG_ROOMS_FILE),
+        EngineKind::Ffmpeg | EngineKind::Mesio | EngineKind::BililiveFlv => Some(FFMPEG_ROOMS_FILE),
         EngineKind::Bililive => Some(V2_ROOMS_FILE),
     }
 }
@@ -1562,6 +1562,17 @@ mod tests {
         fs::write(dir3.path().join(V2_ROOMS_FILE), v2_rooms).unwrap();
         let loaded = RecordingStore::load(dir3.path(), EngineKind::Mesio).unwrap();
         assert!(!loaded.import.failed());
+        assert_eq!(
+            loaded.store.rooms.iter().map(|room| room.room_id).collect::<Vec<_>>(),
+            vec![5440, 100]
+        );
+        assert!(loaded.store.legacy_rooms_imported);
+
+        // The 录播姬 FLV CLI shares the managed FFmpeg roster too.
+        let dir4 = TempDir::new();
+        fs::write(dir4.path().join(FFMPEG_ROOMS_FILE), ffmpeg_rooms).unwrap();
+        fs::write(dir4.path().join(V2_ROOMS_FILE), v2_rooms).unwrap();
+        let loaded = RecordingStore::load(dir4.path(), EngineKind::BililiveFlv).unwrap();
         assert_eq!(
             loaded.store.rooms.iter().map(|room| room.room_id).collect::<Vec<_>>(),
             vec![5440, 100]

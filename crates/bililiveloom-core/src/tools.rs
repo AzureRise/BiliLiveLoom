@@ -13,6 +13,7 @@ pub struct ResolvedTools {
     pub danmaku_factory: Option<PathBuf>,
     pub recorder: Option<PathBuf>,
     pub mesio: Option<PathBuf>,
+    pub bililive_flv: Option<PathBuf>,
     pub biliup: Option<PathBuf>,
 }
 
@@ -41,6 +42,11 @@ impl ResolvedTools {
         self.mesio
             .as_deref()
             .ok_or_else(|| "未找到 mesio CLI（mesio.exe）。请在“设置 → 工具与引擎”配置路径，或把 mesio 放到程序旁的 tools 目录。".to_string())
+    }
+    pub fn bililive_flv(&self) -> Result<&Path, String> {
+        self.bililive_flv
+            .as_deref()
+            .ok_or_else(|| "未找到录播姬 FLV CLI（renmu123 fork，含 downloader 命令）。请在“设置 → 工具与引擎”配置路径；官方 BililiveRecorder v2 CLI 不提供该命令。".to_string())
     }
     pub fn biliup(&self) -> Result<&Path, String> {
         self.biliup
@@ -134,6 +140,18 @@ fn discover(
                 }
             }
         }
+        if dev_rel == "bililive_flv" {
+            // The fork is also a .NET directory app; keep it in its own
+            // subfolder so it cannot be confused with the official v2 CLI.
+            for sub in ["bililive-flv", "bililive_flv"] {
+                for name in names {
+                    let p = dir.join(sub).join(name);
+                    if p.is_file() {
+                        return Some(p);
+                    }
+                }
+            }
+        }
     }
     let roots = dev_roots();
     if !roots.is_empty() {
@@ -145,6 +163,7 @@ fn discover(
             "danmaku" => vec!["danmaku-bundled/DanmakuFactory.exe", "danmaku/DanmakuFactory.exe"],
             "recorder" => vec!["bililive/cli/BililiveRecorder.Cli.exe"],
             "mesio" => vec!["mesio/mesio.exe", "mesio/bin/mesio.exe"],
+            "bililive_flv" => vec!["bililive-flv/BililiveRecorder.Cli.exe", "bililive-flv/cli/BililiveRecorder.Cli.exe"],
             "biliup" => vec![
                 "biliup/cli/biliupR-v1.5.1-x86_64-windows/biliup.exe",
                 "biliup/biliup.exe",
@@ -202,6 +221,12 @@ pub fn resolve(settings: &Settings) -> ResolvedTools {
             "recorder",
         ),
         mesio: discover(&settings.mesio_path, &["mesio.exe", "mesio"], &["BLT_MESIO"], "mesio"),
+        bililive_flv: discover(
+            &settings.bililive_flv_path,
+            &["BililiveRecorder.Cli.exe", "BililiveRecorder.Cli"],
+            &["BLT_BILILIVE_FLV"],
+            "bililive_flv",
+        ),
         biliup: discover(
             &settings.biliup_path,
             &["biliup.exe", "biliup"],
@@ -303,12 +328,34 @@ pub fn probe(settings: &Settings) -> ToolsStatus {
         ("danmaku", "DanmakuFactory", "XML 弹幕转 ASS、弹幕压制", settings.danmaku_factory_path.as_str(), resolved.danmaku_factory.as_deref(), &["--help"][..]),
         ("recorder", "录播姬 v2 CLI", "B 站直播录制（GraphQL/本地 HTTP）与 FLV 修复", settings.recorder_path.as_str(), resolved.recorder.as_deref(), &["--version"][..]),
         ("mesio", "mesio CLI", "B 站直播 FLV 录制（实验性引擎）", settings.mesio_path.as_str(), resolved.mesio.as_deref(), &["--version"][..]),
+        ("bililive_flv", "录播姬 FLV CLI", "B 站直播 FLV 录制（renmu123 fork 的 downloader 命令）", settings.bililive_flv_path.as_str(), resolved.bililive_flv.as_deref(), &["--version"][..]),
         ("biliup", "biliup CLI", "B 站登录、上传与下载", settings.biliup_path.as_str(), resolved.biliup.as_deref(), &["--version"][..]),
     ];
     for (key, label, required_for, configured, path, args) in specs {
         let (info, ok) = probe_one(key, label, required_for, configured, path, args);
         runnable.insert(key, ok);
         tools.push(info);
+    }
+    // The official v2 CLI and the fork share an executable name. Only a
+    // binary whose help lists `downloader` can run this engine.
+    if let Some(info) = tools.iter_mut().find(|tool| tool.key == "bililive_flv") {
+        if info.available {
+            if let Some(path) = resolved.bililive_flv.as_deref() {
+                match crate::bililive_flv::supports_downloader(path) {
+                    Ok(true) => {
+                        info.version = format!("{}（含 downloader）", info.version);
+                    }
+                    Ok(false) => {
+                        info.available = false;
+                        info.detail = "该 BililiveRecorder.Cli 不支持 downloader 命令；这是官方 v2 或非 fork 构建".into();
+                    }
+                    Err(err) => {
+                        info.available = false;
+                        info.detail = format!("无法探测 downloader 能力：{err}");
+                    }
+                }
+            }
+        }
     }
     let mut ffmpeg_encoders = Vec::new();
     if let Some(ffmpeg) = &resolved.ffmpeg {

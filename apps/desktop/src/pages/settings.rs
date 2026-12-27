@@ -166,7 +166,26 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                                 ui.switch(&mut d.recorder_save_cover, "");
                             });
                             recorder_field(ui, "视频格式", |ui| {
-                                ui.select(&mut d.recorder_stream_format, &RecorderStreamFormat::ALL).w(240);
+                                let flv_only = d.recorder_engine.is_flv_only();
+                                if flv_only
+                                    && !matches!(d.recorder_stream_format, RecorderStreamFormat::Auto | RecorderStreamFormat::Flv | RecorderStreamFormat::FlvOnly)
+                                {
+                                    d.recorder_stream_format = RecorderStreamFormat::Auto;
+                                }
+                                let flv_formats = [
+                                    (RecorderStreamFormat::Auto, "自动（强制 FLV）"),
+                                    (RecorderStreamFormat::Flv, "优先 FLV"),
+                                    (RecorderStreamFormat::FlvOnly, "强制 FLV"),
+                                ];
+                                let formats: &[(RecorderStreamFormat, &str)] = if flv_only {
+                                    &flv_formats
+                                } else {
+                                    &RecorderStreamFormat::ALL
+                                };
+                                ui.select(&mut d.recorder_stream_format, formats).w(240);
+                                if flv_only {
+                                    widgets::hint(ui, "当前引擎仅支持 FLV；即使选择自动，录制时也会强制匹配 FLV 流。");
+                                }
                             });
                             recorder_field(ui, "录制器", |ui| {
                                 ui.select(&mut d.recorder_engine, &RecorderEngine::ALL).w(240);
@@ -210,7 +229,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                                     ui.text_input(&mut d.recorder_handle_time_end).w_fill().placeholder("例如 01:00，支持跨夜");
                                 });
                             });
-                            recorder_field(ui, "自定义 CDN Host（仅 FFmpeg）", |ui| {
+                            recorder_field(ui, "自定义 CDN Host（FFmpeg / mesio / 录播姬 FLV）", |ui| {
                                 ui.text_input(&mut d.recorder_custom_host).w_fill().placeholder("例如：cn-jsyz-ct-03-32.bilivideo.com");
                             });
                         });
@@ -303,6 +322,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                     ("danmaku", "DanmakuFactory", "settings.danmaku", "XML 弹幕转 ASS 与压制前转换"),
                     ("recorder", "录播姬 v2 CLI（BililiveRecorder）", "settings.recorder", "直播录制（本地 GraphQL/HTTP）与 FLV 修复；必须是 v2 CLI，v3 brec 已移除"),
                     ("mesio", "mesio CLI", "settings.mesio", "直播 FLV 录制（实验性引擎）；需配置 mesio 0.9.x 可执行文件"),
+                    ("bililive_flv", "录播姬 FLV CLI", "settings.bililive_flv", "直播 FLV 录制；必须是含 downloader 命令的 renmu123 fork，官方 v2 构建不适用"),
                     ("biliup", "biliup CLI", "settings.biliup", "B 站账户登录、上传、下载"),
                 ];
                 for (key, label, dialog_key, purpose) in tool_keys {
@@ -313,6 +333,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                         "danmaku" => &mut app.settings.draft.danmaku_factory_path,
                         "recorder" => &mut app.settings.draft.recorder_path,
                         "mesio" => &mut app.settings.draft.mesio_path,
+                        "bililive_flv" => &mut app.settings.draft.bililive_flv_path,
                         _ => &mut app.settings.draft.biliup_path,
                     };
                     widgets::card(ui, |ui| {

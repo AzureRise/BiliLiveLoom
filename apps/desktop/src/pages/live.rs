@@ -373,8 +373,8 @@ fn rooms_tab(
                             };
                         }
                     }
-                    // FFmpeg and mesio both use the per-room managed supervisor,
-                    // so inherited per-room configuration applies to either.
+                    // FFmpeg, mesio and 录播姬 FLV all use the per-room managed
+                    // supervisor, so inherited room configuration applies.
                     let supports_room_config = recorder.engine.is_managed_process();
                     let more = ui
                         .button("更多")
@@ -391,7 +391,7 @@ fn rooms_tab(
                             .description(if supports_room_config {
                                 "逐字段继承全局设置，可按房间覆盖"
                             } else {
-                                "仅 FFmpeg / mesio 引擎支持逐房间配置；录播姬继续使用全局设置"
+                                "仅 FFmpeg / mesio / 录播姬 FLV 引擎支持逐房间配置；录播姬 v2 继续使用全局设置"
                             })
                             .clicked()
                         {
@@ -610,7 +610,7 @@ fn attempts_tab(ui: &mut Ui<'_>, app: &mut DesktopApp, act: &mut LiveAct) {
                 ui,
                 IconName::Play,
                 "还没有录制尝试",
-                "FFmpeg 每次启动录制都会在这里留下会话、尝试与文件记录；录播姬的事件也会汇总到同一份录制存储。",
+                "FFmpeg、mesio 与录播姬 FLV 每次启动录制都会在这里留下会话、尝试与文件记录；录播姬 v2 的事件也会汇总到同一份录制存储。",
                 None,
             );
         });
@@ -643,7 +643,8 @@ fn attempts_tab(ui: &mut Ui<'_>, app: &mut DesktopApp, act: &mut LiveAct) {
         let engine = match attempt.engine {
             EngineKind::Ffmpeg => "FFmpeg",
             EngineKind::Bililive => "录播姬",
-            EngineKind::Mesio => "mesio",
+                EngineKind::Mesio => "mesio",
+                EngineKind::BililiveFlv => "录播姬 FLV",
         };
         widgets::card(ui, |ui| {
             ui.row().w_fill().items_center().gap(8).children(|ui| {
@@ -775,7 +776,7 @@ fn room_config_sheet(app: &mut DesktopApp, ui: &mut Ui<'_>) {
     };
     let settings = app.snapshot.settings.clone();
     let engine = settings.recorder_engine;
-    let is_mesio = engine == RecorderEngine::Mesio;
+    let is_flv_only = engine.is_flv_only();
     let is_ffmpeg = engine == RecorderEngine::Ffmpeg;
     let base = bililiveloom_core::recording::resolve_effective_config(
         &settings,
@@ -833,7 +834,7 @@ fn room_config_sheet(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                         (RecorderStreamFormat::Flv, "优先 FLV"),
                         (RecorderStreamFormat::FlvOnly, "强制 FLV"),
                     ];
-                    let format_choices: &[(RecorderStreamFormat, &str)] = if is_mesio {
+                    let format_choices: &[(RecorderStreamFormat, &str)] = if is_flv_only {
                         &mesio_formats
                     } else {
                         &RecorderStreamFormat::ALL
@@ -891,8 +892,8 @@ fn room_config_sheet(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                             &mut draft.danmaku_enabled,
                             base.as_ref().map(|c| c.danmaku_enabled.value).unwrap_or(settings.recorder_danmaku),
                         );
-                    } else if is_mesio {
-                        widgets::hint(ui, "mesio 引擎当前仅录制 FLV 视频，不支持仅音频与独立弹幕；这些字段只对 FFmpeg 房间生效。");
+                    } else if is_flv_only {
+                        widgets::hint(ui, "mesio 与录播姬 FLV 引擎当前仅录制 FLV 视频，不支持仅音频与独立弹幕；这些字段只对 FFmpeg 房间生效。");
                     }
                     override_text(
                         ui,

@@ -86,12 +86,16 @@ pub enum RecorderEngine {
     Ffmpeg,
     /// mesio CLI (rust-srec): recorded as FLV by the in-process supervisor.
     Mesio,
+    /// 录播姬 FLV CLI (renmu123 fork) `downloader` command; the official
+    /// BililiveRecorder v2 release does not provide this command.
+    BililiveFlv,
 }
 
 impl RecorderEngine {
-    pub const ALL: [(RecorderEngine, &'static str); 3] = [
+    pub const ALL: [(RecorderEngine, &'static str); 4] = [
         (RecorderEngine::Ffmpeg, "FFmpeg 内置录制器"),
         (RecorderEngine::Mesio, "mesio CLI（FLV，需配置可执行文件）"),
+        (RecorderEngine::BililiveFlv, "录播姬 FLV CLI（renmu123 fork，需配置可执行文件）"),
         (RecorderEngine::Bililive, "录播姬 v2（BililiveRecorder CLI）"),
     ];
     pub fn label(self) -> &'static str {
@@ -101,7 +105,11 @@ impl RecorderEngine {
     /// room pool, per-room configuration and independent danmaku support
     /// (independent danmaku itself is currently FFmpeg-only).
     pub fn is_managed_process(self) -> bool {
-        matches!(self, Self::Ffmpeg | Self::Mesio)
+        matches!(self, Self::Ffmpeg | Self::Mesio | Self::BililiveFlv)
+    }
+    /// Engines whose only supported container is FLV.
+    pub fn is_flv_only(self) -> bool {
+        matches!(self, Self::Mesio | Self::BililiveFlv)
     }
 }
 
@@ -262,6 +270,9 @@ pub struct Settings {
     /// mesio CLI (rust-srec) executable for the FLV recorder engine.
     #[serde(default)]
     pub mesio_path: String,
+    /// renmu123 fork of BililiveRecorder CLI providing `downloader` (FLV).
+    #[serde(default)]
+    pub bililive_flv_path: String,
     pub biliup_path: String,
     pub biliup_account: String,
     pub max_concurrent: usize,
@@ -465,6 +476,7 @@ impl Default for Settings {
             recorder_notify_end: false,
             recorder_v2_path: String::new(),
             mesio_path: String::new(),
+            bililive_flv_path: String::new(),
             biliup_path: String::new(),
             biliup_account: String::new(),
             max_concurrent: 2,

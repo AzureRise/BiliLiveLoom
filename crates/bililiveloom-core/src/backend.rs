@@ -49,6 +49,7 @@ struct RecorderRuntime {
 struct FfmpegActive {
     child: Child,
     output: PathBuf,
+    engine: RecorderEngine,
     session_id: String,
     started_at: chrono::DateTime<chrono::Utc>,
     http_fallback: bool,
@@ -272,6 +273,55 @@ fn move_no_replace(source: &Path, target: &Path) -> Result<(), String> {
 
 /// Ask every active FFmpeg recorder to quit gracefully (`q\n` on stdin), wait
 /// up to one shared deadline (not N × timeout), then kill and reap stragglers.
+/// Display name for a supervisor-managed process engine.
+fn managed_engine_label(engine: RecorderEngine) -> &'static str {
+    match engine {
+        RecorderEngine::Ffmpeg => "FFmpeg",
+        RecorderEngine::Mesio => "mesio",
+        RecorderEngine::BililiveFlv => "录播姬 FLV",
+        _ => "录播姬",
+    }
+}
+
+/// Stable prefix for room ids exposed by the supervisor's cached roster.
+fn managed_engine_prefix(engine: RecorderEngine) -> &'static str {
+    match engine {
+        RecorderEngine::Mesio => "mesio",
+        RecorderEngine::BililiveFlv => "bililive-flv",
+        _ => "ffmpeg",
+    }
+}
+
+/// Per-room log file prefix; `ffmpeg-recorder-<room>.log` also feeds the
+/// FFmpeg-only HTTPS-fallback detection, so keep its historic name.
+fn managed_engine_log_prefix(engine: RecorderEngine) -> &'static str {
+    match engine {
+        RecorderEngine::Mesio => "mesio-recorder",
+        RecorderEngine::BililiveFlv => "bililive-flv-recorder",
+        _ => "ffmpeg-recorder",
+    }
+}
+
+/// Bytes written so far for a managed process. Bililive FLV writes
+/// `{stem}_PARTnnn.flv` files instead of `output` until we finalize it.
+fn active_output_size(proc: &FfmpegActive) -> Option<u64> {
+    let direct = fs::metadata(&proc.output).ok().map(|meta| meta.len());
+    if direct.unwrap_or(0) > 0 {
+        return direct;
+    }
+    if proc.engine == RecorderEngine::BililiveFlv {
+        let parts = crate::bililive_flv::part_paths(&proc.output);
+        if !parts.is_empty() {
+            let bytes: u64 = parts
+                .iter()
+                .filter_map(|part| fs::metadata(part).ok().map(|meta| meta.len()))
+                .sum();
+            return Some(bytes);
+        }
+    }
+    direct
+}
+
 fn stop_active_gracefully(procs: &mut [FfmpegActive], wait: Duration) {
     use std::io::Write as _;
     for proc in procs.iter_mut() {
@@ -913,6 +963,7 @@ impl Backend {
             || next.bili_recorder_wait_ms != previous.bili_recorder_wait_ms
             || next.ffmpeg_path != previous.ffmpeg_path
             || next.mesio_path != previous.mesio_path
+            || next.bililive_flv_path != previous.bililive_flv_path
             || next.recorder_path != previous.recorder_path
             || next.recorder_quality != previous.recorder_quality
             || next.recorder_stream_format != previous.recorder_stream_format
@@ -966,6 +1017,7 @@ impl Backend {
             || next.recorder_path != previous.recorder_path
             || next.recorder_v2_path != previous.recorder_v2_path
             || next.mesio_path != previous.mesio_path
+            || next.bililive_flv_path != previous.bililive_flv_path
             || next.biliup_path != previous.biliup_path;
         *lock(&self.inner.settings) = next.clone();
         if next.recorder_engine != previous.recorder_engine
@@ -1475,7 +1527,7 @@ impl Backend {
     }
 
     fn process_engine_name(&self) -> &'static str {
-        if self.recorder_engine() == RecorderEngine::Mesio { "mesio" } else { "FFmpeg" }
+        managed_engine_label(self.recorder_engine())
     }
 
     /// Start whichever recording engine is selected in Settings. The desktop
@@ -1497,6 +1549,7 @@ impl Backend {
             RecorderEngine::Bililive => self.start_bililive_recorder(),
             RecorderEngine::Ffmpeg => self.start_ffmpeg_recorder(),
             RecorderEngine::Mesio => self.start_ffmpeg_recorder(),
+            RecorderEngine::BililiveFlv => self.start_ffmpeg_recorder(),
         };
         if let Err(err) = &result {
             let mut rec = lock(&self.inner.recorder);
@@ -1659,7 +1712,7 @@ impl Backend {
             let info = cache.get(&room.room_id);
             let recording = active_set.contains(&room.room_id);
             RecorderRoom {
-                id: format!("{}-{}", if engine == RecorderEngine::Mesio { "mesio" } else { "ffmpeg" }, room.room_id), room_id: room.room_id,
+                id: format!("{}-{}", managed_engine_prefix(engine), room.room_id), room_id: room.room_id,
                 short_id: info.map(|i| i.short_id).unwrap_or(0), uid: info.map(|i| i.uid).unwrap_or(0),
                 group_id: None,
                 name: info.map(|i| i.uname.clone()).filter(|s| !s.trim().is_empty()).unwrap_or_else(|| room.name.clone()),
@@ -1712,10 +1765,30 @@ impl Backend {
         let _ = self.inner.clone().ingest_webhook("/webhook/internal-ffmpeg", payload);
     }
 
+    /// The fork writes `_PARTnnn.flv` files; rename them to the intended
+    /// output path when the process ends or is stopped, before the domain
+    /// store records the final size/path.
+    fn finalize_bililive_flv_parts(&self, proc: &FfmpegActive) {
+        if proc.engine != RecorderEngine::BililiveFlv {
+            return;
+        }
+        match crate::bililive_flv::finalize_parts(&proc.output) {
+            Ok(targets) if targets.len() > 1 => {
+                let extras = targets.iter().skip(1).map(|path| path.to_string_lossy().into_owned()).collect::<Vec<_>>().join("、");
+                self.inner.note_error(format!(
+                    "录播姬 FLV 会话产生了 {} 个分段文件，已全部保留；只有首个分段计入当前录制历史，其余：{extras}",
+                    targets.len()
+                ));
+            }
+            Ok(_) => {}
+            Err(err) => self.inner.note_error(format!("录播姬 FLV 分段文件收尾失败：{err}")),
+        }
+    }
+
     fn ffmpeg_reap_finished(&self) -> usize {
         let engine = self.recorder_engine();
-        let engine_label = if engine == RecorderEngine::Mesio { "mesio" } else { "FFmpeg" };
-        let log_prefix = if engine == RecorderEngine::Mesio { "mesio-recorder" } else { "ffmpeg-recorder" };
+        let engine_label = managed_engine_label(engine);
+        let log_prefix = managed_engine_log_prefix(engine);
         let mut finished: Vec<(u32, FfmpegActive)> = Vec::new();
         let mut failed = Vec::new();
         {
@@ -1739,6 +1812,7 @@ impl Backend {
         let mut retry_ids = Vec::new();
         let mut closed_ids = Vec::new();
         for (id, proc) in finished {
+            self.finalize_bililive_flv_parts(&proc);
             self.recording_finish_ffmpeg_attempt(&proc, false);
             let duration = (now() - proc.started_at).num_milliseconds().max(0) as f64 / 1000.0;
             let size = fs::metadata(&proc.output).ok().map(|m| m.len());
@@ -1806,7 +1880,7 @@ impl Backend {
             let mut active = lock(&self.inner.ffmpeg_active);
             let mut ready: Vec<(u32, String, std::path::PathBuf, String, std::path::PathBuf)> = Vec::new();
             for (id, proc) in active.iter_mut() {
-                if !proc.started_emitted && fs::metadata(&proc.output).map(|m| m.len() > 0).unwrap_or(false) {
+                if !proc.started_emitted && active_output_size(proc).unwrap_or(0) > 0 {
                     proc.started_emitted = true;
                     ready.push((*id, proc.session_id.clone(), proc.output.clone(), proc.media_id.clone(), proc.records_root.clone()));
                 }
@@ -1969,7 +2043,8 @@ impl Backend {
             return Err("当前录制引擎不是进程录制器".into());
         }
         let is_mesio = engine == RecorderEngine::Mesio;
-        let engine_label = if is_mesio { "mesio" } else { "FFmpeg" };
+        let is_flv_only = engine.is_flv_only();
+        let engine_label = managed_engine_label(engine);
         let effective = recording::EffectiveConfig::resolve(
             &settings,
             &self.inner.recording_room_overrides(room_id),
@@ -1980,21 +2055,35 @@ impl Backend {
                 errors.iter().map(ToString::to_string).collect::<Vec<_>>().join("；")
             )
         })?;
-        if is_mesio && !crate::mesio::supports_stream_format(effective.stream_format.value) {
-            return Err("mesio 引擎当前仅支持 FLV 直播流；请在房间配置中把视频格式设为自动或 FLV".into());
+        if is_flv_only && !crate::mesio::supports_stream_format(effective.stream_format.value) {
+            return Err(format!("{engine_label} 引擎当前仅支持 FLV 直播流；请在房间配置中把视频格式设为自动或 FLV"));
         }
-        if is_mesio && effective.only_audio.value {
-            return Err("mesio 引擎当前不支持仅录制音频；请切换到 FFmpeg 引擎或关闭该房间的仅音频覆盖".into());
+        if is_flv_only && effective.only_audio.value {
+            return Err(format!("{engine_label} 引擎当前不支持仅录制音频；请切换到 FFmpeg 引擎或关闭该房间的仅音频覆盖"));
         }
         let resolved = tools::resolve(&settings);
-        let binary = if is_mesio { resolved.mesio() } else { resolved.ffmpeg() }.map_err(|err| err.clone())?;
+        let binary = match engine {
+            RecorderEngine::Mesio => resolved.mesio(),
+            RecorderEngine::BililiveFlv => resolved.bililive_flv(),
+            _ => resolved.ffmpeg(),
+        }
+        .map_err(|err| err.clone())?;
+        if engine == RecorderEngine::BililiveFlv {
+            match crate::bililive_flv::supports_downloader(binary) {
+                Ok(true) => {}
+                Ok(false) => {
+                    return Err("所配置的录播姬 CLI 不支持 downloader 命令；请使用 renmu123 fork 的 FLV CLI，而不是官方 v2 构建".into());
+                }
+                Err(err) => return Err(format!("无法探测录播姬 FLV CLI 的 downloader 命令：{err}")),
+            }
+        }
         let info = lock(&self.inner.room_cache).get(&room_id).cloned().unwrap_or_default();
         let managed = lock(&self.inner.ffmpeg_rooms).iter().find(|r| r.room_id == room_id).cloned().unwrap_or(FfmpegManagedRoom { room_id, auto_record: false, name: info.uname.clone(), title: info.title.clone() });
         let retries = effective.quality_retry.value.min(10);
-        // mesio records FLV only. With "auto" the shared selector would rank
-        // an AVC fMP4 stream above an HEVC FLV stream and then fail the
-        // start, so mesio always restricts candidate selection to FLV.
-        let format_pref = if is_mesio { RecorderStreamFormat::FlvOnly } else { effective.stream_format.value };
+        // The FLV-only engines would rank an AVC fMP4 stream above an HEVC
+        // FLV stream under "auto" and then fail the start, so restrict
+        // candidate selection to FLV for them.
+        let format_pref = if is_flv_only { RecorderStreamFormat::FlvOnly } else { effective.stream_format.value };
         let mut choice_result: Result<ffmpeg_recorder::StreamChoice, String> = Err("未尝试获取直播流".into());
         for attempt in 0..=retries {
             choice_result = ffmpeg_recorder::fetch_play_info(room_id, effective.quality.value)
@@ -2003,9 +2092,9 @@ impl Backend {
             if attempt < retries { thread::sleep(Duration::from_millis(effective.wait_ms.value.clamp(100, 5000))); }
         }
         let mut choice = choice_result?;
-        if is_mesio && choice.format != "flv" {
+        if is_flv_only && choice.format != "flv" {
             return Err(format!(
-                "mesio 引擎当前仅支持 FLV 直播流，但解析到的是 {}；请在房间配置中把视频格式设为自动或 FLV",
+                "{engine_label} 引擎当前仅支持 FLV 直播流，但解析到的是 {}；请在房间配置中把视频格式设为自动或 FLV",
                 choice.format
             ));
         }
@@ -2017,7 +2106,7 @@ impl Backend {
                 choice.url = format!("http://{rest}");
             }
         }
-        let ext = if is_mesio { "flv" } else { ffmpeg_recorder::recording_extension(&choice.format) };
+        let ext = if is_flv_only { "flv" } else { ffmpeg_recorder::recording_extension(&choice.format) };
         let ctx = RecordingNameContext {
             room_id,
             owner: if info.uname.trim().is_empty() { managed.name.clone() } else { info.uname.clone() },
@@ -2031,18 +2120,20 @@ impl Backend {
         // mirror that now so the stored media path is the file it will open.
         let output = if is_mesio {
             crate::mesio::unique_final_output_path(&candidate)
+        } else if engine == RecorderEngine::BililiveFlv {
+            crate::bililive_flv::unique_output_path(&candidate)
         } else {
             crate::fsutil::unique_path(&candidate)
         };
         if let Some(parent) = output.parent() { ensure_dir(parent).map_err(|err| format!("无法创建录制子目录：{err}"))?; }
-        let args = if is_mesio {
-            crate::mesio::record_args(&choice, &output)
-        } else {
-            ffmpeg_recorder::build_record_args_with_options(&choice, &output, effective.only_audio.value)
+        let args = match engine {
+            RecorderEngine::Mesio => crate::mesio::record_args(&choice, &output),
+            RecorderEngine::BililiveFlv => crate::bililive_flv::record_args(&choice, &output),
+            _ => ffmpeg_recorder::build_record_args_with_options(&choice, &output, effective.only_audio.value),
         };
         let log_dir = self.inner.data_dir.join("logs");
         let _ = fs::create_dir_all(&log_dir);
-        let log_path = log_dir.join(format!("{}-recorder-{room_id}.log", if is_mesio { "mesio" } else { "ffmpeg" }));
+        let log_path = log_dir.join(format!("{}-{room_id}.log", managed_engine_log_prefix(engine)));
         let log = fs::OpenOptions::new().create(true).append(true).open(&log_path).map_err(|err| format!("无法创建 {engine_label} 录制日志：{err}"))?;
         let log_err = log.try_clone().map_err(|err| format!("无法复制 {engine_label} 日志句柄：{err}"))?;
         let mut cmd = Command::new(binary);
@@ -2076,6 +2167,7 @@ impl Backend {
             active.insert(room_id, FfmpegActive {
                 child,
                 output: output.clone(),
+                engine,
                 session_id: session_id.clone(),
                 started_at,
                 http_fallback,
@@ -2104,6 +2196,7 @@ impl Backend {
         for (id, proc) in entries { ids.push(id); procs.push(proc); }
         stop_active_gracefully(&mut procs, Duration::from_secs(5));
         for (id, proc) in ids.into_iter().zip(procs.into_iter()) {
+            self.finalize_bililive_flv_parts(&proc);
             self.recording_finish_ffmpeg_attempt(&proc, true);
             let duration = (now() - proc.started_at).num_milliseconds().max(0) as f64 / 1000.0;
             let size = fs::metadata(&proc.output).ok().map(|m| m.len());
@@ -2123,7 +2216,11 @@ impl Backend {
         }
         let settings = lock(&self.inner.settings).clone();
         let resolved = tools::resolve(&settings);
-        let binary = match if engine == RecorderEngine::Mesio { resolved.mesio() } else { resolved.ffmpeg() } {
+        let binary = match match engine {
+            RecorderEngine::Mesio => resolved.mesio(),
+            RecorderEngine::BililiveFlv => resolved.bililive_flv(),
+            _ => resolved.ffmpeg(),
+        } {
             Ok(path) => path.to_path_buf(),
             Err(err) => {
                 let mut rec = lock(&self.inner.recorder);
@@ -2133,6 +2230,24 @@ impl Backend {
                 return Err(err);
             }
         };
+        if engine == RecorderEngine::BililiveFlv {
+            // The official BililiveRecorder CLI shares the executable name.
+            // Refuse to start an engine that would fail on every room.
+            match crate::bililive_flv::supports_downloader(&binary) {
+                Ok(true) => {}
+                ok => {
+                    let err = match ok {
+                        Err(detail) => format!("无法探测录播姬 FLV CLI 的 downloader 命令：{detail}"),
+                        _ => "所配置的录播姬 CLI 不支持 downloader 命令；请使用 renmu123 fork 的 FLV CLI，而不是官方 v2 构建".into(),
+                    };
+                    let mut rec = lock(&self.inner.recorder);
+                    rec.cached = RecorderCached { running: false, engine, error: Some(err.clone()), ..RecorderCached::default() };
+                    drop(rec);
+                    self.inner.bump();
+                    return Err(err);
+                }
+            }
+        }
         if let Some(mut child) = lock(&self.inner.recorder).child.take() { recorder::stop_child_tree(&mut child); }
         if settings.auto_start_webhook && lock(&self.inner.webhook).is_none() {
             if let Err(err) = self.start_webhook() { self.inner.note_error(format!("启动 WebHook 失败：{err}")); }
@@ -2141,7 +2256,11 @@ impl Backend {
         let cached = RecorderCached {
             running: true, engine, pid: None,
             binary_path: binary.to_string_lossy().into_owned(),
-            version: if engine == RecorderEngine::Mesio { "mesio 直播录制" } else { "FFmpeg 直播录制" }.into(),
+            version: match engine {
+                RecorderEngine::Mesio => "mesio 直播录制",
+                RecorderEngine::BililiveFlv => "录播姬 FLV CLI 录制",
+                _ => "FFmpeg 直播录制",
+            }.into(),
             error: None, rooms: Vec::new(), last_sync: Some(now()),
         };
         {
@@ -2195,6 +2314,7 @@ impl Backend {
             // deadline for all active FFmpeg children, then kill/reap.
             stop_active_gracefully(&mut entries, Duration::from_secs(3));
             for proc in &entries {
+                self.finalize_bililive_flv_parts(proc);
                 self.recording_finish_ffmpeg_attempt(proc, true);
             }
         }
@@ -2363,7 +2483,7 @@ impl Backend {
     /// inactive-engine rooms are never imported at startup.
     fn recording_adopt_engine_rooms(&self, engine: RecorderEngine) {
         let rooms = match engine {
-            RecorderEngine::Ffmpeg | RecorderEngine::Mesio => lock(&self.inner.ffmpeg_rooms).clone(),
+            RecorderEngine::Ffmpeg | RecorderEngine::Mesio | RecorderEngine::BililiveFlv => lock(&self.inner.ffmpeg_rooms).clone(),
             RecorderEngine::Bililive => lock(&self.inner.v2_rooms).clone(),
         };
         for room in rooms {
@@ -3305,7 +3425,7 @@ impl Backend {
             let views: Vec<RecorderRoom> = rooms.iter().map(|room| {
                 let info = cache.get(&room.room_id);
                 RecorderRoom {
-                    id: format!("{}-{}", if engine == RecorderEngine::Mesio { "mesio" } else { "ffmpeg" }, room.room_id), room_id: room.room_id,
+                    id: format!("{}-{}", managed_engine_prefix(engine), room.room_id), room_id: room.room_id,
                     short_id: info.map(|i| i.short_id).unwrap_or(0), uid: info.map(|i| i.uid).unwrap_or(0),
                     group_id: None,
                     name: info.map(|i| i.uname.clone()).filter(|s| !s.trim().is_empty()).unwrap_or_else(|| room.name.clone()),
@@ -5992,6 +6112,7 @@ mod tests {
         let mut proc = FfmpegActive {
             child: Command::new("cmd").args(["/C", "exit", "0"]).spawn().unwrap(),
             output: output.clone(),
+            engine: RecorderEngine::Ffmpeg,
             session_id: session_id.clone(),
             started_at: started,
             http_fallback: false,
@@ -6039,6 +6160,7 @@ mod tests {
         let mut failed_proc = FfmpegActive {
             child: Command::new("cmd").args(["/C", "exit", "0"]).spawn().unwrap(),
             output: empty_output,
+            engine: RecorderEngine::Ffmpeg,
             session_id: failed_session.clone(),
             started_at: failed_started,
             http_fallback: false,
@@ -6102,6 +6224,16 @@ mod tests {
         b.recording_adopt_engine_rooms(RecorderEngine::Mesio);
         let snap = b.snapshot();
         assert!(snap.recording.rooms.iter().any(|room| room.room_id == 8888 && !room.auto_record));
+        // 录播姬 FLV CLI is also a managed per-room process engine.
+        lock(&b.inner.ffmpeg_rooms).push(FfmpegManagedRoom {
+            room_id: 9999,
+            auto_record: true,
+            name: "flv room".into(),
+            title: "title".into(),
+        });
+        b.recording_adopt_engine_rooms(RecorderEngine::BililiveFlv);
+        let snap = b.snapshot();
+        assert!(snap.recording.rooms.iter().any(|room| room.room_id == 9999 && room.auto_record));
         b.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -6133,6 +6265,67 @@ mod tests {
         let media = snap.recording.media_files.iter().find(|media| media.id == media_id).unwrap();
         assert_eq!(media.path, output.to_string_lossy());
         assert_eq!(media.relative_path, "主播/100％i％u 标题.flv");
+        let flv_output = records.join("flv-attempt.flv");
+        let (flv_attempt_id, _) = b
+            .recording_begin_ffmpeg_attempt(
+                7441,
+                "bililive-flv-session",
+                &flv_output,
+                &records,
+                "主播",
+                "标题",
+                recording::AttemptTrigger::Manual,
+                started,
+                RecorderEngine::BililiveFlv,
+            )
+            .unwrap();
+        let snap = b.snapshot();
+        let flv_attempt = snap.recording.attempts.iter().find(|attempt| attempt.id == flv_attempt_id).unwrap();
+        assert_eq!(flv_attempt.engine, recording::EngineKind::BililiveFlv);
+        let flv_media = snap.recording.media_files.iter().find(|media| media.owner == recording::MediaFileOwner::attempt(flv_attempt_id.clone())).unwrap();
+        assert_eq!(flv_media.path, flv_output.to_string_lossy());
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bililive_flv_engine_rejects_an_official_cli_without_downloader() {
+        let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let Some(binary) = manifest
+            .ancestors()
+            .map(|ancestor| ancestor.join(".dev-toolchains/bililive/cli/BililiveRecorder.Cli.exe"))
+            .find(|candidate| candidate.is_file())
+        else {
+            eprintln!("skip: official BililiveRecorder CLI not present in .dev-toolchains");
+            return;
+        };
+        assert_eq!(
+            crate::bililive_flv::supports_downloader(&binary).unwrap(),
+            false,
+            "the official v2 binary is not the fork downloader"
+        );
+        let (b, dir) = backend();
+        let mut settings = b.snapshot().settings;
+        settings.recorder_engine = RecorderEngine::BililiveFlv;
+        settings.bililive_flv_path = binary.to_string_lossy().into_owned();
+        b.save_settings(settings).unwrap();
+        let err = b.start_recorder().unwrap_err();
+        assert!(err.contains("downloader"), "{err}");
+        let snap = b.snapshot();
+        assert_eq!(snap.recorder.engine, RecorderEngine::BililiveFlv);
+        assert!(!snap.recorder.running);
+        assert!(snap.recorder.error.as_deref().is_some_and(|message| message.contains("downloader")));
+        // Manual start must not bypass the engine-level capability check: the
+        // official CLI would otherwise be spawned with `downloader` args.
+        lock(&b.inner.ffmpeg_rooms).push(FfmpegManagedRoom {
+            room_id: 7442,
+            auto_record: true,
+            name: "主播".into(),
+            title: "标题".into(),
+        });
+        let err = b.start_room_recording(7442).unwrap_err();
+        assert!(err.contains("downloader"), "{err}");
+        assert!(lock(&b.inner.ffmpeg_active).is_empty());
         b.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -25,6 +25,8 @@ pub enum EngineKind {
     #[default]
     Bililive,
     Mesio,
+    /// 录播姬 FLV CLI (renmu123 fork, `downloader` command).
+    BililiveFlv,
 }
 
 impl EngineKind {
@@ -33,6 +35,7 @@ impl EngineKind {
             Self::Ffmpeg => "ffmpeg",
             Self::Bililive => "bililive",
             Self::Mesio => "mesio",
+            Self::BililiveFlv => "bililive_flv",
         }
     }
 }
@@ -41,6 +44,7 @@ impl From<RecorderEngine> for EngineKind {
     fn from(value: RecorderEngine) -> Self {
         match value {
             RecorderEngine::Bililive => Self::Bililive,
+            RecorderEngine::BililiveFlv => Self::BililiveFlv,
             RecorderEngine::Ffmpeg => Self::Ffmpeg,
             RecorderEngine::Mesio => Self::Mesio,
         }
