@@ -160,16 +160,25 @@ impl RetryPolicy {
 
 /// Network timeouts and heartbeat timing.
 ///
-/// Socket reads while connected poll at a fixed internal interval so the
-/// worker can send heartbeats, notice idle connections and react to stop
-/// requests promptly; the fields below bound the slow paths.
+/// WebSocket reads use a short polling timeout and check their deadline and the
+/// stop flag before every read, so the worker can send heartbeats, flush the
+/// XML, notice idle connections and react to stop requests promptly even when
+/// a peer trickles a partial frame.
+///
+/// These values do **not** bound the operating system's DNS lookup
+/// (`ToSocketAddrs`, used for WebSocket hosts and inside the token HTTP
+/// client). The standard library exposes no cancellation or deadline hook for
+/// that call: `stop()` returns immediately, but `join()`/`Drop` may wait for
+/// DNS resolution to return.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Timeouts {
-    /// TCP connect timeout per resolved address.
+    /// TCP connect timeout per resolved address. It starts after DNS
+    /// resolution and does not bound the OS lookup itself.
     pub connect: Duration,
     /// Budget for the TLS handshake, the WebSocket upgrade response and the
     /// Bilibili auth reply (each stage uses this budget). Also the overall
-    /// limit for each anonymous-token HTTP request.
+    /// request timeout passed to each anonymous-token HTTP call; an OS DNS
+    /// lookup inside that call is not separately bounded by this crate.
     pub handshake: Duration,
     /// Socket write timeout.
     pub write: Duration,

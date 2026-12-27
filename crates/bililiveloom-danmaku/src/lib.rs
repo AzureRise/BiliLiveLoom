@@ -35,7 +35,9 @@
 //!    `Stopped`. [`Recorder::join`] waits for that and returns a
 //!    [`RecorderOutcome`]. Dropping an unjoined handle also stops and joins
 //!    the worker, so the XML document is finalized even without an explicit
-//!    stop.
+//!    stop. An in-progress OS DNS lookup cannot be interrupted and may delay
+//!    `join`/`Drop`; `timeouts.connect` bounds TCP connects after resolution,
+//!    not DNS resolution itself.
 //!
 //! One recorder owns exactly one capture file for its whole lifetime, across
 //! any number of reconnects. The file is opened with create-new semantics and

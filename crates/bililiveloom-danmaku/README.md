@@ -115,9 +115,11 @@ callback is caught and does not stop the recording.
 - `user` is the escaped sender name. Text is XML-escaped; characters illegal in
   XML 1.0 are dropped, and tab/LF/CR are written as `&#9;`/`&#10;`/`&#13;` so
   every row stays on one physical line.
-- Rows are flushed at least once per second or every 64 rows, and always when
-  the document is finalized. Finalization is idempotent; `Drop` performs it if
-  the worker did not.
+- While connected, buffered rows are flushed within about one second even when
+  no further rows arrive (the worker checks a timer on every read poll,
+  including idle read timeouts), or after 64 rows, and always when the document
+  is finalized. Finalization is idempotent; `Drop` performs it if the worker
+  did not.
 - Directory target: `<sanitized room name>_<YYYYMMDD-HHMMSS>.xml` using local
   time. Explicit file target: the given path if free. On collision both append
   `_2`, `_3`, ... to the stem and reserve the name with `create_new`, so a
@@ -207,9 +209,22 @@ cannot grow memory without bound.
 
 One session = one worker + one XML writer + one clock origin, across any
 number of reconnects. `stop()` is safe to call repeatedly and from any thread.
-The operations it cannot interrupt are an in-progress DNS lookup/connect and
-an in-flight anonymous-token HTTP request; those are bounded by
-`timeouts.connect` and `timeouts.handshake` respectively.
+The stop-path socket clone stays registered for the entire authenticated
+attempt, and WebSocket reads check the stop flag and their deadline before
+every read. A peer that trickles a partial frame therefore cannot delay
+`stop`/`join`/`Drop` or extend the auth/idle deadlines beyond their configured
+values.
+
+**DNS caveat:** the operating system's DNS lookup (`ToSocketAddrs`, used for
+WebSocket hosts and inside the token HTTP client) cannot be cancelled or given
+a deadline through the standard library. This crate does not bound that lookup:
+`stop()` still returns immediately, but `join()`/`Drop` may wait for DNS
+resolution to return. `timeouts.connect` bounds each TCP connect after
+resolution, not the lookup itself. An in-flight anonymous-token HTTP request is
+also not interrupted by `stop()`; it uses the `ureq` request timeout derived
+from `timeouts.connect`/`timeouts.handshake`, but any DNS lookup inside it has
+the same limitation. A custom bounded resolver is not implemented in this
+round.
 
 ## Anonymous mode and authentication extension point
 
@@ -250,7 +265,17 @@ Coverage highlights:
   fixture token so it stays offline): anonymous auth body, compressed
   notifications, event order, reconnect into the same XML, prompt stop, `Drop`
   finalization, auth rejection/connection-refused retry exhaustion,
-  protocol-error recovery and panic-safe callbacks.
+  protocol-error recovery and panic-safe callbacks;
+- reliability regressions: a peer that authenticates and then trickles a
+  never-completing partial frame (or stops reading) cannot make `stop`/`join`
+  or `Drop` wait (asserted under 1 s); trickled partial frames during auth and
+  after auth cannot extend the handshake or idle deadlines; a single row
+  written before a quiet period is visible on disk within the timer-flush
+  window while the session is still connected and not finalized;
+- malformed Bilibili frames are answered with a best-effort WebSocket close
+  1002; the production `webpki-roots` store rejects the self-signed mock
+  certificate; tens of thousands of tiny frames decode in order while the
+  frame-buffer cursor preserves partial frames across compaction.
 
 The real-network smoke test is ignored by default and additionally gated by an
 environment variable:
@@ -271,7 +296,7 @@ depends on Bilibili being reachable and the room being live.
 Local verification on 2026-12-28 (Windows, rustc 1.101.0, public Bilibili
 endpoints reachable):
 
-- `cargo test --locked -p bililiveloom-danmaku`: 92 unit/mock tests and 1
+- `cargo test --locked -p bililiveloom-danmaku`: 100 unit/mock tests and 1
   doctest passed; the live test is ignored by default.
 - The ignored live test against public room 22490788 connected on attempt 1
   using the automatic anonymous-token flow, reported `StopReason::Requested`
@@ -292,6 +317,8 @@ The mock tests use a test-only self-signed loopback certificate under
 - Logged-in token acquisition, cookie/`buvid` management, using the
   `getDanmuInfo` `host_list` for endpoint selection, HTTP proxies, and caching
   anonymous tokens across sessions.
+- A bounded/injectable DNS resolver: OS DNS lookup is not cancelled or bounded
+  by `stop()`/`timeouts.connect` (see the caveat under Lifecycle).
 - Resuming/appending to an earlier capture, multiple files per session, or
   deleting empty captures after a total connection failure (an empty but
   well-formed XML document is left behind).

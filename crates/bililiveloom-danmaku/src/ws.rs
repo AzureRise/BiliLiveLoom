@@ -21,6 +21,8 @@ use ring::digest;
 use ring::rand::{SecureRandom, SystemRandom};
 use std::fmt;
 use std::io::{self, Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 use url::{Host, Url};
 
 /// RFC 6455 magic GUID concatenated with the client key to derive
@@ -49,6 +51,10 @@ pub(crate) enum WsError {
     TooLarge(String),
     InvalidUtf8,
     Rng,
+    /// The caller's stop flag was set before the next socket read.
+    Stopped,
+    /// The caller's deadline passed before the next socket read.
+    TimedOut,
 }
 
 impl fmt::Display for WsError {
@@ -61,6 +67,8 @@ impl fmt::Display for WsError {
             Self::TooLarge(message) => write!(f, "WebSocket frame rejected: {message}"),
             Self::InvalidUtf8 => f.write_str("WebSocket text message is not valid UTF-8"),
             Self::Rng => f.write_str("secure random number generator failed"),
+            Self::Stopped => f.write_str("WebSocket read stopped by request"),
+            Self::TimedOut => f.write_str("WebSocket read deadline exceeded"),
         }
     }
 }
@@ -386,6 +394,11 @@ pub(crate) struct FrameDecoder {
     role: WsRole,
     limits: WsLimits,
     buf: Vec<u8>,
+    /// Start of the unconsumed region of `buf`. Consumed frames are skipped by
+    /// advancing this cursor; the prefix is compacted on the next `push`.
+    /// This keeps decoding many tiny frames from a large read O(n) instead of
+    /// shifting the remaining buffer after every frame.
+    offset: usize,
     fragments: Option<Fragment>,
 }
 
@@ -395,12 +408,18 @@ impl FrameDecoder {
             role,
             limits,
             buf: Vec::new(),
+            offset: 0,
             fragments: None,
         }
     }
 
-    /// Append bytes received from the peer.
+    /// Append bytes received from the peer, compacting any consumed prefix
+    /// first. Partial-frame bytes after the consumed prefix are preserved.
     pub(crate) fn push(&mut self, bytes: &[u8]) {
+        if self.offset > 0 {
+            self.buf.drain(..self.offset);
+            self.offset = 0;
+        }
         self.buf.extend_from_slice(bytes);
     }
 
@@ -472,11 +491,13 @@ impl FrameDecoder {
     /// checked as soon as the header is available, before waiting for (or
     /// allocating) the payload.
     fn take_frame(&mut self) -> Result<Option<RawFrame>, WsError> {
-        if self.buf.len() < 2 {
+        let base = self.offset;
+        let available = self.buf.len() - base;
+        if available < 2 {
             return Ok(None);
         }
-        let first = self.buf[0];
-        let second = self.buf[1];
+        let first = self.buf[base];
+        let second = self.buf[base + 1];
         let fin = first & 0x80 != 0;
         if first & 0x70 != 0 {
             return Err(WsError::Protocol(
@@ -515,10 +536,10 @@ impl FrameDecoder {
         let payload_len: usize = match length_code {
             0..=125 => length_code,
             126 => {
-                if self.buf.len() < 4 {
+                if available < 4 {
                     return Ok(None);
                 }
-                let len = u16::from_be_bytes([self.buf[2], self.buf[3]]) as usize;
+                let len = u16::from_be_bytes([self.buf[base + 2], self.buf[base + 3]]) as usize;
                 if len < 126 {
                     return Err(WsError::Protocol(
                         "non-minimal WebSocket payload length encoding".into(),
@@ -528,11 +549,11 @@ impl FrameDecoder {
                 len
             }
             _ => {
-                if self.buf.len() < 10 {
+                if available < 10 {
                     return Ok(None);
                 }
                 let mut raw = [0u8; 8];
-                raw.copy_from_slice(&self.buf[2..10]);
+                raw.copy_from_slice(&self.buf[base + 2..base + 10]);
                 let len = u64::from_be_bytes(raw);
                 if len & 0x8000_0000_0000_0000 != 0 {
                     return Err(WsError::Protocol(
@@ -576,33 +597,33 @@ impl FrameDecoder {
                 )));
             }
         }
-        if self.buf.len() < header_len {
+        if available < header_len {
             return Ok(None);
         }
         let payload_start = header_len;
         let total = payload_start
             .checked_add(payload_len)
             .ok_or_else(|| WsError::TooLarge("WebSocket frame length overflow".into()))?;
-        if self.buf.len() < total {
+        if available < total {
             return Ok(None);
         }
         let mask = if masked {
             Some([
-                self.buf[header_len - 4],
-                self.buf[header_len - 3],
-                self.buf[header_len - 2],
-                self.buf[header_len - 1],
+                self.buf[base + header_len - 4],
+                self.buf[base + header_len - 3],
+                self.buf[base + header_len - 2],
+                self.buf[base + header_len - 1],
             ])
         } else {
             None
         };
-        let mut payload = self.buf[payload_start..total].to_vec();
+        let mut payload = self.buf[base + payload_start..base + total].to_vec();
         if let Some(mask) = mask {
             for (index, byte) in payload.iter_mut().enumerate() {
                 *byte ^= mask[index & 3];
             }
         }
-        self.buf.drain(..total);
+        self.offset = base + total;
         Ok(Some(RawFrame {
             fin,
             opcode,
@@ -714,28 +735,49 @@ impl<S: Read + Write> WsStream<S> {
         Self { stream, decoder }
     }
 
-    /// Return the next event. A socket read timeout (`WouldBlock`/`TimedOut`)
-    /// with no complete frame yields `Ok(None)`, allowing the caller to send
-    /// heartbeats, check the idle deadline and notice a stop request. Partial
-    /// frames stay buffered across such timeouts.
-    pub(crate) fn next_event(&mut self) -> Result<Option<WsEvent>, WsError> {
-        loop {
-            if let Some(event) = self.decoder.next_event()? {
-                return Ok(Some(event));
+    /// Perform at most one socket read, never past `deadline` and never after
+    /// `stop` has been set.
+    ///
+    /// * `Ok(Some(event))` — a complete message or control frame was decoded.
+    /// * `Ok(None)` — no complete event yet: the socket read timed out, was
+    ///   interrupted, or yielded only part of a frame. The caller should
+    ///   service its timers/heartbeats and call again; partial-frame state stays
+    ///   buffered inside the decoder.
+    /// * `Err(WsError::Stopped)` / `Err(WsError::TimedOut)` — the stop flag was set
+    ///   or `deadline` passed before the next read.
+    ///
+    /// Both stop and deadline are checked before every read, so a peer that
+    /// trickles one byte at a time cannot keep the caller inside this method
+    /// past the deadline or ignore a stop request.
+    pub(crate) fn next_event_until(
+        &mut self,
+        deadline: Instant,
+        stop: &AtomicBool,
+    ) -> Result<Option<WsEvent>, WsError> {
+        if stop.load(Ordering::SeqCst) {
+            return Err(WsError::Stopped);
+        }
+        if let Some(event) = self.decoder.next_event()? {
+            return Ok(Some(event));
+        }
+        if Instant::now() >= deadline {
+            return Err(WsError::TimedOut);
+        }
+        let mut chunk = [0u8; READ_CHUNK];
+        match self.stream.read(&mut chunk) {
+            Ok(0) => Err(WsError::Eof),
+            Ok(read) => {
+                self.decoder.push(&chunk[..read]);
+                Ok(self.decoder.next_event()?)
             }
-            let mut chunk = [0u8; READ_CHUNK];
-            match self.stream.read(&mut chunk) {
-                Ok(0) => return Err(WsError::Eof),
-                Ok(read) => self.decoder.push(&chunk[..read]),
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error)
-                    if error.kind() == io::ErrorKind::WouldBlock
-                        || error.kind() == io::ErrorKind::TimedOut =>
-                {
-                    return Ok(None);
-                }
-                Err(error) => return Err(WsError::Io(error)),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => Ok(None),
+            Err(error)
+                if error.kind() == io::ErrorKind::WouldBlock
+                    || error.kind() == io::ErrorKind::TimedOut =>
+            {
+                Ok(None)
             }
+            Err(error) => Err(WsError::Io(error)),
         }
     }
 
@@ -1213,6 +1255,42 @@ mod tests {
         assert_eq!(
             decoder.next_event().unwrap(),
             Some(WsEvent::Pong(b"pong".to_vec()))
+        );
+        assert_eq!(decoder.next_event().unwrap(), None);
+    }
+
+    #[test]
+    fn many_tiny_frames_decode_in_order_and_compaction_preserves_partial_frames() {
+        // One large read containing 25,000 tiny text frames. The decoder's
+        // cursor avoids shifting the remaining buffer after every frame.
+        const COUNT: usize = 25_000;
+        let mut wire = Vec::with_capacity(COUNT * 3);
+        for _ in 0..COUNT {
+            wire.extend_from_slice(&[0x81, 0x01, b'x']);
+        }
+        let mut decoder = client_decoder(1024, 1024);
+        decoder.push(&wire);
+        for _ in 0..COUNT {
+            assert_eq!(
+                decoder.next_event().unwrap(),
+                Some(WsEvent::Text("x".to_string()))
+            );
+        }
+        assert_eq!(decoder.next_event().unwrap(), None);
+
+        // A partial frame is preserved when the consumed prefix is compacted
+        // on the next push, and completes when the remaining byte arrives.
+        decoder.push(&[0x81, 0x02, b'a']);
+        assert_eq!(decoder.next_event().unwrap(), None);
+        decoder.push(b"b");
+        assert_eq!(
+            decoder.next_event().unwrap(),
+            Some(WsEvent::Text("ab".to_string()))
+        );
+        decoder.push(&[0x81, 0x01, b'z']);
+        assert_eq!(
+            decoder.next_event().unwrap(),
+            Some(WsEvent::Text("z".to_string()))
         );
         assert_eq!(decoder.next_event().unwrap(), None);
     }

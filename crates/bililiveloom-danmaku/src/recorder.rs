@@ -10,10 +10,22 @@
 //! The worker is deliberately small: one thread, one blocking TLS socket, one
 //! XML writer. There is no event queue in memory; events are handed to the
 //! caller's callback synchronously. Backoff waiting uses a condition variable
-//! so stop requests wake it immediately, and a stop request also shuts down
-//! the current socket so a blocked TLS read returns at once. The only step a
-//! stop request cannot interrupt is the OS resolver/connect call, both of
-//! which are bounded by `timeouts.connect`.
+//! so stop requests wake it immediately. For the whole time a connection
+//! attempt owns a socket, a stop request also shuts that socket down so blocked
+//! TLS/WebSocket reads and writes return at once. WebSocket reads additionally
+//! check the stop flag and their deadline before every read, so a peer that
+//! trickles a partial frame cannot outlive a stop request, the auth deadline or
+//! the idle timeout.
+//!
+//! Two blocking steps sit outside that wake-up mechanism: the operating
+//! system's DNS lookup and an in-flight anonymous-token HTTP request. This
+//! crate imposes **no deadline or cancellation on the OS DNS lookup** (the
+//! standard library exposes none), so `stop()` returns immediately but
+//! `join()`/`Drop` can wait for a resolver call to return; `timeouts.connect`
+//! bounds each TCP connect after resolution, not the lookup itself. The token
+//! HTTP request uses the configured request timeouts but is not interrupted by
+//! a stop request; its DNS lookup is an OS lookup as well. See the README for
+//! the same caveat.
 
 use crate::backoff::ReconnectBackoff;
 use crate::config::{ConfigError, RecorderConfig};
@@ -269,31 +281,50 @@ impl SharedControl {
     }
 
     /// Publish a clone of the current socket so `request_stop` can shut it
-    /// down. Returns `false` when a stop is already pending.
-    fn attach_socket(&self, socket: &TcpStream) -> bool {
-        let Ok(clone) = socket.try_clone() else {
-            // Without a duplicate handle a stop request cannot interrupt this
-            // connection's blocking I/O. The read poll still notices the stop
-            // flag within `READ_POLL_INTERVAL`; only a slow handshake can wait
-            // up to its configured timeout.
-            return !self.is_stopped();
-        };
-        let mut guard = lock(&self.socket);
-        if self.is_stopped() {
-            let _ = clone.shutdown(Shutdown::Both);
-            return false;
+    /// down. The returned guard owns that publication for the whole connection
+    /// attempt and clears it when dropped. Returns `None` when a stop is
+    /// already pending.
+    fn attach_socket(self: &Arc<Self>, socket: &TcpStream) -> Option<SocketRegistration> {
+        // If the handle cannot be duplicated, the attempt still proceeds: the
+        // stop flag is checked before every WebSocket read and the polled read
+        // timeout bounds how long a read can block. A duplicate normally
+        // exists, and then request_stop() interrupts reads/writes immediately.
+        let clone = socket.try_clone().ok();
+        {
+            let mut slot = lock(&self.socket);
+            if self.is_stopped() {
+                drop(slot);
+                if let Some(clone) = clone {
+                    let _ = clone.shutdown(Shutdown::Both);
+                }
+                return None;
+            }
+            *slot = clone;
         }
-        *guard = Some(clone);
-        true
+        Some(SocketRegistration {
+            shared: Arc::clone(self),
+        })
     }
+}
 
-    fn detach_socket(&self) {
-        *lock(&self.socket) = None;
+/// RAII owner of the stop-path socket clone. It stays alive for the entire
+/// authenticated connection attempt, so a stop request can interrupt reads and
+/// writes for as long as the attempt owns the socket, not just during the
+/// handshake. Dropping it detaches the clone when the attempt ends.
+struct SocketRegistration {
+    shared: Arc<SharedControl>,
+}
+
+impl Drop for SocketRegistration {
+    fn drop(&mut self) {
+        *lock(&self.shared.socket) = None;
     }
 }
 
 /// Handle to a running recorder. Dropping it stops and joins the worker, so
-/// the XML file is always finalized before the handle disappears.
+/// the XML file is finalized before the handle disappears. An in-progress OS
+/// DNS lookup cannot be interrupted and may delay `join`/`Drop`; see the
+/// module documentation.
 pub struct Recorder {
     shared: Arc<SharedControl>,
     thread: Option<JoinHandle<RecorderOutcome>>,
@@ -389,16 +420,18 @@ impl Recorder {
     }
 
     /// Ask the worker to stop. This is non-blocking: it only raises a flag,
-    /// wakes a backoff wait and shuts down the current socket. The worker
-    /// finalizes the XML and emits [`RecorderEvent::Stopped`]; call
-    /// [`Self::join`] to wait for that.
+    /// wakes a backoff wait, shuts down the current socket and is checked
+    /// before every WebSocket read. The worker finalizes the XML and emits
+    /// [`RecorderEvent::Stopped`]; call [`Self::join`] to wait for that. An
+    /// in-progress OS DNS lookup or token HTTP request cannot be interrupted.
     pub fn stop(&self) {
         self.shared.request_stop();
     }
 
     /// Wait for the worker to finish and return the final outcome. This calls
     /// [`Self::stop`] first, so it is equivalent to "stop now and wait". The
-    /// XML file is finalized and flushed before this returns.
+    /// XML file is finalized and flushed before this returns. Completion may
+    /// be delayed by an in-progress OS DNS lookup (see the module docs).
     pub fn join(mut self) -> RecorderOutcome {
         self.stop();
         match self.thread.take() {
@@ -540,6 +573,21 @@ fn ws_reason(error: WsError) -> DisconnectReason {
             DisconnectReason::Protocol("text frame is not valid UTF-8".into())
         }
         WsError::Rng => DisconnectReason::Connection("secure random generator failed".into()),
+        WsError::Stopped => {
+            DisconnectReason::Connection("connection interrupted by a stop request".into())
+        }
+        WsError::TimedOut => DisconnectReason::Connection("WebSocket read deadline exceeded".into()),
+    }
+}
+
+/// Best-effort RFC 6455 close status for a protocol-level WebSocket failure.
+/// Transport errors and peer closes have no useful close frame to send.
+fn close_code_for(error: &WsError) -> Option<u16> {
+    match error {
+        WsError::Protocol(_) => Some(1002),
+        WsError::TooLarge(_) => Some(1009),
+        WsError::InvalidUtf8 => Some(1007),
+        _ => None,
     }
 }
 
@@ -567,7 +615,7 @@ impl From<DisconnectReason> for ConnectFailure {
 /// One worker session tied to one XML writer and one clock origin.
 struct Session<'a> {
     config: &'a RecorderConfig,
-    shared: &'a SharedControl,
+    shared: &'a Arc<SharedControl>,
     writer: &'a mut XmlWriter,
     callback: &'a EventSink,
     tls: &'a Arc<ClientConfig>,
@@ -604,8 +652,10 @@ impl Session<'_> {
         if self.shared.is_stopped() {
             return AttemptEnd::Stopped;
         }
-        let mut stream = match self.connect(endpoint) {
-            Ok(stream) => stream,
+        // The second tuple element keeps the stop-path socket clone registered
+        // for the whole attempt; it detaches when this function returns.
+        let (mut stream, _socket_registration) = match self.connect(endpoint) {
+            Ok(connection) => connection,
             Err(ConnectFailure::Stopped) => return AttemptEnd::Stopped,
             Err(ConnectFailure::Failed(reason)) => return AttemptEnd::Failed(reason),
         };
@@ -638,6 +688,15 @@ impl Session<'_> {
                 let _ = stream.send_close(1000);
                 return AttemptEnd::Stopped;
             }
+            // Timer-driven flush: a row written just after the previous flush
+            // is otherwise only flushed by the next row or by finalization.
+            // Every poll tick (including idle read timeouts) reaches this
+            // point, so buffered rows become visible within ~1 s.
+            if let Err(error) = self.writer.flush_if_due() {
+                return AttemptEnd::Failed(DisconnectReason::Writer(format!(
+                    "flush danmaku XML: {error}"
+                )));
+            }
             let now = Instant::now();
             if now.saturating_duration_since(last_receive) >= self.config.timeouts.idle {
                 return AttemptEnd::Failed(DisconnectReason::IdleTimeout);
@@ -651,13 +710,20 @@ impl Session<'_> {
                 next_heartbeat = Instant::now() + heartbeat_interval;
             }
 
-            match stream.next_event() {
+            // The WebSocket reader checks stop and this deadline before every
+            // socket read. A peer that trickles a partial frame can therefore
+            // neither postpone the idle timeout nor ignore a stop request.
+            let idle_deadline = last_receive + self.config.timeouts.idle;
+            match stream.next_event_until(idle_deadline, &self.shared.stop) {
                 Ok(Some(WsEvent::Binary(payload))) => {
                     last_receive = Instant::now();
                     let received_at_ms = Utc::now().timestamp_millis();
                     let packets = match protocol::decode_message(&payload, self.decode_limits) {
                         Ok(packets) => packets,
                         Err(error) => {
+                            // Malformed Bilibili framing is a WebSocket
+                            // application-level protocol error: close with 1002.
+                            let _ = stream.send_close(1002);
                             return AttemptEnd::Failed(DisconnectReason::Protocol(
                                 error.to_string(),
                             ));
@@ -702,11 +768,23 @@ impl Session<'_> {
                     return AttemptEnd::Failed(DisconnectReason::UpstreamClosed);
                 }
                 Ok(None) => {}
+                Err(WsError::Stopped) => {
+                    let _ = stream.send_close(1000);
+                    return AttemptEnd::Stopped;
+                }
+                Err(WsError::TimedOut) => {
+                    return AttemptEnd::Failed(DisconnectReason::IdleTimeout);
+                }
                 Err(error) => {
                     // A stop request shuts the socket down, which surfaces as a
                     // read error. That is an orderly stop, not a disconnect.
                     if self.shared.is_stopped() {
                         return AttemptEnd::Stopped;
+                    }
+                    // Best-effort RFC 6455 close for protocol-level failures
+                    // (1002 protocol error, 1007 invalid UTF-8, 1009 too big).
+                    if let Some(code) = close_code_for(&error) {
+                        let _ = stream.send_close(code);
                     }
                     return AttemptEnd::Failed(ws_reason(error));
                 }
@@ -716,7 +794,10 @@ impl Session<'_> {
 
     /// Resolve, connect, upgrade to TLS/WebSocket and authenticate. `Stopped`
     /// means a stop request interrupted the handshake.
-    fn connect(&self, endpoint: &Endpoint) -> Result<SessionWs, ConnectFailure> {
+    fn connect(
+        &self,
+        endpoint: &Endpoint,
+    ) -> Result<(SessionWs, SocketRegistration), ConnectFailure> {
         if self.shared.is_stopped() {
             return Err(ConnectFailure::Stopped);
         }
@@ -753,17 +834,29 @@ impl Session<'_> {
         };
         let _ = tcp.set_nodelay(true);
 
-        // The duplicate handle lets stop() interrupt TLS/WebSocket reads while
-        // the stream itself stays owned by the TLS session.
-        if !self.shared.attach_socket(&tcp) {
+        // The duplicate handle lets stop() interrupt TLS/WebSocket reads and
+        // writes for the whole attempt while the stream itself stays owned by
+        // the TLS session. The guard returned with the stream detaches it when
+        // the attempt ends (including on every error path below).
+        let Some(socket_registration) = self.shared.attach_socket(&tcp) else {
             return Err(ConnectFailure::Stopped);
-        }
+        };
         let result = self.upgrade_and_authenticate(tcp, endpoint);
-        self.shared.detach_socket();
         if self.shared.is_stopped() {
             return Err(ConnectFailure::Stopped);
         }
-        result
+        result.map(|stream| (stream, socket_registration))
+    }
+
+    /// Socket read timeout used while polling during authentication and the
+    /// main loop. It is short enough to notice stop/deadlines without relying
+    /// on socket shutdown, but never longer than the configured idle or auth
+    /// budgets, so a silent peer cannot stretch either deadline by much.
+    fn poll_interval(&self) -> Duration {
+        READ_POLL_INTERVAL
+            .min(self.config.timeouts.idle)
+            .min(self.config.timeouts.handshake)
+            .max(Duration::from_millis(10))
     }
 
     fn upgrade_and_authenticate(
@@ -872,7 +965,7 @@ impl Session<'_> {
 
         // From here on, short read timeouts turn the blocking stream into a
         // pollable one; stop() still wakes it immediately via shutdown.
-        let _ = tls.sock.set_read_timeout(Some(READ_POLL_INTERVAL));
+        let _ = tls.sock.set_read_timeout(Some(self.poll_interval()));
         let _ = tls.sock.set_write_timeout(Some(self.config.timeouts.write));
         let mut stream = WsStream::new(tls, &leftover, self.ws_limits);
         self.authenticate(&mut stream)?;
@@ -892,17 +985,31 @@ impl Session<'_> {
             if self.shared.is_stopped() {
                 return Err(ConnectFailure::Stopped);
             }
-            match stream.next_event() {
+            if Instant::now() >= deadline {
+                return Err(ConnectFailure::Failed(DisconnectReason::Connection(
+                    "timed out waiting for the Bilibili auth reply".into(),
+                )));
+            }
+            // `next_event_until` checks stop and the auth deadline before every
+            // socket read, so a peer trickling partial-frame bytes during auth
+            // cannot keep the handshake alive past `timeouts.handshake`.
+            match stream.next_event_until(deadline, &self.shared.stop) {
                 Ok(Some(WsEvent::Binary(payload))) => {
-                    let packets = protocol::decode_message(&payload, self.decode_limits)
-                        .map_err(|error| {
-                            ConnectFailure::Failed(DisconnectReason::Protocol(error.to_string()))
-                        })?;
+                    let packets = match protocol::decode_message(&payload, self.decode_limits) {
+                        Ok(packets) => packets,
+                        Err(error) => {
+                            let _ = stream.send_close(1002);
+                            return Err(ConnectFailure::Failed(DisconnectReason::Protocol(
+                                error.to_string(),
+                            )));
+                        }
+                    };
                     for packet in packets {
                         if packet.operation != protocol::OP_AUTH_REPLY {
                             continue;
                         }
                         let Some(code) = auth_reply_code(&packet.body) else {
+                            let _ = stream.send_close(1002);
                             return Err(ConnectFailure::Failed(DisconnectReason::Protocol(
                                 "malformed Bilibili auth reply".into(),
                             )));
@@ -925,12 +1032,18 @@ impl Session<'_> {
                     return Err(ConnectFailure::Failed(DisconnectReason::UpstreamClosed));
                 }
                 Ok(Some(_) | None) => {}
-                Err(error) => return Err(ConnectFailure::Failed(ws_reason(error))),
-            }
-            if Instant::now() >= deadline {
-                return Err(ConnectFailure::Failed(DisconnectReason::Connection(
-                    "timed out waiting for the Bilibili auth reply".into(),
-                )));
+                Err(WsError::Stopped) => return Err(ConnectFailure::Stopped),
+                Err(WsError::TimedOut) => {
+                    return Err(ConnectFailure::Failed(DisconnectReason::Connection(
+                        "timed out waiting for the Bilibili auth reply".into(),
+                    )));
+                }
+                Err(error) => {
+                    if let Some(code) = close_code_for(&error) {
+                        let _ = stream.send_close(code);
+                    }
+                    return Err(ConnectFailure::Failed(ws_reason(error)));
+                }
             }
         }
     }
@@ -1194,9 +1307,18 @@ mod tests {
     }
 
     fn test_config(address: SocketAddr, directory: &Path, retry: RetryPolicy) -> RecorderConfig {
+        test_config_with(address, directory, retry, test_timeouts())
+    }
+
+    fn test_config_with(
+        address: SocketAddr,
+        directory: &Path,
+        retry: RetryPolicy,
+        timeouts: Timeouts,
+    ) -> RecorderConfig {
         RecorderConfig::new(4242, "测试/房间", directory.to_path_buf())
             .with_retry(retry)
-            .with_timeouts(test_timeouts())
+            .with_timeouts(timeouts)
             // The mock certificate has an IP SAN for 127.0.0.1, so tests avoid
             // the IPv6 loopback attempt (and its connect-timeout delay).
             .with_endpoints([format!("wss://127.0.0.1:{}/sub", address.port())])
@@ -1221,6 +1343,21 @@ mod tests {
 
     fn drain_events(receiver: &Receiver<RecorderEvent>) -> Vec<RecorderEvent> {
         receiver.try_iter().collect()
+    }
+
+    fn collect_events_until_stopped(
+        receiver: &Receiver<RecorderEvent>,
+        per_event_timeout: Duration,
+    ) -> Vec<RecorderEvent> {
+        let mut events = Vec::new();
+        loop {
+            let event = recv_event(receiver, per_event_timeout);
+            let stopped = matches!(event, RecorderEvent::Stopped { .. });
+            events.push(event);
+            if stopped {
+                return events;
+            }
+        }
     }
 
     /// A blocking TLS WebSocket server side for one accepted connection. It
@@ -1407,6 +1544,12 @@ mod tests {
             self.send_frame(0x8, &code.to_be_bytes());
         }
 
+        /// Write raw bytes, returning `false` once the client has closed the
+        /// connection (expected when a stop or deadline ends a trickle test).
+        fn try_write_raw(&mut self, bytes: &[u8]) -> bool {
+            self.stream.write_all(bytes).is_ok() && self.stream.flush().is_ok()
+        }
+
         /// Wait for a pong (ignoring client heartbeats). Because the client
         /// processes frames in order, a pong proves all earlier notifications
         /// were written to the XML writer.
@@ -1443,6 +1586,48 @@ mod tests {
                     }
                     Err(_) => return,
                 }
+            }
+        }
+
+        /// Wait for the client's WebSocket Close frame and return its status
+        /// code. Panics on a transport close before any close frame, so tests
+        /// can assert that protocol errors get a best-effort close.
+        fn wait_for_close_frame(&mut self, timeout: Duration) -> Option<u16> {
+            let deadline = Instant::now() + timeout;
+            loop {
+                match self.poll_event() {
+                    Ok(Some(WsEvent::Close { code, .. })) => return code,
+                    Ok(Some(_)) => {}
+                    Ok(None) => {
+                        assert!(
+                            Instant::now() < deadline,
+                            "timed out waiting for the client's WebSocket Close frame"
+                        );
+                    }
+                    Err(error) => {
+                        panic!("connection ended before the client sent a Close frame: {error}")
+                    }
+                }
+            }
+        }
+    }
+
+    /// Send an incomplete WebSocket frame and then trickle payload bytes
+    /// without ever completing it. The frame is an unmasked binary frame whose
+    /// 16-bit length field declares 200 payload bytes; only one byte is written
+    /// per interval, so the client's frame decoder always waits for more.
+    /// Returns when a write fails (client stopped/timed out/closed) or after
+    /// `duration`.
+    fn trickle_partial_payload(connection: &mut MockConnection, duration: Duration, interval: Duration) {
+        let header = [0x82u8, 126, 0x00, 200];
+        if !connection.try_write_raw(&header) {
+            return;
+        }
+        let deadline = Instant::now() + duration;
+        while Instant::now() < deadline {
+            thread::sleep(interval);
+            if !connection.try_write_raw(&[0x5A]) {
+                return;
             }
         }
     }
@@ -1915,7 +2100,12 @@ mod tests {
                 truncated[4..6].copy_from_slice(&16u16.to_be_bytes());
                 truncated[8..12].copy_from_slice(&protocol::OP_NOTIFICATION.to_be_bytes());
                 connection.send_binary(&truncated);
-                connection.wait_until_client_closes();
+                // Malformed Bilibili framing must be answered with RFC 6455
+                // close code 1002 (protocol error) before the socket is dropped.
+                assert_eq!(
+                    connection.wait_for_close_frame(Duration::from_secs(3)),
+                    Some(1002)
+                );
             } else {
                 connection.send_notification(
                     r#"{"cmd":"DANMU_MSG","info":[[0,1,25,16777215,1700000000400],"after recovery",[444,"丁"]]}"#,
@@ -1999,5 +2189,352 @@ mod tests {
         let xml = std::fs::read_to_string(&outcome.file_path).unwrap();
         assert!(xml.ends_with("</i>\n"));
         assert!(xml.contains("still recorded</d>"));
+    }
+
+    #[test]
+    fn stop_and_join_are_prompt_while_peer_trickles_a_partial_frame() {
+        let directory = tempfile::tempdir().unwrap();
+        let trickling = Arc::new(AtomicBool::new(false));
+        let server_trickling = Arc::clone(&trickling);
+        let (address, server) = spawn_server(1, move |_, connection| {
+            let _auth = connection.expect_auth();
+            connection.send_auth_reply(0);
+            server_trickling.store(true, Ordering::SeqCst);
+            // An incomplete 200-byte binary frame, one payload byte per tick.
+            trickle_partial_payload(connection, Duration::from_secs(3), Duration::from_millis(10));
+        });
+        let (sender, receiver) = mpsc::channel();
+        let recorder = Recorder::start_inner(
+            test_config(address, directory.path(), test_retry()),
+            move |event| {
+                let _ = sender.send(event);
+            },
+            test_client_config(),
+        )
+        .unwrap();
+        loop {
+            match recv_event(&receiver, Duration::from_secs(8)) {
+                RecorderEvent::Connecting { .. } => {}
+                RecorderEvent::Connected { .. } => break,
+                other => panic!("unexpected event before connection: {other:?}"),
+            }
+        }
+        wait_until(
+            || trickling.load(Ordering::SeqCst),
+            Duration::from_secs(2),
+            "the server starts trickling a partial frame",
+        );
+        // Let the client consume at least one trickled byte before stopping.
+        thread::sleep(Duration::from_millis(60));
+        assert!(recorder.is_connected());
+
+        let started = Instant::now();
+        recorder.stop();
+        let outcome = recorder.join();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "stop+join took {elapsed:?} while a partial frame was trickling"
+        );
+        assert_eq!(outcome.stop_reason, StopReason::Requested);
+        assert_eq!(outcome.attempts, 1);
+        assert_eq!(outcome.messages_recorded, 0);
+        server.join().expect("mock server thread");
+        let xml = std::fs::read_to_string(&outcome.file_path).unwrap();
+        assert!(xml.ends_with("</i>\n"));
+        assert_eq!(xml.matches("</i>").count(), 1);
+    }
+
+    #[test]
+    fn drop_is_prompt_and_finalizes_while_peer_trickles_a_partial_frame() {
+        let directory = tempfile::tempdir().unwrap();
+        let trickling = Arc::new(AtomicBool::new(false));
+        let server_trickling = Arc::clone(&trickling);
+        let (address, server) = spawn_server(1, move |_, connection| {
+            let _auth = connection.expect_auth();
+            connection.send_auth_reply(0);
+            server_trickling.store(true, Ordering::SeqCst);
+            trickle_partial_payload(connection, Duration::from_secs(3), Duration::from_millis(10));
+        });
+        let recorder = Recorder::start_inner(
+            test_config(address, directory.path(), test_retry()),
+            |_event| {},
+            test_client_config(),
+        )
+        .unwrap();
+        let file_path = recorder.output_path().to_path_buf();
+        wait_until(
+            || recorder.is_connected(),
+            Duration::from_secs(8),
+            "the recorder is connected",
+        );
+        wait_until(
+            || trickling.load(Ordering::SeqCst),
+            Duration::from_secs(2),
+            "the server starts trickling a partial frame",
+        );
+        thread::sleep(Duration::from_millis(60));
+
+        let started = Instant::now();
+        drop(recorder);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "drop took {elapsed:?} while a partial frame was trickling"
+        );
+        server.join().expect("mock server thread");
+        let xml = std::fs::read_to_string(&file_path).unwrap();
+        assert!(xml.ends_with("</i>\n"));
+        assert_eq!(xml.matches("</i>").count(), 1);
+    }
+
+    #[test]
+    fn a_trickled_partial_frame_during_auth_cannot_extend_the_handshake_deadline() {
+        let directory = tempfile::tempdir().unwrap();
+        let (address, server) = spawn_server(1, |_, connection| {
+            let _auth = connection.expect_auth();
+            // No AUTH_REPLY: only an incomplete frame trickles in.
+            trickle_partial_payload(connection, Duration::from_secs(3), Duration::from_millis(10));
+        });
+        let retry = RetryPolicy {
+            initial_backoff: Duration::from_millis(10),
+            max_backoff: Duration::from_millis(20),
+            multiplier: 1.0,
+            jitter: 0.0,
+            max_retries: Some(0),
+        };
+        let timeouts = Timeouts {
+            connect: Duration::from_secs(2),
+            handshake: Duration::from_millis(300),
+            write: Duration::from_secs(1),
+            heartbeat: Duration::from_secs(5),
+            idle: Duration::from_secs(30),
+        };
+        let (sender, receiver) = mpsc::channel();
+        let recorder = Recorder::start_inner(
+            test_config_with(address, directory.path(), retry, timeouts),
+            move |event| {
+                let _ = sender.send(event);
+            },
+            test_client_config(),
+        )
+        .unwrap();
+        let started = Instant::now();
+        let events = collect_events_until_stopped(&receiver, Duration::from_secs(4));
+        let elapsed = started.elapsed();
+        let outcome = recorder.join();
+        server.join().expect("mock server thread");
+
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "auth deadline took {elapsed:?} while a partial frame was trickling"
+        );
+        assert_eq!(outcome.stop_reason, StopReason::RetriesExhausted);
+        assert_eq!(outcome.attempts, 1);
+        assert_eq!(events.len(), 3, "unexpected events: {events:#?}");
+        match &events[1] {
+            RecorderEvent::Disconnected {
+                reason: DisconnectReason::Connection(message),
+                retry_in: None,
+                ..
+            } => assert!(
+                message.contains("timed out waiting for the Bilibili auth reply"),
+                "unexpected reason: {message}"
+            ),
+            other => panic!("unexpected auth failure event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_trickled_partial_frame_after_auth_cannot_extend_the_idle_timeout() {
+        let directory = tempfile::tempdir().unwrap();
+        let (address, server) = spawn_server(1, |_, connection| {
+            let _auth = connection.expect_auth();
+            connection.send_auth_reply(0);
+            // Authenticated, but the only further traffic is an incomplete frame.
+            trickle_partial_payload(connection, Duration::from_secs(3), Duration::from_millis(10));
+        });
+        let retry = RetryPolicy {
+            initial_backoff: Duration::from_millis(10),
+            max_backoff: Duration::from_millis(20),
+            multiplier: 1.0,
+            jitter: 0.0,
+            max_retries: Some(0),
+        };
+        let timeouts = Timeouts {
+            connect: Duration::from_secs(2),
+            handshake: Duration::from_secs(2),
+            write: Duration::from_secs(1),
+            heartbeat: Duration::from_millis(100),
+            idle: Duration::from_millis(400),
+        };
+        let (sender, receiver) = mpsc::channel();
+        let recorder = Recorder::start_inner(
+            test_config_with(address, directory.path(), retry, timeouts),
+            move |event| {
+                let _ = sender.send(event);
+            },
+            test_client_config(),
+        )
+        .unwrap();
+        let started = Instant::now();
+        let events = collect_events_until_stopped(&receiver, Duration::from_secs(4));
+        let elapsed = started.elapsed();
+        let outcome = recorder.join();
+        server.join().expect("mock server thread");
+
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "idle timeout took {elapsed:?} while a partial frame was trickling"
+        );
+        assert_eq!(outcome.stop_reason, StopReason::RetriesExhausted);
+        assert_eq!(outcome.attempts, 1);
+        assert_eq!(outcome.messages_recorded, 0);
+        assert_eq!(events.len(), 4, "unexpected events: {events:#?}");
+        assert!(matches!(&events[1], RecorderEvent::Connected { .. }));
+        match &events[2] {
+            RecorderEvent::Disconnected {
+                reason: DisconnectReason::IdleTimeout,
+                retry_in: None,
+                ..
+            } => {}
+            other => panic!("unexpected idle failure event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_row_is_flushed_to_disk_within_about_a_second_while_connected() {
+        let directory = tempfile::tempdir().unwrap();
+        let (address, server) = spawn_server(1, |_, connection| {
+            let _auth = connection.expect_auth();
+            connection.send_auth_reply(0);
+            connection.send_notification(
+                r#"{"cmd":"DANMU_MSG","info":[[0,1,25,16777215,1700000000100],"flushed while connected",[111,"甲"]]}"#,
+            );
+            connection.wait_until_client_closes();
+        });
+        let recorder = Recorder::start_inner(
+            test_config(address, directory.path(), test_retry()),
+            |_event| {},
+            test_client_config(),
+        )
+        .unwrap();
+        wait_until(
+            || recorder.messages_recorded() == 1,
+            Duration::from_secs(8),
+            "the row is recorded",
+        );
+        let file_path = recorder.output_path().to_path_buf();
+        let flush_deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let visible = std::fs::read_to_string(&file_path)
+                .map(|xml| xml.contains("flushed while connected</d>"))
+                .unwrap_or(false);
+            if visible {
+                break;
+            }
+            assert!(
+                Instant::now() < flush_deadline,
+                "the row was not flushed to disk within 3 s while the session stayed open"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        // The session is still open and the XML is not finalized: visibility
+        // came from the periodic flush, not from stop/finalize.
+        assert!(recorder.is_connected());
+        let while_open = std::fs::read_to_string(&file_path).unwrap();
+        assert!(!while_open.contains("</i>"));
+        let outcome = recorder.join();
+        server.join().expect("mock server thread");
+        assert_eq!(outcome.stop_reason, StopReason::Requested);
+        assert_eq!(outcome.messages_recorded, 1);
+        let xml = std::fs::read_to_string(&outcome.file_path).unwrap();
+        assert!(xml.ends_with("</i>\n"));
+    }
+
+    #[test]
+    fn production_roots_reject_the_self_signed_mock_certificate() {
+        let directory = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let server_config = test_server_config();
+        let server = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let tcp = loop {
+                match listener.accept() {
+                    Ok((tcp, _)) => break tcp,
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        assert!(
+                            Instant::now() < deadline,
+                            "mock TLS server timed out waiting for a connection"
+                        );
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("mock TLS accept failed: {error}"),
+                }
+            };
+            let _ = tcp.set_nonblocking(false);
+            let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
+            let _ = tcp.set_write_timeout(Some(Duration::from_secs(5)));
+            let connection =
+                rustls::ServerConnection::new(server_config).expect("build mock TLS server");
+            let mut stream = StreamOwned::new(connection, tcp);
+            let result = loop {
+                match stream.conn.complete_io(&mut stream.sock) {
+                    Ok(_) if stream.conn.is_handshaking() => continue,
+                    other => break other,
+                }
+            };
+            assert!(
+                result.is_err(),
+                "the production root store unexpectedly trusted the self-signed test certificate"
+            );
+        });
+
+        let retry = RetryPolicy {
+            initial_backoff: Duration::from_millis(10),
+            max_backoff: Duration::from_millis(20),
+            multiplier: 1.0,
+            jitter: 0.0,
+            max_retries: Some(0),
+        };
+        let timeouts = Timeouts {
+            connect: Duration::from_secs(2),
+            handshake: Duration::from_secs(2),
+            write: Duration::from_secs(1),
+            heartbeat: Duration::from_secs(5),
+            idle: Duration::from_secs(30),
+        };
+        let (sender, receiver) = mpsc::channel();
+        // Deliberately the public constructor: it uses the production
+        // webpki-roots store, unlike the other mock tests which inject
+        // `test_client_config()`.
+        let recorder = Recorder::start_with_callback(
+            test_config_with(address, directory.path(), retry, timeouts),
+            move |event| {
+                let _ = sender.send(event);
+            },
+        )
+        .unwrap();
+        let events = collect_events_until_stopped(&receiver, Duration::from_secs(5));
+        let outcome = recorder.join();
+        server.join().expect("mock TLS server thread");
+
+        assert_eq!(outcome.stop_reason, StopReason::RetriesExhausted);
+        assert_eq!(outcome.attempts, 1);
+        assert_eq!(outcome.messages_recorded, 0);
+        assert_eq!(events.len(), 3, "unexpected events: {events:#?}");
+        match &events[1] {
+            RecorderEvent::Disconnected {
+                reason: DisconnectReason::Connection(message),
+                retry_in: None,
+                ..
+            } => assert!(
+                message.contains("TLS handshake failed"),
+                "unexpected TLS failure reason: {message}"
+            ),
+            other => panic!("unexpected TLS failure event: {other:?}"),
+        }
     }
 }

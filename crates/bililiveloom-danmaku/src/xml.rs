@@ -308,6 +308,20 @@ impl XmlWriter {
         Ok(())
     }
 
+    /// Flush when at least one row has been written since the last flush and
+    /// the 1-second flush interval has elapsed. The recorder calls this on
+    /// every poll tick (including idle read timeouts), so a single row written
+    /// before a quiet period is persisted within ~1 s instead of waiting for
+    /// the next row or finalization.
+    pub(crate) fn flush_if_due(&mut self) -> io::Result<()> {
+        if self.messages > self.messages_at_last_flush
+            && self.last_flush.elapsed() >= FLUSH_INTERVAL
+        {
+            self.flush()?;
+        }
+        Ok(())
+    }
+
     /// Write the closing root tag and flush. Idempotent: calling it again only
     /// flushes. `Drop` calls this if the caller forgot, so a dropped recorder
     /// still leaves a complete document.
@@ -798,5 +812,36 @@ mod tests {
             suffixed_path(Path::new("dir/a.b.c"), 5),
             PathBuf::from("dir/a.b_5.c")
         );
+    }
+
+    #[test]
+    fn a_single_row_becomes_visible_via_the_timer_without_finalizing() {
+        let directory = tempfile::tempdir().unwrap();
+        let target = OutputTarget::File(directory.path().join("flush-timer.xml"));
+        let mut writer = XmlWriter::create_at(&target, "room", 1, 123, "unused").unwrap();
+        writer
+            .write_danmaku(&simple_message("visible before finalize"))
+            .unwrap();
+        let path = writer.file_path().to_path_buf();
+        // No further rows and no finalization: only the timer-driven flush can
+        // make the row visible.
+        std::thread::sleep(FLUSH_INTERVAL + Duration::from_millis(100));
+        writer.flush_if_due().unwrap();
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            on_disk.contains("visible before finalize</d>"),
+            "timer flush did not persist the row: {on_disk}"
+        );
+        assert!(
+            !on_disk.contains("</i>"),
+            "a timer flush must not finalize the document"
+        );
+
+        // No new rows: a second call is a no-op; finalization still closes it.
+        writer.flush_if_due().unwrap();
+        writer.finalize().unwrap();
+        let finished = std::fs::read_to_string(&path).unwrap();
+        assert!(finished.ends_with("</i>\n"));
+        assert_eq!(parse_xml(&finished).rows.len(), 1);
     }
 }
