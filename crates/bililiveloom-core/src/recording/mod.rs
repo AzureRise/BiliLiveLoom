@@ -7,10 +7,16 @@
 //! import, restart recovery). Engines and supervisors are expected to sit on
 //! top of this layer.
 
+pub mod bililive;
 pub mod config;
 pub mod model;
 pub mod store;
 
+pub use bililive::{
+    BililiveEventDisposition, BililiveEventOutcome, apply_live_event,
+    apply_live_event_with_records_dir, expire_ending_sessions, finish_open_sessions_now,
+    normalize_relative_path,
+};
 pub use config::{
     ConfigError, ConfigSource, EffectiveConfig, Resolved, RoomOverrides, resolve_effective_config,
 };

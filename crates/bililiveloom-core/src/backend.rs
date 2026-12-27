@@ -15,7 +15,7 @@ use crate::recorder::{self, RecorderClient};
 use crate::recording;
 use crate::tasks::{run_task, validate_io_targets, TaskRunResult};
 use crate::tools::{self, ResolvedTools};
-use crate::webhook::{BLREC_WEBHOOK_PATH, CUSTOM_WEBHOOK_PATH, LEGACY_WEBHOOK_PATH, WEBHOOK_PATH, WebhookServer};
+use crate::webhook::{BLREC_WEBHOOK_PATH, CUSTOM_WEBHOOK_PATH, WEBHOOK_PATH, WebhookServer};
 use crate::webhook_events::{normalize_blrec_webhook, normalize_custom_webhook, normalize_webhook};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -28,6 +28,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 type Notifier = Arc<dyn Fn() + Send + Sync>;
+
+/// Grace period after a BililiveRecorder SessionEnded while waiting for late
+/// FileClosed events. BiliLiveRecorder documents that event order is not
+/// guaranteed; a missing close settles through this timer or recovery.
+const BILILIVE_END_GRACE: Duration = Duration::from_secs(120);
 
 #[derive(Default)]
 pub(crate) struct TasksState {
@@ -711,6 +716,8 @@ impl Backend {
         if let Some(note) = recording_recovery_note {
             backend.inner.push_notification("录制历史已恢复", &note, "info");
         }
+        let active_engine = lock(&backend.inner.settings).recorder_engine;
+        backend.recording_adopt_engine_rooms(active_engine);
         let auto_webhook = lock(&backend.inner.settings).auto_start_webhook;
         if auto_webhook {
             if let Err(err) = backend.start_webhook() {
@@ -2056,6 +2063,9 @@ impl Backend {
             // Closing the window must not hang for 5s per room: one shared
             // deadline for all active FFmpeg children, then kill/reap.
             stop_active_gracefully(&mut entries, Duration::from_secs(3));
+            for proc in &entries {
+                self.recording_finish_ffmpeg_attempt(proc, true);
+            }
         }
         let _op = lock(&self.inner.recorder_op_lock);
         let mut rec = lock(&self.inner.recorder);
@@ -2069,6 +2079,14 @@ impl Backend {
         rec.cached.engine = engine;
         let cached = rec.cached.clone();
         drop(rec);
+        let reason = if self.inner.shutting_down.load(Ordering::SeqCst) {
+            recording::LiveEndReason::Interrupted
+        } else {
+            recording::LiveEndReason::UserStopped
+        };
+        if let Err(err) = self.recording_finish_open_sessions_now(reason) {
+            self.inner.note_error(err);
+        }
         self.inner.bump();
         cached
     }
@@ -2352,6 +2370,7 @@ impl Backend {
         next.sessions.push(session);
         next.attempts.push(attempt);
         next.media_files.push(media);
+        next.prune_finished_sessions(recording::store::FINISHED_SESSION_HISTORY_LIMIT);
         next.save(&self.inner.data_dir).map_err(|err| err.to_string())?;
         *store = next;
         Ok((attempt_id, media_id))
@@ -2475,6 +2494,7 @@ impl Backend {
             problems.push("找不到本次录制会话记录".into());
         }
         if problems.is_empty() {
+            next.prune_finished_sessions(recording::store::FINISHED_SESSION_HISTORY_LIMIT);
             match next.save(&self.inner.data_dir) {
                 Ok(()) => *store = next,
                 Err(err) => problems.push(format!("保存录制实体失败：{err}")),
@@ -2488,6 +2508,49 @@ impl Backend {
                 problems.join("；")
             ));
         }
+    }
+
+    /// Persist expiry of BililiveRecorder sessions stuck in `Ending` after the
+    /// grace period for late FileClosed events.
+    fn recording_expire_bililive_sessions(&self) -> Result<usize, String> {
+        let stamp = now();
+        let mut guard = lock(&self.inner.recording_store);
+        let Some(store) = guard.as_mut() else { return Ok(0) };
+        let mut candidate = store.clone();
+        let count = recording::bililive::expire_ending_sessions(
+            &mut candidate,
+            stamp,
+            chrono::Duration::from_std(BILILIVE_END_GRACE)
+                .unwrap_or_else(|_| chrono::Duration::seconds(120)),
+        )?;
+        if count > 0 {
+            candidate.prune_finished_sessions(recording::store::FINISHED_SESSION_HISTORY_LIMIT);
+            candidate
+                .save(&self.inner.data_dir)
+                .map_err(|err| format!("保存收尾后的弹幕/录播姬会话失败：{err}"))?;
+            *store = candidate;
+            self.inner.bump();
+        }
+        Ok(count)
+    }
+
+    /// Finalize all domain sessions when an engine stops or switches. FFmpeg
+    /// attempts are already closed by their supervisor; this primarily closes
+    /// self-scheduling BililiveRecorder sessions that will send no further
+    /// events once the daemon is gone.
+    fn recording_finish_open_sessions_now(&self, reason: recording::LiveEndReason) -> Result<usize, String> {
+        let mut guard = lock(&self.inner.recording_store);
+        let Some(store) = guard.as_mut() else { return Ok(0) };
+        let mut candidate = store.clone();
+        let count = recording::bililive::finish_open_sessions_now(&mut candidate, now(), reason)?;
+        if count > 0 {
+            candidate.prune_finished_sessions(recording::store::FINISHED_SESSION_HISTORY_LIMIT);
+            candidate
+                .save(&self.inner.data_dir)
+                .map_err(|err| format!("保存引擎停止前的会话收尾失败：{err}"))?;
+            *store = candidate;
+        }
+        Ok(count)
     }
 
     fn ffmpeg_add_room(&self, reference: &str, auto_record: bool) -> Result<RecorderRoom, String> {
@@ -2720,6 +2783,9 @@ impl Backend {
     /// monitored room. Designed for a background worker, not the render thread.
     pub fn sync_live(&self) -> Result<String, String> {
         let _sync_guard = lock(&self.inner.live_sync_lock);
+        if let Err(err) = self.recording_expire_bililive_sessions() {
+            self.inner.note_error(err);
+        }
         if self.recorder_engine() == RecorderEngine::Ffmpeg {
             self.ffmpeg_tick()?;
             let cached = self.recorder_cached();
@@ -4261,13 +4327,55 @@ impl Inner {
         if webhook_room_blacklisted(&settings.webhook_blacklist, event.room_id) {
             return Ok("命中 WebHook 黑名单，已忽略".into());
         }
-        let duplicate;
-        {
+        if lock(&self.live).events.iter().any(|existing| existing.id == event.id) {
+            return Ok("重复事件，已幂等忽略".into());
+        }
+        let backend = Backend { inner: self.clone() };
+        if let Err(err) = backend.recording_expire_bililive_sessions() {
+            self.note_error(err);
+        }
+        // The 录播姬 daemon is self-scheduling and only reports progress through
+        // its webhook endpoints. Route those (including legacy aliases) into
+        // the unified recording store even if the user has just switched the
+        // engine, so a late SessionEnded/FileClosed cannot strand an open
+        // session. FFmpeg attempts are recorded by the supervisor directly
+        // and must never be fed through this adapter.
+        let bililive_event = matches!(
+            path,
+            crate::webhook::WEBHOOK_PATH
+                | crate::webhook::LEGACY_WEBHOOK_PATH
+                | "/webhook"
+                | "/webhooks/bililiverecorder"
+                | "/webhooks/biloliverecorder"
+        );
+        if bililive_event {
+            let mut guard = lock(&self.recording_store);
+            if let Some(store) = guard.as_mut() {
+                let mut candidate = store.clone();
+                let outcome = recording::bililive::apply_live_event_with_records_dir(
+                    &mut candidate,
+                    &event,
+                    now(),
+                    Some(records_dir.as_path()),
+                )
+                .map_err(|err| format!("录播姬事件映射到录制领域失败：{err}"))?;
+                if outcome.changed() {
+                    candidate.prune_finished_sessions(
+                        recording::store::FINISHED_SESSION_HISTORY_LIMIT,
+                    );
+                    candidate
+                        .save(&self.data_dir)
+                        .map_err(|err| format!("保存录播姬录制领域记录失败：{err}"))?;
+                    *store = candidate;
+                    self.bump();
+                }
+            }
+        }
+        let duplicate = {
             let mut live = lock(&self.live);
-            if live.events.iter().any(|e| e.id == event.id) {
-                duplicate = true;
+            if live.events.iter().any(|existing| existing.id == event.id) {
+                true
             } else {
-                duplicate = false;
                 apply_event_to_live_store(&mut live, &event, &records_dir);
                 live.events.push(event.clone());
                 if live.events.len() > 600 {
@@ -4287,12 +4395,21 @@ impl Inner {
                     }
                 }
                 self.persist_live(&live);
+                false
             }
-        }
+        };
         if duplicate {
             return Ok("重复事件，已幂等忽略".into());
         }
-        let recorder_source = path == WEBHOOK_PATH || path == LEGACY_WEBHOOK_PATH || path == "/webhook/internal-ffmpeg";
+        let recorder_source = matches!(
+            path,
+            crate::webhook::WEBHOOK_PATH
+                | crate::webhook::LEGACY_WEBHOOK_PATH
+                | "/webhook"
+                | "/webhooks/bililiverecorder"
+                | "/webhooks/biloliverecorder"
+                | "/webhook/internal-ffmpeg"
+        );
         if recorder_source && settings.recorder_notify_start && event.event_type == "SessionStarted" {
             Backend { inner: self.clone() }.notify_recording_event(&event, &settings);
         }
@@ -5188,6 +5305,94 @@ mod tests {
         b.recording_adopt_engine_rooms(RecorderEngine::Bililive);
         let snap = b.snapshot();
         assert!(snap.recording.rooms.iter().any(|room| room.room_id == 7777 && room.auto_record));
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bililive_webhook_events_populate_the_same_recording_domain_store() {
+        let (b, dir) = backend();
+        let mut settings = b.snapshot().settings;
+        settings.recorder_engine = RecorderEngine::Bililive;
+        b.save_settings(settings).unwrap();
+        let event = |id: &str, kind: &str, relative: Option<&str>| {
+            let mut data = serde_json::Map::new();
+            data.insert("SessionId".into(), json!("v2-domain-session"));
+            if let Some(relative) = relative {
+                data.insert("RelativePath".into(), json!(relative));
+                data.insert("FileSize".into(), json!(2048));
+            }
+            json!({
+                "version": 3,
+                "id": id,
+                "type": kind,
+                "occurredAt": "2026-12-26T12:00:00Z",
+                "room": {"number": 5440, "name": "主播", "title": "标题"},
+                "data": Value::Object(data),
+            })
+        };
+        for (id, kind, relative) in [
+            ("v2-dom-1", "recording.started", None),
+            ("v2-dom-2", "recording.output.opened", Some("5440/one.flv")),
+            ("v2-dom-3", "recording.output.closed", Some("5440/one.flv")),
+            ("v2-dom-4", "recording.stopped", None),
+        ] {
+            b.inner
+                .clone()
+                .ingest_webhook(crate::webhook::WEBHOOK_PATH, event(id, kind, relative))
+                .unwrap();
+        }
+        let snap = b.snapshot();
+        assert_eq!(snap.recording.sessions.len(), 1);
+        let session = &snap.recording.sessions[0];
+        assert_eq!(session.room_id, 5440);
+        assert_eq!(session.state, recording::LiveSessionState::Ended);
+        assert_eq!(snap.recording.attempts.len(), 1);
+        assert_eq!(snap.recording.attempts[0].engine, recording::EngineKind::Bililive);
+        assert_eq!(snap.recording.attempts[0].state, recording::AttemptState::Completed);
+        assert_eq!(snap.recording.media_files.len(), 1);
+        assert_eq!(snap.recording.media_files[0].state, recording::MediaFileState::Closed);
+        assert_eq!(snap.recording.media_files[0].size_bytes, 2048);
+        assert!(snap.recording.rooms.iter().any(|room| room.room_id == 5440));
+
+        // Legacy endpoint aliases are still the recorder's provider boundary.
+        let mut legacy_event = event("legacy-path-domain", "recording.started", None);
+        legacy_event["data"]["SessionId"] = json!("legacy-path-session");
+        b.inner
+            .clone()
+            .ingest_webhook(crate::webhook::LEGACY_WEBHOOK_PATH, legacy_event)
+            .unwrap();
+        assert_eq!(b.snapshot().recording.sessions.len(), 2, "legacy recorder endpoints also feed the v2 adapter");
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stopping_the_bililive_recorder_finalizes_its_open_domain_sessions() {
+        let (b, dir) = backend();
+        let mut settings = b.snapshot().settings;
+        settings.recorder_engine = RecorderEngine::Bililive;
+        b.save_settings(settings).unwrap();
+        let payload = json!({
+            "version": 3,
+            "id": "v2-stop-domain-start",
+            "type": "recording.started",
+            "room": {"number": 5440, "name": "主播", "title": "标题"},
+            "data": {"SessionId": "v2-stop-domain-session"},
+        });
+        b.inner
+            .clone()
+            .ingest_webhook(crate::webhook::WEBHOOK_PATH, payload)
+            .unwrap();
+        let before = b.snapshot();
+        assert_eq!(before.recording.sessions[0].state, recording::LiveSessionState::Live);
+        assert_eq!(before.recording.attempts[0].state, recording::AttemptState::Running);
+        b.stop_recorder();
+        let after = b.snapshot();
+        let session = after.recording.sessions.iter().find(|session| session.room_id == 5440).unwrap();
+        assert_eq!(session.state, recording::LiveSessionState::Ended);
+        assert_eq!(session.end_reason, Some(recording::LiveEndReason::UserStopped));
+        assert!(after.recording.attempts.iter().all(|attempt| attempt.state.is_terminal()));
         b.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }

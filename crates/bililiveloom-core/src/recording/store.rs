@@ -43,6 +43,9 @@ pub const STORE_FILE: &str = "store.json";
 pub const FFMPEG_ROOMS_FILE: &str = "ffmpeg-rooms.json";
 /// Legacy room mirror written for the BililiveRecorder engine.
 pub const V2_ROOMS_FILE: &str = "v2-rooms.json";
+/// Bound on completed recording sessions retained in the domain store. Active
+/// sessions are never pruned.
+pub const FINISHED_SESSION_HISTORY_LIMIT: usize = 300;
 
 const REQUIRED_ARRAYS: [&str; 5] = [
     "rooms",
@@ -432,6 +435,9 @@ impl RecordingStore {
         if import.rooms_added > 0 {
             dirty = true;
         }
+        if store.prune_finished_sessions(FINISHED_SESSION_HISTORY_LIMIT) > 0 {
+            dirty = true;
+        }
         if dirty {
             store.save(data_dir)?;
         }
@@ -460,6 +466,40 @@ impl RecordingStore {
         })
     }
 
+    /// Bound the durable history by dropping the oldest ended sessions together
+    /// with their attempts, media files and danmaku captures. Active sessions
+    /// are never removed. Returns the number of sessions removed.
+    ///
+    /// Callers that mutate a live store should invoke this before `save`.
+    pub fn prune_finished_sessions(&mut self, keep_recent: usize) -> usize {
+        let mut ended: Vec<(DateTime<Utc>, String)> = self
+            .sessions
+            .iter()
+            .filter(|session| session.state == LiveSessionState::Ended)
+            .map(|session| {
+                (
+                    session.ended_at.unwrap_or(session.updated_at),
+                    session.id.clone(),
+                )
+            })
+            .collect();
+        if ended.len() <= keep_recent {
+            return 0;
+        }
+        ended.sort_by(|left, right| left.0.cmp(&right.0));
+        let remove_count = ended.len() - keep_recent;
+        let remove: std::collections::HashSet<String> = ended
+            .into_iter()
+            .take(remove_count)
+            .map(|(_, id)| id)
+            .collect();
+        self.sessions.retain(|session| !remove.contains(&session.id));
+        self.attempts.retain(|attempt| !remove.contains(&attempt.session_id));
+        self.media_files.retain(|media| !remove.contains(&media.session_id));
+        self.danmaku_captures.retain(|capture| !remove.contains(&capture.session_id));
+        remove_count
+    }
+
     /// Load/create, run startup recovery, and persist the store if recovery
     /// changed anything. The returned outcome surfaces both the one-time import
     /// report and the recovery report.
@@ -474,7 +514,8 @@ impl RecordingStore {
             import,
         } = loaded;
         let recovery = store.recover_after_restart(now);
-        if recovery.changed() {
+        let pruned = store.prune_finished_sessions(FINISHED_SESSION_HISTORY_LIMIT);
+        if recovery.changed() || pruned > 0 {
             store.save(data_dir)?;
         }
         Ok(OpenOutcome {
@@ -1201,6 +1242,88 @@ mod tests {
         store.danmaku_captures.push(capture);
 
         store
+    }
+
+    fn push_finished_session(store: &mut RecordingStore, id: &str, ended_at: DateTime<Utc>) {
+        let started = ended_at - chrono::Duration::seconds(30);
+        let attempt_id = format!("a-{id}");
+        let media_id = format!("f-{id}");
+        let mut session = LiveSession::start(id, 5440, started);
+        session.attempts.push(attempt_id.clone());
+        session.media_files.push(media_id.clone());
+        let mut attempt = RecordingAttempt::new(
+            attempt_id.clone(),
+            id,
+            5440,
+            1,
+            AttemptTrigger::Auto,
+            EngineKind::Ffmpeg,
+            started,
+        );
+        attempt.media_files.push(media_id.clone());
+        attempt.mark_running(started).unwrap();
+        let mut media = MediaFile::new(
+            media_id.clone(),
+            id,
+            MediaFileOwner::attempt(attempt_id.clone()),
+            MediaFileKind::Video,
+            format!("C:/rec/{id}.flv"),
+            format!("{id}.flv"),
+            started,
+        );
+        media.mark_writing().unwrap();
+        media.begin_finalizing().unwrap();
+        media.close(ended_at, 1024, Some(30.0)).unwrap();
+        attempt.begin_finalizing(AttemptEndCause::EngineExited, ended_at).unwrap();
+        attempt.complete(1, ended_at).unwrap();
+        session.end(LiveEndReason::Offline, ended_at).unwrap();
+        store.sessions.push(session);
+        store.attempts.push(attempt);
+        store.media_files.push(media);
+    }
+
+    #[test]
+    fn prune_removes_only_oldest_ended_sessions_and_their_entities() {
+        let mut store = sample_store();
+        push_finished_session(&mut store, "old", at(100));
+        push_finished_session(&mut store, "new", at(200));
+        assert!(store.validate().is_empty(), "fixture must satisfy store invariants");
+        assert_eq!(store.prune_finished_sessions(1), 1);
+        assert_eq!(store.sessions.len(), 2, "one active + newest ended remains");
+        assert!(store.sessions.iter().any(|session| session.id == "s1"));
+        assert!(store.sessions.iter().any(|session| session.id == "new"));
+        assert!(store.attempts.iter().all(|attempt| attempt.session_id != "old"));
+        assert!(store.media_files.iter().all(|media| media.session_id != "old"));
+        assert!(store.validate().is_empty());
+        assert_eq!(store.prune_finished_sessions(1), 0);
+        assert_eq!(store.prune_finished_sessions(0), 1, "ended history can be cleared while active stays");
+        assert!(store.sessions.iter().any(|session| session.id == "s1"));
+        assert!(store.validate().is_empty());
+    }
+
+    #[test]
+    fn loading_enforces_the_finished_history_bound_and_persists_the_trimmed_store() {
+        let dir = TempDir::new();
+        let mut store = sample_store();
+        for index in 0..=FINISHED_SESSION_HISTORY_LIMIT {
+            push_finished_session(
+                &mut store,
+                &format!("bulk-{index}"),
+                at(1_000 + index as i64),
+            );
+        }
+        store.save(dir.path()).unwrap();
+        let loaded = RecordingStore::load(dir.path(), EngineKind::Ffmpeg).unwrap();
+        assert_eq!(
+            loaded.store.sessions.len(),
+            FINISHED_SESSION_HISTORY_LIMIT + 1,
+            "the active session is retained plus at most the configured ended-session bound"
+        );
+        assert!(loaded.store.sessions.iter().any(|session| session.id == "s1"));
+        assert!(!loaded.store.sessions.iter().any(|session| session.id == "bulk-0"));
+        assert!(loaded.store.validate().is_empty());
+        let persisted = RecordingStore::load(dir.path(), EngineKind::Ffmpeg).unwrap();
+        assert_eq!(persisted.store.sessions.len(), loaded.store.sessions.len());
     }
 
     #[test]

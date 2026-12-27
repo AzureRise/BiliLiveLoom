@@ -5,6 +5,7 @@ use crate::pages;
 use crate::theme;
 use crate::widgets;
 use bililiveloom_core::models::*;
+use bililiveloom_core::recording::{AttemptState, EngineKind, MediaFileState};
 use cpui::{IconName, Style, Ui};
 
 enum LiveAct {
@@ -79,6 +80,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
         match app.live.tab {
             LiveTab::Rooms => rooms_tab(ui, app, &recorder, &infos, &sessions, &mut act),
             LiveTab::History => history_tab(ui, &sessions, selected_session.as_ref(), &mut act),
+            LiveTab::Attempts => attempts_tab(ui, app, &mut act),
             LiveTab::Monitor => monitor_tab(ui, &recorder, &infos, &mut act),
         }
     });
@@ -173,6 +175,9 @@ fn rooms_tab(
             ui.spacer();
             if ui.button("直播记录").icon(IconName::History).ghost().small().clicked() {
                 *act = LiveAct::SwitchTab(LiveTab::History);
+            }
+            if ui.button("录制尝试").icon(IconName::Play).ghost().small().clicked() {
+                *act = LiveAct::SwitchTab(LiveTab::Attempts);
             }
             if ui.button("监控室").icon(IconName::Monitor).ghost().small().clicked() {
                 *act = LiveAct::SwitchTab(LiveTab::Monitor);
@@ -463,6 +468,118 @@ fn history_tab(
             }
         });
     });
+}
+
+fn attempts_tab(ui: &mut Ui<'_>, app: &mut DesktopApp, _act: &mut LiveAct) {
+    let store = &app.snapshot.recording;
+    let total = store.attempts.len();
+    let mut active: Vec<_> = store
+        .attempts
+        .iter()
+        .filter(|attempt| !attempt.state.is_terminal())
+        .cloned()
+        .collect();
+    let mut finished: Vec<_> = store
+        .attempts
+        .iter()
+        .filter(|attempt| attempt.state.is_terminal())
+        .cloned()
+        .collect();
+    active.sort_by(|left, right| right.created_at.cmp(&left.created_at));
+    finished.sort_by(|left, right| right.created_at.cmp(&left.created_at));
+    if total == 0 {
+        widgets::inset(ui, |ui| {
+            widgets::empty_block(
+                ui,
+                IconName::Play,
+                "还没有录制尝试",
+                "FFmpeg 每次启动录制都会在这里留下会话、尝试与文件记录；录播姬的事件也会汇总到同一份录制存储。",
+                None,
+            );
+        });
+        return;
+    }
+    let shown_finished = finished.len().min(80);
+    widgets::hint(ui, format!(
+        "共 {total} 次录制尝试 · 进行中的 {} 次始终显示，已完成显示最近 {shown_finished} 次 · 最旧的已结束会话会自动清理",
+        active.len()
+    ));
+    let attempts: Vec<_> = active.into_iter().chain(finished.into_iter().take(shown_finished)).collect();
+    for attempt in &attempts {
+        let session = store.sessions.iter().find(|session| session.id == attempt.session_id);
+        let room_name = session
+            .map(|session| session.room_name.clone())
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| format!("直播间 {}", attempt.room_id));
+        let title = session
+            .map(|session| session.title.clone())
+            .filter(|title| !title.trim().is_empty())
+            .unwrap_or_else(|| "（无标题）".into());
+        let (state_label, tone) = match attempt.state {
+            AttemptState::Preparing => ("准备中", widgets::Tone::Neutral),
+            AttemptState::Running => ("录制中", widgets::Tone::Live),
+            AttemptState::Stopping | AttemptState::Finalizing => ("收尾中", widgets::Tone::Warning),
+            AttemptState::Completed => ("已完成", widgets::Tone::Success),
+            AttemptState::Failed => ("失败", widgets::Tone::Danger),
+            AttemptState::Cancelled => ("已取消", widgets::Tone::Neutral),
+        };
+        let engine = match attempt.engine {
+            EngineKind::Ffmpeg => "FFmpeg",
+            EngineKind::Bililive => "录播姬",
+            EngineKind::Mesio => "mesio",
+        };
+        widgets::card(ui, |ui| {
+            ui.row().w_fill().items_center().gap(8).children(|ui| {
+                widgets::badge(ui, state_label, tone);
+                ui.text(format!("{room_name} · {}", attempt.room_id)).font_medium().truncate();
+                ui.spacer();
+                widgets::badge(ui, engine, widgets::Tone::Neutral);
+                widgets::hint(ui, widgets::ago(attempt.created_at));
+            });
+            ui.text(title).text_sm().muted().w_fill().truncate();
+            let started = attempt.started_at.map(widgets::ago).unwrap_or_else(|| "尚未开始".into());
+            ui.text(format!("尝试 #{} · 开始 {started} · {}", attempt.seq, match attempt.trigger {
+                bililiveloom_core::recording::AttemptTrigger::Auto => "自动",
+                bililiveloom_core::recording::AttemptTrigger::Manual => "手动",
+                bililiveloom_core::recording::AttemptTrigger::Retry => "重试",
+                bililiveloom_core::recording::AttemptTrigger::Fallback => "回退",
+            })).text_sm().muted();
+            if let Some(error) = &attempt.error {
+                widgets::inline_error(ui, &error.message);
+            }
+            let media: Vec<_> = store
+                .media_files
+                .iter()
+                .filter(|media| media.session_id == attempt.session_id)
+                .filter(|media| match &media.owner {
+                    bililiveloom_core::recording::MediaFileOwner::Attempt(owner) => owner == &attempt.id,
+                    _ => false,
+                })
+                .collect();
+            if media.is_empty() {
+                widgets::hint(ui, "这个尝试尚未产生媒体文件");
+            }
+            for media in media {
+                let (media_label, media_tone) = match media.state {
+                    MediaFileState::Opening | MediaFileState::Writing => ("写入中", widgets::Tone::Live),
+                    MediaFileState::Finalizing => ("校验中", widgets::Tone::Warning),
+                    MediaFileState::Closed => ("已关闭", widgets::Tone::Success),
+                    MediaFileState::Failed => ("失败", widgets::Tone::Danger),
+                    MediaFileState::Missing => ("文件缺失", widgets::Tone::Danger),
+                };
+                ui.row().w_fill().items_center().gap(6).children(|ui| {
+                    widgets::badge(ui, media_label, media_tone);
+                    ui.text(std::path::Path::new(&media.path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| media.path.clone()))
+                        .text_sm()
+                        .w_fill()
+                        .truncate();
+                    if media.size_bytes > 0 {
+                        widgets::hint(ui, human_size(media.size_bytes));
+                    }
+                });
+            }
+        });
+    }
 }
 
 fn find_subtitle_for(video: &str) -> Option<String> {

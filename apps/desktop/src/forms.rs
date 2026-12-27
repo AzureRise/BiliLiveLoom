@@ -838,6 +838,7 @@ pub fn upload_source_issues(spec: &UploadSpec) -> Vec<String> {
 pub enum LiveTab {
     Rooms,
     History,
+    Attempts,
     Monitor,
 }
 

@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
   "crates/bililiveloom-core",
+  "crates/bililiveloom-danmaku",
   "apps/desktop",
 ]
 

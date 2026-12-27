@@ -403,6 +403,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "bililiveloom-danmaku"
+version = "0.1.0-alpha-1227"
+dependencies = [
+ "base64",
+ "chrono",
+ "flate2",
+ "quick-xml",
+ "ring",
+ "rustls",
+ "serde_json",
+ "tempfile",
+ "ureq",
+ "url",
+ "webpki-roots 0.26.11",
+]
+
+[[package]]
 name = "bililiveloom-desktop"
 version = "0.1.0-alpha-1227"
 dependencies = [
