@@ -48,6 +48,7 @@ struct RecorderRuntime {
 
 struct FfmpegActive {
     child: Child,
+    room_id: u32,
     output: PathBuf,
     engine: RecorderEngine,
     session_id: String,
@@ -1787,6 +1788,59 @@ impl Backend {
         let _ = self.inner.clone().ingest_webhook("/webhook/internal-ffmpeg", payload);
     }
 
+    /// Additional split parts become their own media rows under the same
+    /// session/attempt, so the unified history and UI see every file.
+    fn recording_register_extra_parts(&self, proc: &FfmpegActive, parts: &[PathBuf]) -> Result<(), String> {
+        if proc.attempt_id.is_empty() || parts.is_empty() {
+            return Ok(());
+        }
+        let mut guard = lock(&self.inner.recording_store);
+        let Some(store) = guard.as_mut() else { return Ok(()) };
+        let mut next = store.clone();
+        let stamp = now();
+        let mut changed = false;
+        for part in parts {
+            let size = fs::metadata(part).map(|meta| meta.len()).unwrap_or(0);
+            if size == 0 { continue; }
+            let path = part.to_string_lossy().into_owned();
+            let owner = recording::MediaFileOwner::attempt(proc.attempt_id.clone());
+            if next.media_files.iter().any(|media| media.owner == owner && media.path == path) {
+                continue;
+            }
+            let media_id = uuid::Uuid::new_v4().to_string();
+            let relative = part
+                .strip_prefix(&proc.records_root)
+                .unwrap_or(part)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let mut media = recording::MediaFile::new(
+                media_id.clone(),
+                proc.session_id.clone(),
+                owner,
+                recording::MediaFileKind::Video,
+                path,
+                relative,
+                proc.started_at,
+            );
+            media.mark_writing().map_err(|err| err.to_string())?;
+            media.begin_finalizing().map_err(|err| err.to_string())?;
+            media.close(stamp, size, None).map_err(|err| err.to_string())?;
+            next.media_files.push(media);
+            let Some(session) = next.sessions.iter_mut().find(|session| session.id == proc.session_id) else {
+                return Err("额外分段所属的录制会话不存在".into());
+            };
+            session.media_files.push(media_id);
+            changed = true;
+        }
+        if changed {
+            next.save(&self.inner.data_dir).map_err(|err| err.to_string())?;
+            *store = next;
+            drop(guard);
+            self.inner.bump();
+        }
+        Ok(())
+    }
+
     /// The fork writes `_PARTnnn.flv` files; rename them to the intended
     /// output path when the process ends or is stopped, before the domain
     /// store records the final size/path.
@@ -1796,16 +1850,37 @@ impl Backend {
         }
         match crate::bililive_flv::finalize_parts(&proc.output) {
             Ok(targets) if targets.len() > 1 => {
-                let extras = targets.iter().skip(1).map(|path| path.to_string_lossy().into_owned()).collect::<Vec<_>>().join("、");
+                let extras = &targets[1..];
+                if let Err(err) = self.recording_register_extra_parts(proc, extras) {
+                    self.inner.note_error(format!("登记录播姬 FLV 额外分段失败：{err}"));
+                }
+                let extra_names = extras.iter().map(|path| path.to_string_lossy().into_owned()).collect::<Vec<_>>().join("、");
                 self.inner.push_notification(
                     "录播姬 FLV 多分段",
                     &format!(
-                        "本次会话产生了 {} 个分段文件，已全部保留；只有首个分段计入当前录制历史，其余：{extras}",
+                        "本次会话产生了 {} 个分段文件，已全部保留并登记为同一尝试的媒体文件；其余：{extra_names}",
                         targets.len()
                     ),
                     "info",
                 );
                 self.inner.bump();
+                // Let legacy WebHook consumers and automation see the extra
+                // files too. Shutdown paths must not start new work.
+                if !self.inner.shutting_down.load(Ordering::SeqCst) {
+                    let duration = (now() - proc.started_at).num_milliseconds().max(0) as f64 / 1000.0;
+                    for target in extras {
+                        let size = fs::metadata(target).ok().map(|meta| meta.len());
+                        self.ffmpeg_emit_event(
+                            proc.room_id,
+                            "recording.output.closed",
+                            &proc.session_id,
+                            &proc.records_root,
+                            Some(target),
+                            Some(duration),
+                            size,
+                        );
+                    }
+                }
             }
             Ok(_) => {}
             Err(err) => self.inner.note_error(format!("录播姬 FLV 分段文件收尾失败：{err}")),
@@ -2193,6 +2268,7 @@ impl Backend {
             if active.contains_key(&room_id) { return Ok(()); }
             active.insert(room_id, FfmpegActive {
                 child,
+                room_id,
                 output: output.clone(),
                 engine,
                 session_id: session_id.clone(),
@@ -6153,6 +6229,7 @@ mod tests {
         let mut proc = FfmpegActive {
             child: Command::new("cmd").args(["/C", "exit", "0"]).spawn().unwrap(),
             output: output.clone(),
+            room_id: 5440,
             engine: RecorderEngine::Ffmpeg,
             session_id: session_id.clone(),
             started_at: started,
@@ -6201,6 +6278,7 @@ mod tests {
         let mut failed_proc = FfmpegActive {
             child: Command::new("cmd").args(["/C", "exit", "0"]).spawn().unwrap(),
             output: empty_output,
+            room_id: 5440,
             engine: RecorderEngine::Ffmpeg,
             session_id: failed_session.clone(),
             started_at: failed_started,
@@ -6425,6 +6503,77 @@ mod tests {
         let err = b.start_room_recording(7442).unwrap_err();
         assert!(err.contains("downloader"), "{err}");
         assert!(lock(&b.inner.ffmpeg_active).is_empty());
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bililive_flv_split_parts_are_registered_as_media_and_events() {
+        let (b, dir) = backend();
+        let records = dir.join("flv-split");
+        let room_dir = records.join("5440");
+        std::fs::create_dir_all(&room_dir).unwrap();
+        let output = room_dir.join("标题.flv");
+        std::fs::write(room_dir.join("标题_PART000.flv"), vec![1u8; 32]).unwrap();
+        std::fs::write(room_dir.join("标题_PART001.flv"), vec![2u8; 48]).unwrap();
+        let started = now();
+        let (attempt_id, media_id) = b
+            .recording_begin_ffmpeg_attempt(
+                5440,
+                "split-session",
+                &output,
+                &records,
+                "主播",
+                "标题",
+                recording::AttemptTrigger::Auto,
+                started,
+                RecorderEngine::BililiveFlv,
+            )
+            .unwrap();
+        let mut proc = FfmpegActive {
+            child: Command::new("cmd").args(["/C", "exit", "0"]).spawn().unwrap(),
+            room_id: 5440,
+            output: output.clone(),
+            engine: RecorderEngine::BililiveFlv,
+            session_id: "split-session".into(),
+            started_at: started,
+            http_fallback: false,
+            started_emitted: true,
+            attempt_id: attempt_id.clone(),
+            media_id: media_id.clone(),
+            records_root: records.clone(),
+        };
+        let _ = proc.child.wait();
+        assert_eq!(active_output_size(&proc), Some(80));
+        b.finalize_bililive_flv_parts(&proc);
+        assert!(output.is_file());
+        let second = room_dir.join("标题 (2).flv");
+        assert!(second.is_file());
+        let snap = b.snapshot();
+        let media: Vec<_> = snap
+            .recording
+            .media_files
+            .iter()
+            .filter(|media| matches!(&media.owner, recording::MediaFileOwner::Attempt(owner) if owner == &attempt_id))
+            .collect();
+        assert_eq!(media.len(), 2, "first media plus the extra split part");
+        let extra = media.iter().find(|media| media.id != media_id).unwrap();
+        assert_eq!(extra.state, recording::MediaFileState::Closed);
+        assert_eq!(extra.size_bytes, 48);
+        assert_eq!(extra.relative_path, "5440/标题 (2).flv");
+        let session = snap.recording.sessions.iter().find(|session| session.id == "split-session").unwrap();
+        assert_eq!(session.media_files.len(), 2);
+        assert!(snap.live.events.iter().any(|event| {
+            event.relative_path.as_deref() == Some("5440/标题 (2).flv")
+                && event.event_type == "FileClosed"
+        }), "legacy live consumers and automation should see the extra file event");
+        b.recording_finish_ffmpeg_attempt(&proc, false);
+        let snap = b.snapshot();
+        let attempt = snap.recording.attempts.iter().find(|attempt| attempt.id == attempt_id).unwrap();
+        assert_eq!(attempt.state, recording::AttemptState::Completed);
+        let first = snap.recording.media_files.iter().find(|media| media.id == media_id).unwrap();
+        assert_eq!(first.size_bytes, 32);
+        assert_eq!(first.state, recording::MediaFileState::Closed);
         b.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
