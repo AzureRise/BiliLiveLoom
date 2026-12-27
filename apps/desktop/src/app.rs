@@ -102,6 +102,7 @@ pub struct DesktopApp {
     pub confirm_clear_tasks: bool,
     pub sheet_rule_open: bool,
     pub sheet_room_open: bool,
+    pub sheet_room_add_open: bool,
     pub tray: Option<Tray>,
     pub tray_events: Option<Receiver<TrayEvent>>,
     pub tray_attempted: bool,
@@ -161,6 +162,7 @@ impl DesktopApp {
             confirm_clear_tasks: false,
             sheet_rule_open: false,
             sheet_room_open: false,
+            sheet_room_add_open: false,
             tray: None,
             tray_events: None,
             tray_attempted: false,
@@ -447,6 +449,7 @@ impl DesktopApp {
             }
             ("live.add_room", Payload::Room) => {
                 self.live.add_room_input.clear();
+                self.live.add_open = false;
             }
             (key, Payload::Subscription(sub)) if key == "publish.sub.add" => {
                 self.publish.sub_url.clear();

@@ -5,6 +5,7 @@ use crate::accounts;
 use crate::automation::{apply_event_to_live_store, plan_action, rule_matches, RuleEffect};
 use crate::bili_api::{fetch_room_info, parse_room_reference};
 use crate::biliup;
+use crate::events::{EventHub, EventSource, LoomEvent, RecordingEvent};
 use crate::ffmpeg_recorder::{self, RecordingNameContext};
 use crate::fsutil::{ensure_dir, read_json_or_default, write_json};
 use crate::media::MediaInfo;
@@ -131,6 +132,7 @@ pub(crate) struct Inner {
     pub(crate) automation: Mutex<AutomationStore>,
     pub(crate) inbox: Mutex<InboxStore>,
     pub(crate) subscriptions: Mutex<SubscriptionStore>,
+    event_hub: EventHub,
     recorder: Mutex<RecorderRuntime>,
     recorder_op_lock: Mutex<()>,
     /// Rooms managed by the in-process FFmpeg live recorder.
@@ -730,6 +732,7 @@ impl Backend {
             automation: Mutex::new(automation),
             inbox: Mutex::new(inbox),
             subscriptions: Mutex::new(subscriptions),
+            event_hub: EventHub::new(),
             recorder: Mutex::new(RecorderRuntime::default()),
             recorder_op_lock: Mutex::new(()),
             ffmpeg_rooms: Mutex::new(ffmpeg_rooms),
@@ -757,6 +760,15 @@ impl Backend {
             state_error: Mutex::new(None),
         });
         let backend = Self { inner };
+        {
+            let weak = Arc::downgrade(&backend.inner);
+            backend.inner.event_hub.subscribe(move |event| {
+                let LoomEvent::Recording(recording) = event;
+                if let Some(inner) = weak.upgrade() {
+                    inner.run_rules_for_event(&recording.event);
+                }
+            });
+        }
         if let Some(note) = recording_recovery_note {
             backend.inner.push_notification("录制历史已恢复", &note, "info");
         }
@@ -5082,7 +5094,21 @@ impl Inner {
             Backend { inner: self.clone() }.notify_recording_event(&event, &settings);
         }
         self.bump();
-        self.run_rules_for_event(&event);
+        let source = if path == "/webhook/internal-ffmpeg" {
+            EventSource::FfmpegInternal
+        } else if path == CUSTOM_WEBHOOK_PATH {
+            EventSource::Custom
+        } else if path == BLREC_WEBHOOK_PATH {
+            EventSource::Blrec
+        } else if recorder_source {
+            EventSource::BililiveRecorder
+        } else {
+            EventSource::External
+        };
+        self.event_hub.publish(&LoomEvent::Recording(RecordingEvent {
+            source,
+            event: event.clone(),
+        }));
         Ok("事件已接收".into())
     }
 

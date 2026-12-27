@@ -49,7 +49,6 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
         .iter()
         .find(|s| Some(&s.id) == app.live.selected_session.as_ref())
         .cloned();
-    let add_busy = app.async_rt.is_pending("live.add_room");
     let mut act = LiveAct::None;
 
     pages::page_scroll(ui, |ui| {
@@ -58,26 +57,11 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
             if !on_rooms && ui.button("返回直播间").icon(IconName::ArrowLeft).ghost().clicked() {
                 act = LiveAct::SwitchTab(LiveTab::Rooms);
             }
-            let add_open = app.live.add_open;
-            if ui.button(if add_open { "收起添加" } else { "添加直播间" }).icon(IconName::Plus).primary().clicked() {
-                app.live.add_open = !add_open;
+            if ui.button("添加直播间").icon(IconName::Plus).primary().clicked() {
+                app.live.add_open = true;
+                app.sheet_room_add_open = true;
             }
         });
-
-        if on_rooms && app.live.add_open {
-            widgets::card(ui, |ui| {
-                ui.row().w_fill().gap(8).items_center().children(|ui| {
-                    ui.text_input(&mut app.live.add_room_input).placeholder("输入 B 站直播间号或 https://live.bilibili.com/5440").w_fill();
-                    ui.switch(&mut app.live.auto_record, "自动录制");
-                    if ui.button(if add_busy { "添加中…" } else { "确认添加" }).icon(IconName::Plus).primary().disabled(add_busy).clicked() {
-                        act = LiveAct::AddRoom;
-                    }
-                    if ui.button("取消").ghost().clicked() {
-                        app.live.add_open = false;
-                    }
-                });
-            });
-        }
 
         match app.live.tab {
             LiveTab::Rooms => rooms_tab(ui, app, &recorder, &infos, &sessions, &mut act),
@@ -89,7 +73,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
 
     apply_live_action(app, act);
     room_config_sheet(app, ui);
-    let _ = add_busy;
+    room_add_sheet(app, ui);
 }
 
 fn apply_live_action(app: &mut DesktopApp, act: LiveAct) {
@@ -357,14 +341,6 @@ fn rooms_tab(
                     } else if ui.button("录制").icon(IconName::Play).outline().small().clicked() {
                         *act = LiveAct::StartRoom(room.room_id);
                     }
-                    let supports_room_config = recorder.engine == RecorderEngine::Ffmpeg;
-                    if ui.button("配置").icon(IconName::Settings).ghost().small()
-                        .disabled(!supports_room_config)
-                        .tooltip(if supports_room_config { "房间录制配置（逐字段继承全局）" } else { "当前仅 FFmpeg 引擎应用逐房间录制配置；录播姬引擎继续使用全局设置" })
-                        .clicked()
-                    {
-                        *act = LiveAct::ConfigRoom(room.room_id);
-                    }
                     if recorder.engine == RecorderEngine::Ffmpeg {
                         let key = if danmaku_active {
                             format!("live.danmaku.stop.{}", room.room_id)
@@ -396,11 +372,36 @@ fn rooms_tab(
                             };
                         }
                     }
-                    if ui.button("刷新").icon(IconName::Refresh).ghost().small().icon_only().tooltip("刷新直播间").clicked() {
-                        *act = LiveAct::RefreshRoom(room.room_id);
-                    }
-                    if ui.button("移除").icon(IconName::Trash).ghost().small().icon_only().tooltip("移除直播间").clicked() {
-                        *act = LiveAct::RemoveRoom(room.room_id);
+                    let supports_room_config = recorder.engine == RecorderEngine::Ffmpeg;
+                    let more = ui
+                        .button("更多")
+                        .icon(IconName::More)
+                        .ghost()
+                        .small()
+                        .icon_only()
+                        .tooltip("更多房间操作")
+                        .response();
+                    let menu_action = ui.dropdown_menu(&more).children(|ui| {
+                        if ui
+                            .menu_item("房间录制配置")
+                            .disabled(!supports_room_config)
+                            .clicked()
+                        {
+                            return Some(LiveAct::ConfigRoom(room.room_id));
+                        }
+                        if ui.menu_item("刷新直播间状态").clicked() {
+                            return Some(LiveAct::RefreshRoom(room.room_id));
+                        }
+                        if ui.menu_item("查看录制历史").clicked() {
+                            return Some(LiveAct::SwitchTab(LiveTab::History));
+                        }
+                        if ui.menu_item("从录制池移除").danger().clicked() {
+                            return Some(LiveAct::RemoveRoom(room.room_id));
+                        }
+                        None
+                    });
+                    if let Some(Some(chosen)) = menu_action {
+                        *act = chosen;
                     }
                 });
             });
@@ -943,6 +944,69 @@ fn room_config_sheet(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                 app.async_rt.toast("保存房间配置失败", err, ToastTone::Danger);
             }
         }
+    }
+}
+
+fn room_add_sheet(app: &mut DesktopApp, ui: &mut Ui<'_>) {
+    let mut dialog_open = ui.is_dialog_open("room.add");
+    if app.sheet_room_add_open {
+        app.sheet_room_add_open = false;
+        ui.open_dialog("room.add");
+        dialog_open = true;
+    }
+    if !app.live.add_open {
+        if dialog_open {
+            ui.close_dialog("room.add");
+        }
+        return;
+    }
+    if !dialog_open {
+        // Escape/scrim closes the CPUI dialog without a callback; keep the
+        // draft flag in sync so the next frame does not reopen it.
+        app.live.add_open = false;
+        return;
+    }
+    let busy = app.async_rt.is_pending("live.add_room");
+    let can_add = !app.live.add_room_input.trim().is_empty();
+    let mut add = false;
+    let mut cancel = false;
+    ui.sheet("room.add")
+        .title("添加 B 站直播间")
+        .description("添加后会在当前引擎的常驻录制池中登记；弹幕独立录制与房间级画质/目录覆盖可在卡片“更多”菜单中配置。")
+        .size(520.0)
+        .children(|ui| {
+            ui.column().w_fill().gap(12).children(|ui| {
+                ui.field("直播间号或链接").children(|ui| {
+                    ui.text_input(&mut app.live.add_room_input)
+                        .w_fill()
+                        .placeholder("输入 B 站直播间号或 https://live.bilibili.com/5440")
+                        .icon(IconName::Link);
+                });
+                ui.switch(&mut app.live.auto_record, "开播后自动录制");
+                widgets::hint(ui, "只支持 B 站直播间。添加会请求一次公开直播间信息，用于显示主播与标题。");
+                ui.separator();
+                ui.row().w_fill().gap(8).justify_end().children(|ui| {
+                    if ui.button("取消").outline().disabled(busy).clicked() {
+                        cancel = true;
+                    }
+                    if ui
+                        .button(if busy { "添加中…" } else { "确认添加" })
+                        .icon(IconName::Plus)
+                        .primary()
+                        .disabled(busy || !can_add)
+                        .clicked()
+                    {
+                        add = true;
+                    }
+                });
+            });
+        });
+    if cancel {
+        app.live.add_open = false;
+        ui.close_dialog("room.add");
+    }
+    if add {
+        app.add_live_room();
     }
 }
 

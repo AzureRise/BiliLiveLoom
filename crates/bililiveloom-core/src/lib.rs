@@ -10,6 +10,7 @@ pub mod backend;
 pub mod bili_api;
 pub mod biliup;
 pub mod danmaku;
+pub mod events;
 pub mod ffmpeg;
 pub mod ffmpeg_recorder;
 pub mod fsutil;
