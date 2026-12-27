@@ -211,6 +211,26 @@ fn run() -> Result<(), String> {
         app.async_rt.last_live_sync = Instant::now();
         capture(&mut app, dark, &out_dir.join("06-live-rooms-dark.png"))?;
 
+        // Add-room and per-room configuration sheets (the redesigned flows).
+        app.live.add_open = true;
+        app.sheet_room_add_open = true;
+        app.live.add_room_input = "https://live.bilibili.com/5440".into();
+        let previous_auto_record = app.live.auto_record;
+        app.live.auto_record = true;
+        capture(&mut app, dark, &out_dir.join("33-live-add-sheet-dark.png"))?;
+        app.live.add_open = false;
+        app.sheet_room_add_open = false;
+        app.live.add_room_input.clear();
+        app.live.add_pending_request = None;
+        app.live.auto_record = previous_auto_record;
+
+        app.live.room_config_id = Some(5440);
+        app.sheet_room_open = true;
+        capture(&mut app, dark, &out_dir.join("34-live-room-config-dark.png"))?;
+        app.live.room_config_id = None;
+        app.sheet_room_open = false;
+        app.live.room_config_error = None;
+
         app.live.tab = LiveTab::Monitor;
         app.page = Page::Live;
         let mut light_snap = display_snapshot(&base, AppearancePref::Light, &records, &outputs, &recorder_base, &webhook_base, &tools_base);

@@ -78,7 +78,7 @@ cargo test -p bililiveloom-core --test ffmpeg_engine_probe -- --nocapture
 
 `ffmpeg_engine_probe` 与 `bililive_v2_probe` 依赖当时 B 站有直播间开播/可访问，不是离线确定性测试；`BLT_E2E_NETWORK=1` 才会真正访问网络。
 
-离屏重新渲染 32 张界面截图（写入 `docs/screenshots`）：
+离屏重新渲染 34 张界面截图（写入 `docs/screenshots`）：
 
 ```powershell
 cargo run -p bililiveloom-desktop --bin screenshots

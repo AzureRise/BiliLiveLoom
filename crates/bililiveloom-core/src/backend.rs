@@ -1775,10 +1775,15 @@ impl Backend {
         match crate::bililive_flv::finalize_parts(&proc.output) {
             Ok(targets) if targets.len() > 1 => {
                 let extras = targets.iter().skip(1).map(|path| path.to_string_lossy().into_owned()).collect::<Vec<_>>().join("、");
-                self.inner.note_error(format!(
-                    "录播姬 FLV 会话产生了 {} 个分段文件，已全部保留；只有首个分段计入当前录制历史，其余：{extras}",
-                    targets.len()
-                ));
+                self.inner.push_notification(
+                    "录播姬 FLV 多分段",
+                    &format!(
+                        "本次会话产生了 {} 个分段文件，已全部保留；只有首个分段计入当前录制历史，其余：{extras}",
+                        targets.len()
+                    ),
+                    "info",
+                );
+                self.inner.bump();
             }
             Ok(_) => {}
             Err(err) => self.inner.note_error(format!("录播姬 FLV 分段文件收尾失败：{err}")),
@@ -5277,8 +5282,8 @@ impl Inner {
         }));
         if publish.failed > 0 {
             self.note_error(format!(
-                "事件分发时有 {} 个订阅者异常（成功 {} / {}），请查看任务与自动化状态",
-                publish.failed, publish.delivered, publish.attempted
+                "事件 {}（{}）分发时有 {} 个订阅者异常（成功 {} / {}），请查看任务与自动化状态",
+                event.id, event.event_type, publish.failed, publish.delivered, publish.attempted
             ));
         }
         Ok("事件已接收".into())
@@ -6284,6 +6289,30 @@ mod tests {
         assert_eq!(flv_attempt.engine, recording::EngineKind::BililiveFlv);
         let flv_media = snap.recording.media_files.iter().find(|media| media.owner == recording::MediaFileOwner::attempt(flv_attempt_id.clone())).unwrap();
         assert_eq!(flv_media.path, flv_output.to_string_lossy());
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn panicking_event_subscriber_surfaces_the_event_id_in_state_error() {
+        let (b, dir) = backend();
+        let _subscription = b.subscribe_events(|_| panic!("subscriber boom"));
+        let payload = json!({
+            "version": 3,
+            "type": "SessionStarted",
+            "id": "panic-event-1",
+            "occurredAt": "2026-12-26T12:00:00Z",
+            "room": {"number": 5440, "name": "主播", "title": "标题"},
+            "data": {"SessionId": "panic-session"}
+        });
+        b.inner
+            .clone()
+            .ingest_webhook("/webhook/internal-ffmpeg", payload)
+            .unwrap();
+        let error = b.snapshot().state_error.unwrap_or_default();
+        assert!(error.contains("panic-event-1"), "{error}");
+        assert!(error.contains("分发时"), "{error}");
+        assert!(error.contains("SessionStarted"), "{error}");
         b.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }

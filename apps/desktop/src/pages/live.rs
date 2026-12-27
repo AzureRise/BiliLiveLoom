@@ -939,16 +939,21 @@ fn room_config_sheet(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                             }
                         }
                     }
-                    ui.separator();
-                    ui.row().w_fill().gap(8).justify_end().children(|ui| {
-                        if ui.button("取消").outline().clicked() {
-                            cancel = true;
-                        }
-                        if ui.button("保存房间配置").icon(IconName::Save).primary().disabled(validation.is_err()).clicked() {
-                            save = true;
-                        }
-                    });
                 });
+            });
+            let validation_ok = bililiveloom_core::recording::resolve_effective_config(
+                &settings,
+                &app.live.room_overrides,
+            )
+            .is_ok();
+            ui.separator();
+            ui.row().w_fill().gap(8).justify_end().children(|ui| {
+                if ui.button("取消").outline().clicked() {
+                    cancel = true;
+                }
+                if ui.button("保存房间配置").icon(IconName::Save).primary().disabled(!validation_ok).clicked() {
+                    save = true;
+                }
             });
         });
     if cancel {
@@ -1005,45 +1010,45 @@ fn room_add_sheet(app: &mut DesktopApp, ui: &mut Ui<'_>) {
         .children(|ui| {
             ui.scroll().fill().children(|ui| {
                 ui.column().w_fill().gap(12).children(|ui| {
-                if busy {
-                    ui.field("直播间号或链接").children(|ui| {
-                        ui.text(app.live.add_room_input.trim()).w_fill();
-                    });
-                    widgets::hint(ui, format!("自动录制：{}", if app.live.auto_record { "开启" } else { "关闭" }));
-                    widgets::hint(ui, "正在读取直播间信息，请稍候…");
-                } else {
-                    let mut submitted = false;
-                    ui.field("直播间号或链接").children(|ui| {
-                        submitted = ui
-                            .text_input(&mut app.live.add_room_input)
-                            .w_fill()
-                            .autofocus()
-                            .placeholder("输入 B 站直播间号或 https://live.bilibili.com/5440")
-                            .icon(IconName::Link)
-                            .submitted();
-                    });
-                    if submitted && can_add {
-                        add = true;
+                    if busy {
+                        ui.field("直播间号或链接").children(|ui| {
+                            ui.text(app.live.add_room_input.trim()).w_fill();
+                        });
+                        widgets::hint(ui, format!("自动录制：{}", if app.live.auto_record { "开启" } else { "关闭" }));
+                        widgets::hint(ui, "正在读取直播间信息，请稍候…");
+                    } else {
+                        let mut submitted = false;
+                        ui.field("直播间号或链接").children(|ui| {
+                            submitted = ui
+                                .text_input(&mut app.live.add_room_input)
+                                .w_fill()
+                                .autofocus()
+                                .placeholder("输入 B 站直播间号或 https://live.bilibili.com/5440")
+                                .icon(IconName::Link)
+                                .submitted();
+                        });
+                        if submitted && can_add {
+                            add = true;
+                        }
+                        ui.switch(&mut app.live.auto_record, "开播后自动录制");
                     }
-                    ui.switch(&mut app.live.auto_record, "开播后自动录制");
+                    widgets::hint(ui, "只支持 B 站直播间。添加会请求一次公开直播间信息，用于显示主播与标题。");
+                });
+            });
+            ui.separator();
+            ui.row().w_fill().gap(8).justify_end().children(|ui| {
+                if ui.button("取消").outline().disabled(busy).clicked() {
+                    cancel = true;
                 }
-                widgets::hint(ui, "只支持 B 站直播间。添加会请求一次公开直播间信息，用于显示主播与标题。");
-                ui.separator();
-                ui.row().w_fill().gap(8).justify_end().children(|ui| {
-                    if ui.button("取消").outline().disabled(busy).clicked() {
-                        cancel = true;
-                    }
-                    if ui
-                        .button(if busy { "添加中…" } else { "确认添加" })
-                        .icon(IconName::Plus)
-                        .primary()
-                        .disabled(busy || !can_add)
-                        .clicked()
-                    {
-                        add = true;
-                    }
-                });
-                });
+                if ui
+                    .button(if busy { "添加中…" } else { "确认添加" })
+                    .icon(IconName::Plus)
+                    .primary()
+                    .disabled(busy || !can_add)
+                    .clicked()
+                {
+                    add = true;
+                }
             });
         });
     if cancel {

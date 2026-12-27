@@ -51,7 +51,7 @@ impl Page {
     pub fn subtitle(self) -> &'static str {
         match self {
             Page::Dashboard => "任务队列概览与直播间概览，一张桌面看清。",
-            Page::Live => "用 FFmpeg 或录播姬自动录制 B 站直播间，录制完成的事件会自动汇入这里。",
+            Page::Live => "用所选录制引擎自动录制 B 站直播间，录制完成的事件会自动汇入这里。",
             Page::Create => "拖入视频与弹幕，设置压制、上传、弹幕样式与编码参数，启动后进入队列。",
             Page::Tools => "媒体处理与工具：切片、转码、合并、修复、弹幕转换等，全部进入同一任务队列。",
             Page::Library => "浏览本地录播与素材，查看元数据，并直接送往压制作业。",
