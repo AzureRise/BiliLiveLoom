@@ -954,11 +954,6 @@ impl Backend {
             || next.recorder_v2_path != previous.recorder_v2_path
             || next.biliup_path != previous.biliup_path;
         *lock(&self.inner.settings) = next.clone();
-        if next.recorder_danmaku && !previous.recorder_danmaku {
-            // Explicitly turning danmaku recording back on is a user intent to
-            // resume automatic captures for currently live rooms.
-            lock(&self.inner.danmaku_manual_stop).clear();
-        }
         if next.recorder_engine != previous.recorder_engine
             && previous.recorder_engine == RecorderEngine::Ffmpeg
         {
@@ -2997,6 +2992,11 @@ impl Backend {
     /// an application restart.
     fn recording_reconcile_orphaned_danmaku(&self) -> Result<(), String> {
         let _op = lock(&self.inner.danmaku_op_lock);
+        if self.inner.shutting_down.load(Ordering::SeqCst) {
+            // Shutdown drains handles before their workers finish; a capture
+            // without a map entry is still finalizing in that window.
+            return Ok(());
+        }
         let live_rooms: std::collections::HashSet<u32> =
             lock(&self.inner.danmaku_handles).keys().copied().collect();
         let stamp = now();
@@ -6377,6 +6377,31 @@ mod tests {
     }
 
     #[test]
+    fn reconciliation_does_not_misclassify_captures_draining_during_shutdown() {
+        let (b, dir) = backend();
+        {
+            let mut guard = lock(&b.inner.recording_store);
+            let store = guard.as_mut().unwrap();
+            store.danmaku_captures.push(recording::DanmakuCapture::independent(
+                "shutdown-draining-capture",
+                5440,
+                now(),
+            ));
+            store.save(&b.inner.data_dir).unwrap();
+        }
+        b.inner.shutting_down.store(true, Ordering::SeqCst);
+        b.recording_reconcile_orphaned_danmaku().unwrap();
+        let snap = b.snapshot();
+        assert_eq!(
+            snap.recording.danmaku_captures[0].state,
+            recording::DanmakuCaptureState::Connecting,
+            "shutdown owns the drained handle and must be allowed to finalize it"
+        );
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn fatal_danmaku_xml_finalization_does_not_mark_media_closed() {
         let (b, dir) = backend();
         let xml = dir.join("fatal.xml");
@@ -6442,6 +6467,11 @@ mod tests {
         let mut settings = b.snapshot().settings;
         settings.recorder_engine = RecorderEngine::Ffmpeg;
         b.save_settings(settings).unwrap();
+        {
+            let mut runtime = lock(&b.inner.recorder);
+            runtime.cached.running = true;
+            runtime.cached.engine = RecorderEngine::Ffmpeg;
+        }
         lock(&b.inner.ffmpeg_rooms).push(FfmpegManagedRoom {
             room_id,
             auto_record: true,
