@@ -1,0 +1,1398 @@
+//! Recording entities and their checked state transitions.
+//!
+//! The structs are plain data (serde-friendly) and every lifecycle change goes
+//! through a method returning [`Result<(), TransitionError>`]. Terminal states
+//! never transition again; retries are new attempts, not re-opened ones.
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::fmt;
+
+use super::config::RoomOverrides;
+use crate::models::RecorderEngine;
+
+fn utc_now() -> DateTime<Utc> {
+    Utc::now()
+}
+
+/// Engine family recorded on an attempt. Mirrors, but is not limited to, the
+/// engines exposed by the current settings UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum EngineKind {
+    Ffmpeg,
+    /// BililiveRecorder CLI (the engine currently selected by default).
+    #[default]
+    Bililive,
+    Mesio,
+}
+
+impl EngineKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ffmpeg => "ffmpeg",
+            Self::Bililive => "bililive",
+            Self::Mesio => "mesio",
+        }
+    }
+}
+
+impl From<RecorderEngine> for EngineKind {
+    fn from(value: RecorderEngine) -> Self {
+        match value {
+            RecorderEngine::Bililive => Self::Bililive,
+            RecorderEngine::Ffmpeg => Self::Ffmpeg,
+        }
+    }
+}
+
+impl fmt::Display for EngineKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// A rejected state transition. `from`/`to` are lowercase state names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransitionError {
+    pub entity: &'static str,
+    pub from: &'static str,
+    pub to: &'static str,
+}
+
+impl TransitionError {
+    fn new(entity: &'static str, from: &'static str, to: &'static str) -> Self {
+        Self { entity, from, to }
+    }
+}
+
+impl fmt::Display for TransitionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "invalid {} transition: {} -> {}",
+            self.entity, self.from, self.to
+        )
+    }
+}
+
+impl std::error::Error for TransitionError {}
+
+// ---------------------------------------------------------------------------
+// Room pool
+// ---------------------------------------------------------------------------
+
+/// A pooled room. `overrides` is the room layer of recording configuration;
+/// every field left `None` inherits from the platform/global layer.
+///
+/// JSON is backward compatible with the old `ffmpeg-rooms.json` /
+/// `v2-rooms.json` rows (`room_id`, `auto_record`, `name`, `title`); all other
+/// fields default.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Room {
+    pub room_id: u32,
+    pub auto_record: bool,
+    pub name: String,
+    pub title: String,
+    #[serde(default)]
+    pub uid: u64,
+    #[serde(default)]
+    pub short_id: u32,
+    #[serde(default)]
+    pub area: String,
+    #[serde(default)]
+    pub cover: String,
+    #[serde(default)]
+    pub overrides: RoomOverrides,
+    #[serde(default = "utc_now")]
+    pub created_at: DateTime<Utc>,
+    #[serde(default = "utc_now")]
+    pub updated_at: DateTime<Utc>,
+}
+
+impl Default for Room {
+    fn default() -> Self {
+        let now = utc_now();
+        Self {
+            room_id: 0,
+            auto_record: false,
+            name: String::new(),
+            title: String::new(),
+            uid: 0,
+            short_id: 0,
+            area: String::new(),
+            cover: String::new(),
+            overrides: RoomOverrides::default(),
+            created_at: now,
+            updated_at: now,
+        }
+    }
+}
+
+impl Room {
+    pub fn new(room_id: u32, auto_record: bool, now: DateTime<Utc>) -> Self {
+        Self {
+            room_id,
+            auto_record,
+            created_at: now,
+            updated_at: now,
+            ..Self::default()
+        }
+    }
+
+    /// Refresh cached metadata and bump `updated_at` when something changed.
+    pub fn update_metadata(
+        &mut self,
+        name: &str,
+        title: &str,
+        uid: u64,
+        short_id: u32,
+        area: &str,
+        cover: &str,
+        now: DateTime<Utc>,
+    ) -> bool {
+        let changed = self.name != name
+            || self.title != title
+            || self.uid != uid
+            || self.short_id != short_id
+            || self.area != area
+            || self.cover != cover;
+        if changed {
+            self.name = name.to_string();
+            self.title = title.to_string();
+            self.uid = uid;
+            self.short_id = short_id;
+            self.area = area.to_string();
+            self.cover = cover.to_string();
+            self.updated_at = now;
+        }
+        changed
+    }
+}
+
+// ---------------------------------------------------------------------------
+// LiveSession
+// ---------------------------------------------------------------------------
+
+/// A single broadcast session. At most one session per room may be non-ended;
+/// that invariant is enforced by the caller (store/manager), not by `Room`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LiveSessionState {
+    #[default]
+    Live,
+    /// Offline was suspected; the session can still resume within grace.
+    Ending,
+    Ended,
+}
+
+impl LiveSessionState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Live => "live",
+            Self::Ending => "ending",
+            Self::Ended => "ended",
+        }
+    }
+
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Ended)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LiveEndReason {
+    Offline,
+    Replaced,
+    UserStopped,
+    Interrupted,
+    LegacyImport,
+}
+
+impl LiveEndReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Offline => "offline",
+            Self::Replaced => "replaced",
+            Self::UserStopped => "user_stopped",
+            Self::Interrupted => "interrupted",
+            Self::LegacyImport => "legacy_import",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LiveSession {
+    pub id: String,
+    pub room_id: u32,
+    #[serde(default)]
+    pub room_name: String,
+    #[serde(default)]
+    pub title: String,
+    pub state: LiveSessionState,
+    #[serde(default = "utc_now")]
+    pub started_at: DateTime<Utc>,
+    #[serde(default)]
+    pub ended_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub end_reason: Option<LiveEndReason>,
+    #[serde(default)]
+    pub attempts: Vec<String>,
+    #[serde(default)]
+    pub media_files: Vec<String>,
+    #[serde(default)]
+    pub danmaku_captures: Vec<String>,
+    #[serde(default = "utc_now")]
+    pub created_at: DateTime<Utc>,
+    #[serde(default = "utc_now")]
+    pub updated_at: DateTime<Utc>,
+}
+
+impl Default for LiveSession {
+    fn default() -> Self {
+        let now = utc_now();
+        Self {
+            id: String::new(),
+            room_id: 0,
+            room_name: String::new(),
+            title: String::new(),
+            state: LiveSessionState::Live,
+            started_at: now,
+            ended_at: None,
+            end_reason: None,
+            attempts: Vec::new(),
+            media_files: Vec::new(),
+            danmaku_captures: Vec::new(),
+            created_at: now,
+            updated_at: now,
+        }
+    }
+}
+
+impl LiveSession {
+    pub fn start(
+        id: impl Into<String>,
+        room_id: u32,
+        started_at: DateTime<Utc>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            room_id,
+            state: LiveSessionState::Live,
+            started_at,
+            ended_at: None,
+            end_reason: None,
+            created_at: started_at,
+            updated_at: started_at,
+            ..Self::default()
+        }
+    }
+
+    /// Offline was suspected. Only a currently live session can enter grace.
+    pub fn mark_ending(&mut self, now: DateTime<Utc>) -> Result<(), TransitionError> {
+        if self.state != LiveSessionState::Live {
+            return Err(TransitionError::new(
+                "LiveSession",
+                self.state.as_str(),
+                "ending",
+            ));
+        }
+        self.state = LiveSessionState::Ending;
+        self.updated_at = now;
+        Ok(())
+    }
+
+    /// The stream resumed within the grace window.
+    pub fn resume(&mut self, now: DateTime<Utc>) -> Result<(), TransitionError> {
+        if self.state != LiveSessionState::Ending {
+            return Err(TransitionError::new(
+                "LiveSession",
+                self.state.as_str(),
+                "live",
+            ));
+        }
+        self.state = LiveSessionState::Live;
+        self.updated_at = now;
+        Ok(())
+    }
+
+    /// End the session. Allowed from both `Live` and `Ending`; `Ended` is final.
+    pub fn end(
+        &mut self,
+        reason: LiveEndReason,
+        now: DateTime<Utc>,
+    ) -> Result<(), TransitionError> {
+        if self.state == LiveSessionState::Ended {
+            return Err(TransitionError::new(
+                "LiveSession",
+                self.state.as_str(),
+                "ended",
+            ));
+        }
+        self.state = LiveSessionState::Ended;
+        self.ended_at = Some(now);
+        self.end_reason = Some(reason);
+        self.updated_at = now;
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RecordingAttempt
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttemptTrigger {
+    Auto,
+    Manual,
+    Retry,
+    /// An explicit fallback, e.g. HTTPS stream -> HTTP retry.
+    Fallback,
+}
+
+impl AttemptTrigger {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Manual => "manual",
+            Self::Retry => "retry",
+            Self::Fallback => "fallback",
+        }
+    }
+}
+
+impl Default for AttemptTrigger {
+    fn default() -> Self {
+        Self::Auto
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AttemptState {
+    /// Resolving the stream and spawning the engine.
+    #[default]
+    Preparing,
+    /// The engine is running.
+    Running,
+    /// A stop was requested and the engine is being shut down.
+    Stopping,
+    /// The engine has exited; files are being validated/finalized.
+    Finalizing,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+impl AttemptState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Preparing => "preparing",
+            Self::Running => "running",
+            Self::Stopping => "stopping",
+            Self::Finalizing => "finalizing",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
+    }
+}
+
+/// Why an attempt's run ended. The classification of success/failure lives in
+/// [`AttemptState`]; this records the cause.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttemptEndCause {
+    EngineExited,
+    StreamEnded,
+    UserStopped,
+    OutputRotated,
+    StartFailed,
+    NoMedia,
+    Stalled,
+    Interrupted,
+}
+
+impl AttemptEndCause {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::EngineExited => "engine_exited",
+            Self::StreamEnded => "stream_ended",
+            Self::UserStopped => "user_stopped",
+            Self::OutputRotated => "output_rotated",
+            Self::StartFailed => "start_failed",
+            Self::NoMedia => "no_media",
+            Self::Stalled => "stalled",
+            Self::Interrupted => "interrupted",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct AttemptError {
+    pub message: String,
+    pub retryable: bool,
+    #[serde(default)]
+    pub kind: Option<String>,
+}
+
+impl AttemptError {
+    pub fn new(message: impl Into<String>, retryable: bool) -> Self {
+        Self {
+            message: message.into(),
+            retryable,
+            kind: None,
+        }
+    }
+
+    pub fn interrupted(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            retryable: true,
+            kind: Some("interrupted".into()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RecordingAttempt {
+    pub id: String,
+    pub session_id: String,
+    pub room_id: u32,
+    pub seq: u32,
+    pub trigger: AttemptTrigger,
+    pub engine: EngineKind,
+    pub state: AttemptState,
+    #[serde(default = "utc_now")]
+    pub created_at: DateTime<Utc>,
+    #[serde(default)]
+    pub started_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub ended_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub end_cause: Option<AttemptEndCause>,
+    #[serde(default)]
+    pub error: Option<AttemptError>,
+    #[serde(default)]
+    pub media_files: Vec<String>,
+    #[serde(default)]
+    pub retry_of: Option<String>,
+}
+
+impl Default for RecordingAttempt {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            session_id: String::new(),
+            room_id: 0,
+            seq: 0,
+            trigger: AttemptTrigger::Auto,
+            engine: EngineKind::default(),
+            state: AttemptState::Preparing,
+            created_at: utc_now(),
+            started_at: None,
+            ended_at: None,
+            end_cause: None,
+            error: None,
+            media_files: Vec::new(),
+            retry_of: None,
+        }
+    }
+}
+
+impl RecordingAttempt {
+    pub fn new(
+        id: impl Into<String>,
+        session_id: impl Into<String>,
+        room_id: u32,
+        seq: u32,
+        trigger: AttemptTrigger,
+        engine: EngineKind,
+        now: DateTime<Utc>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            session_id: session_id.into(),
+            room_id,
+            seq,
+            trigger,
+            engine,
+            state: AttemptState::Preparing,
+            created_at: now,
+            ..Self::default()
+        }
+    }
+
+    /// Engine/process is now running. Only a preparing attempt can start.
+    pub fn mark_running(&mut self, now: DateTime<Utc>) -> Result<(), TransitionError> {
+        if self.state != AttemptState::Preparing {
+            return Err(TransitionError::new(
+                "RecordingAttempt",
+                self.state.as_str(),
+                "running",
+            ));
+        }
+        self.state = AttemptState::Running;
+        self.started_at = Some(now);
+        Ok(())
+    }
+
+    /// A stop was requested while the engine is running.
+    pub fn request_stop(&mut self) -> Result<(), TransitionError> {
+        if self.state != AttemptState::Running {
+            return Err(TransitionError::new(
+                "RecordingAttempt",
+                self.state.as_str(),
+                "stopping",
+            ));
+        }
+        self.state = AttemptState::Stopping;
+        Ok(())
+    }
+
+    /// The engine exited (normally or not); output finalization starts.
+    pub fn begin_finalizing(
+        &mut self,
+        cause: AttemptEndCause,
+        now: DateTime<Utc>,
+    ) -> Result<(), TransitionError> {
+        if !matches!(self.state, AttemptState::Running | AttemptState::Stopping) {
+            return Err(TransitionError::new(
+                "RecordingAttempt",
+                self.state.as_str(),
+                "finalizing",
+            ));
+        }
+        self.state = AttemptState::Finalizing;
+        self.end_cause = Some(cause);
+        self.ended_at = Some(now);
+        Ok(())
+    }
+
+    /// Output validation finished and the attempt produced usable media.
+    pub fn complete(&mut self, now: DateTime<Utc>) -> Result<(), TransitionError> {
+        if self.state != AttemptState::Finalizing {
+            return Err(TransitionError::new(
+                "RecordingAttempt",
+                self.state.as_str(),
+                "completed",
+            ));
+        }
+        self.state = AttemptState::Completed;
+        self.ended_at.get_or_insert(now);
+        Ok(())
+    }
+
+    /// The attempt failed while preparing or while finalizing its output.
+    pub fn fail(
+        &mut self,
+        cause: AttemptEndCause,
+        error: AttemptError,
+        now: DateTime<Utc>,
+    ) -> Result<(), TransitionError> {
+        if !matches!(self.state, AttemptState::Preparing | AttemptState::Finalizing) {
+            return Err(TransitionError::new(
+                "RecordingAttempt",
+                self.state.as_str(),
+                "failed",
+            ));
+        }
+        self.state = AttemptState::Failed;
+        self.end_cause = Some(cause);
+        self.error = Some(error);
+        self.ended_at.get_or_insert(now);
+        Ok(())
+    }
+
+    /// Cancelled before the engine ever started.
+    pub fn cancel(&mut self, now: DateTime<Utc>) -> Result<(), TransitionError> {
+        if self.state != AttemptState::Preparing {
+            return Err(TransitionError::new(
+                "RecordingAttempt",
+                self.state.as_str(),
+                "cancelled",
+            ));
+        }
+        self.state = AttemptState::Cancelled;
+        self.end_cause = Some(AttemptEndCause::UserStopped);
+        self.ended_at.get_or_insert(now);
+        Ok(())
+    }
+
+    /// External interruption (app shutdown, crash recovery) from any
+    /// non-terminal state. Idempotence is the caller's job: terminal attempts
+    /// are rejected here and must be left untouched.
+    pub fn interrupt(
+        &mut self,
+        message: impl Into<String>,
+        now: DateTime<Utc>,
+    ) -> Result<(), TransitionError> {
+        if self.state.is_terminal() {
+            return Err(TransitionError::new(
+                "RecordingAttempt",
+                self.state.as_str(),
+                "failed",
+            ));
+        }
+        self.state = AttemptState::Failed;
+        self.end_cause = Some(AttemptEndCause::Interrupted);
+        self.error = Some(AttemptError::interrupted(message));
+        self.ended_at.get_or_insert(now);
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MediaFile
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "id", rename_all = "snake_case")]
+pub enum MediaFileOwner {
+    Attempt(String),
+    DanmakuCapture(String),
+}
+
+impl MediaFileOwner {
+    pub fn attempt(id: impl Into<String>) -> Self {
+        Self::Attempt(id.into())
+    }
+
+    pub fn danmaku_capture(id: impl Into<String>) -> Self {
+        Self::DanmakuCapture(id.into())
+    }
+}
+
+impl Default for MediaFileOwner {
+    fn default() -> Self {
+        Self::Attempt(String::new())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaFileKind {
+    #[default]
+    Video,
+    Danmaku,
+    Cover,
+}
+
+impl MediaFileKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Video => "video",
+            Self::Danmaku => "danmaku",
+            Self::Cover => "cover",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaFileState {
+    #[default]
+    Opening,
+    Writing,
+    Finalizing,
+    Closed,
+    Failed,
+    Missing,
+}
+
+impl MediaFileState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Opening => "opening",
+            Self::Writing => "writing",
+            Self::Finalizing => "finalizing",
+            Self::Closed => "closed",
+            Self::Failed => "failed",
+            Self::Missing => "missing",
+        }
+    }
+
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Closed | Self::Failed | Self::Missing)
+    }
+}
+
+/// One physical output file owned by an attempt or a danmaku capture.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MediaFile {
+    pub id: String,
+    pub session_id: String,
+    pub owner: MediaFileOwner,
+    pub kind: MediaFileKind,
+    pub state: MediaFileState,
+    pub path: String,
+    #[serde(default)]
+    pub relative_path: String,
+    #[serde(default = "utc_now")]
+    pub opened_at: DateTime<Utc>,
+    #[serde(default)]
+    pub closed_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub size_bytes: u64,
+    #[serde(default)]
+    pub duration_seconds: Option<f64>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+impl Default for MediaFile {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            session_id: String::new(),
+            owner: MediaFileOwner::default(),
+            kind: MediaFileKind::Video,
+            state: MediaFileState::Opening,
+            path: String::new(),
+            relative_path: String::new(),
+            opened_at: utc_now(),
+            closed_at: None,
+            size_bytes: 0,
+            duration_seconds: None,
+            error: None,
+        }
+    }
+}
+
+impl MediaFile {
+    pub fn new(
+        id: impl Into<String>,
+        session_id: impl Into<String>,
+        owner: MediaFileOwner,
+        kind: MediaFileKind,
+        path: impl Into<String>,
+        relative_path: impl Into<String>,
+        now: DateTime<Utc>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            session_id: session_id.into(),
+            owner,
+            kind,
+            state: MediaFileState::Opening,
+            path: path.into(),
+            relative_path: relative_path.into(),
+            opened_at: now,
+            ..Self::default()
+        }
+    }
+
+    /// First bytes were observed at the path.
+    pub fn mark_writing(&mut self) -> Result<(), TransitionError> {
+        if self.state != MediaFileState::Opening {
+            return Err(TransitionError::new(
+                "MediaFile",
+                self.state.as_str(),
+                "writing",
+            ));
+        }
+        self.state = MediaFileState::Writing;
+        Ok(())
+    }
+
+    /// The owning engine/capture finished writing; validation may follow.
+    pub fn begin_finalizing(&mut self) -> Result<(), TransitionError> {
+        if !matches!(self.state, MediaFileState::Opening | MediaFileState::Writing) {
+            return Err(TransitionError::new(
+                "MediaFile",
+                self.state.as_str(),
+                "finalizing",
+            ));
+        }
+        self.state = MediaFileState::Finalizing;
+        Ok(())
+    }
+
+    /// File is closed and its on-disk size has been observed. Emptiness is
+    /// checked by the caller (see store recovery); a closed file must be
+    /// non-empty by policy.
+    pub fn close(
+        &mut self,
+        now: DateTime<Utc>,
+        size_bytes: u64,
+        duration_seconds: Option<f64>,
+    ) -> Result<(), TransitionError> {
+        if self.state != MediaFileState::Finalizing {
+            return Err(TransitionError::new(
+                "MediaFile",
+                self.state.as_str(),
+                "closed",
+            ));
+        }
+        self.state = MediaFileState::Closed;
+        self.closed_at = Some(now);
+        self.size_bytes = size_bytes;
+        if duration_seconds.is_some() {
+            self.duration_seconds = duration_seconds;
+        }
+        self.error = None;
+        Ok(())
+    }
+
+    /// File failed before or while being finalized.
+    pub fn fail(
+        &mut self,
+        now: DateTime<Utc>,
+        message: impl Into<String>,
+    ) -> Result<(), TransitionError> {
+        if self.state.is_terminal() {
+            return Err(TransitionError::new(
+                "MediaFile",
+                self.state.as_str(),
+                "failed",
+            ));
+        }
+        self.state = MediaFileState::Failed;
+        self.closed_at.get_or_insert(now);
+        self.error = Some(message.into());
+        Ok(())
+    }
+
+    /// The file was expected but is not present on disk.
+    pub fn mark_missing(
+        &mut self,
+        now: DateTime<Utc>,
+        message: impl Into<String>,
+    ) -> Result<(), TransitionError> {
+        if self.state != MediaFileState::Finalizing {
+            return Err(TransitionError::new(
+                "MediaFile",
+                self.state.as_str(),
+                "missing",
+            ));
+        }
+        self.state = MediaFileState::Missing;
+        self.closed_at.get_or_insert(now);
+        self.error = Some(message.into());
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DanmakuCapture
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DanmakuCaptureState {
+    #[default]
+    Connecting,
+    Receiving,
+    Reconnecting,
+    Stopped,
+}
+
+impl DanmakuCaptureState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Connecting => "connecting",
+            Self::Receiving => "receiving",
+            Self::Reconnecting => "reconnecting",
+            Self::Stopped => "stopped",
+        }
+    }
+
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Stopped)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DanmakuStopReason {
+    Offline,
+    Disabled,
+    SessionEnded,
+    Interrupted,
+    Error,
+}
+
+impl DanmakuStopReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Offline => "offline",
+            Self::Disabled => "disabled",
+            Self::SessionEnded => "session_ended",
+            Self::Interrupted => "interrupted",
+            Self::Error => "error",
+        }
+    }
+}
+
+/// Danmaku capture lifecycle, independent of video attempts. It may be
+/// associated with a live session, but it starts/stops on its own schedule.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DanmakuCapture {
+    pub id: String,
+    pub session_id: String,
+    pub room_id: u32,
+    pub state: DanmakuCaptureState,
+    #[serde(default)]
+    pub started_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub ended_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub stop_reason: Option<DanmakuStopReason>,
+    #[serde(default)]
+    pub reconnect_count: u32,
+    #[serde(default)]
+    pub last_error: Option<String>,
+    #[serde(default)]
+    pub media_files: Vec<String>,
+}
+
+impl Default for DanmakuCapture {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            session_id: String::new(),
+            room_id: 0,
+            state: DanmakuCaptureState::Connecting,
+            started_at: None,
+            ended_at: None,
+            stop_reason: None,
+            reconnect_count: 0,
+            last_error: None,
+            media_files: Vec::new(),
+        }
+    }
+}
+
+impl DanmakuCapture {
+    pub fn new(
+        id: impl Into<String>,
+        session_id: impl Into<String>,
+        room_id: u32,
+        now: DateTime<Utc>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            session_id: session_id.into(),
+            room_id,
+            state: DanmakuCaptureState::Connecting,
+            started_at: Some(now),
+            ..Self::default()
+        }
+    }
+
+    /// A WebSocket connection is authenticated and frames are arriving.
+    pub fn mark_connected(&mut self) -> Result<(), TransitionError> {
+        if !matches!(
+            self.state,
+            DanmakuCaptureState::Connecting | DanmakuCaptureState::Reconnecting
+        ) {
+            return Err(TransitionError::new(
+                "DanmakuCapture",
+                self.state.as_str(),
+                "receiving",
+            ));
+        }
+        self.state = DanmakuCaptureState::Receiving;
+        self.last_error = None;
+        Ok(())
+    }
+
+    /// Connection lost or a connect attempt failed; a reconnect is scheduled.
+    pub fn begin_reconnecting(
+        &mut self,
+        error: impl Into<String>,
+    ) -> Result<(), TransitionError> {
+        if !matches!(
+            self.state,
+            DanmakuCaptureState::Connecting | DanmakuCaptureState::Receiving
+        ) {
+            return Err(TransitionError::new(
+                "DanmakuCapture",
+                self.state.as_str(),
+                "reconnecting",
+            ));
+        }
+        self.state = DanmakuCaptureState::Reconnecting;
+        self.reconnect_count = self.reconnect_count.saturating_add(1);
+        self.last_error = Some(error.into());
+        Ok(())
+    }
+
+    pub fn stop(
+        &mut self,
+        reason: DanmakuStopReason,
+        now: DateTime<Utc>,
+    ) -> Result<(), TransitionError> {
+        if self.state == DanmakuCaptureState::Stopped {
+            return Err(TransitionError::new(
+                "DanmakuCapture",
+                self.state.as_str(),
+                "stopped",
+            ));
+        }
+        self.state = DanmakuCaptureState::Stopped;
+        self.ended_at = Some(now);
+        self.stop_reason = Some(reason);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(offset_secs: i64) -> DateTime<Utc> {
+        DateTime::<Utc>::from_timestamp(1_700_000_000 + offset_secs, 0).unwrap()
+    }
+
+    #[test]
+    fn live_session_transitions_are_checked() {
+        let mut session = LiveSession::start("s1", 5440, at(0));
+        assert_eq!(session.state, LiveSessionState::Live);
+        assert_eq!(session.attempts.len(), 0);
+
+        session.mark_ending(at(1)).unwrap();
+        assert_eq!(session.state, LiveSessionState::Ending);
+        assert_eq!(session.updated_at, at(1));
+
+        // A stream that resumes within grace reuses the same session.
+        session.resume(at(2)).unwrap();
+        assert_eq!(session.state, LiveSessionState::Live);
+
+        session.end(LiveEndReason::Offline, at(3)).unwrap();
+        assert_eq!(session.state, LiveSessionState::Ended);
+        assert_eq!(session.ended_at, Some(at(3)));
+        assert_eq!(session.end_reason, Some(LiveEndReason::Offline));
+        assert_eq!(session.updated_at, at(3));
+
+        let err = session.mark_ending(at(4)).unwrap_err();
+        assert_eq!(err.entity, "LiveSession");
+        assert_eq!((err.from, err.to), ("ended", "ending"));
+        assert!(session.resume(at(4)).is_err());
+        assert!(session.end(LiveEndReason::UserStopped, at(4)).is_err());
+    }
+
+    #[test]
+    fn live_session_can_end_directly_from_live() {
+        let mut session = LiveSession::start("s2", 1, at(0));
+        assert!(session.resume(at(1)).is_err(), "resume requires Ending");
+        session.end(LiveEndReason::Interrupted, at(2)).unwrap();
+        assert_eq!(session.state, LiveSessionState::Ended);
+        assert_eq!(session.end_reason, Some(LiveEndReason::Interrupted));
+    }
+
+    #[test]
+    fn attempt_runs_through_stop_finalize_and_complete() {
+        let mut attempt = RecordingAttempt::new(
+            "a1",
+            "s1",
+            5440,
+            0,
+            AttemptTrigger::Auto,
+            EngineKind::Ffmpeg,
+            at(0),
+        );
+        assert_eq!(attempt.state, AttemptState::Preparing);
+        assert!(attempt.request_stop().is_err(), "not running yet");
+        assert!(attempt.begin_finalizing(AttemptEndCause::EngineExited, at(1)).is_err());
+        assert!(attempt.complete(at(1)).is_err());
+
+        attempt.mark_running(at(1)).unwrap();
+        assert_eq!(attempt.state, AttemptState::Running);
+        assert_eq!(attempt.started_at, Some(at(1)));
+        assert!(attempt.mark_running(at(1)).is_err());
+
+        attempt.request_stop().unwrap();
+        assert_eq!(attempt.state, AttemptState::Stopping);
+        assert!(attempt.cancel(at(2)).is_err(), "only preparing can cancel");
+        assert!(attempt.fail(
+            AttemptEndCause::NoMedia,
+            AttemptError::new("not allowed from stopping", true),
+            at(2)
+        )
+        .is_err());
+
+        attempt
+            .begin_finalizing(AttemptEndCause::UserStopped, at(2))
+            .unwrap();
+        assert_eq!(attempt.state, AttemptState::Finalizing);
+        assert_eq!(attempt.end_cause, Some(AttemptEndCause::UserStopped));
+        assert_eq!(attempt.ended_at, Some(at(2)));
+
+        attempt.complete(at(3)).unwrap();
+        assert_eq!(attempt.state, AttemptState::Completed);
+        assert_eq!(attempt.ended_at, Some(at(2)), "completion keeps run end");
+        assert!(attempt.mark_running(at(4)).is_err());
+        assert!(attempt.interrupt("late", at(4)).is_err());
+    }
+
+    #[test]
+    fn attempt_failure_paths_and_cancel() {
+        // Start failure while preparing.
+        let mut failed_start = RecordingAttempt::new(
+            "a2",
+            "s1",
+            1,
+            1,
+            AttemptTrigger::Retry,
+            EngineKind::Ffmpeg,
+            at(0),
+        );
+        failed_start
+            .fail(
+                AttemptEndCause::StartFailed,
+                AttemptError::new("ffmpeg missing", false),
+                at(1),
+            )
+            .unwrap();
+        assert_eq!(failed_start.state, AttemptState::Failed);
+        assert_eq!(failed_start.end_cause, Some(AttemptEndCause::StartFailed));
+        assert_eq!(failed_start.ended_at, Some(at(1)));
+        assert!(!failed_start.error.as_ref().unwrap().retryable);
+        assert!(failed_start.cancel(at(2)).is_err());
+        assert!(failed_start
+            .fail(
+                AttemptEndCause::StartFailed,
+                AttemptError::new("again", true),
+                at(2)
+            )
+            .is_err());
+
+        // Engine exit followed by a zero-media classification.
+        let mut failed_run = RecordingAttempt::new(
+            "a3",
+            "s1",
+            1,
+            2,
+            AttemptTrigger::Auto,
+            EngineKind::Ffmpeg,
+            at(0),
+        );
+        failed_run.mark_running(at(1)).unwrap();
+        failed_run
+            .begin_finalizing(AttemptEndCause::EngineExited, at(2))
+            .unwrap();
+        failed_run
+            .fail(
+                AttemptEndCause::NoMedia,
+                AttemptError::new("no bytes", true),
+                at(3),
+            )
+            .unwrap();
+        assert_eq!(failed_run.state, AttemptState::Failed);
+        assert_eq!(failed_run.end_cause, Some(AttemptEndCause::NoMedia));
+        assert_eq!(failed_run.ended_at, Some(at(2)));
+        assert!(failed_run.complete(at(3)).is_err());
+
+        // Cancelled before the engine starts.
+        let mut cancelled = RecordingAttempt::new(
+            "a4",
+            "s1",
+            1,
+            3,
+            AttemptTrigger::Manual,
+            EngineKind::Ffmpeg,
+            at(0),
+        );
+        cancelled.cancel(at(1)).unwrap();
+        assert_eq!(cancelled.state, AttemptState::Cancelled);
+        assert_eq!(cancelled.end_cause, Some(AttemptEndCause::UserStopped));
+        assert!(cancelled.mark_running(at(2)).is_err());
+    }
+
+    #[test]
+    fn attempt_interrupt_works_from_any_non_terminal_state() {
+        let mut running = RecordingAttempt::new(
+            "a5",
+            "s1",
+            1,
+            0,
+            AttemptTrigger::Auto,
+            EngineKind::Ffmpeg,
+            at(0),
+        );
+        running.mark_running(at(1)).unwrap();
+        running.interrupt("app quit", at(2)).unwrap();
+        assert_eq!(running.state, AttemptState::Failed);
+        assert_eq!(running.end_cause, Some(AttemptEndCause::Interrupted));
+        assert_eq!(running.ended_at, Some(at(2)));
+        let error = running.error.as_ref().unwrap();
+        assert_eq!(error.message, "app quit");
+        assert!(error.retryable);
+        assert_eq!(error.kind.as_deref(), Some("interrupted"));
+
+        let mut preparing = RecordingAttempt::default();
+        preparing.interrupt("interrupted while preparing", at(2)).unwrap();
+        assert_eq!(preparing.state, AttemptState::Failed);
+
+        let mut stopping = RecordingAttempt::new(
+            "a6",
+            "s1",
+            1,
+            1,
+            AttemptTrigger::Auto,
+            EngineKind::Ffmpeg,
+            at(0),
+        );
+        stopping.mark_running(at(1)).unwrap();
+        stopping.request_stop().unwrap();
+        stopping.interrupt("interrupted while stopping", at(3)).unwrap();
+        assert_eq!(stopping.state, AttemptState::Failed);
+        assert_eq!(stopping.end_cause, Some(AttemptEndCause::Interrupted));
+
+        let mut finalizing = RecordingAttempt::new(
+            "a7",
+            "s1",
+            1,
+            0,
+            AttemptTrigger::Auto,
+            EngineKind::Ffmpeg,
+            at(0),
+        );
+        finalizing.mark_running(at(1)).unwrap();
+        finalizing
+            .begin_finalizing(AttemptEndCause::EngineExited, at(2))
+            .unwrap();
+        finalizing.interrupt("interrupted while finalizing", at(5)).unwrap();
+        assert_eq!(finalizing.state, AttemptState::Failed);
+        assert_eq!(finalizing.end_cause, Some(AttemptEndCause::Interrupted));
+        assert_eq!(
+            finalizing.ended_at,
+            Some(at(2)),
+            "interrupt keeps the known run end"
+        );
+    }
+
+    #[test]
+    fn media_file_transitions_are_checked() {
+        let mut file = MediaFile::new(
+            "f1",
+            "s1",
+            MediaFileOwner::attempt("a1"),
+            MediaFileKind::Video,
+            "C:/rec/a.flv",
+            "a.flv",
+            at(0),
+        );
+        assert_eq!(file.state, MediaFileState::Opening);
+        assert!(file.close(at(1), 10, None).is_err(), "must finalize first");
+
+        file.mark_writing().unwrap();
+        assert_eq!(file.state, MediaFileState::Writing);
+        assert!(file.mark_writing().is_err());
+        file.begin_finalizing().unwrap();
+        assert_eq!(file.state, MediaFileState::Finalizing);
+        file.close(at(2), 100, Some(12.5)).unwrap();
+        assert_eq!(file.state, MediaFileState::Closed);
+        assert_eq!(file.size_bytes, 100);
+        assert_eq!(file.closed_at, Some(at(2)));
+        assert_eq!(file.duration_seconds, Some(12.5));
+        assert!(file.close(at(3), 100, None).is_err());
+        assert!(file.fail(at(3), "late").is_err());
+        assert!(file.mark_missing(at(3), "late").is_err());
+
+        // Opening -> Failed directly.
+        let mut never_opened = MediaFile::new(
+            "f2",
+            "s1",
+            MediaFileOwner::attempt("a1"),
+            MediaFileKind::Video,
+            "C:/rec/none.flv",
+            "none.flv",
+            at(0),
+        );
+        never_opened.fail(at(1), "never appeared").unwrap();
+        assert_eq!(never_opened.state, MediaFileState::Failed);
+        assert_eq!(never_opened.closed_at, Some(at(1)));
+        assert_eq!(never_opened.error.as_deref(), Some("never appeared"));
+        assert!(never_opened.mark_writing().is_err());
+
+        // Finalizing -> Missing.
+        let mut missing = MediaFile::new(
+            "f3",
+            "s1",
+            MediaFileOwner::danmaku_capture("d1"),
+            MediaFileKind::Danmaku,
+            "C:/rec/a.xml",
+            "a.xml",
+            at(0),
+        );
+        missing.begin_finalizing().unwrap();
+        missing.mark_missing(at(2), "gone").unwrap();
+        assert_eq!(missing.state, MediaFileState::Missing);
+        assert_eq!(missing.closed_at, Some(at(2)));
+        assert!(missing.close(at(3), 5, None).is_err());
+    }
+
+    #[test]
+    fn danmaku_capture_reconnect_and_stop_are_independent() {
+        let mut capture = DanmakuCapture::new("d1", "s1", 5440, at(0));
+        assert_eq!(capture.state, DanmakuCaptureState::Connecting);
+        assert_eq!(capture.started_at, Some(at(0)));
+        assert!(capture.begin_reconnecting("connect failed").is_ok());
+        assert_eq!(capture.state, DanmakuCaptureState::Reconnecting);
+        assert_eq!(capture.reconnect_count, 1);
+        assert_eq!(capture.last_error.as_deref(), Some("connect failed"));
+
+        capture.mark_connected().unwrap();
+        assert_eq!(capture.state, DanmakuCaptureState::Receiving);
+        assert_eq!(capture.last_error, None);
+        assert_eq!(capture.reconnect_count, 1);
+
+        capture.begin_reconnecting("ws closed").unwrap();
+        capture.mark_connected().unwrap();
+        assert_eq!(capture.reconnect_count, 2);
+        assert!(capture.mark_connected().is_err(), "already receiving");
+
+        capture.stop(DanmakuStopReason::Offline, at(5)).unwrap();
+        assert_eq!(capture.state, DanmakuCaptureState::Stopped);
+        assert_eq!(capture.ended_at, Some(at(5)));
+        assert_eq!(capture.stop_reason, Some(DanmakuStopReason::Offline));
+        assert!(capture.mark_connected().is_err());
+        assert!(capture.begin_reconnecting("late").is_err());
+        assert!(capture.stop(DanmakuStopReason::Error, at(6)).is_err());
+    }
+
+    #[test]
+    fn owner_and_states_have_stable_json_names() {
+        let owner = MediaFileOwner::attempt("a1");
+        assert_eq!(
+            serde_json::to_value(&owner).unwrap(),
+            serde_json::json!({"kind": "attempt", "id": "a1"})
+        );
+        assert_eq!(
+            serde_json::to_value(AttemptState::Finalizing).unwrap(),
+            serde_json::json!("finalizing")
+        );
+        assert_eq!(
+            serde_json::to_value(AttemptState::Cancelled).unwrap(),
+            serde_json::json!("cancelled")
+        );
+        let parsed: AttemptState = serde_json::from_str("\"cancelled\"").unwrap();
+        assert_eq!(parsed, AttemptState::Cancelled);
+    }
+
+    #[test]
+    fn room_metadata_updates_only_when_changed() {
+        let mut room = Room::new(5440, true, at(0));
+        assert!(!room.update_metadata("", "", 0, 0, "", "", at(1)));
+        assert_eq!(room.updated_at, at(0));
+        assert!(room.update_metadata("主播", "标题", 9, 1, "生活 · 聊天", "cover", at(2)));
+        assert_eq!(room.updated_at, at(2));
+        assert_eq!(room.name, "主播");
+        assert!(!room.update_metadata("主播", "标题", 9, 1, "生活 · 聊天", "cover", at(3)));
+        assert_eq!(room.updated_at, at(2));
+    }
+}

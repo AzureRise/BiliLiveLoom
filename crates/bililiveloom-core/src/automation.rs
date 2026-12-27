@@ -300,6 +300,7 @@ pub fn plan_action(
             copyright,
             source,
             account,
+            account_id,
         } => {
             let video = file.ok_or_else(|| "缺少录制文件路径".to_string())?;
             let mut title = render_template(title_template, event, Some(&video)).trim().to_string();
@@ -323,7 +324,8 @@ pub fn plan_action(
                 copyright: *copyright,
                 source: source.clone(),
                 cover: String::new(),
-                account: if account.trim().is_empty() { settings.biliup_account.clone() } else { account.clone() },
+                account_id: account_id.clone(),
+                account: account.clone(),
                 submit: if settings.default_upload.submit.is_empty() { "app".into() } else { settings.default_upload.submit.clone() },
                 dynamic: String::new(),
                 no_reprint: false,
@@ -591,7 +593,7 @@ mod tests {
             panic!("expected sync");
         };
         assert_eq!(Path::new(&spec.source), rec.as_path());
-        let upload_rule = rule(RuleAction::Upload { title_template: "  ".into(), tid: 0, tags: String::new(), copyright: 1, source: String::new(), account: String::new() });
+        let upload_rule = rule(RuleAction::Upload { title_template: "  ".into(), tid: 0, tags: String::new(), copyright: 1, source: String::new(), account: String::new(), account_id: String::new() });
         let RuleEffect::Task(TaskSpec::Upload(spec)) = plan_action(&upload_rule, &ev, &settings, &rec).unwrap() else {
             panic!("expected upload");
         };

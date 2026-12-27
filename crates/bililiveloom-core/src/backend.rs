@@ -1,6 +1,7 @@
 //! Application backend: durable stores, queue scheduling, WebHook ingestion,
 //! recorder supervision and the facade used by the desktop UI.
 
+use crate::accounts;
 use crate::automation::{apply_event_to_live_store, plan_action, rule_matches, RuleEffect};
 use crate::bili_api::{fetch_room_info, parse_room_reference};
 use crate::biliup;
@@ -16,7 +17,7 @@ use crate::tools::{self, ResolvedTools};
 use crate::webhook::{BLREC_WEBHOOK_PATH, CUSTOM_WEBHOOK_PATH, LEGACY_WEBHOOK_PATH, WEBHOOK_PATH, WebhookServer};
 use crate::webhook_events::{normalize_blrec_webhook, normalize_custom_webhook, normalize_webhook};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -63,6 +64,17 @@ pub(crate) struct Inner {
     revision: AtomicU64,
     notifier: Mutex<Option<Notifier>>,
     pub(crate) settings: Mutex<Settings>,
+    /// Non-secret account metadata. Credentials remain in the auth provider.
+    accounts: Mutex<AccountStore>,
+    /// Serializes account-list mutations. Provider CLI calls are slow, and a
+    /// concurrent refresh must never resurrect an account deleted meanwhile.
+    accounts_op_lock: Mutex<()>,
+    /// Aliases whose login console is still open. Cleared by the child waiter
+    /// and on refresh, so a double click cannot overwrite fresh credentials.
+    pending_account_logins: Mutex<HashSet<String>>,
+    /// True when startup paused new work because legacy account references
+    /// could not be resolved. A successful account refresh retries them.
+    legacy_account_block: AtomicBool,
     pub(crate) tasks: Mutex<TasksState>,
     pub(crate) presets: Mutex<PresetStore>,
     pub(crate) live: Mutex<LiveStore>,
@@ -242,6 +254,16 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 fn settings_path(data_dir: &Path) -> PathBuf { data_dir.join("settings.json") }
+fn accounts_path(data_dir: &Path) -> PathBuf { data_dir.join("accounts.json") }
+
+fn task_has_legacy_account_ref(spec: &TaskSpec) -> bool {
+    matches!(
+        spec,
+        TaskSpec::Upload(UploadSpec { account_id, .. })
+            | TaskSpec::Download(DownloadSpec { account_id, .. })
+            if account_id.trim().is_empty()
+    )
+}
 fn tasks_path(data_dir: &Path) -> PathBuf { data_dir.join("tasks.json") }
 fn presets_path(data_dir: &Path) -> PathBuf { data_dir.join("presets.json") }
 fn live_path(data_dir: &Path) -> PathBuf { data_dir.join("live.json") }
@@ -536,12 +558,52 @@ impl Backend {
         let ffmpeg_rooms: Vec<FfmpegManagedRoom> = read_json_or_default(&ffmpeg_rooms_path(&data_dir));
         let v2_rooms: Vec<FfmpegManagedRoom> = read_json_or_default(&v2_rooms_path(&data_dir));
         let tools_status = tools::probe(&settings);
+        let mut accounts: AccountStore = read_json_or_default(&accounts_path(&data_dir));
+        let has_legacy_refs = tasks.iter().any(|task| {
+            task.status == TaskStatus::Queued
+                && [Some(&task.spec), task.follow_up.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .any(task_has_legacy_account_ref)
+        }) || automation.rules.iter().any(|rule| match &rule.action {
+            RuleAction::Upload { account_id, .. } => account_id.trim().is_empty(),
+            _ => false,
+        }) || subscriptions
+            .subscriptions
+            .iter()
+            .any(|sub| sub.account_id.trim().is_empty());
+        let mut account_bootstrap_error = None;
+        if has_legacy_refs && accounts.accounts.is_empty() {
+            // Upgrade path: older releases had no accounts.json and resolved
+            // uploads/subscriptions through the provider's active account.
+            // Hydrate before any queued work is scheduled so those references
+            // are upgraded, not dropped or silently switched to anonymous.
+            match tools::resolve(&settings).biliup() {
+                Ok(binary) => match biliup::list_accounts(binary) {
+                    Ok(listing) => {
+                        accounts = accounts::merge_listed_accounts(
+                            &accounts.accounts,
+                            &listing.items,
+                            listing.legacy_default_cookie,
+                            now(),
+                        );
+                        let _ = write_json(&accounts_path(&data_dir), &accounts);
+                    }
+                    Err(err) => account_bootstrap_error = Some(format!("读取 biliup 账户列表失败：{err}")),
+                },
+                Err(err) => account_bootstrap_error = Some(err),
+            }
+        }
 
         let inner = Arc::new(Inner {
             data_dir: data_dir.clone(),
             revision: AtomicU64::new(1),
             notifier: Mutex::new(None),
             settings: Mutex::new(settings),
+            accounts: Mutex::new(accounts),
+            accounts_op_lock: Mutex::new(()),
+            pending_account_logins: Mutex::new(HashSet::new()),
+            legacy_account_block: AtomicBool::new(false),
             tasks: Mutex::new(TasksState { tasks }),
             presets: Mutex::new(presets),
             live: Mutex::new(live),
@@ -576,6 +638,15 @@ impl Backend {
                 backend.inner.note_error(format!("自动启动 WebHook 失败：{err}"));
             }
         }
+        let (blocked, warnings) = backend.migrate_legacy_account_references(account_bootstrap_error.as_deref());
+        if blocked {
+            backend.inner.legacy_account_block.store(true, Ordering::SeqCst);
+            backend.inner.queue_paused.store(true, Ordering::SeqCst);
+        }
+        if !warnings.is_empty() {
+            let message = warnings.join(" | ");
+            backend.inner.note_error(format!("B 站账户升级迁移未完成：{message}"));
+        }
         backend.inner.schedule();
         Ok(backend)
     }
@@ -595,6 +666,7 @@ impl Backend {
     pub fn snapshot(&self) -> AppSnapshot {
         let inner = &self.inner;
         let settings = lock(&inner.settings).clone();
+        let accounts = lock(&inner.accounts).clone();
         let tasks = lock(&inner.tasks).tasks.clone();
         let presets = lock(&inner.presets).clone();
         let live = lock(&inner.live).clone();
@@ -617,6 +689,7 @@ impl Backend {
             revision: inner.revision.load(Ordering::SeqCst),
             data_dir: inner.data_dir.to_string_lossy().into_owned(),
             settings,
+            accounts,
             tasks,
             presets,
             live,
@@ -2146,6 +2219,9 @@ impl Backend {
     // ----- automation rules and inbox -----
 
     pub fn save_rule(&self, mut rule: AutomationRule) -> Result<AutomationRule, String> {
+        if let RuleAction::Upload { account, account_id, .. } = &mut rule.action {
+            self.inner.normalize_account_ref(account_id, account, false)?;
+        }
         validate_rule(&rule)?;
         if rule.name.trim().is_empty() {
             rule.name = "未命名规则".into();
@@ -2221,19 +2297,296 @@ impl Backend {
 
     // ----- biliup helpers -----
 
-    pub fn check_biliup_auth(&self, account: &str) -> Result<biliup::AuthStatus, String> {
-        let binary = self.resolved_tools().biliup()?.to_path_buf();
-        biliup::check_auth(&binary, account)
+    fn persist_accounts(&self, store: &AccountStore) -> Result<(), String> {
+        write_json(&accounts_path(&self.inner.data_dir), store)
+            .map_err(|e| format!("保存账户元数据失败：{e}"))
     }
 
-    pub fn launch_biliup_login(&self, account: &str) -> Result<(), String> {
+    /// Refresh the redacted managed-account list from biliup. No credentials
+    /// are copied into this application; only display metadata and stable IDs
+    /// are persisted.
+    pub fn refresh_accounts(&self) -> Result<Vec<Account>, String> {
+        let _account_op = lock(&self.inner.accounts_op_lock);
         let binary = self.resolved_tools().biliup()?.to_path_buf();
-        tools::launch_login_console(&binary, account)
+        let listing = biliup::list_accounts(&binary)?;
+        let next = {
+            let store = lock(&self.inner.accounts);
+            accounts::merge_listed_accounts(
+                &store.accounts,
+                &listing.items,
+                listing.legacy_default_cookie,
+                chrono::Utc::now(),
+            )
+        };
+        self.persist_accounts(&next)?;
+        *lock(&self.inner.accounts) = next.clone();
+        let was_blocked = self.inner.legacy_account_block.load(Ordering::SeqCst);
+        let (blocked, warnings) = self.migrate_legacy_account_references(None);
+        self.inner.legacy_account_block.store(blocked, Ordering::SeqCst);
+        if blocked {
+            self.inner.queue_paused.store(true, Ordering::SeqCst);
+        } else if was_blocked {
+            // A refresh resolves startup-blocked legacy work. It must not undo
+            // a pause that the user requested independently.
+            self.inner.queue_paused.store(false, Ordering::SeqCst);
+            self.inner.schedule();
+        }
+        if !warnings.is_empty() {
+            self.inner.note_error(format!("B 站账户升级迁移未完成：{}", warnings.join(" | ")));
+        }
+        self.inner.bump();
+        Ok(next.accounts)
+    }
+
+    /// Upgrade legacy account references before any queued work starts.
+    /// Older records had no account id and used the provider's default when
+    /// both account fields were empty. Those records must be migrated to the
+    /// legacy default or blocked; they must never turn into explicit anonymous
+    /// downloads. New explicit anonymous records carry `anonymous` as their id.
+    ///
+    /// Returns whether queued work is still blocked and human-readable
+    /// warnings. Disabled upload rules/subscriptions stay disabled after an
+    /// unresolved upgrade so they cannot consume events while unusable.
+    fn migrate_legacy_account_references(&self, provider_error: Option<&str>) -> (bool, Vec<String>) {
+        use crate::models::{UploadSpec, DownloadSpec};
+
+        let default = self.inner.legacy_default_account_key();
+        let account_store_empty = lock(&self.inner.accounts).accounts.is_empty();
+        let mut warnings: Vec<String> = Vec::new();
+        let mut blocked = false;
+
+        let migrate_spec = |spec: &mut TaskSpec, warnings: &mut Vec<String>, blocked: &mut bool| -> bool {
+            let (id_field, key_field) = match spec {
+                TaskSpec::Upload(UploadSpec { account_id, account, .. })
+                | TaskSpec::Download(DownloadSpec { account_id, account, .. }) => (account_id, account),
+                _ => return false,
+            };
+            if !id_field.trim().is_empty() {
+                return false;
+            }
+            let legacy_blank = key_field.trim().is_empty();
+            if legacy_blank {
+                if let Some(key) = &default {
+                    *key_field = key.clone();
+                }
+            }
+            if legacy_blank && key_field.trim().is_empty() {
+                *blocked = true;
+                warnings.push(format!(
+                    "旧任务未指定账户，且无法确定旧版默认账户{}",
+                    provider_error.map(|e| format!("（{e}）")).unwrap_or_default()
+                ));
+                return false;
+            }
+            let before = (id_field.clone(), key_field.clone());
+            match self.inner.normalize_task_account(spec) {
+                Ok(()) => {
+                    let (new_id, new_key) = match spec {
+                        TaskSpec::Upload(s) => (&s.account_id, &s.account),
+                        TaskSpec::Download(s) => (&s.account_id, &s.account),
+                        _ => unreachable!(),
+                    };
+                    (new_id, new_key) != (&before.0, &before.1)
+                }
+                Err(err) => {
+                    if legacy_blank || (account_store_empty && provider_error.is_some()) {
+                        *blocked = true;
+                        warnings.push(format!("旧任务账户迁移失败：{err}"));
+                    }
+                    false
+                }
+            }
+        };
+
+        let tasks_changed = {
+            let mut state = lock(&self.inner.tasks);
+            let mut changed = false;
+            for task in state.tasks.iter_mut().filter(|task| task.status == TaskStatus::Queued) {
+                if migrate_spec(&mut task.spec, &mut warnings, &mut blocked) {
+                    changed = true;
+                }
+                if let Some(next) = task.follow_up.as_deref_mut() {
+                    if migrate_spec(next, &mut warnings, &mut blocked) {
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                self.inner.persist_tasks(&state.tasks);
+            }
+            changed
+        };
+        let _ = tasks_changed;
+
+        let automation_changed = {
+            let mut store = lock(&self.inner.automation);
+            let mut changed = false;
+            for rule in store.rules.iter_mut() {
+                let RuleAction::Upload { account, account_id, .. } = &mut rule.action else {
+                    continue;
+                };
+                let before = (account_id.clone(), account.clone());
+                if account_id.trim().is_empty() && account.trim().is_empty() {
+                    if let Some(key) = &default {
+                        *account = key.clone();
+                    }
+                }
+                if account_id.trim().is_empty() || account.trim().is_empty() {
+                    if let Some(key) = &default {
+                        if account.trim().is_empty() {
+                            *account = key.clone();
+                        }
+                    }
+                }
+                if account_id.trim().is_empty() && account.trim().is_empty() {
+                    if rule.enabled {
+                        rule.enabled = false;
+                        warnings.push(format!(
+                            "规则「{}」没有旧版默认账户，已停用；请编辑规则重新选择上传账户",
+                            rule.name
+                        ));
+                        changed = true;
+                    }
+                    continue;
+                }
+                match self.inner.normalize_account_ref(account_id, account, false) {
+                    Ok(()) => {
+                        if (account_id.clone(), account.clone()) != before {
+                            changed = true;
+                        }
+                    }
+                    Err(err) => {
+                        if rule.enabled {
+                            rule.enabled = false;
+                            warnings.push(format!("规则「{}」的上传账户无法解析，已停用：{err}", rule.name));
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if changed {
+                let _ = self.inner.persist_automation(&store);
+            }
+            changed
+        };
+        let _ = automation_changed;
+
+        let subscriptions_changed = {
+            let mut store = lock(&self.inner.subscriptions);
+            let mut changed = false;
+            for sub in store.subscriptions.iter_mut() {
+                if !sub.account_id.trim().is_empty() {
+                    continue;
+                }
+                let legacy_blank = sub.account.trim().is_empty();
+                if legacy_blank {
+                    if let Some(key) = &default {
+                        sub.account = key.clone();
+                    }
+                }
+                if legacy_blank && sub.account.trim().is_empty() {
+                    if sub.enabled {
+                        sub.enabled = false;
+                        sub.last_error = Some("升级迁移：旧订阅未指定账户，请编辑订阅重新选择下载账户".into());
+                        warnings.push(format!(
+                            "订阅「{}」未指定旧版默认账户，已暂停；请编辑订阅重新选择下载账户",
+                            sub.name
+                        ));
+                        changed = true;
+                    }
+                    continue;
+                }
+                let before = (sub.account_id.clone(), sub.account.clone());
+                match self.inner.normalize_account_ref(&mut sub.account_id, &mut sub.account, true) {
+                    Ok(()) => {
+                        if (sub.account_id.clone(), sub.account.clone()) != before {
+                            changed = true;
+                        }
+                    }
+                    Err(err) => {
+                        if sub.enabled {
+                            sub.enabled = false;
+                            sub.last_error = Some(format!("升级迁移：下载账户无法解析：{err}"));
+                            warnings.push(format!("订阅「{}」的下载账户无法解析，已暂停：{err}", sub.name));
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if changed {
+                let _ = self.persist_subscriptions(&store);
+            }
+            changed
+        };
+        let _ = subscriptions_changed;
+        (blocked, warnings)
+    }
+
+    /// Open biliup's interactive QR login in a separate console for a named
+    /// account. biliup 1.5.1 has no machine-readable login session API, so the
+    /// caller returns to the account page and refreshes after the console ends.
+    pub fn launch_account_login(&self, account: &str) -> Result<String, String> {
+        let account = biliup::validate_account_name(account)?;
+        let _account_op = lock(&self.inner.accounts_op_lock);
+        if lock(&self.inner.accounts)
+            .accounts
+            .iter()
+            .any(|existing| existing.backend_key == account)
+        {
+            return Err(format!("账户别名 {account} 已存在，请换一个别名。"));
+        }
+        if lock(&self.inner.pending_account_logins).contains(&account) {
+            return Err(format!("账户别名 {account} 的登录终端尚未关闭，请先完成或关闭它，再刷新账户。"));
+        }
+        let binary = self.resolved_tools().biliup()?.to_path_buf();
+        let mut child = tools::launch_login_console(&binary, &account)?;
+        lock(&self.inner.pending_account_logins).insert(account.clone());
+        let inner = self.inner.clone();
+        let pending_name = account.clone();
+        thread::Builder::new()
+            .name("blt-account-login-wait".into())
+            .spawn(move || {
+                let _ = child.wait();
+                lock(&inner.pending_account_logins).remove(&pending_name);
+                inner.bump();
+            })
+            .map_err(|err| format!("无法跟踪登录终端状态：{err}"))?;
+        Ok(account)
+    }
+
+    /// Delete one account through biliup, then remove its application metadata.
+    pub fn delete_account(&self, id: &str) -> Result<(), String> {
+        let _account_op = lock(&self.inner.accounts_op_lock);
+        let account = lock(&self.inner.accounts)
+            .accounts
+            .iter()
+            .find(|account| account.id == id)
+            .cloned()
+            .ok_or_else(|| "账户不存在或已被删除".to_string())?;
+        let binary = self.resolved_tools().biliup()?.to_path_buf();
+        biliup::logout_account(&binary, &account.backend_key)?;
+        let mut next = lock(&self.inner.accounts).clone();
+        next.accounts.retain(|item| item.id != id);
+        // The provider logout already succeeded. Never keep advertising the
+        // old account as usable just because writing our metadata mirror
+        // failed; queued tasks must stop resolving to credentials that no
+        // longer exist.
+        *lock(&self.inner.accounts) = next.clone();
+        self.inner.bump();
+        if let Err(err) = self.persist_accounts(&next) {
+            return Err(format!(
+                "B 站凭据已从 biliup 移除，但保存本地账户列表失败：{err}。请刷新账户页确认结果。"
+            ));
+        }
+        Ok(())
     }
 
     pub fn preflight_upload(&self, spec: &UploadSpec) -> Result<String, String> {
+        let mut resolved = spec.clone();
+        self.inner
+            .normalize_account_ref(&mut resolved.account_id, &mut resolved.account, false)?;
         let binary = self.resolved_tools().biliup()?.to_path_buf();
-        crate::tasks::preflight_upload(&binary, spec)
+        crate::tasks::preflight_upload(&binary, &resolved)
     }
 
     /// Send a test notification to the saved legacy webhook (if any) and the
@@ -2276,8 +2629,17 @@ impl Backend {
     /// Validate a Bilibili series/season URL against its public metadata and
     /// persist a subscription. The first `check_subscription` records only a
     /// baseline; later scans enqueue new BVIDs as biliup download tasks.
-    pub fn add_subscription(&self, url: &str, quality: &str, download_dir: &str) -> Result<Subscription, String> {
+    pub fn add_subscription(
+        &self,
+        url: &str,
+        quality: &str,
+        download_dir: &str,
+        account_id: &str,
+    ) -> Result<Subscription, String> {
         let (kind, mid, sub_id) = crate::subscription::parse_subscription_url(url)?;
+        let mut account_id = account_id.trim().to_string();
+        let mut account = String::new();
+        self.inner.normalize_account_ref(&mut account_id, &mut account, true)?;
         let quality = quality.trim().to_ascii_lowercase();
         if !["best", "highest", "4k", "1080p", "720p", "480p", "360p", "audio"].contains(&quality.as_str()) {
             return Err("订阅清晰度只支持 best、4k、1080p、720p、480p、360p 或 audio".into());
@@ -2302,6 +2664,8 @@ impl Backend {
             mid,
             sub_id,
             quality: if quality == "highest" { "best".into() } else { quality },
+            account,
+            account_id,
             download_dir: base,
             enabled: true,
             baseline_done: false,
@@ -2345,8 +2709,17 @@ impl Backend {
         Ok(())
     }
 
-    pub fn set_subscription_options(&self, id: &str, quality: &str, download_dir: &str) -> Result<(), String> {
+    pub fn set_subscription_options(
+        &self,
+        id: &str,
+        quality: &str,
+        download_dir: &str,
+        account_id: &str,
+    ) -> Result<(), String> {
         let quality = quality.trim().to_ascii_lowercase();
+        let mut account_id = account_id.trim().to_string();
+        let mut account = String::new();
+        self.inner.normalize_account_ref(&mut account_id, &mut account, true)?;
         if !["best", "highest", "4k", "1080p", "720p", "480p", "360p", "audio"].contains(&quality.as_str()) {
             return Err("订阅清晰度不受支持".into());
         }
@@ -2365,13 +2738,19 @@ impl Backend {
         };
         let old_quality = store.subscriptions[index].quality.clone();
         let old_dir = store.subscriptions[index].download_dir.clone();
+        let old_account = store.subscriptions[index].account.clone();
+        let old_account_id = store.subscriptions[index].account_id.clone();
         store.subscriptions[index].quality = if quality == "highest" { "best".into() } else { quality };
         store.subscriptions[index].download_dir = download_dir.trim().to_string();
+        store.subscriptions[index].account = account;
+        store.subscriptions[index].account_id = account_id;
         if let Err(err) = self.persist_subscriptions(&store) {
             // Disk write failed: do not leave the in-memory subscription
             // diverged from what the user was told was saved.
             store.subscriptions[index].quality = old_quality;
             store.subscriptions[index].download_dir = old_dir;
+            store.subscriptions[index].account = old_account;
+            store.subscriptions[index].account_id = old_account_id;
             return Err(err);
         }
         drop(store);
@@ -2444,7 +2823,28 @@ impl Backend {
         let mut queued_task_ids: Vec<String> = Vec::new();
         let mut queued_bvids: Vec<String> = Vec::new();
         let mut errors: Vec<String> = Vec::new();
-        if !plan.baseline && !plan.new_items.is_empty() {
+        let mut resolved_account_id = current.account_id.clone();
+        let mut resolved_account = current.account.clone();
+        let account_ready = match self.inner.normalize_account_ref(
+            &mut resolved_account_id,
+            &mut resolved_account,
+            true,
+        ) {
+            Ok(()) => {
+                if resolved_account_id != current.account_id || resolved_account != current.account {
+                    if let Some(sub) = store.subscriptions.iter_mut().find(|s| s.id == id) {
+                        sub.account_id = resolved_account_id.clone();
+                        sub.account = resolved_account.clone();
+                    }
+                }
+                true
+            }
+            Err(err) => {
+                errors.push(err);
+                false
+            }
+        };
+        if account_ready && !plan.baseline && !plan.new_items.is_empty() {
             let root_target = Path::new(&current.download_dir).join(crate::subscription::safe_folder_name(&current.name));
             match ensure_dir(&root_target) {
                 Err(err) => errors.push(format!("无法创建下载目录 {}：{err}", root_target.display())),
@@ -2461,6 +2861,8 @@ impl Backend {
                         let spec = TaskSpec::Download(DownloadSpec {
                             url: format!("https://www.bilibili.com/video/{}", item.bvid),
                             output_dir: target.to_string_lossy().into_owned(),
+                            account: resolved_account.clone(),
+                            account_id: resolved_account_id.clone(),
                             quality: current.quality.clone(),
                             all_pages: true,
                             audio_only: current.quality == "audio",
@@ -2686,6 +3088,8 @@ pub fn validate_rule(rule: &AutomationRule) -> Result<(), String> {
             tid,
             copyright,
             source,
+            account,
+            account_id,
             ..
         } => {
             if title_template.chars().count() > 120 {
@@ -2700,6 +3104,9 @@ pub fn validate_rule(rule: &AutomationRule) -> Result<(), String> {
             if *copyright == 2 && source.trim().is_empty() {
                 return Err("转载上传规则需填写来源".into());
             }
+            if account.trim().is_empty() && account_id.trim().is_empty() {
+                return Err("上传动作需要选择 B 站账户".into());
+            }
         }
         RuleAction::Notify { title_template, body_template } => {
             if title_template.trim().is_empty() && body_template.trim().is_empty() {
@@ -2711,11 +3118,149 @@ pub fn validate_rule(rule: &AutomationRule) -> Result<(), String> {
 }
 
 impl Inner {
+    /// Provider default used by pre-account-center releases. An explicit
+    /// settings value wins; otherwise biliup's active named account is the
+    /// closest safe equivalent. A legacy bare cookies.json fallback is *not*
+    /// mapped automatically because it has no stable managed identity.
+    fn legacy_default_account_key(&self) -> Option<String> {
+        let settings = lock(&self.settings);
+        let explicit = settings.biliup_account.trim();
+        if !explicit.is_empty() {
+            return Some(explicit.to_string());
+        }
+        let store = lock(&self.accounts);
+        store
+            .accounts
+            .iter()
+            .find(|account| account.provider == AccountProvider::Biliup && account.active)
+            .map(|account| account.backend_key.clone())
+    }
+
     pub(crate) fn bump(&self) {
         self.revision.fetch_add(1, Ordering::SeqCst);
         let notifier = lock(&self.notifier).clone();
         if let Some(notify) = notifier {
             notify();
+        }
+    }
+
+    /// Resolve a stable account-id reference to the provider's backend key.
+    /// Legacy records without an id resolve by backend key and can be upgraded
+    /// by `normalize_account_ref`. A mismatched pair is corruption, not an
+    /// invitation to guess which one was intended.
+    fn resolve_account(&self, account_id: &str, backend_key: &str) -> Result<String, String> {
+        let account_id = account_id.trim();
+        let backend_key = backend_key.trim();
+        let store = lock(&self.accounts);
+        let item = store.accounts.iter().find(|item| {
+            item.provider == AccountProvider::Biliup
+                && if account_id.is_empty() {
+                    !backend_key.is_empty() && item.backend_key == backend_key
+                } else {
+                    item.id == account_id
+                }
+        });
+        let Some(item) = item else {
+            return Err(if account_id.is_empty() {
+                format!("找不到 B 站账户 {backend_key}；请先在账户页刷新账户列表或重新登录。")
+            } else {
+                "找不到该 B 站账户；它可能已被删除，请在任务中重新选择账户。".into()
+            });
+        };
+        if !account_id.is_empty() && !backend_key.is_empty() && item.backend_key != backend_key {
+            return Err("B 站账户引用不一致，请在任务中重新选择账户。".into());
+        }
+        if !item.is_usable() {
+            return Err(format!(
+                "B 站账户 {} 当前不可用（{}），请在账户页刷新或重新登录。",
+                item.display_name(),
+                if item.status.is_empty() { "状态未知" } else { item.status.as_str() }
+            ));
+        }
+        Ok(item.backend_key.clone())
+    }
+
+    /// Validate, upgrade and canonicalize an account reference in place.
+    /// `account` is always replaced with the resolved provider key so workers
+    /// never pass an id or a stale key to biliup.
+    fn normalize_account_ref(
+        &self,
+        account_id: &mut String,
+        account: &mut String,
+        allow_anonymous: bool,
+    ) -> Result<(), String> {
+        let id = account_id.trim();
+        let key = account.trim();
+        if id == ANONYMOUS_ACCOUNT_ID {
+            if !key.is_empty() {
+                return Err("匿名下载引用不能同时指定 B 站账户。".into());
+            }
+            if allow_anonymous {
+                account_id.clear();
+                account_id.push_str(ANONYMOUS_ACCOUNT_ID);
+                return Ok(());
+            }
+            return Err("该操作必须选择 B 站账户，不能使用匿名下载。".into());
+        }
+        if id.is_empty() && key.is_empty() {
+            return Err("旧记录未指定 B 站账户；请重新选择账户（或明确选择匿名下载）。".into());
+        }
+        let key = self.resolve_account(account_id, account)?;
+        if account_id.trim().is_empty() {
+            let store = lock(&self.accounts);
+            *account_id = store
+                .accounts
+                .iter()
+                .find(|item| item.provider == AccountProvider::Biliup && item.backend_key == key)
+                .map(|item| item.id.clone())
+                .unwrap_or_default();
+        }
+        *account_id = account_id.trim().to_string();
+        *account = key;
+        Ok(())
+    }
+
+    fn normalize_task_account(&self, spec: &mut TaskSpec) -> Result<(), String> {
+        match spec {
+            TaskSpec::Upload(spec) => {
+                self.normalize_account_ref(&mut spec.account_id, &mut spec.account, false)
+            }
+            TaskSpec::Download(spec) => {
+                // Empty is an explicit anonymous download. The worker isolates
+                // biliup's config directory for it, so it cannot fall back to
+                // the provider's active or default account.
+                self.normalize_account_ref(&mut spec.account_id, &mut spec.account, true)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    pub(crate) fn validate_task_account(&self, spec: &TaskSpec) -> Result<(), String> {
+        match spec {
+            TaskSpec::Upload(spec) => {
+                let key = self.resolve_account(&spec.account_id, &spec.account)?;
+                if spec.account.trim() != key {
+                    return Err("B 站账户引用不完整，请在任务中重新选择账户。".into());
+                }
+                Ok(())
+            }
+            TaskSpec::Download(spec) => {
+                // Empty is an explicit anonymous download. The worker isolates
+                // biliup's config directory for it, so it cannot fall back to
+                // the provider's active or default account.
+                if spec.account_id.trim() == ANONYMOUS_ACCOUNT_ID
+                    && spec.account.trim().is_empty()
+                {
+                    Ok(())
+                } else {
+                    let key = self.resolve_account(&spec.account_id, &spec.account)?;
+                    if spec.account.trim() != key {
+                        return Err("B 站账户引用不完整，请在任务中重新选择账户。".into());
+                    }
+                    Ok(())
+                }
+            }
+            _ => Ok(()),
         }
     }
 
@@ -2758,13 +3303,15 @@ impl Inner {
 
     pub(crate) fn add_task_spec_with_follow_up(
         self: &Arc<Self>,
-        spec: TaskSpec,
+        mut spec: TaskSpec,
         automated: bool,
-        follow_up: Option<TaskSpec>,
+        mut follow_up: Option<TaskSpec>,
     ) -> Result<TaskSnapshot, String> {
+        self.normalize_task_account(&mut spec)?;
         validate_spec(&spec)?;
         validate_io_targets(&spec)?;
-        if let Some(next) = &follow_up {
+        if let Some(next) = &mut follow_up {
+            self.normalize_task_account(next)?;
             validate_spec(next)?;
             validate_io_targets(next)?;
         }
@@ -3307,6 +3854,338 @@ mod tests {
         (b, dir)
     }
 
+    fn add_test_account(b: &Backend, name: &str) {
+        lock(&b.inner.accounts).accounts.push(Account {
+            id: format!("test-{name}"),
+            platform: AccountPlatform::Bilibili,
+            provider: AccountProvider::Biliup,
+            backend_key: name.into(),
+            uid: Some(1),
+            nickname: name.into(),
+            avatar: String::new(),
+            status: "valid".into(),
+            expires_at: None,
+            expires_at_iso: None,
+            active: false,
+            has_access_token: true,
+            last_synced_at: None,
+        });
+    }
+
+    fn upload_for(account_id: &str, account: &str) -> TaskSpec {
+        TaskSpec::Upload(UploadSpec {
+            files: vec!["C:/recordings/sample.mp4".into()],
+            title: "账户引用测试".into(),
+            desc: String::new(),
+            tags: "录播".into(),
+            tid: 171,
+            copyright: 1,
+            source: String::new(),
+            cover: String::new(),
+            account_id: account_id.into(),
+            account: account.into(),
+            submit: "app".into(),
+            dynamic: String::new(),
+            no_reprint: false,
+            only_self: false,
+            dtime: 0,
+            append_to: String::new(),
+            append_only: false,
+            line: String::new(),
+            limit: 3,
+        })
+    }
+
+    fn download_for(account_id: &str, account: &str) -> TaskSpec {
+        TaskSpec::Download(DownloadSpec {
+            url: "https://www.bilibili.com/video/BV1GJ411x7h7".into(),
+            output_dir: "C:/recordings".into(),
+            account_id: account_id.into(),
+            account: account.into(),
+            quality: "best".into(),
+            all_pages: false,
+            audio_only: false,
+            cover_only: false,
+            subtitle_only: false,
+            subtitle_lang: String::new(),
+            pages: String::new(),
+        })
+    }
+
+    #[test]
+    fn account_metadata_is_loaded_into_snapshot_without_credentials() {
+        let dir = std::env::temp_dir().join(format!("blt-accounts-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut settings = Settings::for_dir(&dir);
+        settings.auto_start_webhook = false;
+        write_json(&settings_path(&dir), &settings).unwrap();
+        let store = AccountStore {
+            accounts: vec![Account {
+                id: "stable-account-id".into(),
+                platform: AccountPlatform::Bilibili,
+                provider: AccountProvider::Biliup,
+                backend_key: "main".into(),
+                uid: Some(123),
+                nickname: "测试账号".into(),
+                avatar: String::new(),
+                status: "valid".into(),
+                expires_at: Some(1_900_000_000),
+                expires_at_iso: Some("2030-01-01T00:00:00Z".into()),
+                active: true,
+                has_access_token: true,
+                last_synced_at: None,
+            }],
+            legacy_default_cookie: false,
+        };
+        write_json(&accounts_path(&dir), &store).unwrap();
+        let backend = Backend::open(&dir).unwrap();
+        let snap = backend.snapshot();
+        assert_eq!(snap.accounts.accounts.len(), 1);
+        assert_eq!(snap.accounts.accounts[0].id, "stable-account-id");
+        assert_eq!(snap.accounts.accounts[0].uid, Some(123));
+        let raw = fs::read_to_string(accounts_path(&dir)).unwrap();
+        assert!(!raw.contains("SESSDATA"));
+        assert!(!raw.contains("bili_jct"));
+        assert!(!raw.contains("refresh_token"));
+        drop(backend);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn account_ids_are_canonical_and_legacy_keys_are_upgraded_on_admission() {
+        let (b, dir) = backend();
+        add_test_account(&b, "main");
+        b.set_queue_paused(true);
+        let task = b.add_task(upload_for("test-main", "")).unwrap();
+        let TaskSpec::Upload(stored) = &task.spec else { panic!("upload expected") };
+        assert_eq!(stored.account_id, "test-main");
+        assert_eq!(stored.account, "main", "the worker must receive the provider key");
+        let task = b.add_task(download_for("test-main", "")).unwrap();
+        let TaskSpec::Download(stored) = &task.spec else { panic!("download expected") };
+        assert_eq!((stored.account_id.as_str(), stored.account.as_str()), ("test-main", "main"));
+
+        let legacy = b.add_task(upload_for("", "main")).unwrap();
+        let TaskSpec::Upload(stored) = &legacy.spec else { panic!("upload expected") };
+        assert_eq!(stored.account_id, "test-main");
+        assert_eq!(stored.account, "main");
+        let mismatch = b.add_task(upload_for("test-main", "other")).unwrap_err();
+        assert!(mismatch.contains("不一致"), "{mismatch}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deleted_and_recreated_same_name_account_does_not_capture_old_tasks() {
+        let (b, dir) = backend();
+        add_test_account(&b, "main");
+        b.set_queue_paused(true);
+        let old = b.add_task(upload_for("test-main", "main")).unwrap();
+        *lock(&b.inner.accounts) = AccountStore::default();
+        add_test_account(&b, "main");
+        {
+            let mut store = lock(&b.inner.accounts);
+            store.accounts[0].id = "replacement-id".into();
+        }
+        let err = b.inner.validate_task_account(&old.spec).unwrap_err();
+        assert!(err.contains("已被删除") || err.contains("找不到该"), "{err}");
+        assert!(b.add_task(upload_for("test-main", "main")).is_err());
+        let current = b
+            .add_task(upload_for("replacement-id", "main"))
+            .expect("new account reference works");
+        let TaskSpec::Upload(stored) = &current.spec else { panic!("upload expected") };
+        assert_eq!(stored.account_id, "replacement-id");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn upload_requires_account_but_download_keeps_explicit_anonymous_mode() {
+        let (b, dir) = backend();
+        b.set_queue_paused(true);
+        let err = b.add_task(upload_for("", "")).unwrap_err();
+        assert!(err.contains("未指定"), "{err}");
+        let unresolved = b.add_task(download_for("", "")).unwrap_err();
+        assert!(unresolved.contains("旧记录") || unresolved.contains("未指定"), "{unresolved}");
+        let anonymous = b
+            .add_task(download_for(ANONYMOUS_ACCOUNT_ID, ""))
+            .expect("explicit anonymous download");
+        let TaskSpec::Download(stored) = &anonymous.spec else { panic!("download expected") };
+        assert_eq!(stored.account_id, ANONYMOUS_ACCOUNT_ID);
+        assert!(stored.account.is_empty());
+        assert!(b.add_task(download_for("missing-id", "")).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rule_upload_uses_account_id_and_persists_the_resolved_provider_key() {
+        let (b, dir) = backend();
+        add_test_account(&b, "main");
+        let rule = AutomationRule {
+            id: String::new(), name: "账户规则".into(), enabled: true, event_type: "FileClosed".into(),
+            room_id: None, title_contains: String::new(), created_at: now(),
+            action: RuleAction::Upload {
+                title_template: "{title}".into(), tid: 171, tags: "录播".into(), copyright: 1,
+                source: String::new(), account: String::new(), account_id: "test-main".into(),
+            },
+        };
+        let saved = b.save_rule(rule).unwrap();
+        let RuleAction::Upload { account, account_id, .. } = saved.action else { panic!("upload rule") };
+        assert_eq!((account_id.as_str(), account.as_str()), ("test-main", "main"));
+        assert!(b.save_rule(AutomationRule {
+            id: String::new(), name: "缺少账户".into(), enabled: true, event_type: "FileClosed".into(),
+            room_id: None, title_contains: String::new(), created_at: now(),
+            action: RuleAction::Upload {
+                title_template: "{title}".into(), tid: 171, tags: "录播".into(), copyright: 1,
+                source: String::new(), account: String::new(), account_id: String::new(),
+            },
+        }).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn account_provider_failures_preserve_metadata_and_missing_biliup_is_reported() {
+        let (b, dir) = backend();
+        add_test_account(&b, "main");
+        let mut settings = b.snapshot().settings;
+        settings.biliup_path = dir.join("missing-biliup.exe").to_string_lossy().into_owned();
+        b.save_settings(settings).unwrap();
+        let err = b.refresh_accounts().unwrap_err();
+        assert!(err.contains("biliup") || err.contains("找不到"), "{err}");
+        assert_eq!(b.snapshot().accounts.accounts.len(), 1);
+        let err = b.delete_account("test-main").unwrap_err();
+        assert!(err.contains("biliup") || err.contains("找不到"), "{err}");
+        assert_eq!(b.snapshot().accounts.accounts.len(), 1);
+        assert!(!b.launch_account_login("main").is_ok());
+        assert_eq!(b.snapshot().accounts.accounts.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_account_references_upgrade_to_defaults_before_scheduling() {
+        let dir = std::env::temp_dir().join(format!("blt-legacy-accounts-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut settings = Settings::for_dir(&dir);
+        settings.auto_start_webhook = false;
+        settings.biliup_account = "main".into();
+        write_json(&settings_path(&dir), &settings).unwrap();
+        let store = AccountStore {
+            accounts: vec![Account {
+                id: "stable-main".into(), platform: AccountPlatform::Bilibili,
+                provider: AccountProvider::Biliup, backend_key: "main".into(), uid: Some(42),
+                nickname: "主播".into(), avatar: String::new(), status: "valid".into(),
+                expires_at: None, expires_at_iso: None, active: true, has_access_token: true,
+                last_synced_at: None,
+            }],
+            legacy_default_cookie: false,
+        };
+        write_json(&accounts_path(&dir), &store).unwrap();
+        let mut download = download_for("", "");
+        if let TaskSpec::Download(spec) = &mut download { spec.url.clear(); }
+        let tasks = vec![
+            TaskSnapshot::new(upload_for("", ""), false),
+            TaskSnapshot::new(download, false),
+        ];
+        write_json(&tasks_path(&dir), &TasksFile { tasks }).unwrap();
+        let subscriptions = SubscriptionStore {
+            subscriptions: vec![Subscription {
+                id: "legacy-sub".into(), name: "旧订阅".into(),
+                url: "https://space.bilibili.com/1/lists/2?type=series".into(),
+                kind: "series".into(), mid: 1, sub_id: 2, quality: "best".into(),
+                account: String::new(), account_id: String::new(),
+                download_dir: dir.to_string_lossy().into(), enabled: true, baseline_done: true,
+                seen: vec!["BVold".into()], last_checked: None, last_error: None, last_found: 0,
+                created_at: now(),
+            }],
+        };
+        write_json(&subscriptions_path(&dir), &subscriptions).unwrap();
+        let automation = AutomationStore {
+            rules: vec![AutomationRule {
+                id: "legacy-rule".into(), name: "旧上传规则".into(), enabled: true,
+                event_type: "FileClosed".into(), room_id: None, title_contains: String::new(),
+                action: RuleAction::Upload {
+                    title_template: "{title}".into(), tid: 171, tags: "录播".into(),
+                    copyright: 1, source: String::new(), account: String::new(),
+                    account_id: String::new(),
+                },
+                created_at: now(),
+            }],
+            runs: Vec::new(), processed: Vec::new(),
+        };
+        write_json(&automation_path(&dir), &automation).unwrap();
+        let b = Backend::open(&dir).unwrap();
+        assert!(!b.queue_paused(), "migratable legacy work must not stay blocked");
+        let snap = b.snapshot();
+        for task in &snap.tasks[..2] {
+            match &task.spec {
+                TaskSpec::Upload(spec) => {
+                    assert_eq!((spec.account_id.as_str(), spec.account.as_str()), ("stable-main", "main"));
+                }
+                TaskSpec::Download(spec) => {
+                    assert_eq!((spec.account_id.as_str(), spec.account.as_str()), ("stable-main", "main"));
+                }
+                _ => panic!("unexpected task"),
+            }
+        }
+        let sub = &snap.subscriptions[0];
+        assert_eq!((sub.account_id.as_str(), sub.account.as_str()), ("stable-main", "main"));
+        assert!(sub.enabled);
+        assert_eq!(sub.seen, vec!["BVold".to_string()]);
+        let RuleAction::Upload { account, account_id, .. } = &snap.automation.rules[0].action else { panic!("upload rule") };
+        assert_eq!((account_id.as_str(), account.as_str()), ("stable-main", "main"));
+        assert!(snap.automation.rules[0].enabled);
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unresolved_legacy_work_is_paused_and_not_consumed_when_no_default_exists() {
+        let dir = std::env::temp_dir().join(format!("blt-legacy-blocked-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut settings = Settings::for_dir(&dir);
+        settings.auto_start_webhook = false;
+        settings.biliup_account.clear();
+        settings.biliup_path = dir.join("missing-biliup.exe").to_string_lossy().into_owned();
+        write_json(&settings_path(&dir), &settings).unwrap();
+        write_json(&tasks_path(&dir), &TasksFile {
+            tasks: vec![TaskSnapshot::new(upload_for("", ""), false)],
+        }).unwrap();
+        write_json(&subscriptions_path(&dir), &SubscriptionStore {
+            subscriptions: vec![Subscription {
+                id: "legacy-sub".into(), name: "旧订阅".into(),
+                url: "https://space.bilibili.com/1/lists/2?type=series".into(),
+                kind: "series".into(), mid: 1, sub_id: 2, quality: "best".into(),
+                account: String::new(), account_id: String::new(),
+                download_dir: dir.to_string_lossy().into(), enabled: true, baseline_done: true,
+                seen: vec!["BVold".into()], last_checked: None, last_error: None, last_found: 0,
+                created_at: now(),
+            }],
+        }).unwrap();
+        write_json(&automation_path(&dir), &AutomationStore {
+            rules: vec![AutomationRule {
+                id: "legacy-rule".into(), name: "旧上传规则".into(), enabled: true,
+                event_type: "FileClosed".into(), room_id: None, title_contains: String::new(),
+                action: RuleAction::Upload {
+                    title_template: "{title}".into(), tid: 171, tags: "录播".into(),
+                    copyright: 1, source: String::new(), account: String::new(),
+                    account_id: String::new(),
+                },
+                created_at: now(),
+            }],
+            runs: Vec::new(), processed: Vec::new(),
+        }).unwrap();
+        let b = Backend::open(&dir).unwrap();
+        assert!(b.queue_paused(), "unresolved legacy queue must wait for account resolution");
+        let snap = b.snapshot();
+        assert_eq!(snap.tasks[0].status, TaskStatus::Queued);
+        let TaskSpec::Upload(spec) = &snap.tasks[0].spec else { panic!("upload task") };
+        assert!(spec.account_id.is_empty() && spec.account.is_empty());
+        assert!(!snap.automation.rules[0].enabled, "unresolved upload rule must not consume events");
+        assert!(!snap.subscriptions[0].enabled, "unresolved legacy subscription must pause");
+        assert!(snap.subscriptions[0].last_error.as_deref().unwrap_or("").contains("升级迁移"));
+        assert!(snap.automation.processed.is_empty());
+        assert!(snap.state_error.as_deref().unwrap_or("").contains("账户"));
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn open_recovers_running_tasks_and_persists_state() {
         let dir = std::env::temp_dir().join(format!("blt-recover-{}", uuid::Uuid::new_v4()));
@@ -3367,7 +4246,7 @@ mod tests {
         assert!(b.add_task(bad_audio).is_err());
         let bad_upload = TaskSpec::Upload(UploadSpec {
             files: vec![], title: String::new(), desc: String::new(), tags: String::new(), tid: 171, copyright: 1,
-            source: String::new(), cover: String::new(), account: String::new(), submit: "app".into(),
+            source: String::new(), cover: String::new(), account_id: String::new(), account: String::new(), submit: "app".into(),
             dynamic: String::new(), no_reprint: false, only_self: false, dtime: 0, append_to: String::new(), append_only: false, line: String::new(), limit: 3,
         });
         assert!(b.add_task(bad_upload).is_err());
@@ -3715,10 +4594,11 @@ mod tests {
     #[test]
     fn subscription_options_update_without_resetting_baseline_or_seen_ids() {
         let (b, dir) = backend();
+        add_test_account(&b, "main");
         let old_dir = dir.join("old download");
         let sub = Subscription {
             id: "sub-edit-test".into(), name: "测试合集".into(), url: "https://space.bilibili.com/1/lists/2?type=series".into(),
-            kind: "series".into(), mid: 1, sub_id: 2, quality: "best".into(), download_dir: old_dir.to_string_lossy().into(),
+            kind: "series".into(), mid: 1, sub_id: 2, quality: "best".into(), account: "main".into(), account_id: String::new(), download_dir: old_dir.to_string_lossy().into(),
             enabled: true, baseline_done: true, seen: vec!["BV1".into(), "BV2".into()], last_checked: None,
             last_error: None, last_found: 2, created_at: now(),
         };
@@ -3729,7 +4609,7 @@ mod tests {
         }
         let new_dir = dir.join("new download");
         let new_display = new_dir.to_string_lossy().into_owned();
-        b.set_subscription_options("sub-edit-test", "1080p", &new_display).unwrap();
+        b.set_subscription_options("sub-edit-test", "1080p", &new_display, "test-main").unwrap();
         let snap = b.snapshot();
         let edited = snap.subscriptions.iter().find(|s| s.id == "sub-edit-test").expect("edited subscription");
         assert_eq!(edited.quality, "1080p");
@@ -3737,11 +4617,11 @@ mod tests {
         assert_eq!(edited.seen, vec!["BV1".to_string(), "BV2".to_string()], "editing options must not forget seen BVIDs");
         assert!(edited.baseline_done && edited.enabled && edited.last_found == 2 && edited.name == "测试合集");
         assert!(new_dir.is_dir(), "new download directory should be created");
-        assert!(b.set_subscription_options("sub-edit-test", "lowest", &new_display).unwrap_err().contains("清晰度"));
-        assert!(b.set_subscription_options("sub-edit-test", "720p", "  ").unwrap_err().contains("不能为空"));
-        assert!(b.set_subscription_options("missing-id", "720p", &new_display).is_err());
+        assert!(b.set_subscription_options("sub-edit-test", "lowest", &new_display, "test-main").unwrap_err().contains("清晰度"));
+        assert!(b.set_subscription_options("sub-edit-test", "720p", "  ", "test-main").unwrap_err().contains("不能为空"));
+        assert!(b.set_subscription_options("missing-id", "720p", &new_display, "main").is_err());
         assert_eq!(b.snapshot().subscriptions.iter().find(|s| s.id == "sub-edit-test").unwrap().quality, "1080p", "failed validation must not partially update");
-        b.set_subscription_options("sub-edit-test", "highest", &new_display).unwrap();
+        b.set_subscription_options("sub-edit-test", "highest", &new_display, "test-main").unwrap();
         assert_eq!(b.snapshot().subscriptions.iter().find(|s| s.id == "sub-edit-test").unwrap().quality, "best", "highest normalizes to best");
         b.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
@@ -3750,10 +4630,11 @@ mod tests {
     #[test]
     fn subscription_option_persist_failure_rolls_back_memory_and_returns_error() {
         let (b, dir) = backend();
+        add_test_account(&b, "main");
         let old_dir = dir.join("old download");
         let sub = Subscription {
             id: "sub-persist-fail".into(), name: "持久化失败".into(), url: "https://space.bilibili.com/1/lists/2?type=series".into(),
-            kind: "series".into(), mid: 1, sub_id: 2, quality: "best".into(), download_dir: old_dir.to_string_lossy().into(),
+            kind: "series".into(), mid: 1, sub_id: 2, quality: "best".into(), account: "main".into(), account_id: String::new(), download_dir: old_dir.to_string_lossy().into(),
             enabled: true, baseline_done: true, seen: vec!["BV1".into()], last_checked: None,
             last_error: None, last_found: 0, created_at: now(),
         };
@@ -3766,7 +4647,7 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         std::fs::create_dir(&path).unwrap(); // force the next persist to fail (directory in place of file)
         let new_dir = dir.join("new download");
-        let err = b.set_subscription_options("sub-persist-fail", "1080p", &new_dir.to_string_lossy()).unwrap_err();
+        let err = b.set_subscription_options("sub-persist-fail", "1080p", &new_dir.to_string_lossy(), "test-main").unwrap_err();
         assert!(err.contains("保存订阅失败"), "{err}");
         let snap = b.snapshot();
         let unchanged = snap.subscriptions.iter().find(|s| s.id == "sub-persist-fail").unwrap();

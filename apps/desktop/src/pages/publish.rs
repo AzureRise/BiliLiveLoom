@@ -7,8 +7,6 @@ use bililiveloom_core::models::*;
 use cpui::{FileDialog, IconName, Style, Ui};
 
 pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
-    let mut do_auth = false;
-    let mut do_login = false;
     let mut do_preflight = false;
     let mut do_upload = false;
     let mut do_download = false;
@@ -31,17 +29,12 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
             }
         });
         if !biliup_ready && !matches!(app.publish.tab, PublishTab::Sync | PublishTab::Webdav) {
-            ui.alert("biliup CLI 不可用。上传、登录检查与视频下载会明确失败，直到在设置中配置 biliup.exe 或把它放到程序旁的 tools 目录。").title("缺少 biliup 引擎").warning();
+            ui.alert("biliup CLI 不可用。上传与视频下载会明确失败，直到在设置中配置 biliup.exe 或把它放到程序旁的 tools 目录。B 站登录与账户管理在左侧“账户”页。").title("缺少 biliup 引擎").warning();
         }
 
         match app.publish.tab {
             PublishTab::Upload => upload_tab(
-                app,
-                ui,
-                &mut do_auth,
-                &mut do_login,
-                &mut do_preflight,
-                &mut do_upload,
+                app, ui, &mut do_preflight, &mut do_upload,
             ),
             PublishTab::Download => download_tab(app, ui, &mut do_download),
             PublishTab::Sync => sync_tab(app, ui, &mut do_preview_sync, &mut do_sync),
@@ -58,8 +51,6 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
         }
     });
 
-    if do_auth { app.check_upload_auth(); }
-    if do_login { app.open_login_console(); }
     if do_preflight { app.preflight_upload(); }
     if do_upload { app.submit_upload(); }
     if do_download { app.submit_download(); }
@@ -81,42 +72,27 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
 fn upload_tab(
     app: &mut DesktopApp,
     ui: &mut Ui<'_>,
-    do_auth: &mut bool,
-    do_login: &mut bool,
     do_preflight: &mut bool,
     do_upload: &mut bool,
 ) {
-    let auth_pending = app.async_rt.is_pending("publish.auth");
     let preflight_pending = app.async_rt.is_pending("publish.preflight");
     let mut info_changed = false;
-
-    widgets::card(ui, |ui| {
-        ui.row().w_fill().gap(10).items_center().children(|ui| {
-            let t = ui.theme();
-            ui.heading("biliup 账号");
-            ui.spacer();
-            match &app.publish.auth {
-                None => {
-                    widgets::dot(ui, t.muted_foreground, 8.0);
-                    ui.text(if auth_pending { "正在检查登录态…" } else { "尚未检查登录态" }).text_sm().muted();
-                }
-                Some(auth) if auth.logged_in => {
-                    widgets::dot(ui, t.success, 8.0);
-                    ui.text(auth.display()).text_sm();
-                }
-                Some(auth) => {
-                    widgets::dot(ui, t.warning, 8.0);
-                    ui.text(format!("{} · {}", auth.display(), auth_status_label(&auth.status))).text_sm().muted();
-                }
-            }
-            if ui.button(if auth_pending { "检查中…" } else { "刷新登录态" }).icon(IconName::Refresh).outline().small().disabled(auth_pending).clicked() {
-                *do_auth = true;
-            }
-            if ui.button("打开登录终端").icon(IconName::LogIn).primary().small().clicked() {
-                *do_login = true;
-            }
-        });
-    });
+    let accounts = app.snapshot.accounts.accounts.clone();
+    app.publish.upload_account =
+        widgets::account_choice_id(&accounts, &app.publish.upload_account);
+    if app.publish.upload_account.trim().is_empty() {
+        app.publish.upload_account = accounts
+            .iter()
+            .find(|account| account.is_usable())
+            .or_else(|| accounts.first())
+            .map(|account| account.id.clone())
+            .unwrap_or_default();
+    }
+    let selected_account = accounts
+        .iter()
+        .find(|account| account.id == app.publish.upload_account)
+        .cloned();
+    let account_ok = selected_account.as_ref().is_some_and(|account| account.is_usable());
 
     ui.row().w_fill().gap(16).items_start().children(|ui| {
         ui.column().w_fill().gap(16).children(|ui| {
@@ -305,11 +281,13 @@ fn upload_tab(
                         info_changed = true;
                     }
                 });
-                ui.field("biliup 账号名（可选）").children(|ui| {
-                    if ui.text_input(&mut app.publish.upload_account).w_fill().placeholder("留空使用默认账号").changed() {
-                        app.publish.auth = None;
-                        info_changed = true;
-                    }
+                ui.field("上传账户").children(|ui| {
+                    info_changed |= widgets::account_select(
+                        ui,
+                        &mut app.publish.upload_account,
+                        &accounts,
+                        None,
+                    );
                 });
                 } else {
                     ui.field("目标稿件 BV / av 号（必填）").children(|ui| {
@@ -323,11 +301,13 @@ fn upload_tab(
                         }
                         let _ = &mut labels;
                     });
-                    ui.field("biliup 账号名（可选）").children(|ui| {
-                        if ui.text_input(&mut app.publish.upload_account).w_fill().placeholder("留空使用默认账号").changed() {
-                            app.publish.auth = None;
-                            info_changed = true;
-                        }
+                    ui.field("上传账户").children(|ui| {
+                        info_changed |= widgets::account_select(
+                            ui,
+                            &mut app.publish.upload_account,
+                            &accounts,
+                            None,
+                        );
                     });
                     ui.grid(230.0).w_fill().gap(12).children(|ui| {
                         ui.field("上传线路（可选）").children(|ui| {
@@ -354,18 +334,28 @@ fn upload_tab(
                 let validation = validate_spec(&TaskSpec::Upload(spec.clone()));
                 let issues = crate::forms::upload_source_issues(&spec);
                 let append_mode = app.publish.upload_append_mode;
+                let account_label = selected_account
+                    .as_ref()
+                    .map(|account| {
+                        format!(
+                            "{}（{}）",
+                            account.display_name(),
+                            if account.is_usable() { "可用" } else { "不可用" }
+                        )
+                    })
+                    .unwrap_or_else(|| "未选择".into());
                 if !append_mode {
                     widgets::summary_row(ui, "标题长度", format!("{title_len} / 80"));
                     widgets::summary_row(ui, "文件数量", app.publish.upload_files.len());
                     widgets::summary_row(ui, "本地体积", if issues.is_empty() { human_size(total_bytes) } else { "—（有文件不可读取）".into() });
-                    widgets::summary_row(ui, "登录态", app.publish.auth.as_ref().map(|a| a.display()).unwrap_or_else(|| "尚未检查".into()));
+                    widgets::summary_row(ui, "上传账户", account_label);
                     widgets::summary_row(ui, "发布时间", if spec.dtime > 0 { bililiveloom_core::biliup::format_upload_dtime(spec.dtime) } else if spec.dtime < 0 { "定时格式有误".into() } else { "立即发布".into() });
                 } else {
                     let target_label = if spec.append_to.trim().is_empty() { "待填写目标稿件".to_string() } else { format!("追加分 P → {}", spec.append_to) };
                     widgets::summary_row(ui, "投稿方式", target_label);
                     widgets::summary_row(ui, "文件数量", app.publish.upload_files.len());
                     widgets::summary_row(ui, "本地体积", if issues.is_empty() { human_size(total_bytes) } else { "—（有文件不可读取）".into() });
-                    widgets::summary_row(ui, "登录态", app.publish.auth.as_ref().map(|a| a.display()).unwrap_or_else(|| "尚未检查".into()));
+                    widgets::summary_row(ui, "上传账户", account_label);
                 }
                 if !issues.is_empty() {
                     ui.alert(issues.iter().take(3).cloned().collect::<Vec<_>>().join("\n")).title("投稿文件不可用").danger();
@@ -375,16 +365,19 @@ fn upload_tab(
                 if let Some(result) = &app.publish.preflight {
                     ui.alert(result).title("预检通过").success();
                 }
-                if app.publish.preflight.is_none() && issues.is_empty() && app.publish.auth.as_ref().is_some_and(|a| !a.logged_in) {
-                    ui.alert(if append_mode { "当前 biliup 未登录，不能开始追加分 P。先打开登录终端完成扫码，再刷新登录态。" } else { "当前 biliup 未登录，不能开始上传。先打开登录终端完成扫码，再刷新登录态。" }).title("需要登录").warning();
+                if !account_ok {
+                    ui.alert(if app.publish.upload_account.trim().is_empty() {
+                        "请先在左侧“账户”页登录可用的 B 站账号，并在此选择上传账户。"
+                    } else {
+                        "当前保存的上传账户无法解析或不可用；请重新选择，系统不会自动改用其他账号。"
+                    }).title("需要可用账户").warning();
                 }
                 let spec_ok = validation.is_ok() && issues.is_empty();
-                let logged_in = app.publish.auth.as_ref().is_some_and(|a| a.logged_in);
                 ui.row().w_fill().gap(8).children(|ui| {
-                    if ui.button(if preflight_pending { "预检中…" } else { "只读预检" }).icon(IconName::ShieldCheck).outline().w_fill().disabled(preflight_pending || !spec_ok).clicked() {
+                    if ui.button(if preflight_pending { "预检中…" } else { "只读预检" }).icon(IconName::ShieldCheck).outline().w_fill().disabled(preflight_pending || !spec_ok || !account_ok).clicked() {
                         *do_preflight = true;
                     }
-                    if ui.button(if append_mode { "追加分 P" } else { "开始上传" }).icon(IconName::Upload).primary().w_fill().disabled(!spec_ok || preflight_pending || !logged_in).clicked() {
+                    if ui.button(if append_mode { "追加分 P" } else { "开始上传" }).icon(IconName::Upload).primary().w_fill().disabled(!spec_ok || preflight_pending || !account_ok).clicked() {
                         if append_mode {
                             // Appending modifies an existing online submission; get explicit confirmation with target/files/submit first.
                             app.confirm_append_upload = Some(spec.append_to.clone());
@@ -402,12 +395,35 @@ fn upload_tab(
 }
 
 fn download_tab(app: &mut DesktopApp, ui: &mut Ui<'_>, do_download: &mut bool) {
+    let accounts = app.snapshot.accounts.accounts.clone();
+    if !app.publish.download_account.trim().is_empty() {
+        // Empty is an explicit anonymous choice; only a non-empty legacy value
+        // is upgraded to an account id.
+        app.publish.download_account =
+            widgets::account_choice_id(&accounts, &app.publish.download_account);
+    }
+    let selected_account = accounts
+        .iter()
+        .find(|account| account.id == app.publish.download_account)
+        .cloned();
+    let account_ok = app.publish.download_account.trim().is_empty()
+        || selected_account
+            .as_ref()
+            .is_some_and(|account| account.is_usable());
     ui.row().w_fill().gap(16).items_start().children(|ui| {
         ui.column().w_fill().gap(16).children(|ui| {
             widgets::card(ui, |ui| {
                 widgets::section_header(ui, "B 站视频 / 直播回放下载", "");
                 ui.field("视频链接").children(|ui| {
                     ui.text_input(&mut app.publish.download_url).w_fill().placeholder("https://www.bilibili.com/video/BV… 或直播回放链接").icon(IconName::Link);
+                });
+                ui.field("下载账户").children(|ui| {
+                    widgets::account_select(
+                        ui,
+                        &mut app.publish.download_account,
+                        &accounts,
+                        Some("不使用账户（匿名下载）"),
+                    );
                 });
                 ui.field("保存目录").children(|ui| {
                     widgets::path_picker(
@@ -450,10 +466,25 @@ fn download_tab(app: &mut DesktopApp, ui: &mut Ui<'_>, do_download: &mut bool) {
             widgets::card(ui, |ui| {
                 widgets::section_header(ui, "下载任务", "");
                 widgets::summary_row(ui, "保存到", app.publish.download_dir.clone());
+                widgets::summary_row(
+                    ui,
+                    "下载账户",
+                    selected_account
+                        .as_ref()
+                        .map(|account| account.display_name().to_string())
+                        .unwrap_or_else(|| if app.publish.download_account.trim().is_empty() {
+                            "不使用账户（匿名）".into()
+                        } else {
+                            "未解析的账户（需重新选择）".into()
+                        }),
+                );
                 let spec = app.publish.download_spec();
                 let validation = validate_spec(&TaskSpec::Download(spec));
                 widgets::validation_message(ui, &validation.as_ref().map(|_| ()).map_err(|e| e.clone()));
-                if ui.button("解析并下载").icon(IconName::Download).primary().w_fill().disabled(validation.is_err()).clicked() {
+                if !account_ok {
+                    ui.alert("当前保存的下载账户无法解析或不可用；请重新选择，系统不会自动改用其他账号或匿名下载。").title("需要可用账户").warning();
+                }
+                if ui.button("解析并下载").icon(IconName::Download).primary().w_fill().disabled(validation.is_err() || !account_ok).clicked() {
                     *do_download = true;
                 }
             });
@@ -566,12 +597,23 @@ fn subscribe_tab(
         || app.async_rt.is_pending_prefix("publish.sub.check.");
     let mut save_interval = false;
     let subs = app.snapshot.subscriptions.clone();
+    let accounts = app.snapshot.accounts.accounts.clone();
+    app.publish.sub_account =
+        widgets::account_choice_id(&accounts, &app.publish.sub_account);
+    if app.publish.sub_edit_id.is_some() {
+        app.publish.sub_edit_account =
+            widgets::account_choice_id(&accounts, &app.publish.sub_edit_account);
+    }
+    let new_account_ok = app.publish.sub_account.trim().is_empty()
+        || accounts.iter().any(|account| {
+            account.id == app.publish.sub_account && account.is_usable()
+        });
     widgets::card(ui, |ui| {
         widgets::section_header(ui, "B 站合集与系列订阅", "");
         ui.field("合集或系列链接").children(|ui| {
             ui.row().w_fill().gap(8).items_center().children(|ui| {
                 ui.text_input(&mut app.publish.sub_url).w_fill().placeholder("https://space.bilibili.com/<UID>/lists/<ID>?type=season 或 series").icon(IconName::Link);
-                if ui.button(if add_pending { "读取中…" } else { "添加订阅" }).icon(IconName::Plus).primary().disabled(add_pending || app.publish.sub_url.trim().is_empty()).clicked() {
+                if ui.button(if add_pending { "读取中…" } else { "添加订阅" }).icon(IconName::Plus).primary().disabled(add_pending || app.publish.sub_url.trim().is_empty() || !new_account_ok).clicked() {
                     *do_add = true;
                 }
             });
@@ -591,6 +633,14 @@ fn subscribe_tab(
                 let options: Vec<(usize, &str)> = SUB_QUALITIES.iter().enumerate().map(|(i, (_, label))| (i, *label)).collect();
                 ui.select(&mut app.publish.sub_quality, &options).w_fill();
             });
+            ui.field("下载账户").children(|ui| {
+                widgets::account_select(
+                    ui,
+                    &mut app.publish.sub_account,
+                    &accounts,
+                    Some("不使用账户（匿名下载）"),
+                );
+            });
             ui.field("自动检查间隔（分钟）").children(|ui| {
                 ui.row().w_fill().gap(6).items_center().children(|ui| {
                     ui.number_input(&mut app.settings.draft.subscription_check_minutes, 1_u64..=1440).w_fill();
@@ -600,6 +650,9 @@ fn subscribe_tab(
                 });
             });
         });
+        if !new_account_ok {
+            ui.alert("请先在账户页登录可用的 B 站账号，并在此选择订阅下载账户。").title("需要可用账户").warning();
+        }
     });
     if save_interval {
         let minutes = app.settings.draft.subscription_check_minutes;
@@ -692,6 +745,21 @@ fn subscribe_tab(
                 }
             });
             ui.text(format!("下载到：{} / <BV号>（每个视频独立子目录）", std::path::Path::new(&sub.download_dir).join(bililiveloom_core::subscription::safe_folder_name(&sub.name)).display())).text_sm().mono().muted().w_fill().truncate();
+            let sub_anonymous = sub.account_id == ANONYMOUS_ACCOUNT_ID && sub.account.trim().is_empty();
+            let sub_has_account = (!sub.account.trim().is_empty() || !sub.account_id.trim().is_empty())
+                && !sub_anonymous;
+            let sub_account_ok = accounts.iter().any(|account| {
+                account.is_usable()
+                    && if sub.account_id.trim().is_empty() {
+                        account.backend_key == sub.account
+                    } else {
+                        account.id == sub.account_id
+                    }
+            });
+            if (!sub_has_account && !sub_anonymous) || (sub_has_account && !sub_account_ok)
+            {
+                ui.alert("这个订阅没有可解析的下载账户（旧记录可能还未迁移）；请点击“编辑订阅”重新选择账户，或明确改为不使用账户。系统不会自动改用其他账号。").warning();
+            }
             if editing {
                 widgets::inset(ui, |ui| {
                     ui.grid(260.0).w_fill().gap(12).children(|ui| {
@@ -710,14 +778,37 @@ fn subscribe_tab(
                                 "选择目录",
                             );
                         });
+                        ui.field("下载账户").children(|ui| {
+                            widgets::account_select(
+                                ui,
+                                &mut app.publish.sub_edit_account,
+                                &accounts,
+                                Some("不使用账户（匿名下载）"),
+                            );
+                        });
                     });
                     if let Some(err) = app.publish.sub_edit_error.clone() {
                         widgets::inline_error(ui, &err);
                     }
                     ui.row().w_fill().gap(8).items_center().children(|ui| {
-                        if ui.button("保存订阅设置").small().primary().clicked() {
+                        let edit_account_ok = app.publish.sub_edit_account.trim().is_empty()
+                            || accounts.iter().any(|account| {
+                                account.id == app.publish.sub_edit_account
+                                    && account.is_usable()
+                            });
+                        if ui.button("保存订阅设置").small().primary().disabled(!edit_account_ok).clicked() {
                             let quality = app.publish.sub_edit_quality_value();
-                            match app.backend.set_subscription_options(&sub_id_for_edit, quality, &app.publish.sub_edit_dir) {
+                            let account_id = if app.publish.sub_edit_account.trim().is_empty() {
+                                ANONYMOUS_ACCOUNT_ID.to_string()
+                            } else {
+                                app.publish.sub_edit_account.trim().to_string()
+                            };
+                            match app.backend.set_subscription_options(
+                                &sub_id_for_edit,
+                                quality,
+                                &app.publish.sub_edit_dir,
+                                &account_id,
+                            ) {
                                 Ok(()) => {
                                     app.publish.cancel_subscription_edit();
                                     app.async_rt.toast("订阅设置已更新", "只影响之后的新稿下载；已记录视频/已下载文件与基线保持不变", ToastTone::Success);
@@ -810,15 +901,6 @@ fn webdav_tab(app: &mut DesktopApp, ui: &mut Ui<'_>, do_webdav: &mut bool) {
             });
         });
     });
-}
-
-fn auth_status_label(status: &str) -> &str {
-    match status.trim().to_ascii_lowercase().as_str() {
-        "" | "missing" => "尚无凭据",
-        "expired" => "凭据已过期",
-        "valid" | "active" | "ok" => "凭据有效",
-        _ => "状态未知",
-    }
 }
 
 fn sub_quality_label(quality: &str) -> &str {

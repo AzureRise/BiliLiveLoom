@@ -4,6 +4,7 @@
 //! here so the same behavior can be exercised without a window in tests.
 
 pub mod automation;
+pub mod accounts;
 pub mod autostart;
 pub mod backend;
 pub mod bili_api;
@@ -18,6 +19,7 @@ pub mod notifications;
 pub mod process;
 pub mod preview;
 pub mod recorder;
+pub mod recording;
 pub mod subscription;
 pub mod sync;
 pub mod tasks;

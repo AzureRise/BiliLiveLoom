@@ -8,7 +8,21 @@ use cpui::{FileDialog, IconName, Ui};
 
 pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
     let presets = app.snapshot.presets.clone();
+    let accounts = app.snapshot.accounts.accounts.clone();
     let has_biliup = app.snapshot.tools.available("biliup");
+    app.create.upload_account =
+        widgets::account_choice_id(&accounts, &app.create.upload_account);
+    if app.create.auto_upload && app.create.upload_account.trim().is_empty() {
+        app.create.upload_account = accounts
+            .iter()
+            .find(|account| account.is_usable())
+            .map(|account| account.id.clone())
+            .unwrap_or_default();
+    }
+    let upload_account_ok = !app.create.auto_upload
+        || accounts.iter().any(|account| {
+            account.id == app.create.upload_account && account.is_usable()
+        });
     let mut do_preview = false;
     let mut do_submit = false;
 
@@ -160,7 +174,12 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                                     ui.number_input(&mut app.create.upload_tid, 1_u32..=99999).w(140);
                                 });
                                 ui.field("biliup 账号").children(|ui| {
-                                    ui.text_input(&mut app.create.upload_account).placeholder("默认账号").w_fill();
+                                    widgets::account_select(
+                                        ui,
+                                        &mut app.create.upload_account,
+                                        &accounts,
+                                        None,
+                                    );
                                 });
                             });
                             ui.field("标签（逗号分隔）").children(|ui| {
@@ -294,10 +313,13 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                     }
                     if app.create.auto_upload {
                         widgets::summary_row(ui, "自动上传", format!("tid {} · {}", app.create.upload_tid, if app.create.upload_account.trim().is_empty() { "默认账号" } else { app.create.upload_account.trim() }));
+                        if !upload_account_ok {
+                            ui.alert("请先在账户页登录可用的 B 站账号，并在“上传设置”中选择自动上传账户。").title("需要可用账户").warning();
+                        }
                     }
                     let validation = app.create.validate_for_submit();
                     widgets::validation_message(ui, &validation.as_ref().map(|_| ()).map_err(|e| e.clone()));
-                    if ui.button("启动！").icon(IconName::Play).primary().w_fill().disabled(validation.is_err()).clicked() {
+                    if ui.button("启动！").icon(IconName::Play).primary().w_fill().disabled(validation.is_err() || !upload_account_ok).clicked() {
                         do_submit = true;
                     }
                     if validation.is_err() {
@@ -342,7 +364,18 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
         app.render_create_preview();
     }
     if do_submit {
-        if let Ok((burn, upload)) = app.create.validate_for_submit() {
+        if app.create.auto_upload
+            && !app.create.upload_account.trim().is_empty()
+            && !app.snapshot.accounts.accounts.iter().any(|account| {
+                account.id == app.create.upload_account.trim() && account.is_usable()
+            })
+        {
+            app.async_rt.toast(
+                "自动上传账户不可用",
+                "请到账户页登录可用的 B 站账号，并在工作台重新选择上传账户",
+                ToastTone::Warning,
+            );
+        } else if let Ok((burn, upload)) = app.create.validate_for_submit() {
             let follow = upload.map(TaskSpec::Upload);
             match app.backend.add_task_with_follow_up(TaskSpec::Burn(burn), follow) {
                 Ok(task) => {

@@ -20,7 +20,6 @@ mod tray;
 mod widgets;
 
 use app::{DesktopApp, Page};
-use bililiveloom_core::biliup::AuthStatus;
 use bililiveloom_core::models::*;
 use bililiveloom_core::MediaInfo;
 use chrono::{Duration as ChronoDuration, Utc};
@@ -291,7 +290,6 @@ fn run() -> Result<(), String> {
         app.publish.upload_no_reprint = true;
         app.publish.upload_only_self = false;
         app.publish.preflight = None;
-        app.publish.auth = Some(AuthStatus { logged_in: false, nickname: String::new(), uid: None, status: "missing".into(), expires_at_iso: String::new(), account: String::new(), credential_file: String::new(), message: "请在终端登录 B 站账号".into() });
         app.page = Page::Publish;
         capture(&mut app, light, &out_dir.join("12-publish-upload-light.png"))?;
     }
@@ -491,7 +489,6 @@ fn run() -> Result<(), String> {
         app.publish.upload_template_id = "tpl-readcomments-demo".into();
         app.publish.upload_template_name.clear();
         app.publish.preflight = None;
-        app.publish.auth = Some(AuthStatus { logged_in: false, nickname: String::new(), uid: None, status: "missing".into(), expires_at_iso: String::new(), account: String::new(), credential_file: String::new(), message: "请在终端登录 B 站账号".into() });
         capture_sized(&mut app, light, &out_dir.join("22-publish-upload-compact.png"), 1180.0, 720.0)?;
     }
 
@@ -513,7 +510,6 @@ fn run() -> Result<(), String> {
         app.publish.upload_submit_pref = 0;
         app.publish.upload_submit = "app".into();
         app.publish.preflight = None;
-        app.publish.auth = Some(AuthStatus { logged_in: false, nickname: String::new(), uid: None, status: "missing".into(), expires_at_iso: String::new(), account: String::new(), credential_file: String::new(), message: "请在终端登录 B 站账号".into() });
         capture(&mut app, light, &out_dir.join("23-publish-append-light.png"))?;
     }
 
@@ -633,7 +629,7 @@ fn synthetic_subscriptions(outputs: &Path) -> Vec<Subscription> {
             name: "深夜电台 · 完整录播".into(),
             url: "https://space.bilibili.com/2132180406/lists/576913?type=season".into(),
             kind: "season".into(), mid: 2132180406, sub_id: 576913,
-            quality: "1080p".into(), download_dir: dir.clone(),
+            quality: "1080p".into(), account: "main".into(), account_id: "main".into(), download_dir: dir.clone(),
             enabled: true, baseline_done: true, seen: (0..6).map(|i| format!("BV1demo{i:07}")).collect(),
             last_checked: Some(now - chrono::Duration::minutes(12)), last_error: None, last_found: 2,
             created_at: now - chrono::Duration::days(4),
@@ -643,7 +639,7 @@ fn synthetic_subscriptions(outputs: &Path) -> Vec<Subscription> {
             name: "周五夜谈 · 切片系列".into(),
             url: "https://space.bilibili.com/1891335475/lists/5157111?type=series".into(),
             kind: "series".into(), mid: 1891335475, sub_id: 5157111,
-            quality: "best".into(), download_dir: dir,
+            quality: "best".into(), account: "main".into(), account_id: "main".into(), download_dir: dir,
             enabled: true, baseline_done: true, seen: (0..128).map(|i| format!("BV1series{i:06}")).collect(),
             last_checked: Some(now - chrono::Duration::minutes(28)), last_error: Some("读取 B 站合集/系列失败：请求超时（下轮会自动重试）".into()),
             last_found: 0, created_at: now - chrono::Duration::days(12),
@@ -760,11 +756,11 @@ fn synthetic_tasks(records: &Path, outputs: &Path) -> Vec<TaskSnapshot> {
         files: vec![format!("{out}\\深夜电台_成片.mp4")],
         title: "【弹幕版】深夜电台：把这一年聊完".into(), desc: String::new(),
         tags: "录播,电台,弹幕版".into(), tid: 171, copyright: 1, source: String::new(),
-        cover: String::new(), account: String::new(), submit: "app".into(),
+        cover: String::new(), account_id: "main".into(), account: String::new(), submit: "app".into(),
         dynamic: String::new(), no_reprint: false, only_self: false, dtime: 0, append_to: String::new(), append_only: false, line: String::new(), limit: 3,
     })));
     tasks.push(t1);
-    let upload = UploadSpec { files: vec![format!("{out}\\周五夜谈_成片.mp4")], title: "【弹幕版】周五夜谈 · 读评论".into(), desc: "由 BiliLiveLoom 自动投稿。".into(), tags: "录播,杂谈".into(), tid: 171, copyright: 1, source: String::new(), cover: String::new(), account: String::new(), submit: "app".into(), dynamic: String::new(), no_reprint: false, only_self: false, dtime: 0, append_to: String::new(), append_only: false, line: String::new(), limit: 3 };
+    let upload = UploadSpec { files: vec![format!("{out}\\周五夜谈_成片.mp4")], title: "【弹幕版】周五夜谈 · 读评论".into(), desc: "由 BiliLiveLoom 自动投稿。".into(), tags: "录播,杂谈".into(), tid: 171, copyright: 1, source: String::new(), cover: String::new(), account_id: "main".into(), account: String::new(), submit: "app".into(), dynamic: String::new(), no_reprint: false, only_self: false, dtime: 0, append_to: String::new(), append_only: false, line: String::new(), limit: 3 };
     let mut t2 = add("t-upload-0002", TaskSpec::Upload(upload), TaskStatus::Queued, 0.0, "等待执行", 1, vec!["[排队] 等待可用并发槽位"]);
     t2.automated = true;
     t2.follow_up = None;
@@ -821,7 +817,7 @@ fn synthetic_automation() -> AutomationStore {
         AutomationRule {
             id: "rule-upload".into(), name: "阿岚的电台 · 压制后自动投稿".into(), enabled: true,
             event_type: "FileClosed".into(), room_id: Some(5440), title_contains: "电台".into(),
-            action: RuleAction::Upload { title_template: "【弹幕版】{title}".into(), tid: 171, tags: "录播,电台,弹幕版".into(), copyright: 1, source: String::new(), account: String::new() },
+            action: RuleAction::Upload { title_template: "【弹幕版】{title}".into(), tid: 171, tags: "录播,电台,弹幕版".into(), copyright: 1, source: String::new(), account: String::new(), account_id: "main".into() },
             created_at: now - ChronoDuration::days(4),
         },
         AutomationRule {

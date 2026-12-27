@@ -110,6 +110,54 @@ pub fn card<R>(ui: &mut Ui<'_>, f: impl FnOnce(&mut Ui<'_>) -> R) -> R {
     .children(f)
 }
 
+/// Convert a persisted legacy backend key (for example the default in settings)
+/// or a current account id into the stable id used by new form state.
+pub fn account_choice_id(accounts: &[Account], value: &str) -> String {
+    let value = value.trim();
+    if value.is_empty() {
+        return String::new();
+    }
+    accounts
+        .iter()
+        .find(|account| {
+            account.provider == AccountProvider::Biliup
+                && (account.id == value || account.backend_key == value)
+        })
+        .map(|account| account.id.clone())
+        // Keep an unresolved legacy/stale reference visible so the caller can
+        // block submission instead of silently retargeting it (or treating it
+        // as an intentional anonymous choice).
+        .unwrap_or_else(|| value.to_string())
+}
+
+/// Shared account picker. Values are stable application account ids, never the
+/// provider key or display nickname. Credentials are never loaded into UI
+/// state. Passing an empty-label adds an explicit "do not use an account"
+/// choice.
+pub fn account_select(
+    ui: &mut Ui<'_>,
+    value: &mut String,
+    accounts: &[Account],
+    empty_label: Option<&str>,
+) -> bool {
+    let mut options: Vec<(String, String)> = Vec::new();
+    if let Some(label) = empty_label {
+        options.push((String::new(), label.to_string()));
+    }
+    for account in accounts.iter().filter(|account| account.provider == AccountProvider::Biliup) {
+        let suffix = if account.is_usable() { "" } else { "（不可用）" };
+        let uid = account
+            .uid
+            .map(|uid| format!(" · UID {uid}"))
+            .unwrap_or_default();
+        options.push((
+            account.id.clone(),
+            format!("{}{uid}{suffix}", account.display_name()),
+        ));
+    }
+    ui.select(value, &options).w_fill().changed()
+}
+
 /// A card with a 3px cobalt rail along its top edge, reserved for primary panels.
 pub fn hero_card<R>(ui: &mut Ui<'_>, f: impl FnOnce(&mut Ui<'_>) -> R) -> R {
     let t = ui.theme();

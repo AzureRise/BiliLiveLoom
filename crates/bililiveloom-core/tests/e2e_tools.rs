@@ -642,7 +642,7 @@ fn biliup_offline_auth_and_upload_validation_are_real() {
     let spec = UploadSpec {
         files: vec![root.join("missing.mp4").to_string_lossy().into()],
         title: "测试".into(), desc: String::new(), tags: "测试".into(), tid: 171, copyright: 1,
-        source: String::new(), cover: String::new(), account: String::new(), submit: "app".into(),
+        source: String::new(), cover: String::new(), account_id: String::new(), account: String::new(), submit: "app".into(),
         dynamic: String::new(), no_reprint: false, only_self: false, dtime: 0, append_to: String::new(), append_only: false, line: String::new(), limit: 3,
     };
     assert!(tasks::preflight_upload(&binary, &spec).unwrap_err().contains("不存在"));
@@ -658,7 +658,7 @@ fn biliup_offline_auth_and_upload_validation_are_real() {
     let dry_spec = UploadSpec {
         files: vec![video.to_string_lossy().into()],
         title: "干跑测试".into(), desc: "本地干跑".into(), tags: "录播".into(), tid: 171, copyright: 1,
-        source: String::new(), cover: String::new(), account: String::new(), submit: "app".into(),
+        source: String::new(), cover: String::new(), account_id: String::new(), account: String::new(), submit: "app".into(),
         dynamic: "今晚八点直播".into(), no_reprint: true, only_self: true,
         dtime: chrono::Utc::now().timestamp() + 24 * 3600,
         append_to: String::new(),
@@ -699,7 +699,7 @@ fn biliup_offline_auth_and_upload_validation_are_real() {
     let precheck_spec = UploadSpec {
         files: dry_spec.files.clone(), title: "干跑测试".into(), desc: "本地预检".into(),
         tags: "录播,测试".into(), tid: 171, copyright: 1, source: String::new(),
-        cover: String::new(), account: String::new(), submit: "app".into(),
+        cover: String::new(), account_id: String::new(), account: String::new(), submit: "app".into(),
         dynamic: String::new(), no_reprint: false, only_self: false, dtime: 0,
         append_to: String::new(), append_only: false, line: String::new(), limit: 3,
     };
@@ -736,6 +736,8 @@ fn biliup_real_bilibili_download_is_verified() {
     let task = backend.add_task(TaskSpec::Download(DownloadSpec {
         url: "https://www.bilibili.com/video/BV1GJ411x7h7".into(),
         output_dir: out_dir.to_string_lossy().into(),
+        account_id: ANONYMOUS_ACCOUNT_ID.into(),
+        account: String::new(),
         quality: "360p".into(),
         all_pages: false,
         audio_only: false,
@@ -762,6 +764,8 @@ fn biliup_real_bilibili_download_is_verified() {
     let cover_task = backend.add_task(TaskSpec::Download(DownloadSpec {
         url: "https://www.bilibili.com/video/BV1GJ411x7h7".into(),
         output_dir: cover_dir.to_string_lossy().into(),
+        account_id: ANONYMOUS_ACCOUNT_ID.into(),
+        account: String::new(),
         quality: "best".into(),
         all_pages: false,
         audio_only: false,
@@ -796,13 +800,13 @@ fn bilibili_subscription_metadata_and_baseline_are_real() {
         ("https://space.bilibili.com/1891335475/lists/5157111?type=series", "series", 1891335475_u64, 5157111_u64),
     ];
     for (url, kind, mid, sub_id) in samples {
-        let sub = backend.add_subscription(url, "360p", "").expect("subscription metadata should resolve");
+        let sub = backend.add_subscription(url, "360p", "", ANONYMOUS_ACCOUNT_ID).expect("subscription metadata should resolve");
         assert_eq!(sub.kind, kind);
         assert_eq!(sub.mid, mid);
         assert_eq!(sub.sub_id, sub_id);
         assert!(!sub.name.trim().is_empty());
         assert!(!sub.baseline_done);
-        assert!(backend.add_subscription(url, "360p", "").is_err(), "duplicate subscription must be rejected");
+        assert!(backend.add_subscription(url, "360p", "", ANONYMOUS_ACCOUNT_ID).is_err(), "duplicate subscription must be rejected");
         let baseline = backend.check_subscription(&sub.id).expect("baseline scan");
         assert!(baseline.error.is_none(), "baseline error: {:?}", baseline.error);
         assert!(baseline.baseline, "first scan must only build a baseline");

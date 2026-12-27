@@ -23,6 +23,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
         n
     };
     let webhook = app.snapshot.webhook.clone();
+    let accounts = app.snapshot.accounts.accounts.clone();
     let mut open_tasks: Option<String> = None;
     let mut hook_start = false;
     let mut hook_stop = false;
@@ -263,6 +264,13 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
     }
     if new_rule {
         app.automation.draft = RuleDraft::new(&app.snapshot.settings);
+        if app.automation.draft.upload_account.trim().is_empty() {
+            app.automation.draft.upload_account = accounts
+                .iter()
+                .find(|account| account.is_usable())
+                .map(|account| account.id.clone())
+                .unwrap_or_default();
+        }
         app.automation.editing_id = None;
         ui.open_dialog("rule.edit");
     }
@@ -311,6 +319,9 @@ fn tone_color(t: &cpui::Theme, tone: &str) -> cpui::Color {
 
 fn rule_sheet(app: &mut DesktopApp, ui: &mut Ui<'_>) {
     let title = if app.automation.editing_id.is_some() { "编辑自动化规则" } else { "新建自动化规则" };
+    let accounts = app.snapshot.accounts.accounts.clone();
+    app.automation.draft.upload_account =
+        widgets::account_choice_id(&accounts, &app.automation.draft.upload_account);
     let mut save = false;
     let mut cancel = false;
     ui.sheet("rule.edit")
@@ -393,8 +404,13 @@ fn rule_sheet(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                                 ui.field("标签（逗号分隔）").children(|ui| {
                                     ui.text_input(&mut draft.upload_tags).w_fill();
                                 });
-                                ui.field("biliup 账号（留空 = 默认）").children(|ui| {
-                                    ui.text_input(&mut draft.upload_account).w_fill();
+                                ui.field("上传账户").children(|ui| {
+                                    widgets::account_select(
+                                        ui,
+                                        &mut draft.upload_account,
+                                        &accounts,
+                                        None,
+                                    );
                                 });
                             });
                             if draft.upload_copyright == 2 {
@@ -412,6 +428,16 @@ fn rule_sheet(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                             });
                         }
                     }
+                    let rule_account_ok = draft.action_kind != RuleActionKind::Upload
+                        || accounts.iter().any(|account| {
+                            account.id == draft.upload_account && account.is_usable()
+                        });
+                    if !rule_account_ok {
+                        widgets::inline_error(
+                            ui,
+                            "上传规则需要可用的 B 站账户；请到账户页刷新或重新登录，然后重新选择。",
+                        );
+                    }
                     let preview = draft.to_rule(app.automation.editing_id.clone().unwrap_or_default());
                     match &preview {
                         Ok(rule) => {
@@ -427,7 +453,11 @@ fn rule_sheet(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                 if ui.button("取消").outline().clicked() {
                     cancel = true;
                 }
-                if ui.button("保存规则").icon(IconName::Save).primary().clicked() {
+                let rule_account_ok = app.automation.draft.action_kind != RuleActionKind::Upload
+                    || accounts.iter().any(|account| {
+                        account.id == app.automation.draft.upload_account && account.is_usable()
+                    });
+                if ui.button("保存规则").icon(IconName::Save).primary().disabled(!rule_account_ok).clicked() {
                     save = true;
                 }
             });

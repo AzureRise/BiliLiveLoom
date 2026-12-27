@@ -1,3 +1,4 @@
+pub mod accounts;
 pub mod about;
 pub mod automation;
 pub mod create;

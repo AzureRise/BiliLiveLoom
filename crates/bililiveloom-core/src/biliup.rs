@@ -151,6 +151,131 @@ pub fn check_auth(biliup: &Path, account: &str) -> Result<AuthStatus, String> {
     })
 }
 
+/// One named account as reported by `biliup auth list --json`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct ListedBiliupAccount {
+    pub name: String,
+    #[serde(default)]
+    pub active: bool,
+    #[serde(default)]
+    pub uid: Option<u64>,
+    #[serde(default)]
+    pub nickname: Option<String>,
+    #[serde(default)]
+    pub platform: Option<String>,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub expires_at: Option<i64>,
+    #[serde(default)]
+    pub expires_at_iso: Option<String>,
+    #[serde(default)]
+    pub has_access_token: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BiliupAccountListing {
+    pub items: Vec<ListedBiliupAccount>,
+    pub legacy_default_cookie: bool,
+}
+
+/// Match biliup's own safe filename rule so a display alias can never escape
+/// the provider's account directory or become an ambiguous CLI argument.
+pub fn validate_account_name(name: &str) -> Result<String, String> {
+    let name = name.trim();
+    if name.is_empty() || name.len() > 64 {
+        return Err("账户别名必须为 1–64 个字符。".into());
+    }
+    if name.starts_with('.') {
+        return Err("账户别名不能以点开头。".into());
+    }
+    if !name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err("账户别名只能使用 ASCII 字母、数字、连字符、下划线和点。".into());
+    }
+    Ok(name.to_string())
+}
+
+pub fn auth_list_args() -> Vec<String> {
+    vec!["--json".into(), "auth".into(), "list".into()]
+}
+
+pub fn auth_logout_args(account: &str) -> Result<Vec<String>, String> {
+    let account = validate_account_name(account)?;
+    Ok(vec![
+        "--json".into(),
+        "--no-interactive".into(),
+        "--yes".into(),
+        "auth".into(),
+        "logout".into(),
+        "--name".into(),
+        account,
+    ])
+}
+
+pub fn parse_account_listing(stdout: &str) -> Result<BiliupAccountListing, String> {
+    let envelope = parse_envelope(stdout)?;
+    let data = envelope
+        .get("data")
+        .ok_or_else(|| "biliup auth list 缺少 data 字段".to_string())?;
+    let items = data
+        .get("items")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "biliup auth list 缺少 items 数组".to_string())?;
+    let mut accounts = Vec::with_capacity(items.len());
+    for item in items {
+        accounts.push(
+            serde_json::from_value::<ListedBiliupAccount>(item.clone())
+                .map_err(|e| format!("biliup 账户条目格式无效：{e}"))?,
+        );
+    }
+    Ok(BiliupAccountListing {
+        items: accounts,
+        legacy_default_cookie: data
+            .get("default_cookie_fallback_exists")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    })
+}
+
+/// Read the redacted account metadata. This never asks biliup for cookie
+/// values; raw secrets stay in the provider's credential files.
+pub fn list_accounts(biliup: &Path) -> Result<BiliupAccountListing, String> {
+    let mut cmd = Command::new(biliup);
+    cmd.args(auth_list_args());
+    let (outcome, stdout, stderr) = capture(cmd)?;
+    if !outcome.success {
+        return Err(format_cli_error(&stderr, &stdout, outcome.code));
+    }
+    parse_account_listing(&stdout).map_err(|e| {
+        let detail = stderr
+            .lines()
+            .rev()
+            .find(|line| !line.trim().is_empty())
+            .unwrap_or("");
+        if detail.trim().is_empty() {
+            e
+        } else {
+            format!("{e}：{detail}")
+        }
+    })
+}
+
+/// Remove one named account through biliup. This deletes the local credential
+/// entry only; it does not try to revoke the remote Bilibili session.
+pub fn logout_account(biliup: &Path, account: &str) -> Result<(), String> {
+    let mut cmd = Command::new(biliup);
+    cmd.args(auth_logout_args(account)?);
+    let (outcome, stdout, stderr) = capture(cmd)?;
+    if !outcome.success {
+        return Err(format_cli_error(&stderr, &stdout, outcome.code));
+    }
+    parse_envelope(&stdout)?;
+    Ok(())
+}
+
 pub fn upload_args(spec: &UploadSpec, dry_run: bool) -> Result<Vec<String>, String> {
     if spec.files.is_empty() {
         return Err("至少选择一个视频文件".into());
@@ -357,9 +482,12 @@ pub fn download_args(spec: &DownloadSpec) -> Result<Vec<String>, String> {
     if !(url.starts_with("https://") || url.starts_with("http://")) {
         return Err("下载链接需以 http:// 或 https:// 开头".into());
     }
-    let mut args: Vec<String> = vec![
-        "--json".into(),
-        "--no-interactive".into(),
+    let mut args: Vec<String> = vec!["--json".into(), "--no-interactive".into()];
+    if !spec.account.trim().is_empty() {
+        args.push("--account".into());
+        args.push(spec.account.trim().to_string());
+    }
+    args.extend([
         "download".into(),
         url.to_string(),
         "--output".into(),
@@ -367,7 +495,7 @@ pub fn download_args(spec: &DownloadSpec) -> Result<Vec<String>, String> {
         Path::new(spec.output_dir.trim()).join("{title}").to_string_lossy().into_owned(),
         "--quality".into(),
         spec.quality.trim().to_string(),
-    ];
+    ]);
     if spec.all_pages {
         args.push("--all-pages".into());
     }
@@ -432,6 +560,7 @@ mod tests {
             copyright: 1,
             source: String::new(),
             cover: "C:/cover.jpg".into(),
+            account_id: String::new(),
             account: "main".into(),
             submit: "app".into(),
             dynamic: String::new(),
@@ -558,6 +687,8 @@ mod tests {
         let spec = DownloadSpec {
             url: "https://www.bilibili.com/video/BV1xx".into(),
             output_dir: "C:/下载 dir".into(),
+            account_id: String::new(),
+            account: "main".into(),
             quality: "1080p".into(),
             all_pages: true,
             audio_only: false,
@@ -567,7 +698,7 @@ mod tests {
             pages: String::new(),
         };
         let args = download_args(&spec).unwrap().join(" ");
-        assert!(args.contains("download https://www.bilibili.com/video/BV1xx --output C:/下载 dir\\{title} --quality 1080p --all-pages"));
+        assert!(args.contains("--account main download https://www.bilibili.com/video/BV1xx --output C:/下载 dir\\{title} --quality 1080p --all-pages"), "{args}");
     }
 
     #[test]
@@ -575,6 +706,8 @@ mod tests {
         let mut spec = DownloadSpec {
             url: "https://www.bilibili.com/video/BV1xx".into(),
             output_dir: "C:/下载".into(),
+            account_id: String::new(),
+            account: String::new(),
             quality: "best".into(),
             all_pages: false,
             audio_only: false,
@@ -608,6 +741,48 @@ mod tests {
     fn auth_args_include_account_only_when_set() {
         assert_eq!(auth_status_args(""), vec!["auth", "status", "--offline", "--json"]);
         assert!(auth_status_args("小号").ends_with(&["--account".into(), "小号".into()]));
+    }
+
+    #[test]
+    fn account_name_validation_matches_biliup_rules() {
+        assert_eq!(validate_account_name(" main-1_a.b ").unwrap(), "main-1_a.b");
+        assert!(validate_account_name("").is_err());
+        assert!(validate_account_name(".hidden").is_err());
+        assert!(validate_account_name("小号").is_err());
+        assert!(validate_account_name(&"a".repeat(65)).is_err());
+        assert!(validate_account_name("a/b").is_err());
+    }
+
+    #[test]
+    fn auth_listing_parses_redacted_metadata_and_legacy_flag() {
+        let json = r#"{"success":true,"data":{"active":"main","default_cookie_fallback_exists":true,"items":[{"name":"main","active":true,"uid":123,"nickname":"测试账号","platform":"Bilibili","status":"valid","expires_at":1900000000,"expires_at_iso":"2030-01-01T00:00:00Z","credential_file":"/redacted/main.json","cookie_names":["SESSDATA"],"has_access_token":true}]}}"#;
+        let listing = parse_account_listing(json).unwrap();
+        assert!(listing.legacy_default_cookie);
+        assert_eq!(listing.items.len(), 1);
+        let account = &listing.items[0];
+        assert_eq!(account.name, "main");
+        assert_eq!(account.uid, Some(123));
+        assert_eq!(account.nickname.as_deref(), Some("测试账号"));
+        assert_eq!(account.status, "valid");
+        assert!(account.active);
+        assert!(account.has_access_token);
+    }
+
+    #[test]
+    fn logout_args_are_always_non_interactive_and_explicit() {
+        assert_eq!(
+            auth_logout_args("main").unwrap(),
+            vec![
+                "--json",
+                "--no-interactive",
+                "--yes",
+                "auth",
+                "logout",
+                "--name",
+                "main"
+            ]
+        );
+        assert!(auth_logout_args("").is_err());
     }
 
     #[test]

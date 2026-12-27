@@ -1,7 +1,6 @@
 //! Worker → UI communication. Background threads never touch UI state: they
 //! return a payload, send it through a channel, then wake the event loop.
 
-use bililiveloom_core::biliup::AuthStatus;
 use bililiveloom_core::models::SyncSpec;
 use bililiveloom_core::sync::SyncPlan;
 use bililiveloom_core::Backend;
@@ -39,7 +38,6 @@ pub enum Payload {
     },
     LibraryTrash { source: String, trashed: String },
     LibraryRestore { original: String, trashed: String },
-    Auth(AuthStatus),
     Room,
     SyncPreview { spec: SyncSpec, plan: SyncPlan },
     Subscription(bililiveloom_core::models::Subscription),

@@ -1,7 +1,6 @@
 //! Durable UI drafts. Nothing here performs I/O; page code turns these drafts
 //! into core task specs and validates them through the same backend as the CLI.
 
-use bililiveloom_core::biliup::AuthStatus;
 use bililiveloom_core::models::*;
 use bililiveloom_core::sync::SyncPlan;
 use bililiveloom_core::Backend;
@@ -204,7 +203,8 @@ impl CreateForm {
             copyright: 1,
             source: String::new(),
             cover: String::new(),
-            account: self.upload_account.trim().to_string(),
+            account_id: self.upload_account.trim().to_string(),
+            account: String::new(),
             submit: "app".into(),
             dynamic: String::new(),
             no_reprint: false,
@@ -428,6 +428,36 @@ impl ToolsForm {
     }
 }
 
+pub struct AccountsForm {
+    /// ASCII alias passed to biliup's named-account store. Kept in the UI
+    /// draft until login launches; credentials are never handled here.
+    pub new_name: String,
+    pub validation_error: Option<String>,
+}
+
+impl AccountsForm {
+    pub fn new(accounts: &[Account]) -> Self {
+        Self {
+            new_name: next_account_name(accounts),
+            validation_error: None,
+        }
+    }
+}
+
+pub fn next_account_name(accounts: &[Account]) -> String {
+    for index in 1..=999 {
+        let candidate = if index == 1 {
+            "main".to_string()
+        } else {
+            format!("account-{index}")
+        };
+        if !accounts.iter().any(|account| account.backend_key == candidate) {
+            return candidate;
+        }
+    }
+    "account".into()
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PublishTab {
     Upload,
@@ -476,13 +506,13 @@ pub struct PublishForm {
     /// creating a new submission.
     pub upload_append_mode: bool,
     pub upload_append_to: String,
-    pub auth: Option<AuthStatus>,
     pub preflight: Option<String>,
     /// Spec of the currently in-flight read-only preflight; used to discard
     /// stale failures as well as stale successes after the draft changes.
     pub preflight_spec: Option<UploadSpec>,
     pub download_url: String,
     pub download_dir: String,
+    pub download_account: String,
     pub download_quality: usize,
     pub download_all_pages: bool,
     /// 0 video, 1 audio, 2 cover, 3 subtitles.
@@ -492,11 +522,13 @@ pub struct PublishForm {
     pub sub_url: String,
     pub sub_quality: usize,
     pub sub_dir: String,
+    pub sub_account: String,
     /// Inline editor for an existing subscription (quality may change without
     /// re-establishing its seen baseline).
     pub sub_edit_id: Option<String>,
     pub sub_edit_quality: usize,
     pub sub_edit_dir: String,
+    pub sub_edit_account: String,
     pub sub_edit_error: Option<String>,
     pub webdav_source: String,
     pub webdav_url: String,
@@ -558,11 +590,11 @@ impl PublishForm {
             upload_template_name: String::new(),
             upload_append_mode: false,
             upload_append_to: String::new(),
-            auth: None,
             preflight: None,
             preflight_spec: None,
             download_url: String::new(),
             download_dir: settings.downloads_dir.clone(),
+            download_account: settings.biliup_account.clone(),
             download_quality: 0,
             download_all_pages: false,
             download_mode: 0,
@@ -571,9 +603,11 @@ impl PublishForm {
             sub_url: String::new(),
             sub_quality: 0,
             sub_dir: settings.downloads_dir.clone(),
+            sub_account: settings.biliup_account.clone(),
             sub_edit_id: None,
             sub_edit_quality: 0,
             sub_edit_dir: String::new(),
+            sub_edit_account: String::new(),
             sub_edit_error: None,
             webdav_source: settings.records_dir.clone(),
             webdav_url: String::new(),
@@ -602,7 +636,8 @@ impl PublishForm {
             copyright: self.upload_copyright,
             source: self.upload_source.trim().to_string(),
             cover: if append_mode { String::new() } else { self.upload_cover.trim().to_string() },
-            account: self.upload_account.trim().to_string(),
+            account_id: self.upload_account.trim().to_string(),
+            account: String::new(),
             submit: submit_pref_label(self.upload_submit_pref).into(),
             dynamic: if append_mode { String::new() } else { self.upload_dynamic.trim().to_string() },
             no_reprint: !append_mode && self.upload_no_reprint && self.upload_copyright == 1,
@@ -672,12 +707,20 @@ impl PublishForm {
             SUB_QUALITIES.iter().position(|(q, _)| *q == sub.quality.as_str()).unwrap_or(0)
         };
         self.sub_edit_dir = sub.download_dir.clone();
+        self.sub_edit_account = if sub.account_id.is_empty() {
+            sub.account.clone()
+        } else if sub.account_id == ANONYMOUS_ACCOUNT_ID {
+            String::new()
+        } else {
+            sub.account_id.clone()
+        };
         self.sub_edit_error = None;
     }
 
     pub fn cancel_subscription_edit(&mut self) {
         self.sub_edit_id = None;
         self.sub_edit_error = None;
+        self.sub_edit_account.clear();
     }
 
     pub fn sub_edit_quality_value(&self) -> &'static str {
@@ -696,7 +739,16 @@ impl PublishForm {
         } else {
             SUB_QUALITIES.iter().position(|(q, _)| *q == sub.quality.as_str()).unwrap_or(0)
         };
-        self.sub_edit_quality != saved_index || self.sub_edit_dir.trim() != sub.download_dir.trim()
+        self.sub_edit_quality != saved_index
+            || self.sub_edit_dir.trim() != sub.download_dir.trim()
+            || self.sub_edit_account.trim()
+                != if sub.account_id.is_empty() {
+                    sub.account.trim()
+                } else if sub.account_id == ANONYMOUS_ACCOUNT_ID {
+                    ""
+                } else {
+                    sub.account_id.trim()
+                }
     }
 
     pub fn download_spec(&self) -> DownloadSpec {
@@ -705,6 +757,12 @@ impl PublishForm {
         DownloadSpec {
             url: self.download_url.trim().to_string(),
             output_dir: self.download_dir.trim().to_string(),
+            account_id: if self.download_account.trim().is_empty() {
+                ANONYMOUS_ACCOUNT_ID.into()
+            } else {
+                self.download_account.trim().to_string()
+            },
+            account: String::new(),
             quality: if is_video {
                 DOWNLOAD_QUALITIES.get(self.download_quality).copied().unwrap_or("best").to_string()
             } else if self.download_mode == 1 {
@@ -929,13 +987,13 @@ impl RuleDraft {
                 draft.sync_recursive = *recursive;
                 draft.sync_conflict = *conflict;
             }
-            RuleAction::Upload { title_template, tid, tags, copyright, source, account } => {
+            RuleAction::Upload { title_template, tid, tags, copyright, source, account, account_id } => {
                 draft.upload_title_template = title_template.clone();
                 draft.upload_tid = *tid;
                 draft.upload_tags = tags.clone();
                 draft.upload_copyright = *copyright;
                 draft.upload_source = source.clone();
-                draft.upload_account = account.clone();
+                draft.upload_account = if account_id.is_empty() { account.clone() } else { account_id.clone() };
             }
             RuleAction::Notify { title_template, body_template } => {
                 draft.notify_title_template = title_template.clone();
@@ -972,7 +1030,8 @@ impl RuleDraft {
                 tags: self.upload_tags.trim().to_string(),
                 copyright: self.upload_copyright,
                 source: self.upload_source.trim().to_string(),
-                account: self.upload_account.trim().to_string(),
+                account_id: self.upload_account.trim().to_string(),
+                account: String::new(),
             },
             RuleActionKind::Notify => RuleAction::Notify {
                 title_template: self.notify_title_template.trim().to_string(),

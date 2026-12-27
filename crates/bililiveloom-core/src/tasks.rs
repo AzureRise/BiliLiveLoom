@@ -133,6 +133,9 @@ pub(crate) fn run_task(inner: &Arc<Inner>, id: &str, spec: &TaskSpec, cancel: &C
     if let Err(err) = validate_io_targets(spec) {
         return TaskRunResult::failed(err);
     }
+    if let Err(err) = inner.validate_task_account(spec) {
+        return TaskRunResult::failed(err);
+    }
     let result = match spec {
         TaskSpec::Transcode(s) => run_transcode(inner, id, s, cancel),
         TaskSpec::Burn(s) => run_burn(inner, id, s, cancel),
@@ -1121,12 +1124,37 @@ fn collect_recent_files(dir: &Path, since: std::time::SystemTime) -> Vec<PathBuf
     out
 }
 
+/// Isolate explicitly anonymous downloads from biliup's active account and
+/// legacy cookies fallback. Named accounts rely on the explicit `--account`.
+fn configure_download_account(cmd: &mut Command, data_dir: &Path, spec: &DownloadSpec) -> Result<(), std::io::Error> {
+    if spec.account_id.trim() == ANONYMOUS_ACCOUNT_ID && spec.account.trim().is_empty() {
+        let anonymous_profile = data_dir.join("biliup-anonymous");
+        ensure_dir(&anonymous_profile)?;
+        cmd.env("BILIUP_CONFIG_DIR", &anonymous_profile);
+        // biliup also consults work_dir/cookies.json (work_dir defaults to the
+        // current directory). Run it from the empty isolated profile so an
+        // unrelated cookies.json in the app's working tree cannot authenticate
+        // an explicitly anonymous download.
+        cmd.current_dir(&anonymous_profile);
+    }
+    Ok(())
+}
+
 fn run_download(inner: &Arc<Inner>, id: &str, spec: &DownloadSpec, cancel: &CancelToken) -> Result<(Vec<String>, String), ExecError> {
     let settings = inner.settings.lock().unwrap_or_else(|p| p.into_inner()).clone();
     let binary = tools::resolve(&settings).biliup().map_err(|e| ExecError::Failed(e))?.to_path_buf();
-    let out_dir = PathBuf::from(spec.output_dir.trim());
+    let mut out_dir = PathBuf::from(spec.output_dir.trim());
     ensure_dir(&out_dir)?;
-    let args = biliup::download_args(spec)?;
+    let mut effective = spec.clone();
+    if spec.account_id.trim() == ANONYMOUS_ACCOUNT_ID && spec.account.trim().is_empty() {
+        // The child now runs from an isolated directory, so every output path
+        // handed to it must be absolute. The parent uses the same path for
+        // recent-file verification and cleanup.
+        out_dir = std::path::absolute(&out_dir)
+            .map_err(|err| ExecError::Failed(format!("无法解析匿名下载输出目录：{err}")))?;
+        effective.output_dir = out_dir.to_string_lossy().into_owned();
+    }
+    let args = biliup::download_args(&effective)?;
     let started_system = std::time::SystemTime::now() - Duration::from_secs(2);
     let started = Instant::now();
     inner.progress_task(id, 0.03, "调用 biliup 解析并下载");
@@ -1134,6 +1162,7 @@ fn run_download(inner: &Arc<Inner>, id: &str, spec: &DownloadSpec, cancel: &Canc
     inner.log_task(id, "[提示] biliup 在独立进程中下载；此任务只有完成/失败两个阶段，日志实时显示。");
     let mut cmd = Command::new(&binary);
     cmd.args(&args);
+    configure_download_account(&mut cmd, &inner.data_dir, spec)?;
     let mut stdout_buf = String::new();
     let mut stderr_tail: VecDeque<String> = VecDeque::new();
     let mut last_log = Instant::now();
@@ -1384,5 +1413,38 @@ mod tests {
         assert!(no_audio.contains("音轨有无不一致"), "{no_audio}");
         let audio_codec = merge_stream_mismatch(&[base.clone(), merge_info("h264", 1920, 1080, "opus", 30.0)]).unwrap();
         assert!(audio_codec.contains("音频编码不一致"), "{audio_codec}");
+    }
+
+    #[test]
+    fn anonymous_download_gets_an_isolated_biliup_profile_and_named_one_does_not() {
+        let dir = std::env::temp_dir().join(format!("blt-anon-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut anonymous = DownloadSpec {
+            url: "https://www.bilibili.com/video/BV1test".into(),
+            output_dir: dir.to_string_lossy().into(),
+            account_id: ANONYMOUS_ACCOUNT_ID.into(),
+            account: String::new(),
+            quality: "best".into(),
+            all_pages: false,
+            audio_only: false,
+            cover_only: false,
+            subtitle_only: false,
+            subtitle_lang: String::new(),
+            pages: String::new(),
+        };
+        let mut cmd = Command::new("biliup");
+        configure_download_account(&mut cmd, &dir, &anonymous).unwrap();
+        let profile = dir.join("biliup-anonymous");
+        let env = cmd.get_envs().find(|(key, _)| *key == "BILIUP_CONFIG_DIR").expect("anonymous profile env");
+        assert_eq!(env.1.map(Path::new), Some(profile.as_path()));
+        assert_eq!(cmd.get_current_dir(), Some(profile.as_path()), "working directory cookies must also be isolated");
+        assert!(profile.is_dir());
+
+        anonymous.account = "main".into();
+        let mut named = Command::new("biliup");
+        configure_download_account(&mut named, &dir, &anonymous).unwrap();
+        assert!(named.get_envs().all(|(key, _)| key != "BILIUP_CONFIG_DIR"));
+        assert!(named.get_current_dir().is_none());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

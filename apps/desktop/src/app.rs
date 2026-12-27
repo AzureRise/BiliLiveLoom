@@ -27,6 +27,7 @@ pub enum Page {
     Publish,
     Automation,
     Tasks,
+    Accounts,
     Settings,
     About,
 }
@@ -42,6 +43,7 @@ impl Page {
             Page::Publish => "发布中心",
             Page::Automation => "自动化",
             Page::Tasks => "任务队列",
+            Page::Accounts => "账户",
             Page::Settings => "设置",
             Page::About => "关于",
         }
@@ -56,6 +58,7 @@ impl Page {
             Page::Publish => "B 站上传、视频下载、文件同步、视频订阅与 WebDAV。",
             Page::Automation => "接住录制引擎 WebHook，把文件完成事件变成后处理动作。",
             Page::Tasks => "所有后台任务的处理进度、日志与输出位置。",
+            Page::Accounts => "统一管理用于直播录制、下载和上传的平台账户。",
             Page::Settings => "工具路径、目录、端口、通知渠道与默认参数，除注明即时生效的开关外，保存后生效。",
             Page::About => "版本、开放源码致谢，以及这一版真实支持的范围。",
         }
@@ -75,6 +78,7 @@ pub struct DesktopApp {
     pub tools: ToolsForm,
     pub publish: PublishForm,
     pub live: LiveForm,
+    pub accounts: AccountsForm,
     pub automation: AutomationForm,
     pub settings: SettingsForm,
     pub tasks: TasksForm,
@@ -85,6 +89,7 @@ pub struct DesktopApp {
     pub confirm_room_remove: Option<u32>,
     pub confirm_stop_room: Option<u32>,
     pub confirm_subscription_remove: Option<String>,
+    pub confirm_account_delete: Option<String>,
     pub confirm_upload_template_overwrite: Option<String>,
     pub confirm_upload_template_delete: Option<String>,
     pub confirm_append_upload: Option<String>,
@@ -122,6 +127,7 @@ impl DesktopApp {
             tools: ToolsForm::new(&snapshot.settings),
             publish: PublishForm::new(&snapshot.settings),
             live: LiveForm::new(),
+            accounts: AccountsForm::new(&snapshot.accounts.accounts),
             automation: AutomationForm::new(&snapshot.settings),
             settings: SettingsForm::new(&snapshot.settings),
             tasks: TasksForm::new(),
@@ -140,6 +146,7 @@ impl DesktopApp {
             confirm_room_remove: None,
             confirm_stop_room: None,
             confirm_subscription_remove: None,
+            confirm_account_delete: None,
             confirm_upload_template_overwrite: None,
             confirm_upload_template_delete: None,
             confirm_append_upload: None,
@@ -250,8 +257,6 @@ impl DesktopApp {
                         ""
                     };
                     self.async_rt.toast(toast, detail, ToastTone::Success);
-                } else if key == "publish.auth" && self.publish.auth.as_ref().is_some_and(|a| !a.logged_in) {
-                    self.async_rt.toast("尚未登录 biliup", "点击“打开登录终端”完成扫码，再检查登录态", ToastTone::Warning);
                 }
             }
             Err(err) => {
@@ -286,7 +291,8 @@ impl DesktopApp {
                 if !msg.silent {
                     let title = match key {
                         "live.add_room" => "添加直播间失败",
-                        "publish.auth" => "检查登录态失败",
+                        "accounts.refresh" => "刷新账户失败",
+                        "accounts.delete" => "删除账户失败",
                         "publish.preflight" => "上传预检未通过",
                         "publish.upload" => "加入上传队列失败",
                         "publish.download" => "加入下载队列失败",
@@ -302,7 +308,6 @@ impl DesktopApp {
                         "publish.sync_preview" => "同步预检失败",
                         "publish.sync_start" => "加入同步队列失败",
                         "library.scan" => "扫描素材库失败",
-                        "publish.login_console" => "无法打开登录终端",
                         k if k.starts_with("live.") => "直播操作失败",
                         _ => "操作失败",
                     };
@@ -380,11 +385,6 @@ impl DesktopApp {
                 }
                 self.toast("已从应用回收站还原", format!("{} · 已刷新素材目录", crate::forms::path_file_name(&original)), ToastTone::Success);
                 self.scan_library_now();
-            }
-            ("publish.auth", Payload::Auth(status)) => {
-                if status.account.trim() == self.publish.upload_account.trim() {
-                    self.publish.auth = Some(status);
-                }
             }
             ("publish.preflight", Payload::Preflight { spec, text }) => {
                 // Never label an old preflight result as approval of a draft
@@ -842,20 +842,38 @@ impl DesktopApp {
         });
     }
 
-    pub fn check_upload_auth(&mut self) {
-        let account = self.publish.upload_account.trim().to_string();
-        self.publish.preflight = None;
-        self.async_rt.spawn(self.backend.clone(), "publish.auth", false, None, move |b| {
-            b.check_biliup_auth(&account).map(Payload::Auth)
-        });
+    pub fn refresh_accounts(&mut self, silent: bool) {
+        if self.async_rt.is_pending("accounts.refresh") {
+            return;
+        }
+        self.accounts.validation_error = None;
+        self.async_rt.spawn(
+            self.backend.clone(),
+            "accounts.refresh",
+            silent,
+            if silent { None } else { Some("账户列表已刷新") },
+            |b| b.refresh_accounts().map(|_| Payload::None),
+        );
     }
 
-    pub fn open_login_console(&mut self) {
-        let account = self.publish.upload_account.trim().to_string();
-        let result = self.backend.launch_biliup_login(&account);
-        match result {
-            Ok(()) => self.toast("已打开登录终端", "在终端中扫码，完成后回到这里点“刷新登录态”", ToastTone::Info),
-            Err(err) => self.toast("无法打开登录终端", &err, ToastTone::Danger),
+    pub fn launch_account_login(&mut self) {
+        let name = self.accounts.new_name.trim().to_string();
+        match bililiveloom_core::biliup::validate_account_name(&name) {
+            Ok(name) => {
+                self.accounts.validation_error = None;
+                match self.backend.launch_account_login(&name) {
+                    Ok(_) => self.toast(
+                        "已打开 B 站登录终端",
+                        format!("在终端完成扫码后，回到账户页点击“刷新账户”。账户别名：{name}"),
+                        ToastTone::Info,
+                    ),
+                    Err(err) => self.toast("无法打开登录终端", err, ToastTone::Danger),
+                }
+            }
+            Err(err) => {
+                self.accounts.validation_error = Some(err.clone());
+                self.toast("账户别名无效", err, ToastTone::Warning);
+            }
         }
     }
 
@@ -901,8 +919,15 @@ impl DesktopApp {
             self.toast("投稿文件不可用", err.clone(), ToastTone::Warning);
             return;
         }
-        if self.publish.auth.as_ref().is_some_and(|a| !a.logged_in) {
-            self.toast("biliup 尚未登录", "请先打开登录终端完成扫码，再刷新登录态", ToastTone::Warning);
+        let account_ready = self.snapshot.accounts.accounts.iter().any(|account| {
+            account.id == spec.account_id.trim() && account.is_usable()
+        });
+        if !account_ready {
+            self.toast(
+                "上传账户不可用",
+                "请先在账户页登录可用的 B 站账号，并在上传页选择该账户",
+                ToastTone::Warning,
+            );
             return;
         }
         self.async_rt.spawn(self.backend.clone(), "publish.upload", false, Some(if append_mode { "已加入追加分 P 队列" } else { "已加入上传队列" }), move |b| {
@@ -992,12 +1017,19 @@ impl DesktopApp {
         let url = self.publish.sub_url.trim().to_string();
         let quality = self.publish.sub_quality().to_string();
         let dir = self.publish.sub_dir.trim().to_string();
+        let account = self.publish.sub_account.trim().to_string();
+        let account = if account.is_empty() {
+            ANONYMOUS_ACCOUNT_ID.to_string()
+        } else {
+            account
+        };
         if let Err(err) = bililiveloom_core::subscription::parse_subscription_url(&url) {
             self.toast("订阅链接不正确", err, ToastTone::Warning);
             return;
         }
         self.async_rt.spawn(self.backend.clone(), "publish.sub.add", false, None, move |b| {
-            b.add_subscription(&url, &quality, &dir).map(Payload::Subscription)
+            b.add_subscription(&url, &quality, &dir, &account)
+                .map(Payload::Subscription)
         });
     }
 
@@ -1076,6 +1108,9 @@ impl DesktopApp {
         // settings draft (including freshly added notification channels).
         if self.page == Page::Settings && self.settings.draft == self.snapshot.settings {
             self.settings.load(&self.snapshot.settings);
+        }
+        if self.page == Page::Accounts {
+            self.refresh_accounts(true);
         }
     }
 
@@ -1355,6 +1390,7 @@ fn sidebar(app: &mut DesktopApp, ui: &mut Ui<'_>) {
 
         nav_row(app, ui, Page::Automation, "自动化", IconName::Zap, None);
         nav_row(app, ui, Page::Tasks, "任务队列", IconName::Layers, Some(active));
+        nav_row(app, ui, Page::Accounts, "账户", IconName::User, None);
         ui.spacer();
         ui.container(Style::row().w_fill().h(1.0).bg(t.border).my(8)).children(|_| {});
         nav_row(app, ui, Page::Settings, "设置", IconName::Settings, None);
@@ -1501,6 +1537,7 @@ fn page_frame(app: &mut DesktopApp, ui: &mut Ui<'_>) {
         Page::Publish => pages::publish::show(app, ui),
         Page::Automation => pages::automation::show(app, ui),
         Page::Tasks => pages::tasks::show(app, ui),
+        Page::Accounts => pages::accounts::show(app, ui),
         Page::Settings => pages::settings::show(app, ui),
         Page::About => pages::about::show(app, ui),
     }
@@ -1508,6 +1545,44 @@ fn page_frame(app: &mut DesktopApp, ui: &mut Ui<'_>) {
 
 impl DesktopApp {
     fn draw_confirmations(&mut self, ui: &mut Ui<'_>) {
+        if let Some(id) = self.confirm_account_delete.clone() {
+            let account = self
+                .snapshot
+                .accounts
+                .accounts
+                .iter()
+                .find(|account| account.id == id)
+                .cloned();
+            if let Some(account) = account {
+                if !ui.is_dialog_open("confirm.account_delete") {
+                    ui.open_dialog("confirm.account_delete");
+                }
+                let confirmed = ui
+                    .alert_dialog(
+                        "confirm.account_delete",
+                        format!("删除 B 站账户「{}」？", account.display_name()),
+                    )
+                    .description(format!(
+                        "将从 biliup 中移除命名账户「{}」的本地凭据。不会删除直播文件、任务记录或仅保留在本机的其他数据；之后需要重新扫码登录。",
+                        account.backend_key
+                    ))
+                    .cancel("保留账户")
+                    .confirm("删除账户")
+                    .danger()
+                    .confirmed();
+                if confirmed {
+                    self.confirm_account_delete = None;
+                    let key = "accounts.delete";
+                    self.async_rt.spawn(self.backend.clone(), key, false, Some("账户已删除"), move |b| {
+                        b.delete_account(&id).map(|_| Payload::None)
+                    });
+                } else if !ui.is_dialog_open("confirm.account_delete") {
+                    self.confirm_account_delete = None;
+                }
+            } else {
+                self.confirm_account_delete = None;
+            }
+        }
         if let Some(id) = self.confirm_rule_delete.clone() {
             if !ui.is_dialog_open("confirm.rule_delete") {
                 ui.open_dialog("confirm.rule_delete");

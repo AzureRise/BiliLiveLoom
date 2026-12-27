@@ -1,0 +1,26 @@
+//! Recording domain foundation.
+//!
+//! This module is deliberately pure: it contains no threads, process handling,
+//! network access or engine integration. It defines the room pool and
+//! per-field room overrides, the recorded entities and their checked state
+//! transitions, and durable store helpers (load/save, one-time legacy room
+//! import, restart recovery). Engines and supervisors are expected to sit on
+//! top of this layer.
+
+pub mod config;
+pub mod model;
+pub mod store;
+
+pub use config::{
+    ConfigSource, EffectiveConfig, Resolved, RoomOverrides, resolve_effective_config,
+};
+pub use model::{
+    AttemptEndCause, AttemptError, AttemptState, AttemptTrigger, DanmakuCapture,
+    DanmakuCaptureState, DanmakuStopReason, EngineKind, LiveEndReason, LiveSession,
+    LiveSessionState, MediaFile, MediaFileKind, MediaFileOwner, MediaFileState,
+    RecordingAttempt, Room, TransitionError,
+};
+pub use store::{
+    FFMPEG_ROOMS_FILE, ImportReport, LegacyManagedRoom, RecoveryReport, RecordingStore,
+    SCHEMA_VERSION, STORE_DIR, STORE_FILE, StoreError, V2_ROOMS_FILE, store_path,
+};

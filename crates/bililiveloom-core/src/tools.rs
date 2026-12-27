@@ -335,7 +335,7 @@ pub fn probe(settings: &Settings) -> ToolsStatus {
 }
 
 /// Find a sibling executable for signing in through a separate console.
-pub fn launch_login_console(biliup: &Path, account: &str) -> Result<(), String> {
+pub fn launch_login_console(biliup: &Path, account: &str) -> Result<std::process::Child, String> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -348,10 +348,10 @@ pub fn launch_login_console(biliup: &Path, account: &str) -> Result<(), String> 
         }
         command_line.push_str(" && echo. && echo Login finished. You can close this window. && pause\"");
         cmd.arg(command_line);
-        cmd.creation_flags(CREATE_NEW_CONSOLE)
+        let child = cmd.creation_flags(CREATE_NEW_CONSOLE)
             .spawn()
             .map_err(|e| format!("无法打开登录终端：{e}"))?;
-        return Ok(());
+        return Ok(child);
     }
     #[cfg(not(windows))]
     {

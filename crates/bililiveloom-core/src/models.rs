@@ -481,6 +481,106 @@ impl Default for Settings {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Platform accounts
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountPlatform {
+    #[default]
+    Bilibili,
+}
+
+impl AccountPlatform {
+    pub const ALL: [(Self, &'static str); 1] = [(Self::Bilibili, "B 站")];
+
+    pub fn label(self) -> &'static str {
+        Self::ALL
+            .iter()
+            .find(|(value, _)| *value == self)
+            .map(|(_, label)| *label)
+            .unwrap_or("未知平台")
+    }
+
+    pub(crate) fn key(self) -> &'static str {
+        match self {
+            Self::Bilibili => "bilibili",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountProvider {
+    #[default]
+    Biliup,
+}
+
+impl AccountProvider {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Biliup => "biliup",
+        }
+    }
+}
+
+/// Non-secret metadata for one account. Credentials stay in the authentication
+/// provider (currently biliup and its own credential directory).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Account {
+    /// Stable application-side identifier. Tasks and settings reference this,
+    /// never a display nickname or the provider's mutable default account.
+    pub id: String,
+    #[serde(default)]
+    pub platform: AccountPlatform,
+    #[serde(default)]
+    pub provider: AccountProvider,
+    /// The provider's own stable lookup key (a named biliup account).
+    pub backend_key: String,
+    pub uid: Option<u64>,
+    #[serde(default)]
+    pub nickname: String,
+    #[serde(default)]
+    pub avatar: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub expires_at: Option<i64>,
+    #[serde(default)]
+    pub expires_at_iso: Option<String>,
+    #[serde(default)]
+    pub active: bool,
+    #[serde(default)]
+    pub has_access_token: bool,
+    #[serde(default)]
+    pub last_synced_at: Option<DateTime<Utc>>,
+}
+
+impl Account {
+    pub fn display_name(&self) -> &str {
+        if self.nickname.trim().is_empty() {
+            self.backend_key.as_str()
+        } else {
+            self.nickname.as_str()
+        }
+    }
+
+    pub fn is_usable(&self) -> bool {
+        matches!(self.status.as_str(), "valid" | "expiring_soon")
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct AccountStore {
+    #[serde(default)]
+    pub accounts: Vec<Account>,
+    /// biliup still has an unmanaged legacy `cookies.json`. It is surfaced only
+    /// as a warning; all application operations use explicit named accounts.
+    #[serde(default)]
+    pub legacy_default_cookie: bool,
+}
+
 /// Persistent metadata sidecar for one application-trash entry.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TrashMeta {
@@ -1319,6 +1419,11 @@ pub struct HotProgressSpec {
 /// Upload lines accepted by biliup 1.5.1 (`upload --line` / `video append --line`).
 pub const UPLOAD_LINES: &[&str] = &["bldsa", "cnbldsa", "andsa", "atdsa", "bda2", "cnbd", "anbd", "atbd", "tx", "cntx", "antx", "attx", "txa", "alia", "estx", "akbd"];
 
+/// Explicit anonymous download marker. It is deliberately not a UUID, so it
+/// can never collide with a managed account id. Older records with both
+/// account fields empty are *unresolved legacy defaults*, not anonymous.
+pub const ANONYMOUS_ACCOUNT_ID: &str = "anonymous";
+
 fn default_upload_limit() -> u32 {
     3
 }
@@ -1340,6 +1445,11 @@ pub struct UploadSpec {
     pub source: String,
     #[serde(default)]
     pub cover: String,
+    /// Stable application account id. New tasks must set this; `account`
+    /// carries the provider key resolved at admission and is retained for
+    /// compatibility with earlier releases.
+    #[serde(default)]
+    pub account_id: String,
     #[serde(default)]
     pub account: String,
     #[serde(default = "default_submit")]
@@ -1384,6 +1494,14 @@ fn default_submit() -> String { "app".into() }
 pub struct DownloadSpec {
     pub url: String,
     pub output_dir: String,
+    /// biliup named account. Empty explicitly requests biliup's anonymous
+    /// download path; application UI usually preselects a usable account.
+    #[serde(default)]
+    pub account: String,
+    /// Stable application account id. Empty with an empty `account` means
+    /// explicit anonymous download.
+    #[serde(default)]
+    pub account_id: String,
     #[serde(default = "default_quality")]
     pub quality: String,
     #[serde(default)]
@@ -1477,6 +1595,12 @@ pub struct Subscription {
     pub mid: u64,
     pub sub_id: u64,
     pub quality: String,
+    /// Explicit biliup account used for automatic downloads.
+    pub account: String,
+    /// Stable application account id. Empty for legacy records and for
+    /// anonymous subscriptions.
+    #[serde(default)]
+    pub account_id: String,
     /// Base download directory. A sanitized subscription-name folder is created below it.
     pub download_dir: String,
     pub enabled: bool,
@@ -1501,6 +1625,8 @@ impl Default for Subscription {
             mid: 0,
             sub_id: 0,
             quality: "best".into(),
+            account: String::new(),
+            account_id: String::new(),
             download_dir: String::new(),
             enabled: true,
             baseline_done: false,
@@ -1682,6 +1808,62 @@ impl TaskSpec {
 }
 
 #[cfg(test)]
+mod account_reference_compat_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_persisted_account_keys_deserialize_without_ids() {
+        let download: TaskSpec = serde_json::from_value(serde_json::json!({
+            "kind": "download",
+            "url": "https://www.bilibili.com/video/BV1test",
+            "output_dir": "C:/recordings",
+            "account": "main"
+        }))
+        .unwrap();
+        match download {
+            TaskSpec::Download(spec) => {
+                assert_eq!(spec.account, "main");
+                assert!(spec.account_id.is_empty());
+            }
+            _ => panic!("download expected"),
+        }
+        let upload: TaskSpec = serde_json::from_value(serde_json::json!({
+            "kind": "upload",
+            "files": ["C:/recordings/a.mp4"],
+            "title": "旧任务",
+            "account": "main"
+        }))
+        .unwrap();
+        match upload {
+            TaskSpec::Upload(spec) => {
+                assert_eq!(spec.account, "main");
+                assert!(spec.account_id.is_empty());
+            }
+            _ => panic!("upload expected"),
+        }
+        let action: RuleAction = serde_json::from_value(serde_json::json!({
+            "kind": "upload",
+            "account": "main"
+        }))
+        .unwrap();
+        match action {
+            RuleAction::Upload { account, account_id, .. } => {
+                assert_eq!(account, "main");
+                assert!(account_id.is_empty());
+            }
+            _ => panic!("upload rule expected"),
+        }
+        let subscription: Subscription = serde_json::from_value(serde_json::json!({
+            "id": "legacy",
+            "account": "main"
+        }))
+        .unwrap();
+        assert_eq!(subscription.account, "main");
+        assert!(subscription.account_id.is_empty());
+    }
+}
+
+#[cfg(test)]
 mod redaction_tests {
     use super::*;
 
@@ -1751,7 +1933,7 @@ mod redaction_tests {
             files: vec!["recording.mp4".into()],
             title: "定时投稿测试".into(),
             desc: String::new(), tags: "录播".into(), tid: 171, copyright: 1,
-            source: String::new(), cover: String::new(), account: String::new(),
+            source: String::new(), cover: String::new(), account_id: String::new(), account: String::new(),
             submit: "app".into(), dynamic: String::new(), no_reprint: false,
             only_self: false, dtime: 0, append_to: String::new(), append_only: false, line: String::new(), limit: 3,
         };
@@ -1772,7 +1954,7 @@ mod redaction_tests {
             files: vec!["C:/rec/part3.mp4".into()],
             title: String::new(), desc: String::new(), tags: String::new(), tid: 0,
             copyright: 99, source: String::new(), cover: "missing-cover.jpg".into(),
-            account: String::new(), submit: "app".into(), dynamic: "ignored".into(),
+            account_id: String::new(), account: String::new(), submit: "app".into(), dynamic: "ignored".into(),
             no_reprint: true, only_self: true, dtime: -1, append_to: "BV1GJ411x7h7".into(), append_only: true, line: String::new(), limit: 3,
         };
         // Metadata that would be invalid for a new post is deliberately ignored in append mode.
@@ -1817,7 +1999,7 @@ mod redaction_tests {
         let mut spec = UploadSpec {
             files: vec!["recording.mp4".into()],
             title: "投稿校验".into(), desc: String::new(), tags: (1..=12).map(|i| format!("标签{i}")).collect::<Vec<_>>().join(","),
-            tid: 171, copyright: 1, source: String::new(), cover: String::new(), account: String::new(),
+            tid: 171, copyright: 1, source: String::new(), cover: String::new(), account_id: String::new(), account: String::new(),
             submit: "app".into(), dynamic: String::new(), no_reprint: false, only_self: false,
             dtime: 0, append_to: String::new(), append_only: false, line: String::new(), limit: 3,
         };
@@ -2615,6 +2797,8 @@ pub enum RuleAction {
         source: String,
         #[serde(default)]
         account: String,
+        #[serde(default)]
+        account_id: String,
     },
     Notify {
         #[serde(default = "default_notify_title")]
@@ -2767,6 +2951,8 @@ pub struct AppSnapshot {
     pub revision: u64,
     pub data_dir: String,
     pub settings: Settings,
+    #[serde(default)]
+    pub accounts: AccountStore,
     pub tasks: Vec<TaskSnapshot>,
     pub presets: PresetStore,
     pub live: LiveStore,
