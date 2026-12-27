@@ -46,6 +46,9 @@ struct FfmpegActive {
     started_at: chrono::DateTime<chrono::Utc>,
     http_fallback: bool,
     started_emitted: bool,
+    /// Recording-domain entity ids for this process attempt.
+    attempt_id: String,
+    media_id: String,
 }
 
 impl Default for RecorderRuntime {
@@ -1568,6 +1571,7 @@ impl Backend {
         let mut retry_ids = Vec::new();
         let mut closed_ids = Vec::new();
         for (id, proc) in finished {
+            self.recording_finish_ffmpeg_attempt(&proc, false);
             let duration = (now() - proc.started_at).num_milliseconds().max(0) as f64 / 1000.0;
             let size = fs::metadata(&proc.output).ok().map(|m| m.len());
             let quick_failure = size.unwrap_or(0) == 0;
@@ -1587,7 +1591,7 @@ impl Backend {
             self.ffmpeg_emit_event(id, "recording.output.closed", &proc.session_id, Some(&proc.output), Some(duration), size);
         }
         for id in retry_ids {
-            if let Err(err) = self.ffmpeg_start_recording_mode(id, true) {
+            if let Err(err) = self.ffmpeg_start_recording_mode(id, true, recording::AttemptTrigger::Fallback) {
                 lock(&self.inner.recorder).cached.error = Some(format!("HTTPS 直播流失败，HTTP 回退也未成功：直播间 {id}：{err}"));
             }
         }
@@ -1615,7 +1619,7 @@ impl Backend {
                     if retries.get(&id).is_some_and(|last| (now() - *last).num_seconds() < 15) { continue; }
                     retries.insert(id, now());
                 }
-                if let Err(err) = self.ffmpeg_start_recording(id) {
+                if let Err(err) = self.ffmpeg_start_recording(id, recording::AttemptTrigger::Retry) {
                     lock(&self.inner.recorder).cached.error = Some(format!("录制结束后立即重试失败：直播间 {id}：{err}"));
                 }
             }
@@ -1632,15 +1636,16 @@ impl Backend {
         self.ffmpeg_reap_finished();
         {
             let mut active = lock(&self.inner.ffmpeg_active);
-            let mut ready: Vec<(u32, String, std::path::PathBuf)> = Vec::new();
+            let mut ready: Vec<(u32, String, std::path::PathBuf, String)> = Vec::new();
             for (id, proc) in active.iter_mut() {
                 if !proc.started_emitted && fs::metadata(&proc.output).map(|m| m.len() > 0).unwrap_or(false) {
                     proc.started_emitted = true;
-                    ready.push((*id, proc.session_id.clone(), proc.output.clone()));
+                    ready.push((*id, proc.session_id.clone(), proc.output.clone(), proc.media_id.clone()));
                 }
             }
             drop(active);
-            for (id, session_id, output) in ready {
+            for (id, session_id, output, media_id) in ready {
+                self.recording_mark_ffmpeg_writing(&media_id);
                 self.ffmpeg_emit_event(id, "recording.started", &session_id, None, None, None);
                 let save_cover = recording::EffectiveConfig::resolve(
                     &settings,
@@ -1722,7 +1727,7 @@ impl Backend {
             if let Some(info) = cache.get(&room.room_id) {
                 if ffmpeg_recorder::title_keyword_matches(&effective.title_keywords.value, &info.title) { continue; }
             }
-            match self.ffmpeg_start_recording(room.room_id) {
+            match self.ffmpeg_start_recording(room.room_id, recording::AttemptTrigger::Auto) {
                 Ok(()) => {
                     active_count += 1;
                     if effective.wait_ms.value > 0 {
@@ -1750,11 +1755,16 @@ impl Backend {
         Ok(())
     }
 
-    fn ffmpeg_start_recording(&self, room_id: u32) -> Result<(), String> {
-        self.ffmpeg_start_recording_mode(room_id, false)
+    fn ffmpeg_start_recording(&self, room_id: u32, trigger: recording::AttemptTrigger) -> Result<(), String> {
+        self.ffmpeg_start_recording_mode(room_id, false, trigger)
     }
 
-    fn ffmpeg_start_recording_mode(&self, room_id: u32, http_fallback: bool) -> Result<(), String> {
+    fn ffmpeg_start_recording_mode(
+        &self,
+        room_id: u32,
+        http_fallback: bool,
+        trigger: recording::AttemptTrigger,
+    ) -> Result<(), String> {
         if lock(&self.inner.ffmpeg_active).contains_key(&room_id) { return Ok(()); }
         lock(&self.inner.ffmpeg_manual_stop).remove(&room_id);
         let settings = lock(&self.inner.settings).clone();
@@ -1808,12 +1818,40 @@ impl Backend {
         let mut cmd = Command::new(ffmpeg);
         cmd.args(&args).stdin(Stdio::piped()).stdout(Stdio::from(log)).stderr(Stdio::from(log_err));
         crate::process::hide_console(&mut cmd);
-        let child = cmd.spawn().map_err(|err| format!("无法启动 FFmpeg 录制进程：{err}"))?;
+        let mut child = cmd.spawn().map_err(|err| format!("无法启动 FFmpeg 录制进程：{err}"))?;
         let session_id = uuid::Uuid::new_v4().to_string();
+        let started_at = now();
+        let room_name = if info.uname.trim().is_empty() { managed.name.clone() } else { info.uname.clone() };
+        let title = if info.title.trim().is_empty() { managed.title.clone() } else { info.title.clone() };
+        let (attempt_id, media_id) = match self.recording_begin_ffmpeg_attempt(
+            room_id,
+            &session_id,
+            &output,
+            Path::new(&effective.records_dir.value),
+            &room_name,
+            &title,
+            trigger,
+            started_at,
+        ) {
+            Ok(ids) => ids,
+            Err(err) => {
+                recorder::stop_child_tree(&mut child);
+                return Err(format!("无法创建录制领域会话，已停止录制进程：{err}"));
+            }
+        };
         {
             let mut active = lock(&self.inner.ffmpeg_active);
             if active.contains_key(&room_id) { return Ok(()); }
-            active.insert(room_id, FfmpegActive { child, output: output.clone(), session_id: session_id.clone(), started_at: now(), http_fallback, started_emitted: false });
+            active.insert(room_id, FfmpegActive {
+                child,
+                output: output.clone(),
+                session_id: session_id.clone(),
+                started_at,
+                http_fallback,
+                started_emitted: false,
+                attempt_id,
+                media_id,
+            });
         }
         self.ffmpeg_update_cached();
         self.inner.bump();
@@ -1834,6 +1872,7 @@ impl Backend {
         for (id, proc) in entries { ids.push(id); procs.push(proc); }
         stop_active_gracefully(&mut procs, Duration::from_secs(5));
         for (id, proc) in ids.into_iter().zip(procs.into_iter()) {
+            self.recording_finish_ffmpeg_attempt(&proc, true);
             let duration = (now() - proc.started_at).num_milliseconds().max(0) as f64 / 1000.0;
             let size = fs::metadata(&proc.output).ok().map(|m| m.len());
             self.ffmpeg_emit_event(id, "recording.output.closed", &proc.session_id, Some(&proc.output), Some(duration), size);
@@ -2105,6 +2144,208 @@ impl Backend {
         Ok(())
     }
 
+    /// Start a recording-domain attempt for a freshly spawned FFmpeg process.
+    /// The legacy supervisor still owns scheduling/events; these entities give
+    /// sessions, attempts and media a durable, validated representation.
+    #[allow(clippy::too_many_arguments)]
+    fn recording_begin_ffmpeg_attempt(
+        &self,
+        room_id: u32,
+        session_id: &str,
+        output: &Path,
+        records_root: &Path,
+        room_name: &str,
+        title: &str,
+        trigger: recording::AttemptTrigger,
+        started_at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(String, String), String> {
+        let mut guard = lock(&self.inner.recording_store);
+        let Some(store) = guard.as_mut() else {
+            return Err("录制领域存储未加载".into());
+        };
+        if store
+            .sessions
+            .iter()
+            .any(|session| session.room_id == room_id && !session.state.is_terminal())
+        {
+            return Err(format!("直播间 {room_id} 已有未结束的录制会话"));
+        }
+        let mut next = store.clone();
+        let attempt_id = uuid::Uuid::new_v4().to_string();
+        let media_id = uuid::Uuid::new_v4().to_string();
+        let seq = next
+            .attempts
+            .iter()
+            .filter(|attempt| attempt.room_id == room_id)
+            .count()
+            .saturating_add(1) as u32;
+        let mut session = recording::LiveSession::start(session_id.to_string(), room_id, started_at);
+        session.room_name = room_name.to_string();
+        session.title = title.to_string();
+        let mut attempt = recording::RecordingAttempt::new(
+            attempt_id.clone(),
+            session_id,
+            room_id,
+            seq,
+            trigger,
+            recording::EngineKind::Ffmpeg,
+            started_at,
+        );
+        attempt.mark_running(started_at).map_err(|err| err.to_string())?;
+        let relative = output
+            .strip_prefix(records_root)
+            .unwrap_or(output)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let media = recording::MediaFile::new(
+            media_id.clone(),
+            session_id,
+            recording::MediaFileOwner::attempt(attempt_id.clone()),
+            recording::MediaFileKind::Video,
+            output.to_string_lossy().into_owned(),
+            relative,
+            started_at,
+        );
+        session.attempts.push(attempt_id.clone());
+        session.media_files.push(media_id.clone());
+        next.sessions.push(session);
+        next.attempts.push(attempt);
+        next.media_files.push(media);
+        next.save(&self.inner.data_dir).map_err(|err| err.to_string())?;
+        *store = next;
+        Ok((attempt_id, media_id))
+    }
+
+    fn recording_mark_ffmpeg_writing(&self, media_id: &str) {
+        let error = {
+            let mut guard = lock(&self.inner.recording_store);
+            let Some(store) = guard.as_mut() else { return };
+            let mut next = store.clone();
+            let Some(media) = next.media_files.iter_mut().find(|media| media.id == media_id) else {
+                return;
+            };
+            if media.state != recording::MediaFileState::Opening {
+                return;
+            }
+            if let Err(err) = media.mark_writing() {
+                Some(format!("更新录制媒体状态失败：{err}"))
+            } else if let Err(err) = next.save(&self.inner.data_dir) {
+                Some(format!("保存录制媒体状态失败：{err}"))
+            } else {
+                *store = next;
+                None
+            }
+        };
+        if let Some(err) = error {
+            self.inner.note_error(err);
+        }
+    }
+
+    /// Finish the domain entities for an exited/stopped FFmpeg process. File
+    /// size decides between a completed attempt and a no-media failure.
+    fn recording_finish_ffmpeg_attempt(&self, proc: &FfmpegActive, user_stopped: bool) {
+        let stamp = now();
+        let size = fs::metadata(&proc.output).ok().map(|meta| meta.len()).unwrap_or(0);
+        let duration = (stamp - proc.started_at).num_milliseconds().max(0) as f64 / 1000.0;
+        let interrupted = self.inner.shutting_down.load(Ordering::SeqCst);
+        let mut guard = lock(&self.inner.recording_store);
+        let Some(store) = guard.as_mut() else { return };
+        let mut next = store.clone();
+        let mut problems: Vec<String> = Vec::new();
+        if let Some(media) = next.media_files.iter_mut().find(|media| media.id == proc.media_id) {
+            if !media.state.is_terminal() {
+                if matches!(
+                    media.state,
+                    recording::MediaFileState::Opening | recording::MediaFileState::Writing
+                ) {
+                    if let Err(err) = media.begin_finalizing() {
+                        problems.push(format!("媒体文件无法进入校验阶段：{err}"));
+                    }
+                }
+                if size > 0 {
+                    if let Err(err) = media.close(stamp, size, Some(duration)) {
+                        problems.push(format!("媒体文件无法关闭：{err}"));
+                    }
+                } else if let Err(err) = media.fail(stamp, "录制进程退出时没有生成有效文件") {
+                    problems.push(format!("空媒体文件无法标记失败：{err}"));
+                }
+            }
+        } else {
+            problems.push("找不到本次尝试的媒体文件记录".into());
+        }
+        if let Some(attempt) = next.attempts.iter_mut().find(|attempt| attempt.id == proc.attempt_id) {
+            let cause = if interrupted {
+                recording::AttemptEndCause::Interrupted
+            } else if user_stopped {
+                recording::AttemptEndCause::UserStopped
+            } else if size > 0 {
+                recording::AttemptEndCause::EngineExited
+            } else {
+                recording::AttemptEndCause::NoMedia
+            };
+            let mut run = || -> Result<(), recording::TransitionError> {
+                if user_stopped && attempt.state == recording::AttemptState::Running {
+                    attempt.request_stop()?;
+                }
+                if matches!(
+                    attempt.state,
+                    recording::AttemptState::Running | recording::AttemptState::Stopping
+                ) {
+                    attempt.begin_finalizing(cause, stamp)?;
+                }
+                if attempt.state == recording::AttemptState::Finalizing {
+                    if size > 0 {
+                        attempt.complete(1, stamp)?;
+                    } else {
+                        attempt.fail(
+                            cause,
+                            recording::AttemptError::new("录制进程退出时没有生成有效文件", false),
+                            stamp,
+                        )?;
+                    }
+                }
+                Ok(())
+            };
+            if let Err(err) = run() {
+                problems.push(format!("录制尝试状态无法结束：{err}"));
+            }
+        } else {
+            problems.push("找不到本次尝试记录".into());
+        }
+        if let Some(session) = next.sessions.iter_mut().find(|session| session.id == proc.session_id) {
+            if !session.state.is_terminal() {
+                let reason = if interrupted {
+                    recording::LiveEndReason::Interrupted
+                } else if user_stopped {
+                    recording::LiveEndReason::UserStopped
+                } else if size > 0 {
+                    recording::LiveEndReason::Offline
+                } else {
+                    recording::LiveEndReason::Interrupted
+                };
+                if let Err(err) = session.end(reason, stamp) {
+                    problems.push(format!("录制会话无法结束：{err}"));
+                }
+            }
+        } else {
+            problems.push("找不到本次录制会话记录".into());
+        }
+        if problems.is_empty() {
+            if let Err(err) = next.save(&self.inner.data_dir) {
+                problems.push(format!("保存录制实体失败：{err}"));
+            }
+            *store = next;
+        }
+        drop(guard);
+        if !problems.is_empty() {
+            self.inner.note_error(format!(
+                "更新录制会话 {} 失败：{}",
+                proc.session_id,
+                problems.join("；")
+            ));
+        }
+    }
+
     fn ffmpeg_add_room(&self, reference: &str, auto_record: bool) -> Result<RecorderRoom, String> {
         let room_id = parse_room_reference(reference)?;
         let info = fetch_room_info(room_id).ok();
@@ -2287,7 +2528,7 @@ impl Backend {
             if !lock(&self.inner.ffmpeg_rooms).iter().any(|r| r.room_id == room_id) {
                 return Err(format!("FFmpeg 录制引擎中没有直播间 {room_id}"));
             }
-            return self.ffmpeg_start_recording(room_id);
+            return self.ffmpeg_start_recording(room_id, recording::AttemptTrigger::Manual);
         }
         let client = self.ensure_recorder_client()?;
         client.start_recording(room_id)?;
@@ -4613,6 +4854,104 @@ mod tests {
         let err = b.set_room_overrides(5440, invalid).unwrap_err();
         assert!(err.contains("无效") || err.contains("检查"), "{err}");
         assert_eq!(b.room_overrides(5440), Some(requested), "invalid config must not replace the saved overrides");
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ffmpeg_attempts_record_sessions_media_and_failures_in_the_domain_store() {
+        let (b, dir) = backend();
+        {
+            let mut guard = lock(&b.inner.recording_store);
+            let store = guard.as_mut().unwrap();
+            store.rooms.push(recording::Room::new(5440, true, now()));
+            store.save(&b.inner.data_dir).unwrap();
+        }
+        let records = dir.join("records");
+        std::fs::create_dir_all(&records).unwrap();
+        let output = records.join("attempt.mp4");
+        let started = now();
+        let session_id = "session-domain-1".to_string();
+        let (attempt_id, media_id) = b
+            .recording_begin_ffmpeg_attempt(
+                5440,
+                &session_id,
+                &output,
+                &records,
+                "主播",
+                "标题",
+                recording::AttemptTrigger::Auto,
+                started,
+            )
+            .unwrap();
+        std::fs::write(&output, vec![7u8; 128]).unwrap();
+        b.recording_mark_ffmpeg_writing(&media_id);
+        let mut proc = FfmpegActive {
+            child: Command::new("cmd").args(["/C", "exit", "0"]).spawn().unwrap(),
+            output: output.clone(),
+            session_id: session_id.clone(),
+            started_at: started,
+            http_fallback: false,
+            started_emitted: true,
+            attempt_id: attempt_id.clone(),
+            media_id: media_id.clone(),
+        };
+        let _ = proc.child.wait();
+        b.recording_finish_ffmpeg_attempt(&proc, false);
+        let snap = b.snapshot();
+        let session = snap.recording.sessions.iter().find(|session| session.id == session_id).unwrap();
+        assert_eq!(session.state, recording::LiveSessionState::Ended);
+        assert_eq!(session.end_reason, Some(recording::LiveEndReason::Offline));
+        assert_eq!(session.attempts, vec![attempt_id.clone()]);
+        let attempt = snap.recording.attempts.iter().find(|attempt| attempt.id == attempt_id).unwrap();
+        assert_eq!(attempt.state, recording::AttemptState::Completed);
+        assert_eq!(attempt.engine, recording::EngineKind::Ffmpeg);
+        assert_eq!(attempt.trigger, recording::AttemptTrigger::Auto);
+        let media = snap.recording.media_files.iter().find(|media| media.id == media_id).unwrap();
+        assert_eq!(media.state, recording::MediaFileState::Closed);
+        assert_eq!(media.size_bytes, 128);
+        assert_eq!(media.relative_path, "attempt.mp4");
+        assert_eq!(media.owner, recording::MediaFileOwner::attempt(attempt_id));
+        assert_eq!(media.kind, recording::MediaFileKind::Video);
+
+        // A failed process leaves a durable failure, and a later process can
+        // start a fresh session for the same room without an open-session leak.
+        let empty_output = records.join("empty.mp4");
+        let failed_session = "session-domain-2".to_string();
+        let failed_started = now();
+        let (failed_attempt, failed_media) = b
+            .recording_begin_ffmpeg_attempt(
+                5440,
+                &failed_session,
+                &empty_output,
+                &records,
+                "主播",
+                "标题",
+                recording::AttemptTrigger::Retry,
+                failed_started,
+            )
+            .unwrap();
+        let mut failed_proc = FfmpegActive {
+            child: Command::new("cmd").args(["/C", "exit", "0"]).spawn().unwrap(),
+            output: empty_output,
+            session_id: failed_session.clone(),
+            started_at: failed_started,
+            http_fallback: false,
+            started_emitted: true,
+            attempt_id: failed_attempt.clone(),
+            media_id: failed_media.clone(),
+        };
+        let _ = failed_proc.child.wait();
+        b.recording_finish_ffmpeg_attempt(&failed_proc, false);
+        let snap = b.snapshot();
+        let failed_session_record = snap.recording.sessions.iter().find(|session| session.id == failed_session).unwrap();
+        assert_eq!(failed_session_record.end_reason, Some(recording::LiveEndReason::Interrupted));
+        let failed_attempt_record = snap.recording.attempts.iter().find(|attempt| attempt.id == failed_attempt).unwrap();
+        assert_eq!(failed_attempt_record.state, recording::AttemptState::Failed);
+        assert_eq!(failed_attempt_record.end_cause, Some(recording::AttemptEndCause::NoMedia));
+        let failed_media_record = snap.recording.media_files.iter().find(|media| media.id == failed_media).unwrap();
+        assert_eq!(failed_media_record.state, recording::MediaFileState::Failed);
         b.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
