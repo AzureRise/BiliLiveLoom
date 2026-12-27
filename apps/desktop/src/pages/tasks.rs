@@ -93,7 +93,6 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                 ui.text(format!("{} / {}", filtered.len(), tasks.len())).text_sm().muted();
             });
             if paused {
-                widgets::hint(ui, "队列已暂停：正在运行的任务会继续完成，排队中的任务不会启动。点击右上角“继续队列”恢复（暂停只对本次运行有效）。");
             }
         });
 
@@ -113,7 +112,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                 if filtered.is_empty() {
                     ui.container(Style::column().w_fill().h_fill().items_center().justify_center().p(24)).children(|ui| {
                         if tasks.is_empty() {
-                            widgets::empty_block(ui, IconName::Layers, "还没有任务", "从创作台或媒体工具提交任务，它们会按顺序出现在这里。", None);
+                            widgets::empty_block(ui, IconName::Layers, "还没有任务", "从工作台或媒体处理提交任务，它们会按顺序出现在这里。", None);
                         } else {
                             widgets::empty_block(ui, IconName::Search, "没有符合条件的任务", "换一个关键词、类型或状态筛选。", None);
                         }
@@ -168,7 +167,6 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
             .children(|ui| {
                 let Some(task) = &selected else {
                     ui.heading("任务详情");
-                    widgets::hint(ui, "从左侧选择一条任务。这里会显示进度、错误、输出文件、完整日志，以及重试和诊断导出。");
                     return;
                 };
                 ui.row().w_fill().items_start().gap(8).children(|ui| {
@@ -376,7 +374,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
         app.async_rt.toast("路径已复制到剪贴板", "", ToastTone::Info);
     }
     if let Some(spec) = create_burn {
-        app.create.tab = crate::forms::CreateTab::Encode;
+        app.create.tab = crate::forms::CreateTab::Ffmpeg;
         app.use_in_create(&spec.input, Some(&spec.subtitle));
         app.create.encode = spec.encode;
         app.create.danmaku = spec.danmaku;

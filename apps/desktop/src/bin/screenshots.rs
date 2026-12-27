@@ -49,7 +49,6 @@ fn run() -> Result<(), String> {
     // Prepare a clean workspace before opening the app.
     let mut settings = Settings::for_dir(&data_dir);
     settings.auto_start_webhook = false;
-    settings.auto_start_recorder = false;
     settings.max_concurrent = 2;
     settings.recorder_api_port = 23971;
     settings.webhook_port = 23972;
@@ -57,7 +56,7 @@ fn run() -> Result<(), String> {
     fs::write(data_dir.join("settings.json"), serde_json::to_vec_pretty(&settings).unwrap()).map_err(|e| e.to_string())?;
     unsafe { std::env::set_var("BLT_DATA_DIR", &data_dir); }
     unsafe { std::env::set_var("BLT_NO_AUTO_RECORDER", "1"); }
-    let mut app = DesktopApp::new()?;
+    let mut app = DesktopApp::new_with_startup(false)?;
     let (light, dark) = theme::themes();
 
     // Warm up the CPUI context (layout cache, fonts) before patching display state.
@@ -127,10 +126,10 @@ fn run() -> Result<(), String> {
         app.create.upload_title = "【弹幕版】深夜电台：把这一年聊完".into();
         app.create.upload_tags = "录播,电台,弹幕版".into();
         app.create.upload_tid = 171;
-        app.create.tab = CreateTab::Encode;
+        app.create.tab = CreateTab::Basic;
         capture(&mut app, light, &out_dir.join("03-create-light.png"))?;
         // 26 Burn advanced options: hot-progress overlay enabled.
-        app.create.tab = CreateTab::Range;
+        app.create.tab = CreateTab::Basic;
         app.create.burn_hot_progress = true;
         app.create.burn_hot_progress_interval = 10.0;
         app.create.burn_hot_progress_height = 60;
@@ -146,6 +145,8 @@ fn run() -> Result<(), String> {
         app.applied_appearance = AppearancePref::Dark;
         app.settings.draft.appearance = AppearancePref::Dark;
         app.page = Page::Tools;
+        app.sidebar_media_open = true;
+        app.sidebar_tools_open = true;
         app.tools.tab = ToolsTab::HotProgress;
         app.tools.last_tab = ToolsTab::HotProgress;
         app.tools.input = records.join("5440").join("深夜电台_20261226.xml").to_string_lossy().into_owned();
@@ -262,7 +263,6 @@ fn run() -> Result<(), String> {
         app.applied_appearance = AppearancePref::Dark;
         app.settings.draft.appearance = AppearancePref::Dark;
         app.automation.tab = AutomationTab::Events;
-        app.automation.selected_event = Some("evt-0004".into());
         app.page = Page::Automation;
         capture(&mut app, dark, &out_dir.join("11-automation-events-dark.png"))?;
     }
@@ -443,8 +443,11 @@ fn run() -> Result<(), String> {
         app.applied_appearance = AppearancePref::Light;
         app.settings.load(&app.snapshot.settings);
         app.settings.tab = SettingsTab::Recorder;
+        app.settings.recorder_tab = 0;
         app.page = Page::Settings;
         capture_sized(&mut app, light, &out_dir.join("30-recorder-settings-light.png"), 1440.0, 2200.0)?;
+        app.settings.recorder_tab = 1;
+        capture_sized(&mut app, light, &out_dir.join("32-recorder-bilibili-light.png"), 1440.0, 1200.0)?;
     }
 
     // 31 Live recording page with the FFmpeg engine selected (no global start button).

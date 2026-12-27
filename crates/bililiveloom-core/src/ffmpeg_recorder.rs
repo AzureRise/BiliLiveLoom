@@ -246,12 +246,6 @@ pub fn handling_time_allows(start: &str, end: &str, local_now: DateTime<Local>) 
     if start < end { now >= start && now < end } else { now >= start || now < end }
 }
 
-/// Whether an active FFmpeg recording should be cut for the unified segment
-/// length (minutes). 0 disables automatic time-based segmentation.
-pub fn segment_time_due(elapsed_secs: i64, segment_minutes: u32) -> bool {
-    segment_minutes > 0 && elapsed_secs >= i64::from(segment_minutes) * 60
-}
-
 /// Download a room cover next to the recording output. Public Bilibili CDN
 /// image; best-effort, failures are reported to the caller/log only.
 pub fn download_cover(url: &str, destination: &Path) -> Result<(), String> {
@@ -445,10 +439,5 @@ mod tests {
         assert!(handling_time_allows("22:00", "02:00", at(1, 59)));
         assert!(!handling_time_allows("22:00", "02:00", at(2, 0)));
         assert!(!handling_time_allows("bad", "02:00", at(1, 0)));
-        assert!(!segment_time_due(59, 1));
-        assert!(segment_time_due(60, 1));
-        assert!(!segment_time_due(3599, 60));
-        assert!(segment_time_due(3600, 60));
-        assert!(!segment_time_due(99999, 0));
     }
 }

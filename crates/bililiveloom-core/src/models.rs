@@ -11,10 +11,6 @@ pub fn now() -> DateTime<Utc> {
     Utc::now()
 }
 
-pub fn timestamp_slug() -> String {
-    now().format("%Y%m%d-%H%M%S").to_string()
-}
-
 // ---------------------------------------------------------------------------
 // Preferences
 // ---------------------------------------------------------------------------
@@ -211,16 +207,8 @@ pub struct Settings {
     pub recorder_max_concurrent: u32,
     #[serde(default = "default_recorder_wait_ms")]
     pub recorder_wait_ms: u64,
-    /// Segment length in minutes (0 = off). FFmpeg closes the active output
-    /// when the limit is reached and the supervisor opens the next segment.
-    #[serde(default)]
-    pub recorder_segment_minutes: u32,
-    #[serde(default)]
-    pub recorder_segment_on_title_change: bool,
     #[serde(default)]
     pub recorder_save_cover: bool,
-    #[serde(default)]
-    pub recorder_convert_to_mp4: bool,
     #[serde(default)]
     pub recorder_quality_retry: u32,
     #[serde(default = "default_true")]
@@ -235,10 +223,6 @@ pub struct Settings {
     pub recorder_danmaku_gift: bool,
     #[serde(default = "default_true")]
     pub recorder_danmaku_guard: bool,
-    #[serde(default)]
-    pub recorder_use_server_timestamp: bool,
-    #[serde(default)]
-    pub recorder_danmaku_stats: bool,
     #[serde(default)]
     pub recorder_only_audio: bool,
     #[serde(default)]
@@ -281,8 +265,16 @@ pub struct Settings {
     /// are ignored before entering the event ledger / automation rules.
     #[serde(default)]
     pub webhook_blacklist: String,
-    pub auto_start_recorder: bool,
     pub monitor_interval_secs: u64,
+    /// Per-Bilibili recording timing overrides. 0 means inherit the global
+    /// setting of the same name (`monitor_interval_secs`,
+    /// `recorder_max_concurrent`, `recorder_wait_ms`).
+    #[serde(default)]
+    pub bili_monitor_interval_secs: u64,
+    #[serde(default)]
+    pub bili_recorder_max_concurrent: u32,
+    #[serde(default)]
+    pub bili_recorder_wait_ms: u64,
     /// How often enabled Bilibili series/season subscriptions are checked.
     pub subscription_check_minutes: u64,
     pub notify_webhook_url: String,
@@ -390,6 +382,8 @@ impl Settings {
         if self.recorder_record_mode.trim().is_empty() {
             self.recorder_record_mode = default_recorder_record_mode();
         }
+        // `bili_*` overrides default to 0 (inherit global settings) via serde
+        // `#[serde(default)]`; leave any configured value untouched.
     }
 
     /// Copy safe for issue reports/diagnostics: webhook URLs and channel
@@ -438,10 +432,7 @@ impl Default for Settings {
             recorder_name_rule: default_recorder_name_rule(),
             recorder_max_concurrent: default_recorder_max_concurrent(),
             recorder_wait_ms: default_recorder_wait_ms(),
-            recorder_segment_minutes: 0,
-            recorder_segment_on_title_change: false,
             recorder_save_cover: false,
-            recorder_convert_to_mp4: false,
             recorder_quality_retry: 0,
             recorder_record_retry_immediately: true,
             recorder_danmaku: false,
@@ -449,8 +440,6 @@ impl Default for Settings {
             recorder_danmaku_superchat: true,
             recorder_danmaku_gift: false,
             recorder_danmaku_guard: true,
-            recorder_use_server_timestamp: false,
-            recorder_danmaku_stats: false,
             recorder_only_audio: false,
             recorder_custom_host: String::new(),
             recorder_title_keywords: String::new(),
@@ -471,8 +460,10 @@ impl Default for Settings {
             auto_start_webhook: true,
             webhook_allow_external_files: false,
             webhook_blacklist: String::new(),
-            auto_start_recorder: false,
             monitor_interval_secs: 15,
+            bili_monitor_interval_secs: 0,
+            bili_recorder_max_concurrent: 0,
+            bili_recorder_wait_ms: 0,
             subscription_check_minutes: 60,
             notify_webhook_url: String::new(),
             notify_task_finished: false,

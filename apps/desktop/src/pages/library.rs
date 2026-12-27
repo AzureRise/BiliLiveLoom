@@ -70,7 +70,6 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                     }
                 });
                 if trash_entries.is_empty() {
-                    widgets::hint(ui, "回收站为空。移到应用回收站的文件会保存在数据目录 library-trash；只有带原始位置记录的条目可在此一键还原。");
                 } else {
                     for entry in trash_entries.iter().take(30) {
                         ui.row().w_fill().gap(8).items_center().children(|ui| {
@@ -285,8 +284,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                 widgets::card(ui, |ui| {
                     match &selected {
                         None => {
-                            widgets::section_header(ui, "素材详情", "从左侧表格选中一个文件");
-                            widgets::hint(ui, "这里会显示时长、分辨率、编码与用于后续处理的快捷操作。双击不参与，选择后可点下方按钮。");
+                            widgets::section_header(ui, "素材详情", "");
                         }
                         Some(f) => {
                             ui.row().w_fill().items_start().gap(8).children(|ui| {
@@ -352,7 +350,6 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                             if let Some(err) = app.library.rename_error.clone() {
                                 widgets::inline_error(ui, &err);
                             }
-                            widgets::hint(ui, "仅重命名这一个文件，不移动目录、不覆盖同名文件；需含扩展名。正在被占用时会失败；已加入任务/队列的路径与已打开的输出不会自动更新。");
                             if ui.button("移到应用回收站…").icon(IconName::Trash).danger().ghost().small().disabled(app.library.trash_pending).aria_label(format!("移到应用回收站：{}", f.name)).clicked() {
                                 app.confirm_library_trash = Some(f.path.clone());
                             }

@@ -543,7 +543,7 @@ mod tests {
         std::fs::create_dir_all(&rec).unwrap();
         let video = rec.join("录播.mp4");
         std::fs::write(&video, b"video").unwrap();
-        let mut settings = Settings::for_dir(&root);
+        let settings = Settings::for_dir(&root);
         std::fs::create_dir_all(&settings.output_dir).unwrap();
         let ev = event("录播.mp4");
         let r = rule(RuleAction::Transcode { encode: EncodeOptions::default() });

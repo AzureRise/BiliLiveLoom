@@ -168,25 +168,6 @@ pub fn into_string(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
-/// Copy a single file to `destination` via a sibling temp file and atomic publish.
-pub fn copy_file_atomic(source: &Path, destination: &Path) -> io::Result<u64> {
-    let parent = destination.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)?;
-    let temp = parent.join(format!(
-        ".blt-copy-{}.tmp",
-        uuid::Uuid::new_v4().simple()
-    ));
-    let result = (|| {
-        let bytes = fs::copy(source, &temp)?;
-        replace_file(&temp, destination)?;
-        Ok(bytes)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temp);
-    }
-    result
-}
-
 fn comparable_absolute(path: &Path) -> PathBuf {
     if let Ok(canon) = fs::canonicalize(path) {
         return canon;
@@ -223,18 +204,6 @@ pub fn check_output_not_input(output: &Path, inputs: &[&Path]) -> Result<(), Str
                 input.display()
             ));
         }
-    }
-    Ok(())
-}
-
-pub fn is_dangerous_sync(source: &Path, destination: &Path) -> Result<(), String> {
-    let src = fs::canonicalize(source).unwrap_or_else(|_| source.to_path_buf());
-    let dst = fs::canonicalize(destination).unwrap_or_else(|_| destination.to_path_buf());
-    if src == dst {
-        return Err("同步目标不能与源相同".into());
-    }
-    if source.is_dir() && dst.starts_with(&src) {
-        return Err("同步目标不能位于源目录内部".into());
     }
     Ok(())
 }

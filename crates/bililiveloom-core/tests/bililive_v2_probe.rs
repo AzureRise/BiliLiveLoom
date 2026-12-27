@@ -33,8 +33,6 @@ fn probe_bililive_v2_engine_api_and_room_mirror() {
     settings.recorder_quality = 25000;
     settings.recorder_stream_codec = RecorderStreamCodec::Avc;
     settings.recorder_name_rule = "{owner}/{year}-{month}-{date} {hour}-{min}-{sec}-{title}".into();
-    settings.recorder_segment_minutes = 30;
-    settings.recorder_segment_on_title_change = true;
     settings.recorder_save_cover = true;
     settings.recorder_danmaku = true;
     settings.recorder_danmaku_gift = true;

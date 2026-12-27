@@ -1,4 +1,5 @@
-//! Small shared presentation pieces built only from CPUI primitives.
+//! Shared presentation primitives for the "Signal Deck" visual language.
+//! Flat cool surfaces, crisp 5/7/12px radii, cobalt actions and coral on-air.
 
 use crate::theme;
 use bililiveloom_core::models::*;
@@ -16,31 +17,32 @@ pub enum Tone {
     Live,
 }
 
+/// Small square-ish status tag. Always carries text; colour is never the only cue.
 pub fn badge(ui: &mut Ui<'_>, text: impl std::fmt::Display, tone: Tone) {
-    match tone {
-        Tone::Neutral => { ui.badge(text); }
-        Tone::Accent => {
-            let t = ui.theme();
-            let bg = theme::accent_badge_bg(&t);
-            ui.container(Style::row().px(8).py(2).items_center().bg(bg).rounded(9999.0)).children(|ui| {
-                ui.text(text).text_sm().font_medium().text_color(t.accent);
-            });
+    let t = ui.theme();
+    let (bg, fg, live_dot) = match tone {
+        Tone::Neutral => (theme::neutral_badge_bg(&t), t.muted_foreground, false),
+        Tone::Accent => (theme::accent_badge_bg(&t), t.accent, false),
+        Tone::Success => (t.success.alpha(if t.is_dark() { 0.16 } else { 0.11 }), t.success, false),
+        Tone::Warning => (t.warning.alpha(if t.is_dark() { 0.16 } else { 0.12 }), t.warning, false),
+        Tone::Danger => (t.danger.alpha(if t.is_dark() { 0.16 } else { 0.10 }), t.danger, false),
+        Tone::Live => (theme::live_bg(&t), theme::live_color(&t), true),
+    };
+    ui.container(
+        Style::row().px(8).py(2).gap(5).items_center().bg(bg).rounded(t.radius_sm),
+    )
+    .children(|ui| {
+        if live_dot {
+            dot(ui, fg, 6.0);
         }
-        Tone::Success => { ui.badge(text).success(); }
-        Tone::Warning => { ui.badge(text).warning(); }
-        Tone::Danger => { ui.badge(text).danger(); }
-        Tone::Live => {
-            // The built-in tones are semantic; on-air gets a custom tinted pill
-            // so it stays distinct from errors and warnings.
-            let t = ui.theme();
-            let bg = theme::live_bg(&t);
-            let fg = theme::live_color(&t);
-            ui.container(Style::row().px(8).py(2).gap(5).items_center().bg(bg).rounded(9999.0)).children(|ui| {
-                dot(ui, fg, 6.0);
-                ui.text(text).text_sm().font_medium().text_color(fg);
-            });
-        }
-    }
+        ui.text(text).text_sm().font_medium().text_color(fg);
+    });
+}
+
+/// Small cobalt kicker for section numbering, page index and labels.
+pub fn kicker(ui: &mut Ui<'_>, text: impl std::fmt::Display) {
+    let t = ui.theme();
+    ui.text(text).text_size(11.0).font_semibold().text_color(t.accent);
 }
 
 /// 20px preview chip for a `#RRGGBB` hex color; invalid values show the border color.
@@ -49,20 +51,13 @@ pub fn color_swatch(ui: &mut Ui<'_>, text: &str) {
         .map(|[r, g, b]| Color::hex(((r as u32) << 16) | ((g as u32) << 8) | b as u32))
         .unwrap_or_else(|_| ui.theme().border);
     ui.canvas(20, 20).paint(move |p| {
-        p.rounded(Rect::new(1.0, 1.0, 18.0, 18.0), 5.0, color);
+        p.rounded(Rect::new(1.0, 1.0, 18.0, 18.0), 4.0, color);
     });
 }
 
 pub fn dot(ui: &mut Ui<'_>, color: Color, size: f32) {
     ui.canvas(size, size).paint(move |p| {
         p.rounded(Rect::new(0.0, 0.0, size, size), size / 2.0, color);
-    });
-}
-
-pub fn status_line(ui: &mut Ui<'_>, color: Color, text: impl std::fmt::Display) {
-    ui.row().gap(7).items_center().children(|ui| {
-        dot(ui, color, 7.0);
-        ui.text(text).text_sm();
     });
 }
 
@@ -78,7 +73,7 @@ pub fn page_header(
 ) {
     ui.row().w_fill().items_end().gap(16).children(|ui| {
         ui.column().w_fill().gap(4).children(|ui| {
-            ui.title(title);
+            ui.text(title).text_size(22.0).font_semibold();
             ui.text(subtitle).muted();
         });
         ui.row().gap(8).items_center().children(right);
@@ -86,8 +81,15 @@ pub fn page_header(
 }
 
 pub fn section_header(ui: &mut Ui<'_>, title: &str, description: &str) {
-    ui.column().w_fill().gap(2).children(|ui| {
-        ui.heading(title);
+    let t = ui.theme();
+    let accent = t.accent;
+    ui.column().w_fill().gap(3).children(|ui| {
+        ui.row().w_fill().items_center().gap(9).children(|ui| {
+            ui.canvas(3.0, 16.0).paint(move |p| {
+                p.rounded(Rect::new(0.0, 0.0, 3.0, 16.0), 1.5, accent);
+            });
+            ui.text(title).font_semibold().text_size(15.0);
+        });
         if !description.is_empty() {
             ui.text(description).text_sm().muted();
         }
@@ -99,13 +101,29 @@ pub fn card<R>(ui: &mut Ui<'_>, f: impl FnOnce(&mut Ui<'_>) -> R) -> R {
     ui.container(
         Style::column()
             .w_fill()
-            .p(18)
+            .p(16)
             .gap(12)
             .bg(t.surface)
             .border(1, t.border)
             .rounded(t.radius_lg),
     )
     .children(f)
+}
+
+/// A card with a 3px cobalt rail along its top edge, reserved for primary panels.
+pub fn hero_card<R>(ui: &mut Ui<'_>, f: impl FnOnce(&mut Ui<'_>) -> R) -> R {
+    let t = ui.theme();
+    ui.container(
+        Style::column()
+            .w_fill()
+            .bg(t.surface)
+            .border(1, t.border)
+            .rounded(t.radius_lg),
+    )
+    .children(|ui| {
+        ui.container(Style::row().w_fill().h(3.0).bg(t.accent).rounded_t(t.radius_lg - 1.0)).children(|_| {});
+        ui.container(Style::column().w_fill().px(16).pb(16).pt(14).gap(12)).children(f)
+    })
 }
 
 pub fn inset<R>(ui: &mut Ui<'_>, f: impl FnOnce(&mut Ui<'_>) -> R) -> R {
@@ -127,12 +145,13 @@ pub fn action_card<R>(
     f: impl FnOnce(&mut Ui<'_>) -> R,
 ) -> (R, bool) {
     let t = ui.theme();
+    let accent = t.accent;
     let style = Style::column()
         .w_fill()
         .p(14)
         .gap(7)
         .bg(if selected { theme::accent_soft(&t) } else { t.surface })
-        .border(1, if selected { t.accent } else { t.border })
+        .border(1, if selected { accent } else { t.border })
         .rounded(t.radius);
     let (inner, response) = ui
         .container(style)
@@ -141,17 +160,18 @@ pub fn action_card<R>(
     if response.hovered() {
         ui.set_cursor(cpui::CursorIcon::Pointer);
     }
+    let _ = accent;
     (inner, response.clicked())
 }
 
 /// A slim status strip cell, not a standalone hero metric card.
 pub fn stat_cell(ui: &mut Ui<'_>, label: &str, value: impl std::fmt::Display, detail: &str, tone: Option<Color>) {
     ui.column().w_fill().min_w(130.0).gap(3).children(|ui| {
-        ui.text(label).text_sm().muted();
+        ui.text(label).text_size(11.5).font_medium().muted();
         if let Some(color) = tone {
-            ui.heading(value.to_string()).text_color(color);
+            ui.text(value.to_string()).text_size(23.0).font_semibold().text_color(color);
         } else {
-            ui.heading(value.to_string());
+            ui.text(value.to_string()).text_size(23.0).font_semibold();
         }
         if !detail.is_empty() {
             ui.text(detail).text_sm().muted();
@@ -159,21 +179,32 @@ pub fn stat_cell(ui: &mut Ui<'_>, label: &str, value: impl std::fmt::Display, de
     });
 }
 
+/// 1px vertical hairline between stat cells.
+pub fn stat_divider(ui: &mut Ui<'_>) {
+    let t = ui.theme();
+    ui.canvas(1.0, 52.0).paint(move |p| {
+        let (w, h) = p.size();
+        p.rounded(Rect::new(0.0, 0.0, w, h), 0.0, t.border);
+    });
+}
+
+/// Brand mark: cobalt tile with three offset signal bars and a coral live dot.
 pub fn brand_mark(ui: &mut Ui<'_>, size: f32) {
     let t = ui.theme();
     let accent = t.accent;
     let fg = t.accent_foreground;
+    let live = theme::live_color(&t);
     ui.canvas(size, size).paint(move |p| {
-        p.rounded(Rect::new(0.0, 0.0, size, size), size * 0.28, accent);
-        let cx = size * 0.28;
+        p.rounded(Rect::new(0.0, 0.0, size, size), size * 0.22, accent);
+        let pad = size * 0.22;
+        let bar_h = size * 0.11;
         let gap = size * 0.17;
-        let bar = size * 0.105;
-        for (i, h) in [0.38_f32, 0.62, 0.46].into_iter().enumerate() {
-            let bh = size * h;
-            let x = cx + i as f32 * gap - bar / 2.0;
-            let y = (size - bh) / 2.0;
-            p.rounded(Rect::new(x, y, bar, bh), bar / 2.0, fg);
+        for (i, w) in [0.48_f32, 0.34, 0.24].into_iter().enumerate() {
+            let y = pad + i as f32 * gap;
+            p.rounded(Rect::new(pad, y, size * w, bar_h), bar_h / 2.0, fg);
         }
+        let d = size * 0.15;
+        p.rounded(Rect::new(size - pad - d, pad, d, d), d / 2.0, live);
     });
 }
 
@@ -193,9 +224,48 @@ pub fn path_picker(
     });
 }
 
-pub fn small_file_button(ui: &mut Ui<'_>, label: &str, icon: IconName, key: &'static str, dialog: FileDialog) {
-    if ui.button(label).icon(icon).outline().small().clicked() {
-        ui.show_file_dialog(key, dialog);
+/// Shared dashed file drop zone used by the workbench, media processing/tools
+/// and publish upload. Clicking it opens the supplied file dialog; dragging files
+/// onto the window is handled by the application shell.
+pub fn file_drop_zone(
+    ui: &mut Ui<'_>,
+    title: &str,
+    description: &str,
+    chips: &[String],
+    dialog_key: &'static str,
+    dialog: FileDialog,
+) {
+    let t = ui.theme();
+    let (_, response) = ui
+        .container(
+            Style::column()
+                .w_fill()
+                .p(22)
+                .gap(8)
+                .items_center()
+                .bg(theme::inset_bg(&t))
+                .border_dashed()
+                .border(1, t.border_strong)
+                .rounded(t.radius_lg),
+        )
+        .hover(|s| s.border(1, t.accent))
+        .children_with_response(|ui| {
+            ui.icon(IconName::Upload).size(22.0).text_color(t.accent);
+            ui.text(title).font_semibold();
+            hint(ui, description);
+            if !chips.is_empty() {
+                ui.row().w_fill().justify_center().gap(8).items_center().children(|ui| {
+                    for chip in chips {
+                        badge(ui, chip, Tone::Accent);
+                    }
+                });
+            }
+        });
+    if response.hovered() {
+        ui.set_cursor(cpui::CursorIcon::Pointer);
+    }
+    if response.clicked() {
+        ui.show_file_dialog(dialog_key, dialog);
     }
 }
 
@@ -416,8 +486,8 @@ pub fn empty_block(
 /// A simple wrapped row of key/value chips for a task summary rail.
 pub fn summary_row(ui: &mut Ui<'_>, label: &str, value: impl std::fmt::Display) {
     ui.row().w_fill().gap(12).items_start().children(|ui| {
-        ui.text(label).text_sm().muted().w(86);
-        ui.text(value).text_sm().w_fill();
+        ui.text(label).text_sm().muted().w(86).truncate();
+        ui.text(value).text_sm().w_fill().truncate();
     });
 }
 

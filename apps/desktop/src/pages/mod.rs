@@ -17,7 +17,7 @@ pub fn page_scroll(
     f: impl FnOnce(&mut Ui<'_>),
 ) {
     ui.scroll().fill().children(|ui| {
-        ui.container(Style::column().w_fill().px(26).py(22).gap(18)).children(f);
+        ui.container(Style::column().w_fill().px(20).py(10).gap(12)).children(f);
     });
 }
 

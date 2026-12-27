@@ -4,28 +4,13 @@ use crate::forms::{AutomationTab, RuleActionKind, RuleDraft};
 use crate::pages;
 use crate::widgets;
 use bililiveloom_core::models::*;
-use cpui::{FileDialog, IconName, Style, Ui};
+use cpui::{FileDialog, IconName, Ui};
 
 pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
     if app.sheet_rule_open {
         app.sheet_rule_open = false;
         ui.open_dialog("rule.edit");
     }
-    // Keep selection valid for event details.
-    let events = {
-        let mut e = app.snapshot.live.events.clone();
-        e.sort_by(|a, b| b.received_at.cmp(&a.received_at));
-        e
-    };
-    if app.automation.selected_event.is_none()
-        || !events.iter().any(|e| Some(&e.id) == app.automation.selected_event.as_ref())
-    {
-        app.automation.selected_event = events.first().map(|e| e.id.clone());
-    }
-    let selected_event = events
-        .iter()
-        .find(|e| Some(&e.id) == app.automation.selected_event.as_ref())
-        .cloned();
     let rules = app.snapshot.automation.rules.clone();
     let runs = {
         let mut r = app.snapshot.automation.runs.clone();
@@ -41,6 +26,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
     let mut open_tasks: Option<String> = None;
     let mut hook_start = false;
     let mut hook_stop = false;
+    let mut save_hook_settings = false;
     let mut new_rule = false;
     let mut edit_rule: Option<AutomationRule> = None;
     let mut delete_rule: Option<String> = None;
@@ -48,7 +34,6 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
     let mut mark_read = false;
     let mut clear_read = false;
     let mut clear_runs = false;
-    let mut selected_event_click: Option<String> = None;
 
     pages::page_scroll(ui, |ui| {
         pages::page_header(ui, "自动化", app.page.subtitle(), |ui| {
@@ -70,13 +55,12 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                     ui.row().w_fill().gap(10).items_center().children(|ui| {
                         let t = ui.theme();
                         widgets::dot(ui, if webhook.running { t.success } else { t.warning }, 8.0);
-                        ui.text(if webhook.running { format!("WebHook 正在监听 {} · 已接收 {} 个事件", webhook.address, webhook.received) } else { "WebHook 接收器未监听：真实录播姬事件不会进入规则".into() }).text_sm();
+                        ui.text(if webhook.running { format!("WebHook 正在监听 {} · 已接收 {} 个事件", webhook.address, webhook.received) } else { "WebHook 接收器未监听：录播姬与 FFmpeg 录制事件不会进入规则".into() }).text_sm();
                         ui.spacer();
                         if ui.button("查看事件").ghost().small().clicked() {
                             app.automation.tab = AutomationTab::Events;
                         }
                     });
-                    widgets::hint(ui, "规则只由新到的 WebHook 事件触发，不会回扫已有文件；同一条规则对同一个事件只处理一次。可监听文件完成、直播结束或任意事件。");
                 });
                 if rules.is_empty() {
                     widgets::inset(ui, |ui| {
@@ -107,7 +91,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                                         }
                                     });
                                     let event = match rule.event_type.as_str() {
-                                        "" => "任意录播姬事件",
+                                        "" => "任意 WebHook 事件",
                                         "FileClosed" => "录制文件完成（FileClosed）",
                                         "StreamEnded" => "直播结束（StreamEnded）",
                                         other => other,
@@ -153,9 +137,8 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                     if let Some(err) = &webhook.last_error {
                         widgets::hint(ui, format!("最近一次被拒绝的原因：{err}"));
                     }
-                    widgets::hint(ui, "接收器只在本机监听，自动兼容录播姬新旧事件格式并按事件 ID 去重。启动录播姬时会把地址写入它的 WebHook 设置，同时保留其他工具的端点。");
-                    let custom_endpoint = webhook.address.replace("/webhook/biloliverecorder", "/webhook/custom");
-                    let blrec_endpoint = webhook.address.replace("/webhook/biloliverecorder", "/webhook/blrec");
+                    let custom_endpoint = webhook.address.replace("/webhook/bililiverecorder", "/webhook/custom");
+                    let blrec_endpoint = webhook.address.replace("/webhook/bililiverecorder", "/webhook/blrec");
                     ui.row().w_fill().gap(8).items_center().children(|ui| {
                         ui.text("custom").text_sm().muted();
                         ui.text(custom_endpoint.clone()).text_sm().mono().w_fill().truncate();
@@ -166,81 +149,23 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                         ui.text(blrec_endpoint.clone()).text_sm().mono().w_fill().truncate();
                         if ui.button("复制 blrec").small().ghost().clicked() { ui.copy_text(&blrec_endpoint); }
                     });
-                    widgets::hint(ui, "custom：FileOpening / FileClosed / FileError，filePath、roomId；开始/结束另需 time、title、username。blrec：VideoFileCreatedEvent / VideoFileCompletedEvent，data.path、data.room_id、date；可选 title/uname。");
-                    widgets::hint(ui, format!("默认仅接受录制工作目录内文件；外部绝对路径当前{}（设置 → 录制、自动化与投稿 → 允许 custom/blrec 引用外部绝对路径，高风险）。", if app.settings.draft.webhook_allow_external_files { "已允许" } else { "未允许" }));
                 });
-                if events.is_empty() {
-                    widgets::inset(ui, |ui| {
-                        widgets::empty_block(ui, IconName::Inbox, "还没有收到事件", "保持接收器运行，然后在录播姬中开始录制或完成一次录制。也可以从外部向上面的 WebHook 地址 POST 一个测试 JSON。", None);
-                    });
-                } else {
-                    ui.row().w_fill().gap(16).items_start().children(|ui| {
-                        ui.column().w(390.0).gap(8).children(|ui| {
-                            widgets::section_header(ui, "最近事件", &format!("显示最近 {} / {} 条", events.len().min(100), events.len()));
-                            for event in events.iter().take(100) {
-                                let selected = app.automation.selected_event.as_deref() == Some(event.id.as_str());
-                                let _ = widgets::action_card(ui, selected, |ui| {
-                                    ui.row().w_fill().gap(6).items_center().children(|ui| {
-                                        widgets::badge(ui, event.label(), event_tone(event));
-                                        ui.text(&event.room_name).text_sm().muted().w_fill().truncate();
-                                        ui.text(widgets::ago(event.received_at)).text_sm().muted();
-                                        if ui.button(if selected { "当前" } else { "查看" }).small().ghost().clicked() {
-                                            selected_event_click = Some(event.id.clone());
-                                        }
-                                    });
-                                    ui.text(if event.title.trim().is_empty() { "(无标题)" } else { &event.title }).font_medium().truncate();
-                                    if let Some(rel) = &event.relative_path {
-                                        ui.text(rel).text_sm().muted().truncate();
-                                    }
-                                });
-                            }
+                widgets::card(ui, |ui| {
+                    widgets::section_header(ui, "WebHook 设置", "");
+                    ui.grid(260.0).w_fill().gap(12).children(|ui| {
+                        ui.field("接收端口").children(|ui| {
+                            ui.number_input(&mut app.settings.draft.webhook_port, 1024_u16..=65535).w_fill();
                         });
-                        ui.column().w_fill().gap(12).children(|ui| {
-                            widgets::card(ui, |ui| {
-                                match &selected_event {
-                                    None => widgets::hint(ui, "选择左侧事件查看详情。"),
-                                    Some(ev) => {
-                                        ui.row().w_fill().items_start().gap(10).children(|ui| {
-                                            ui.column().w_fill().gap(3).children(|ui| {
-                                                ui.heading(format!("{} · {}", ev.label(), ev.raw_type));
-                                                ui.text(format!("{} · 直播间 {} · {}", ev.room_name, ev.room_id.map(|r| r.to_string()).unwrap_or_else(|| "—".into()), widgets::full_time(ev.received_at))).text_sm().muted();
-                                            });
-                                            if ui.button("复制原始 JSON").icon(IconName::Copy).outline().small().clicked() {
-                                                if let Ok(text) = serde_json::to_string_pretty(&ev.raw) {
-                                                    ui.copy_text(text);
-                                                }
-                                            }
-                                        });
-                                        if let Some(rel) = &ev.relative_path {
-                                            widgets::summary_row(ui, "相对路径", rel);
-                                        }
-                                        if let Some(size) = ev.file_size {
-                                            widgets::summary_row(ui, "文件大小", human_size(size));
-                                        }
-                                        if let Some(dur) = ev.duration_seconds {
-                                            widgets::summary_row(ui, "媒体时长", human_duration(dur));
-                                        }
-                                        if let Some(session) = &ev.session_id {
-                                            widgets::summary_row(ui, "SessionId", session);
-                                        }
-                                        ui.separator();
-                                        let raw_text = serde_json::to_string_pretty(&ev.raw).unwrap_or_default();
-                                        let lines: Vec<String> = raw_text.lines().take(220).map(|l| l.chars().take(500).collect()).collect();
-                                        ui.container(Style::column().w_fill().h(300.0).p(12).bg(ui.theme().muted).rounded(ui.theme().radius)).children(|ui| {
-                                            ui.scroll().fill().children(|ui| {
-                                                ui.column().w_fill().gap(2).children(|ui| {
-                                                    for line in &lines {
-                                                        ui.text(line.clone()).text_sm().mono();
-                                                    }
-                                                });
-                                            });
-                                        });
-                                    }
-                                }
-                            });
+                        ui.field("黑名单（直播间号，逗号分隔；* 为全部）").children(|ui| {
+                            ui.text_input(&mut app.settings.draft.webhook_blacklist).w_fill().placeholder("例如：123456,5440（* 忽略全部事件）");
                         });
                     });
-                }
+                    ui.switch(&mut app.settings.draft.auto_start_webhook, "启用 WebHook 接收器（应用启动时自动开始监听）");
+                    ui.switch(&mut app.settings.draft.webhook_allow_external_files, "允许 custom / blrec WebHook 引用录制目录之外的绝对文件路径（高风险）");
+                    if ui.button("保存 WebHook 设置").icon(IconName::Save).outline().small().clicked() {
+                        save_hook_settings = true;
+                    }
+                });
             }
             AutomationTab::Runs => {
                 widgets::card(ui, |ui| {
@@ -323,9 +248,6 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
         }
     });
 
-    if let Some(id) = selected_event_click {
-        app.automation.selected_event = Some(id);
-    }
     if let Some((id, enabled)) = toggle_rule {
         if let Err(err) = app.backend.set_rule_enabled(&id, enabled) {
             app.async_rt.toast("更新规则状态失败", err, ToastTone::Danger);
@@ -354,6 +276,17 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
         app.backend.stop_webhook();
         app.async_rt.toast("WebHook 接收器已停止", "", ToastTone::Info);
     }
+    if save_hook_settings {
+        let mut settings = app.snapshot.settings.clone();
+        settings.webhook_port = app.settings.draft.webhook_port;
+        settings.webhook_blacklist = app.settings.draft.webhook_blacklist.clone();
+        settings.auto_start_webhook = app.settings.draft.auto_start_webhook;
+        settings.webhook_allow_external_files = app.settings.draft.webhook_allow_external_files;
+        match app.backend.save_settings(settings) {
+            Ok(()) => app.async_rt.toast("WebHook 设置已保存", "", ToastTone::Success),
+            Err(err) => app.async_rt.toast("保存 WebHook 设置失败", err, ToastTone::Danger),
+        }
+    }
     if mark_read { app.backend.mark_notifications_read(); }
     if clear_read { app.backend.clear_read_notifications(); }
     if clear_runs { app.backend.clear_automation_runs(); }
@@ -365,15 +298,6 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
     }
 
     rule_sheet(app, ui);
-}
-
-fn event_tone(event: &WebhookEvent) -> widgets::Tone {
-    match event.event_type.as_str() {
-        "FileClosed" | "FileOpening" | "SessionStarted" => widgets::Tone::Success,
-        "StreamEnded" | "SessionEnded" => widgets::Tone::Neutral,
-        _ if event.event_type.contains("fail") || event.event_type.contains("stall") => widgets::Tone::Danger,
-        _ => widgets::Tone::Accent,
-    }
 }
 
 fn tone_color(t: &cpui::Theme, tone: &str) -> cpui::Color {
@@ -391,7 +315,7 @@ fn rule_sheet(app: &mut DesktopApp, ui: &mut Ui<'_>) {
     let mut cancel = false;
     ui.sheet("rule.edit")
         .title(title)
-        .description("规则只响应录播姬 WebHook；不会扫描已存在的文件。")
+        .description("规则响应录播姬与 FFmpeg 内部 WebHook 事件；不会扫描已存在的文件。")
         .size(560.0)
         .children(|ui| {
             ui.scroll().fill().children(|ui| {
@@ -406,7 +330,7 @@ fn rule_sheet(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                         let options: Vec<(String, &str)> = vec![
                             ("FileClosed".into(), "录制文件完成（FileClosed）"),
                             ("StreamEnded".into(), "直播结束（StreamEnded）"),
-                            (String::new(), "任意录播姬事件（谨慎使用）"),
+                            (String::new(), "任意 WebHook 事件（谨慎使用）"),
                         ];
                         let mut value = draft.event_type.clone();
                         if ui.select(&mut value, &options).w_fill().changed() {
@@ -427,18 +351,15 @@ fn rule_sheet(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                     });
                     match draft.action_kind {
                         RuleActionKind::Transcode => {
-                            widgets::hint(ui, "录制文件完成后，转码为 H.264/AAC MP4，输出到已配置的输出目录，文件名加“-转码”并自动避重。");
                             widgets::encode_fields(ui, &mut draft.encode, true);
                         }
                         RuleActionKind::Burn => {
-                            widgets::hint(ui, "自动查找与录制文件同名的 XML / ASS / SSA / SRT 弹幕或字幕；XML 使用默认弹幕样式。找不到字幕时规则运行记录会明确失败。");
                             if draft.burn_encode.encoder.is_copy() {
                                 draft.burn_encode = EncodeOptions::default();
                             }
                             widgets::encode_fields(ui, &mut draft.burn_encode, false);
                         }
                         RuleActionKind::Sync => {
-                            widgets::hint(ui, "把录制文件所在的整个目录增量同步到目标；目标里已有的额外文件不会被删除。");
                             ui.field("同步目标目录").children(|ui| {
                                 widgets::path_picker(
                                     ui,
@@ -459,7 +380,6 @@ fn rule_sheet(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                             });
                         }
                         RuleActionKind::Upload => {
-                            widgets::hint(ui, "自动投稿使用 biliup，需要可用的登录凭据。标题模板变量：单花括号取事件字段 {title}/{room_id}/{room_name}/{file}/{file_name}/{stem}/{relative_path}/{time}（当前 UTC RFC3339）；兼容上游双花括号 {{title}}、{{user}}=主播名、{{roomId}}、{{filename}}，以及事件发生时间的本地日期 {{now}}=YYYY.MM.DD、{{yyyy}}/{{MM}}/{{dd}}/{{HH}}/{{mm}}/{{ss}}。未知变量原样保留；标题超过 80 字截断，空则回退事件标题。");
                             ui.field("标题模板").children(|ui| {
                                 ui.text_input(&mut draft.upload_title_template).w_fill().placeholder("{title}");
                             });
@@ -484,7 +404,6 @@ fn rule_sheet(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                             }
                         }
                         RuleActionKind::Notify => {
-                            widgets::hint(ui, "通知会写入应用内收件箱，并发送给设置→通知渠道里所有启用的渠道（Telegram、Server 酱、ntfy、企业微信、钉钉、Bark、邮件 SMTP、通用 WebHook），以及旧版出站 WebHook（如已填写）。此动作不受“任务结束时发送”开关影响；失败会在运行记录里注明。支持 {title}、{room_name}、{file_name} 等占位符。");
                             ui.field("通知标题模板").children(|ui| {
                                 ui.text_input(&mut draft.notify_title_template).w_fill();
                             });

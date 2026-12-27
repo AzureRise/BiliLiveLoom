@@ -17,7 +17,6 @@ fn probe_ffmpeg_engine_real_recording() {
     settings.ffmpeg_path = std::env::var("BLT_FFMPEG").unwrap_or_default();
     settings.ffprobe_path = std::env::var("BLT_FFPROBE").unwrap_or_default();
     settings.monitor_interval_secs = 5;
-    settings.recorder_convert_to_mp4 = true;
     settings.recorder_save_cover = true;
     std::fs::write(dir.join("settings.json"), serde_json::to_vec_pretty(&settings).unwrap()).unwrap();
     let backend = Backend::open(&dir).unwrap();

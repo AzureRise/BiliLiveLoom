@@ -4,15 +4,15 @@
 //! is a .NET apphost that serves a local Kestrel HTTP API under `/api/*` and
 //! `/graphql`, while recording into the workspace directory given to `run`.
 
-use crate::models::{RecorderEngine, RecorderRoom, RecorderStreamCodec, Settings};
+use crate::backend::resolve_recorder_timing;
+use crate::models::{RecorderRoom, RecorderStreamCodec, Settings};
 use crate::process::hide_console;
 use serde_json::{Value, json};
 use std::fs::{self, OpenOptions};
 use std::io::Read;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 #[derive(Debug, Clone)]
 pub struct RecorderClient {
@@ -132,11 +132,6 @@ impl RecorderClient {
         fields.push(opt_str("optionalFileNameRecordTemplate", &v2_name_template(&settings.recorder_name_rule)));
         let raw = settings.recorder_record_mode.eq_ignore_ascii_case("raw");
         fields.push(opt_enum("optionalRecordMode", if raw { "RAW_DATA" } else { "STANDARD" }));
-        fields.push(opt_enum("optionalCuttingMode", if settings.recorder_segment_minutes > 0 { "BY_TIME" } else { "DISABLED" }));
-        if settings.recorder_segment_minutes > 0 {
-            fields.push(opt_u32("optionalCuttingNumber", settings.recorder_segment_minutes));
-        }
-        fields.push(opt_bool("optionalCuttingByTitle", settings.recorder_segment_on_title_change));
         fields.push(opt_bool("optionalSaveStreamCover", settings.recorder_save_cover));
         fields.push(opt_bool("optionalRecordDanmaku", settings.recorder_danmaku));
         fields.push(opt_bool("optionalRecordDanmakuRaw", settings.recorder_danmaku_raw));
@@ -147,7 +142,8 @@ impl RecorderClient {
         fields.push(opt_bool("optionalFlvProcessorDisableSplitOnH264AnnexB", settings.recorder_flv_disable_split_annex_b));
         fields.push(opt_bool("optionalFlvWriteMetadata", settings.recorder_flv_write_metadata));
         fields.push(opt_str("optionalTitleFilterPatterns", &v2_title_filter_patterns(&settings.recorder_title_keywords)));
-        fields.push(opt_u32("optionalTimingCheckInterval", settings.monitor_interval_secs.clamp(5, 3600) as u32));
+        let timing = resolve_recorder_timing(settings);
+        fields.push(opt_u32("optionalTimingCheckInterval", timing.interval_secs.clamp(5, 3600) as u32));
         self.set_config_fields(&fields).map_err(|e| format!("应用录播姬 v2 录制参数失败：{e}"))?;
         Ok(())
     }
@@ -436,17 +432,6 @@ pub fn spawn_recorder(
     cmd.spawn().map_err(|e| format!("无法启动录播姬 v2 {}：{e}", binary.display()))
 }
 
-pub fn wait_ready(client: &RecorderClient, timeout: Duration) -> bool {
-    let started = Instant::now();
-    while started.elapsed() < timeout {
-        if client.ping() {
-            return true;
-        }
-        thread::sleep(Duration::from_millis(120));
-    }
-    false
-}
-
 pub fn stop_child_tree(child: &mut Child) {
     #[cfg(windows)]
     {
@@ -482,6 +467,7 @@ pub fn read_log_tail(path: &Path, max_lines: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::RecorderEngine;
 
     #[test]
     fn rooms_parser_accepts_v2_rest_projection() {

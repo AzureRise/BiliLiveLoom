@@ -9,7 +9,7 @@ use crate::fsutil::{ensure_dir, read_json_or_default, write_json};
 use crate::media::MediaInfo;
 use crate::models::*;
 use crate::notifications;
-use crate::process::{CancelToken, capture};
+use crate::process::CancelToken;
 use crate::recorder::{self, RecorderClient};
 use crate::tasks::{run_task, validate_io_targets, TaskRunResult};
 use crate::tools::{self, ResolvedTools};
@@ -44,7 +44,6 @@ struct FfmpegActive {
     started_at: chrono::DateTime<chrono::Utc>,
     http_fallback: bool,
     started_emitted: bool,
-    title: String,
 }
 
 impl Default for RecorderRuntime {
@@ -129,7 +128,6 @@ fn legacy_trash_meta_path(trashed: &Path) -> PathBuf {
 fn move_no_replace(source: &Path, target: &Path) -> Result<(), String> {
     #[cfg(windows)]
     {
-        use std::os::windows::ffi::OsStrExt;
         let wide = |p: &Path| {
             let text = p.as_os_str().to_string_lossy().replace('/', "\\");
             // MoveFileExW without the extended-length prefix fails with
@@ -253,10 +251,23 @@ fn subscriptions_path(data_dir: &Path) -> PathBuf { data_dir.join("subscriptions
 fn ffmpeg_rooms_path(data_dir: &Path) -> PathBuf { data_dir.join("ffmpeg-rooms.json") }
 fn v2_rooms_path(data_dir: &Path) -> PathBuf { data_dir.join("v2-rooms.json") }
 
-/// Resolve the application data directory. `BLT_DATA_DIR` overrides the normal
+/// Resolve the application data directory.
+///
+/// Portable layout (`BiliLiveLoom.exe` next to `tools/`) keeps all state —
+/// settings.json, downloads/, output/, recordings/, logs/ — inside the app
+/// folder. Otherwise `BLT_DATA_DIR` overrides the normal
 /// `%APPDATA%/BiliLiveLoom` location, which makes tests and portable
 /// verification isolated from the user's real state.
 pub fn default_data_dir() -> PathBuf {
+    // Portable layout takes precedence. A failed current_exe() falls through
+    // to the BLT_DATA_DIR / APPDATA resolution below.
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(app_dir) = exe.parent() {
+            if app_dir.join("tools").is_dir() {
+                return app_dir.to_path_buf();
+            }
+        }
+    }
     if let Some(dir) = std::env::var_os("BLT_DATA_DIR") {
         if !dir.is_empty() {
             return PathBuf::from(dir);
@@ -285,6 +296,35 @@ pub fn default_data_dir() -> PathBuf {
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")).join("bililive-loom-data")
 }
 
+/// Effective Bilibili live-recording timing. Per-Bilibili overrides fall back
+/// to the global setting of the same name when unset (0).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct EffectiveRecorderTiming {
+    pub interval_secs: u64,
+    pub max_concurrent: u32,
+    pub wait_ms: u64,
+}
+
+pub(crate) fn resolve_recorder_timing(settings: &Settings) -> EffectiveRecorderTiming {
+    EffectiveRecorderTiming {
+        interval_secs: if settings.bili_monitor_interval_secs >= 5 {
+            settings.bili_monitor_interval_secs
+        } else {
+            settings.monitor_interval_secs
+        },
+        max_concurrent: if settings.bili_recorder_max_concurrent >= 1 {
+            settings.bili_recorder_max_concurrent
+        } else {
+            settings.recorder_max_concurrent
+        },
+        wait_ms: if settings.bili_recorder_wait_ms >= 1 {
+            settings.bili_recorder_wait_ms
+        } else {
+            settings.recorder_wait_ms
+        },
+    }
+}
+
 pub fn validate_settings(settings: &Settings) -> Result<(), String> {
     if settings.output_dir.trim().is_empty()
         || settings.records_dir.trim().is_empty()
@@ -306,6 +346,15 @@ pub fn validate_settings(settings: &Settings) -> Result<(), String> {
     if !(5..=3600).contains(&settings.monitor_interval_secs) {
         return Err("直播间监控间隔需在 5–3600 秒之间".into());
     }
+    if settings.bili_monitor_interval_secs != 0 && !(5..=3600).contains(&settings.bili_monitor_interval_secs) {
+        return Err("B站录制监控间隔需在 5–3600 秒之间（0 表示继承全局）".into());
+    }
+    if settings.bili_recorder_max_concurrent != 0 && !(1..=16).contains(&settings.bili_recorder_max_concurrent) {
+        return Err("B站录制并发数需在 1–16 之间（0 表示继承全局）".into());
+    }
+    if settings.bili_recorder_wait_ms != 0 && settings.bili_recorder_wait_ms > 10_000 {
+        return Err("B站录制等待时间需在 1–10000 毫秒之间（0 表示继承全局）".into());
+    }
     if !(80..=30000).contains(&settings.recorder_quality) {
         return Err("录制画质 qn 不在支持范围（80–30000）".into());
     }
@@ -317,9 +366,6 @@ pub fn validate_settings(settings: &Settings) -> Result<(), String> {
     }
     if settings.recorder_wait_ms > 10_000 {
         return Err("开始录制前等待需在 0–10000 毫秒之间".into());
-    }
-    if settings.recorder_segment_minutes > 1440 {
-        return Err("分段时长需在 0–1440 分钟之间（0 为关闭）".into());
     }
     if settings.recorder_quality_retry > 10 {
         return Err("流匹配重试次数需在 0–10 之间".into());
@@ -587,12 +633,11 @@ impl Backend {
         }
     }
 
-    pub fn clear_state_error(&self) {
-        *lock(&self.inner.state_error) = None;
-        self.inner.bump();
-    }
-
     // ----- settings and tools -----
+
+    fn effective_recorder_timing(&self) -> EffectiveRecorderTiming {
+        resolve_recorder_timing(&lock(&self.inner.settings))
+    }
 
     pub fn save_settings(&self, mut next: Settings) -> Result<(), String> {
         let root = self.inner.data_dir.clone();
@@ -604,6 +649,9 @@ impl Backend {
             || next.records_dir.trim() != previous.records_dir.trim()
             || next.recorder_api_port != previous.recorder_api_port
             || next.monitor_interval_secs != previous.monitor_interval_secs
+            || next.bili_monitor_interval_secs != previous.bili_monitor_interval_secs
+            || next.bili_recorder_max_concurrent != previous.bili_recorder_max_concurrent
+            || next.bili_recorder_wait_ms != previous.bili_recorder_wait_ms
             || next.ffmpeg_path != previous.ffmpeg_path
             || next.recorder_path != previous.recorder_path
             || next.recorder_quality != previous.recorder_quality
@@ -612,10 +660,7 @@ impl Backend {
             || next.recorder_name_rule != previous.recorder_name_rule
             || next.recorder_max_concurrent != previous.recorder_max_concurrent
             || next.recorder_wait_ms != previous.recorder_wait_ms
-            || next.recorder_segment_minutes != previous.recorder_segment_minutes
-            || next.recorder_segment_on_title_change != previous.recorder_segment_on_title_change
             || next.recorder_save_cover != previous.recorder_save_cover
-            || next.recorder_convert_to_mp4 != previous.recorder_convert_to_mp4
             || next.recorder_quality_retry != previous.recorder_quality_retry
             || next.recorder_record_retry_immediately != previous.recorder_record_retry_immediately
             || next.recorder_danmaku != previous.recorder_danmaku
@@ -623,8 +668,6 @@ impl Backend {
             || next.recorder_danmaku_superchat != previous.recorder_danmaku_superchat
             || next.recorder_danmaku_gift != previous.recorder_danmaku_gift
             || next.recorder_danmaku_guard != previous.recorder_danmaku_guard
-            || next.recorder_use_server_timestamp != previous.recorder_use_server_timestamp
-            || next.recorder_danmaku_stats != previous.recorder_danmaku_stats
             || next.recorder_only_audio != previous.recorder_only_audio
             || next.recorder_custom_host != previous.recorder_custom_host
             || next.recorder_title_keywords != previous.recorder_title_keywords
@@ -887,14 +930,6 @@ impl Backend {
         self.inner.add_task_spec_with_follow_up(spec, false, follow_up)
     }
 
-    pub fn add_tasks(&self, specs: Vec<TaskSpec>) -> Result<Vec<TaskSnapshot>, String> {
-        let mut out = Vec::new();
-        for spec in specs {
-            out.push(self.inner.add_task_spec(spec, false)?);
-        }
-        Ok(out)
-    }
-
     pub fn cancel_task(&self, id: &str) -> Result<(), String> {
         self.inner.cancel_task(id)
     }
@@ -916,11 +951,6 @@ impl Backend {
     }
 
     // ----- media helpers -----
-
-    pub fn probe_media_file(&self, path: &str) -> Result<MediaInfo, String> {
-        let ffprobe = self.resolved_tools().ffprobe()?.to_path_buf();
-        crate::media::probe_media(&ffprobe, Path::new(path))
-    }
 
     pub fn scan_library(&self, root: &str, recursive: bool) -> Result<(Vec<MediaInfo>, String), String> {
         let ffprobe = self.resolved_tools().ffprobe;
@@ -1506,22 +1536,9 @@ impl Backend {
         }
         let transitions = live_start_transitions(&previous, &cache);
         if settings.notify_live_start && !transitions.is_empty() { self.notify_live_start(&transitions, &settings); }
-        // Unified segmentation: time limit and title-change cut. Closing the
-        // active FFmpeg lets the normal auto-start loop below open the next
-        // uniquely named segment (manual-stop suppression is not set here).
-        let cut_ids: Vec<u32> = {
-            let active = lock(&self.inner.ffmpeg_active);
-            active.iter().filter_map(|(id, proc)| {
-                let elapsed_secs = (now() - proc.started_at).num_seconds().max(0);
-                let time_up = ffmpeg_recorder::segment_time_due(elapsed_secs, settings.recorder_segment_minutes);
-                let title_changed = settings.recorder_segment_on_title_change
-                    && cache.get(id).is_some_and(|info| !info.title.trim().is_empty() && info.title != proc.title);
-                (time_up || title_changed).then_some(*id)
-            }).collect()
-        };
-        for id in cut_ids { self.ffmpeg_stop_active(Some(id)); }
+        let timing = resolve_recorder_timing(&settings);
         let time_window_open = ffmpeg_recorder::handling_time_allows(&settings.recorder_handle_time_start, &settings.recorder_handle_time_end, chrono::Local::now());
-        let max_concurrent = settings.recorder_max_concurrent.max(1) as usize;
+        let max_concurrent = timing.max_concurrent.max(1) as usize;
         let mut active_count = lock(&self.inner.ffmpeg_active).len();
         let mut start_errors = Vec::new();
         for room in &managed {
@@ -1540,8 +1557,8 @@ impl Backend {
             match self.ffmpeg_start_recording(room.room_id) {
                 Ok(()) => {
                     active_count += 1;
-                    if settings.recorder_wait_ms > 0 {
-                        thread::sleep(Duration::from_millis(settings.recorder_wait_ms.min(2000)));
+                    if timing.wait_ms > 0 {
+                        thread::sleep(Duration::from_millis(timing.wait_ms.min(2000)));
                     }
                 }
                 Err(err) => start_errors.push(format!("{}：{err}", room.room_id)),
@@ -1577,13 +1594,14 @@ impl Backend {
         let ffmpeg = resolved.ffmpeg().map_err(|err| err.clone())?;
         let info = lock(&self.inner.room_cache).get(&room_id).cloned().unwrap_or_default();
         let managed = lock(&self.inner.ffmpeg_rooms).iter().find(|r| r.room_id == room_id).cloned().unwrap_or(FfmpegManagedRoom { room_id, auto_record: false, name: info.uname.clone(), title: info.title.clone() });
+        let timing = self.effective_recorder_timing();
         let retries = settings.recorder_quality_retry.min(10);
         let mut choice_result: Result<ffmpeg_recorder::StreamChoice, String> = Err("未尝试获取直播流".into());
         for attempt in 0..=retries {
             choice_result = ffmpeg_recorder::fetch_play_info(room_id, settings.recorder_quality)
                 .and_then(|data| ffmpeg_recorder::parse_stream_choice(&data, settings.recorder_quality, settings.recorder_stream_format, settings.recorder_stream_codec));
             if choice_result.is_ok() { break; }
-            if attempt < retries { thread::sleep(Duration::from_millis(settings.recorder_wait_ms.clamp(100, 5000))); }
+            if attempt < retries { thread::sleep(Duration::from_millis(timing.wait_ms.clamp(100, 5000))); }
         }
         let mut choice = choice_result?;
         if !settings.recorder_custom_host.trim().is_empty() {
@@ -1618,7 +1636,7 @@ impl Backend {
         {
             let mut active = lock(&self.inner.ffmpeg_active);
             if active.contains_key(&room_id) { return Ok(()); }
-            active.insert(room_id, FfmpegActive { child, output: output.clone(), session_id: session_id.clone(), started_at: now(), http_fallback, started_emitted: false, title: ctx.title.clone() });
+            active.insert(room_id, FfmpegActive { child, output: output.clone(), session_id: session_id.clone(), started_at: now(), http_fallback, started_emitted: false });
         }
         self.ffmpeg_update_cached();
         self.inner.bump();
@@ -1681,7 +1699,7 @@ impl Backend {
         self.ffmpeg_update_cached();
         let cached = self.recorder_cached();
         let weak = Arc::downgrade(&self.inner);
-        let interval = Duration::from_secs(settings.monitor_interval_secs.max(5));
+        let interval = Duration::from_secs(self.effective_recorder_timing().interval_secs.max(5));
         let _ = thread::Builder::new().name("blt-ffmpeg-recorder".into()).spawn(move || {
             loop {
                 {
@@ -3012,45 +3030,9 @@ impl Inner {
         if recorder_source && settings.recorder_notify_end && event.event_type == "FileClosed" {
             Backend { inner: self.clone() }.notify_recording_event(&event, &settings);
         }
-        if event.event_type == "FileClosed"
-            && settings.recorder_convert_to_mp4
-            && recorder_source
-        {
-            if let Some(relative) = event.relative_path.as_deref().filter(|s| !s.trim().is_empty()) {
-                self.maybe_convert_to_mp4(records_dir.join(relative));
-            }
-        }
         self.bump();
         self.run_rules_for_event(&event);
         Ok("事件已接收".into())
-    }
-
-    /// Best-effort automatic MP4 remux after a recorder FileClosed event. The
-    /// original file is kept; a failed/partial conversion never replaces an
-    /// existing MP4 (temporary file + rename only on success).
-    fn maybe_convert_to_mp4(&self, source: std::path::PathBuf) {
-        if !source.is_file() || source.extension().and_then(|s| s.to_str()).is_some_and(|s| s.eq_ignore_ascii_case("mp4")) {
-            return;
-        }
-        let target = source.with_extension("mp4");
-        if target.exists() { return; }
-        let settings = lock(&self.settings).clone();
-        let Ok(ffmpeg) = tools::resolve(&settings).ffmpeg().map(|p| p.to_path_buf()) else { return; };
-        let temp = source.with_extension(format!("converting-{}.mp4", uuid::Uuid::new_v4().simple()));
-        let temp_for_thread = temp.clone();
-        let _ = thread::Builder::new().name("blt-remux-after-record".into()).spawn(move || {
-            let mut cmd = Command::new(ffmpeg);
-            cmd.args(["-hide_banner", "-loglevel", "error", "-y", "-i"]).arg(&source)
-                .args(["-map", "0", "-c", "copy", "-movflags", "+faststart", "-f", "mp4"])
-                .arg(&temp_for_thread).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-            crate::process::hide_console(&mut cmd);
-            let ok = cmd.status().is_ok_and(|s| s.success());
-            if ok && !target.exists() {
-                let _ = fs::rename(&temp_for_thread, &target);
-            } else {
-                let _ = fs::remove_file(&temp_for_thread);
-            }
-        });
     }
 
     fn run_rules_for_event(self: &Arc<Self>, event: &WebhookEvent) {
@@ -3308,11 +3290,6 @@ pub fn clean_log_line(line: &str) -> String {
     }
 }
 
-/// Public helper for tests and UI: real WebHook URL on a specified port.
-pub fn webhook_url(port: u16) -> String {
-    format!("http://127.0.0.1:{port}{WEBHOOK_PATH}")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3320,7 +3297,7 @@ mod tests {
     fn backend() -> (Backend, PathBuf) {
         let dir = std::env::temp_dir().join(format!("blt-backend-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        let mut b = Backend::open(&dir).unwrap();
+        let b = Backend::open(&dir).unwrap();
         // Disable auto webhook so tests never bind a shared default port unless asked.
         let mut s = lock(&b.inner.settings).clone();
         s.auto_start_webhook = false;
@@ -3425,7 +3402,7 @@ mod tests {
             source: input.to_string_lossy().into(), destination: sync_dest.to_string_lossy().into(),
             recursive: false, conflict: SyncConflict::Overwrite,
         });
-        let created = b.add_task_with_follow_up(first, Some(next)).unwrap();
+        let _created = b.add_task_with_follow_up(first, Some(next)).unwrap();
         let started = std::time::Instant::now();
         loop {
             let tasks = b.snapshot().tasks;
@@ -4046,5 +4023,50 @@ mod tests {
         let end = inbox.iter().find(|n| n.title.contains("录制文件已完成")).expect("missing closed notification");
         assert!(end.body.contains("5440/test.flv") && end.body.contains("12345"), "unexpected body: {}", end.body);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bili_recording_overrides_default_validate_and_resolve() {
+        let dir = std::env::temp_dir().join(format!("blt-bili-opts-{}", uuid::Uuid::new_v4()));
+        let settings = Settings::for_dir(&dir);
+        // Legacy settings.json without the new fields.
+        let mut value = serde_json::to_value(&settings).unwrap();
+        let obj = value.as_object_mut().unwrap();
+        obj.remove("bili_monitor_interval_secs");
+        obj.remove("bili_recorder_max_concurrent");
+        obj.remove("bili_recorder_wait_ms");
+        let mut restored: Settings = serde_json::from_value(value).unwrap();
+        assert_eq!(restored.bili_monitor_interval_secs, 0);
+        assert_eq!(restored.bili_recorder_max_concurrent, 0);
+        assert_eq!(restored.bili_recorder_wait_ms, 0);
+        restored.fill_missing(&dir);
+        validate_settings(&restored).unwrap();
+        let timing = resolve_recorder_timing(&restored);
+        assert_eq!(timing.interval_secs, restored.monitor_interval_secs);
+        assert_eq!(timing.max_concurrent, restored.recorder_max_concurrent);
+        assert_eq!(timing.wait_ms, restored.recorder_wait_ms);
+
+        restored.bili_monitor_interval_secs = 7;
+        restored.bili_recorder_max_concurrent = 2;
+        restored.bili_recorder_wait_ms = 250;
+        restored.fill_missing(&dir);
+        validate_settings(&restored).unwrap();
+        assert_eq!(restored.bili_monitor_interval_secs, 7);
+        assert_eq!(restored.bili_recorder_max_concurrent, 2);
+        assert_eq!(restored.bili_recorder_wait_ms, 250);
+        let timing = resolve_recorder_timing(&restored);
+        assert_eq!((timing.interval_secs, timing.max_concurrent, timing.wait_ms), (7, 2, 250));
+
+        for (field, value) in [
+            ("bili_monitor_interval_secs", json!(4)),
+            ("bili_monitor_interval_secs", json!(3601)),
+            ("bili_recorder_max_concurrent", json!(17)),
+            ("bili_recorder_wait_ms", json!(10_001)),
+        ] {
+            let mut obj = serde_json::to_value(&restored).unwrap();
+            obj[field] = value;
+            let bad: Settings = serde_json::from_value(obj).unwrap();
+            assert!(validate_settings(&bad).is_err(), "accepted invalid {field}");
+        }
     }
 }

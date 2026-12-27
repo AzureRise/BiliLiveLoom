@@ -10,7 +10,7 @@ use bililiveloom_core::models::*;
 use bililiveloom_core::sync::plan_sync;
 use bililiveloom_core::{fsutil, Backend};
 use cpui::{
-    Appearance, App, AppControl, Bitmap, Color, IconName, Locale, Style, Ui, Waker, Window,
+    Appearance, App, AppControl, Bitmap, IconName, Locale, Style, Ui, Waker, Window,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -36,8 +36,8 @@ impl Page {
         match self {
             Page::Dashboard => "概览",
             Page::Live => "直播录制",
-            Page::Create => "创作台",
-            Page::Tools => "媒体工具",
+            Page::Create => "工作台",
+            Page::Tools => "媒体处理与工具",
             Page::Library => "素材库",
             Page::Publish => "发布中心",
             Page::Automation => "自动化",
@@ -46,25 +46,14 @@ impl Page {
             Page::About => "关于",
         }
     }
-    pub fn group(self) -> &'static str {
-        match self {
-            Page::Dashboard => "工作",
-            Page::Live => "直播",
-            Page::Create | Page::Tools => "制作",
-            Page::Library => "素材",
-            Page::Publish => "发布",
-            Page::Automation | Page::Tasks => "运行",
-            Page::Settings | Page::About => "系统",
-        }
-    }
     pub fn subtitle(self) -> &'static str {
         match self {
-            Page::Dashboard => "直播、队列与成片，一张桌面看清。",
+            Page::Dashboard => "任务队列概览与直播间概览，一张桌面看清。",
             Page::Live => "用 FFmpeg 或录播姬自动录制 B 站直播间，录制完成的事件会自动汇入这里。",
-            Page::Create => "把视频和弹幕压成成片；需要的话，完成后自动提交到 B 站。",
-            Page::Tools => "转码、音频、弹幕、高能进度、切片、合并与修复，全部进入同一任务队列。",
+            Page::Create => "拖入视频与弹幕，设置压制、上传、弹幕样式与编码参数，启动后进入队列。",
+            Page::Tools => "媒体处理与工具：切片、转码、合并、修复、弹幕转换等，全部进入同一任务队列。",
             Page::Library => "浏览本地录播与素材，查看元数据，并直接送往压制作业。",
-            Page::Publish => "B 站上传、视频下载、文件同步、录播订阅与 WebDAV。",
+            Page::Publish => "B 站上传、视频下载、文件同步、视频订阅与 WebDAV。",
             Page::Automation => "接住录制引擎 WebHook，把文件完成事件变成后处理动作。",
             Page::Tasks => "所有后台任务的处理进度、日志与输出位置。",
             Page::Settings => "工具路径、目录、端口、通知渠道与默认参数，除注明即时生效的开关外，保存后生效。",
@@ -79,6 +68,8 @@ pub struct DesktopApp {
     pub last_rev: u64,
     pub page: Page,
     pub previous_page: Page,
+    pub sidebar_media_open: bool,
+    pub sidebar_tools_open: bool,
     pub async_rt: AsyncRuntime,
     pub create: CreateForm,
     pub tools: ToolsForm,
@@ -92,7 +83,6 @@ pub struct DesktopApp {
     pub confirm_rule_delete: Option<String>,
     pub confirm_task_remove: Option<String>,
     pub confirm_room_remove: Option<u32>,
-    pub confirm_stop_recorder: bool,
     pub confirm_stop_room: Option<u32>,
     pub confirm_subscription_remove: Option<String>,
     pub confirm_upload_template_overwrite: Option<String>,
@@ -102,7 +92,6 @@ pub struct DesktopApp {
     pub confirm_sub_edit_cancel: bool,
     pub confirm_library_trash: Option<String>,
     pub confirm_clear_tasks: bool,
-    pub live_sync_error: Option<String>,
     pub sheet_rule_open: bool,
     pub tray: Option<Tray>,
     pub tray_events: Option<Receiver<TrayEvent>>,
@@ -117,10 +106,6 @@ pub struct DesktopApp {
 }
 
 impl DesktopApp {
-    pub fn new() -> Result<Self, String> {
-        Self::new_with_startup(false)
-    }
-
     /// `start_hidden` is true for a silent autostart launch: the main window is
     /// created with `Options::visible(false)` and only the tray icon is shown.
     pub fn new_with_startup(start_hidden: bool) -> Result<Self, String> {
@@ -146,12 +131,13 @@ impl DesktopApp {
             last_rev: 0,
             page: Page::Dashboard,
             previous_page: Page::Dashboard,
+            sidebar_media_open: false,
+            sidebar_tools_open: false,
             async_rt: AsyncRuntime::new(),
             applied_appearance: applied,
             confirm_rule_delete: None,
             confirm_task_remove: None,
             confirm_room_remove: None,
-            confirm_stop_recorder: false,
             confirm_stop_room: None,
             confirm_subscription_remove: None,
             confirm_upload_template_overwrite: None,
@@ -161,7 +147,6 @@ impl DesktopApp {
             confirm_sub_edit_cancel: false,
             confirm_library_trash: None,
             confirm_clear_tasks: false,
-            live_sync_error: None,
             sheet_rule_open: false,
             tray: None,
             tray_events: None,
@@ -298,11 +283,8 @@ impl DesktopApp {
                         return;
                     }
                 }
-                if msg.silent {
-                    self.live_sync_error = Some(err);
-                } else {
+                if !msg.silent {
                     let title = match key {
-                        "live.start_recorder" => "录播姬启动失败",
                         "live.add_room" => "添加直播间失败",
                         "publish.auth" => "检查登录态失败",
                         "publish.preflight" => "上传预检未通过",
@@ -452,9 +434,6 @@ impl DesktopApp {
             ("live.add_room", Payload::Room) => {
                 self.live.add_room_input.clear();
             }
-            ("live.sync", Payload::None) => {
-                self.live_sync_error = None;
-            }
             (key, Payload::Subscription(sub)) if key == "publish.sub.add" => {
                 self.publish.sub_url.clear();
                 self.toast("订阅已添加", "正在读取合集，建立已有视频的基线…", ToastTone::Success);
@@ -554,6 +533,11 @@ impl DesktopApp {
                 }
             }
             self.create.sync_output(&self.backend);
+        }
+        let create_files = many("create.files");
+        if !create_files.is_empty() {
+            let paths: Vec<std::path::PathBuf> = create_files.into_iter().map(std::path::PathBuf::from).collect();
+            self.handle_dropped(&paths);
         }
         if let Some(p) = one("create.subtitle") {
             self.create.subtitle = p.to_string_lossy().into_owned();
@@ -745,7 +729,7 @@ impl DesktopApp {
                 }
                 self.create.sync_output(&self.backend);
                 if picked > 0 {
-                    self.toast("已放入创作台", "路径较长时可在页面里直接修改", ToastTone::Info);
+                    self.toast("已放入工作台", "路径较长时可在页面里直接修改", ToastTone::Info);
                 }
             }
             Page::Tools => {
@@ -836,19 +820,6 @@ impl DesktopApp {
         self.async_rt.spawn(self.backend.clone(), "library.scan", false, None, move |b| {
             let (files, note) = b.scan_library(&root, recursive)?;
             Ok(Payload::Library { root: echo_root, recursive, files, note })
-        });
-    }
-
-    pub fn start_recorder(&mut self) {
-        self.async_rt.spawn(self.backend.clone(), "live.start_recorder", false, Some("录播姬已启动"), |b| {
-            b.start_recorder().map(|_| Payload::None)
-        });
-    }
-
-    pub fn stop_recorder(&mut self) {
-        self.async_rt.spawn(self.backend.clone(), "live.stop_recorder", false, Some("录播姬已停止"), |b| {
-            b.stop_recorder();
-            Ok(Payload::None)
         });
     }
 
@@ -1276,7 +1247,6 @@ impl App for DesktopApp {
             sidebar(self, ui);
             ui.column().w(window_w - side_w).h_fill().bg(t.background).children(|ui| {
                 topbar(self, ui);
-                hairline(ui);
                 page_frame(self, ui);
             });
         });
@@ -1294,12 +1264,23 @@ impl Drop for DesktopApp {
     }
 }
 
-fn hairline(ui: &mut Ui<'_>) {
-    let t = ui.theme();
-    let (w, _) = ui.window_size();
-    ui.canvas(w, 1.0).paint(move |p| {
-        let (cw, ch) = p.size();
-        p.rounded(cpui::Rect::new(0.0, 0.0, cw, ch), 0.0, t.border);
+fn nav_row(
+    app: &mut DesktopApp,
+    ui: &mut Ui<'_>,
+    page: Page,
+    label: &str,
+    icon: IconName,
+    badge: Option<usize>,
+) {
+    let selected = app.page == page;
+    ui.container(Style::row().w_fill().items_center().gap(4)).children(|ui| {
+        sidebar_indicator(ui, selected);
+        let item = ui.sidebar_item(&mut app.page, page, label).icon(icon);
+        if let Some(n) = badge {
+            if n > 0 {
+                item.badge(n);
+            }
+        }
     });
 }
 
@@ -1310,6 +1291,7 @@ fn sidebar(app: &mut DesktopApp, ui: &mut Ui<'_>) {
     let data = &app.snapshot;
     let active = data.stats.running + data.stats.queued;
     let recording = data.stats.active_recordings;
+    let mut menu_action = SidebarAction::None;
     ui.container(
         Style::column()
             .w(width)
@@ -1319,94 +1301,183 @@ fn sidebar(app: &mut DesktopApp, ui: &mut Ui<'_>) {
             .bg(theme::sidebar_bg(&t)),
     )
     .children(|ui| {
-        ui.container(Style::row().w_fill().gap(10).items_center().px(6).pt(8).pb(16)).children(|ui| {
-            widgets::brand_mark(ui, 34.0);
-            ui.column().gap(0).children(|ui| {
-                ui.text("BiliLiveLoom").font_semibold().text_size(15.0);
-                ui.text("本地录播工位").text_sm().muted();
+        ui.container(Style::row().w_fill().gap(10).items_center().px(6).pt(6).pb(14)).children(|ui| {
+            widgets::brand_mark(ui, 36.0);
+            ui.column().gap(1).children(|ui| {
+                ui.text("BiliLiveLoom").font_semibold().text_size(15.5);
+                widgets::kicker(ui, "SIGNAL DECK");
             });
         });
-        ui.sidebar_label("工作");
-        ui.sidebar_item(&mut app.page, Page::Dashboard, "概览").icon(IconName::Home);
-        {
-            let live_item = ui.sidebar_item(&mut app.page, Page::Live, "直播录制").icon(IconName::Video);
-            if recording > 0 {
-                live_item.badge(recording);
-            }
+        ui.container(Style::row().w_fill().h(1.0).bg(t.border).mb(4)).children(|_| {});
+        nav_row(app, ui, Page::Dashboard, "概览", IconName::Home, None);
+        nav_row(app, ui, Page::Live, "直播录制", IconName::Video, Some(recording));
+        nav_row(app, ui, Page::Create, "工作台", IconName::Film, None);
+
+        // 媒体处理 / 工具 two expandable dropdown menus in the navigation rail.
+        if sidebar_dropdown(ui, "媒体处理", IconName::Film, app.sidebar_media_open) {
+            menu_action = SidebarAction::ToggleMedia;
         }
-        ui.sidebar_item(&mut app.page, Page::Create, "创作台").icon(IconName::Film);
-        ui.sidebar_item(&mut app.page, Page::Tools, "媒体工具").icon(IconName::Wrench);
-        ui.sidebar_item(&mut app.page, Page::Library, "素材库").icon(IconName::FolderOpen);
-        ui.sidebar_label("运行");
-        ui.sidebar_item(&mut app.page, Page::Publish, "发布中心").icon(IconName::Upload);
-        ui.sidebar_item(&mut app.page, Page::Automation, "自动化").icon(IconName::Zap);
-        {
-            let task_item = ui.sidebar_item(&mut app.page, Page::Tasks, "任务队列").icon(IconName::Layers);
-            if active > 0 {
-                task_item.badge(active);
-            }
+        if app.sidebar_media_open {
+            ui.container(Style::column().w_fill().gap(1)).children(|ui| {
+                for (tab, label) in [
+                    (ToolsTab::Clip, "切片"),
+                    (ToolsTab::Transcode, "转码"),
+                    (ToolsTab::Merge, "视频合并"),
+                    (ToolsTab::Repair, "FLV修复"),
+                    (ToolsTab::Danmaku, "弹幕转换"),
+                    (ToolsTab::Audio, "音频提取"),
+                    (ToolsTab::HotProgress, "高能进度"),
+                ] {
+                    if sidebar_subitem(ui, label, app.page == Page::Tools && app.tools.tab == tab) {
+                        menu_action = SidebarAction::ToolTab(tab);
+                    }
+                }
+            });
         }
+        if sidebar_dropdown(ui, "工具", IconName::Wrench, app.sidebar_tools_open) {
+            menu_action = SidebarAction::ToggleTools;
+        }
+        if app.sidebar_tools_open {
+            ui.container(Style::column().w_fill().gap(1)).children(|ui| {
+                for (tab, label) in [
+                    (PublishTab::Upload, "B站上传"),
+                    (PublishTab::Download, "视频下载"),
+                    (PublishTab::Subscribe, "视频订阅"),
+                    (PublishTab::Sync, "文件同步"),
+                    (PublishTab::Webdav, "WebDAV 同步"),
+                ] {
+                    if sidebar_subitem(ui, label, app.page == Page::Publish && app.publish.tab == tab) {
+                        menu_action = SidebarAction::PublishTab(tab);
+                    }
+                }
+            });
+        }
+
+        nav_row(app, ui, Page::Automation, "自动化", IconName::Zap, None);
+        nav_row(app, ui, Page::Tasks, "任务队列", IconName::Layers, Some(active));
         ui.spacer();
-        ui.container(Style::column().w_fill().px(10).py(10).gap(6).rounded(t.radius).bg(theme::inset_bg(&t))).children(|ui| {
-            ui.text("本机引擎").text_sm().muted();
-            if app.backend.queue_paused() {
-                widgets::status_line(ui, t.warning, "任务队列已暂停");
-            }
-            let engine_name = match app.snapshot.settings.recorder_engine {
-                RecorderEngine::Ffmpeg => "FFmpeg",
-                RecorderEngine::Bililive => "录播姬",
-            };
-            if app.snapshot.recorder.running {
-                widgets::status_line(ui, t.success, format!("{engine_name} 运行中"));
-            } else if app.snapshot.recorder.error.is_some() {
-                widgets::status_line(ui, t.warning, format!("{engine_name} 启动失败"));
-            } else {
-                widgets::status_line(ui, t.muted_foreground, format!("{engine_name} 自动启动中"));
-            }
-            if app.snapshot.webhook.running {
-                widgets::status_line(ui, t.success, format!("WebHook :{}", app.snapshot.settings.webhook_port));
-            } else {
-                widgets::status_line(ui, t.muted_foreground, "WebHook 未监听");
-            }
-        });
-        ui.separator();
-        ui.sidebar_item(&mut app.page, Page::Settings, "设置").icon(IconName::Settings);
-        ui.sidebar_item(&mut app.page, Page::About, "关于").icon(IconName::Info);
+        ui.container(Style::row().w_fill().h(1.0).bg(t.border).my(8)).children(|_| {});
+        nav_row(app, ui, Page::Settings, "设置", IconName::Settings, None);
+        nav_row(app, ui, Page::About, "关于", IconName::Info, None);
     });
+    match menu_action {
+        SidebarAction::None => {}
+        SidebarAction::ToggleMedia => app.sidebar_media_open = !app.sidebar_media_open,
+        SidebarAction::ToggleTools => app.sidebar_tools_open = !app.sidebar_tools_open,
+        SidebarAction::ToolTab(tab) => {
+            app.tools.tab = tab;
+            app.tools.last_tab = tab;
+            app.navigate(Page::Tools);
+        }
+        SidebarAction::PublishTab(tab) => {
+            app.publish.tab = tab;
+            app.navigate(Page::Publish);
+        }
+    }
     if app.page != app.previous_page {
         app.previous_page = app.page;
     }
 }
 
+enum SidebarAction {
+    None,
+    ToggleMedia,
+    ToggleTools,
+    ToolTab(ToolsTab),
+    PublishTab(PublishTab),
+}
+
+/// Shared 3px indicator column so every sidebar row (nav item, dropdown parent
+/// and subitem) starts its icon slot at exactly the same x coordinate.
+fn sidebar_indicator(ui: &mut Ui<'_>, active: bool) {
+    let accent = ui.theme().accent;
+    ui.canvas(3.0, 28.0).paint(move |p| {
+        if active {
+            p.rounded(cpui::Rect::new(0.0, 0.0, 3.0, 28.0), 1.5, accent);
+        }
+    });
+}
+
+fn sidebar_dropdown(ui: &mut Ui<'_>, label: &str, icon: IconName, open: bool) -> bool {
+    let t = ui.theme();
+    let style = Style::row()
+        .w_fill()
+        .min_h(t.row_height)
+        .px(8)
+        .gap(8)
+        .items_center()
+        .bg(if open { theme::nav_active_bg(&t) } else { t.muted.alpha(0.0) })
+        .rounded(t.radius_sm);
+    let (_, response) = ui
+        .container(Style::row().w_fill().items_center().gap(4))
+        .children(|ui| {
+            sidebar_indicator(ui, open);
+            ui.container(style)
+                .hover(|s| s.bg(t.muted))
+                .children_with_response(|ui| {
+                    ui.icon(icon)
+                        .size(t.font_size + 2.0)
+                        .text_color(if open { t.accent } else { t.muted_foreground });
+                    ui.text(label)
+                        .font_medium()
+                        .text_color(if open { t.accent } else { t.foreground });
+                    ui.spacer();
+                    ui.icon(if open { IconName::ChevronUp } else { IconName::ChevronDown })
+                        .size(14.0)
+                        .text_color(t.muted_foreground);
+                })
+        });
+    if response.hovered() {
+        ui.set_cursor(cpui::CursorIcon::Pointer);
+    }
+    response.clicked()
+}
+
+fn sidebar_subitem(ui: &mut Ui<'_>, label: &str, active: bool) -> bool {
+    let t = ui.theme();
+    let style = Style::row()
+        .w_fill()
+        .h(28.0)
+        .px(8)
+        .gap(8)
+        .items_center()
+        .bg(if active { theme::nav_active_bg(&t) } else { t.muted.alpha(0.0) })
+        .rounded(t.radius_sm);
+    let (_, response) = ui
+        .container(Style::row().w_fill().items_center().gap(4))
+        .children(|ui| {
+            sidebar_indicator(ui, active);
+            ui.container(style)
+                .hover(|s| s.bg(t.muted))
+                .children_with_response(|ui| {
+                    // Matches the 16px icon slot of parent rows.
+                    ui.container(Style::row().w(t.font_size + 2.0)).children(|_| {});
+                    ui.text(label)
+                        .text_sm()
+                        .font_medium()
+                        .text_color(if active { t.accent } else { t.muted_foreground })
+                        .truncate();
+                })
+        });
+    if response.hovered() {
+        ui.set_cursor(cpui::CursorIcon::Pointer);
+    }
+    response.clicked()
+}
+
 fn sidebar_width(window_w: f32) -> f32 {
-    if window_w < 1250.0 { 198.0 } else { 224.0 }
+    if window_w < 1250.0 { 172.0 } else { 196.0 }
 }
 
 fn topbar(app: &mut DesktopApp, ui: &mut Ui<'_>) {
     let t = ui.theme();
-    let crumbs = format!("{}  /  {}", app.page.group(), app.page.title());
-    let recorder_running = app.snapshot.recorder.running;
-    let engine_label = match app.snapshot.settings.recorder_engine {
-        RecorderEngine::Ffmpeg => "FFmpeg",
-        RecorderEngine::Bililive => "录播姬",
-    };
-    let recorder_chip = if recorder_running { format!("{engine_label} · 运行中") } else if app.snapshot.recorder.error.is_some() { format!("{engine_label} · 启动失败") } else { format!("{engine_label} · 自动启动中") };
-    let webhook_running = app.snapshot.webhook.running;
     let unread = app.snapshot.stats.unread_notifications;
     let pending = app.async_rt.pending_count();
-    ui.container(Style::row().w_fill().h(52).px(26).gap(8).items_center().bg(t.background)).children(|ui| {
-        ui.text(crumbs).text_sm().muted();
+    ui.container(Style::row().w_fill().h(40).px(20).gap(8).items_center().bg(t.background)).children(|ui| {
         ui.spacer();
         if pending > 0 {
             ui.spinner().size(14.0);
             ui.text(format!("后台处理中 {pending}")).text_sm().muted();
-        }
-        if chip(ui, if recorder_running { t.success } else { t.muted_foreground }, &recorder_chip) {
-            app.page = Page::Live;
-        }
-        if chip(ui, if webhook_running { t.success } else { t.muted_foreground }, if webhook_running { "WebHook · 监听中" } else { "WebHook · 未监听" }) {
-            app.page = Page::Automation;
-            app.automation.tab = AutomationTab::Events;
         }
         let bell = if unread > 0 {
             ui.button(format!("{unread}")).icon(IconName::Bell).outline().small()
@@ -1418,27 +1489,6 @@ fn topbar(app: &mut DesktopApp, ui: &mut Ui<'_>) {
             app.automation.tab = AutomationTab::Inbox;
         }
     });
-}
-
-fn chip(ui: &mut Ui<'_>, color: Color, text: &str) -> bool {
-    let t = ui.theme();
-    let style = Style::row()
-        .h(28.0)
-        .px(9.0)
-        .gap(6.0)
-        .items_center()
-        .rounded(t.radius_sm);
-    let (_, response) = ui
-        .container(style)
-        .hover(|s| s.bg(t.muted))
-        .children_with_response(|ui| {
-        widgets::dot(ui, color, 6.0);
-        ui.text(text).text_sm().text_color(t.muted_foreground);
-    });
-    if response.hovered() {
-        ui.set_cursor(cpui::CursorIcon::Pointer);
-    }
-    response.clicked()
 }
 
 fn page_frame(app: &mut DesktopApp, ui: &mut Ui<'_>) {
@@ -1524,30 +1574,6 @@ impl DesktopApp {
                 });
             } else if !ui.is_dialog_open("confirm.room_remove") {
                 self.confirm_room_remove = None;
-            }
-        }
-        if self.confirm_stop_recorder {
-            if !ui.is_dialog_open("confirm.stop_recorder") {
-                ui.open_dialog("confirm.stop_recorder");
-            }
-            let active = self.snapshot.stats.active_recordings;
-            let description = if active > 0 {
-                format!("当前有 {active} 个直播间正在录制；停止会中断正在写入的文件。直播间配置与已写入的内容会保留。")
-            } else {
-                "会停止录播姬及其所有直播间的任务；直播间配置与已录制文件会保留。".into()
-            };
-            let confirmed = ui
-                .alert_dialog("confirm.stop_recorder", "停止录播姬？")
-                .description(description)
-                .cancel("继续运行")
-                .confirm("停止录播姬")
-                .danger()
-                .confirmed();
-            if confirmed {
-                self.confirm_stop_recorder = false;
-                self.stop_recorder();
-            } else if !ui.is_dialog_open("confirm.stop_recorder") {
-                self.confirm_stop_recorder = false;
             }
         }
         if let Some(room_id) = self.confirm_stop_room {

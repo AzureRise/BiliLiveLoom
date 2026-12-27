@@ -47,9 +47,10 @@ pub fn render_upload_template_vars(template: &str, file: Option<&Path>, now: chr
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum CreateTab {
-    Encode,
+    Basic,
+    Upload,
     Danmaku,
-    Range,
+    Ffmpeg,
 }
 
 pub struct CreateForm {
@@ -113,7 +114,7 @@ impl CreateForm {
             burn_hot_progress_height: 60,
             burn_hot_progress_color: "#F9F5F3".into(),
             burn_hot_progress_fill_color: "#333333".into(),
-            tab: CreateTab::Encode,
+            tab: CreateTab::Basic,
             encode_preset_id: String::new(),
             danmaku_preset_id: String::new(),
             encode_preset_name: String::new(),
@@ -244,13 +245,13 @@ pub enum ToolsTab {
 
 impl ToolsTab {
     pub const ALL: [(ToolsTab, &'static str, &'static str); 7] = [
+        (ToolsTab::Clip, "切片", "快切复制码流，或精确重编码一个片段"),
         (ToolsTab::Transcode, "转码", "换编码、压体积或调整分辨率"),
-        (ToolsTab::Audio, "音频提取", "从视频中导出 MP3 / AAC / Opus / FLAC"),
-        (ToolsTab::Danmaku, "弹幕转 ASS", "用 DanmakuFactory 把 B 站 XML 转成可编辑字幕"),
-        (ToolsTab::HotProgress, "高能进度", "按弹幕密度画透明 PNG 曲线，无需打开播放器"),
-        (ToolsTab::Clip, "视频切片", "快切复制码流，或精确重编码一个片段"),
         (ToolsTab::Merge, "视频合并", "按列表顺序拼接多段同参数视频"),
-        (ToolsTab::Repair, "FLV 修复", "录播姬工具优先，失败可改用 FFmpeg 重封装"),
+        (ToolsTab::Repair, "FLV修复", "录播姬工具优先，失败可改用 FFmpeg 重封装"),
+        (ToolsTab::Danmaku, "弹幕转换", "用 DanmakuFactory 把 B 站 XML 转成可编辑字幕"),
+        (ToolsTab::Audio, "音频提取", "从视频中导出 MP3 / AAC / Opus / FLAC"),
+        (ToolsTab::HotProgress, "高能进度", "按弹幕密度画透明 PNG 曲线，无需打开播放器"),
     ];
     pub fn label(self) -> &'static str {
         Self::ALL.iter().find(|(t, _, _)| *t == self).map(|(_, l, _)| *l).unwrap_or("转码")
@@ -441,9 +442,12 @@ impl PublishTab {
         (PublishTab::Upload, "B 站上传"),
         (PublishTab::Download, "视频下载"),
         (PublishTab::Sync, "文件同步"),
-        (PublishTab::Subscribe, "录播订阅"),
+        (PublishTab::Subscribe, "视频订阅"),
         (PublishTab::Webdav, "WebDAV 同步"),
     ];
+    pub fn label(self) -> &'static str {
+        Self::ALL.iter().find(|(t, _)| *t == self).map(|(_, l)| *l).unwrap_or("发布中心")
+    }
 }
 
 pub struct PublishForm {
@@ -783,6 +787,11 @@ pub struct LiveForm {
     pub add_room_input: String,
     pub auto_record: bool,
     pub selected_session: Option<String>,
+    /// Room card wall filters (房间号/账号、录制状态、直播状态).
+    pub search: String,
+    pub record_filter: usize,
+    pub live_filter: usize,
+    pub add_open: bool,
 }
 
 impl LiveForm {
@@ -792,6 +801,10 @@ impl LiveForm {
             add_room_input: String::new(),
             auto_record: true,
             selected_session: None,
+            search: String::new(),
+            record_filter: 0,
+            live_filter: 0,
+            add_open: false,
         }
     }
 }
@@ -983,7 +996,6 @@ pub struct AutomationForm {
     pub tab: AutomationTab,
     pub draft: RuleDraft,
     pub editing_id: Option<String>,
-    pub selected_event: Option<String>,
 }
 
 impl AutomationForm {
@@ -992,7 +1004,6 @@ impl AutomationForm {
             tab: AutomationTab::Rules,
             draft: RuleDraft::new(settings),
             editing_id: None,
-            selected_event: None,
         }
     }
 }
@@ -1000,26 +1011,16 @@ impl AutomationForm {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
     General,
+    Performance,
     Recorder,
     Tools,
-    Automation,
     Notifications,
     Backup,
 }
 
-impl SettingsTab {
-    pub const ALL: [(SettingsTab, &'static str); 6] = [
-        (SettingsTab::General, "常规与目录"),
-        (SettingsTab::Recorder, "直播录制"),
-        (SettingsTab::Tools, "工具与引擎"),
-        (SettingsTab::Automation, "自动化与投稿"),
-        (SettingsTab::Notifications, "通知渠道"),
-        (SettingsTab::Backup, "备份与恢复"),
-    ];
-}
-
 pub struct SettingsForm {
     pub tab: SettingsTab,
+    pub recorder_tab: usize,
     pub draft: Settings,
     pub backup_message: String,
     pub autostart_enabled: bool,
@@ -1037,6 +1038,7 @@ impl SettingsForm {
     pub fn new(settings: &Settings) -> Self {
         Self {
             tab: SettingsTab::General,
+            recorder_tab: 0,
             draft: settings.clone(),
             backup_message: String::new(),
             autostart_enabled: false,

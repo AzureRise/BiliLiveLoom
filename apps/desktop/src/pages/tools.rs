@@ -1,6 +1,6 @@
 use crate::app::{DesktopApp, Page};
 use crate::async_rt::ToastTone;
-use crate::forms::{ToolsTab, ToolsForm};
+use crate::forms::{ToolsForm, ToolsTab};
 use crate::pages;
 use crate::widgets;
 use bililiveloom_core::models::*;
@@ -11,55 +11,42 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
     let tool_info = app.snapshot.tools.clone();
     let all_tasks = app.snapshot.tasks.clone();
     let mut open_task: Option<String> = None;
-    let mut pending_nav: Option<Page> = None;
 
     pages::page_scroll(ui, |ui| {
-        pages::page_header(ui, "媒体工具", app.page.subtitle(), |ui| {
-            if ui.button("任务队列").icon(IconName::Layers).outline().clicked() {
-                pending_nav = Some(Page::Tasks);
-            }
-        });
-        let tab_labels = [
-            (ToolsTab::Transcode, "转码"),
-            (ToolsTab::Audio, "音频提取"),
-            (ToolsTab::Danmaku, "弹幕转 ASS"),
-            (ToolsTab::HotProgress, "高能进度"),
-            (ToolsTab::Clip, "切片"),
-            (ToolsTab::Merge, "合并"),
-            (ToolsTab::Repair, "FLV 修复"),
-        ];
-        ui.tabs(&mut app.tools.tab, &tab_labels);
+        pages::page_header(ui, app.tools.tab.label(), app.tools.tab.hint(), |_ui| {});
         if app.tools.tab != app.tools.last_tab {
             app.tools.switch_tab(&app.backend, app.tools.tab);
         }
-        widgets::hint(ui, app.tools.tab.hint());
 
         ui.row().w_fill().gap(16).items_start().children(|ui| {
             ui.column().w_fill().gap(16).children(|ui| {
                 widgets::card(ui, |ui| {
                     widgets::section_header(ui, app.tools.tab.label(), "选择素材与输出位置，参数会直接交给引擎执行");
+                    let is_merge = app.tools.tab == ToolsTab::Merge;
+                    let chips: Vec<String> = if is_merge {
+                        app.tools.merge_inputs.iter().map(|p| crate::forms::path_file_name(p)).collect()
+                    } else {
+                        let name = crate::forms::path_file_name(&app.tools.input);
+                        if name.is_empty() { Vec::new() } else { vec![name] }
+                    };
+                    let (dz_title, dz_desc, filter_name, extensions) = drop_zone_for_tab(app.tools.tab);
+                    let dialog = if is_merge {
+                        FileDialog::open_files().filter(filter_name, extensions)
+                    } else {
+                        FileDialog::open_file().filter(filter_name, extensions)
+                    };
+                    widgets::file_drop_zone(
+                        ui,
+                        dz_title,
+                        dz_desc,
+                        &chips,
+                        if is_merge { "tools.merge_add" } else { "tools.input" },
+                        dialog,
+                    );
                     if app.tools.tab == ToolsTab::Merge {
                         merge_inputs_ui(ui, &mut app.tools, &app.backend);
                     } else {
-                        let (placeholder, filter_name, extensions): (&str, &str, &[&str]) = match app.tools.tab {
-                            ToolsTab::Transcode | ToolsTab::Audio | ToolsTab::Clip => ("选择或拖入视频/音频…", "音视频", &["mp4", "flv", "mkv", "ts", "mov", "m4a", "mp3", "flac"]),
-                            ToolsTab::Danmaku => ("选择 B 站 XML 弹幕…", "B 站 XML 弹幕", &["xml"]),
-                            ToolsTab::HotProgress => ("选择 XML 弹幕或 ASS 字幕…", "弹幕或字幕", &["xml", "ass", "ssa"]),
-                            ToolsTab::Repair => ("选择需要修复的 FLV 录播…", "FLV 视频", &["flv"]),
-                            ToolsTab::Merge => unreachable!(),
-                        };
-                        ui.field(match app.tools.tab { ToolsTab::Repair => "输入 FLV", ToolsTab::Danmaku => "输入 XML 弹幕", ToolsTab::HotProgress => "输入弹幕/字幕", _ => "输入文件" }).children(|ui| {
-                            widgets::path_picker(
-                                ui,
-                                &mut app.tools.input,
-                                placeholder,
-                                "tools.input",
-                                FileDialog::open_file().filter(filter_name, extensions),
-                                "选择输入文件",
-                            );
-                        });
                         // Keep the default output in sync with changed inputs or audio format.
-                        let input_before = app.tools.input.clone();
                         if app.tools.tab == ToolsTab::Audio {
                             let ext = app.tools.audio_format.extension();
                             if !app.tools.output.is_empty() && extension_lower(&app.tools.output) != ext && !app.tools.output_edited {
@@ -67,7 +54,6 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                             }
                         }
                         app.tools.sync_output(&app.backend);
-                        let _ = input_before;
                     }
 
                     let (save_name, save_ext): (&str, &[&str]) = match app.tools.tab {
@@ -80,7 +66,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                         },
                         ToolsTab::Danmaku => ("ASS 字幕", &["ass"]),
                         ToolsTab::HotProgress => ("PNG 图像", &["png"]),
-                        ToolsTab::Repair => ("FLV 视频", &["flv"]),
+                        ToolsTab::Repair => ("FLV / MP4 视频", &["flv", "mp4"]),
                     };
                     ui.field("输出文件").children(|ui| {
                         ui.row().w_fill().gap(6).items_center().children(|ui| {
@@ -107,12 +93,12 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                 widgets::card(ui, |ui| {
                     match app.tools.tab {
                         ToolsTab::Transcode => {
-                            widgets::section_header(ui, "转码参数", "CPU 与 Intel QSV 编码器；仅封装时保留原始音视频码流");
+                            widgets::section_header(ui, "转码参数", "");
                             encode_preset_bar(ui, app, &presets, true);
                             widgets::encode_fields(ui, &mut app.tools.encode, true);
                         }
                         ToolsTab::Audio => {
-                            widgets::section_header(ui, "音频参数", "从第一条音轨导出，视频、字幕与数据流不会写入输出");
+                            widgets::section_header(ui, "音频参数", "");
                             let old_format = app.tools.audio_format;
                             ui.grid(240.0).w_fill().gap(12).children(|ui| {
                                 ui.field("输出格式").children(|ui| {
@@ -128,7 +114,6 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                                 app.tools.output_edited = false;
                                 app.tools.sync_output(&app.backend);
                             }
-                            widgets::hint(ui, "支持 MP3 / AAC(.m4a) / Opus(.opus) / FLAC(.flac)。FLAC 为无损格式，不设置码率。");
                             let mut test = app.tools.build();
                             if let Ok(TaskSpec::AudioExtract(spec)) = &mut test {
                                 if spec.format == AudioFormat::Flac {
@@ -142,12 +127,12 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                             }
                         }
                         ToolsTab::Danmaku => {
-                            widgets::section_header(ui, "DanmakuFactory 样式", "XML 弹幕 → ASS 字幕；黑名单、字体、时间与密度都会传给 DanmakuFactory");
+                            widgets::section_header(ui, "DanmakuFactory 样式", "");
                             danmaku_preset_bar(ui, app, &presets);
                             widgets::danmaku_fields(ui, &mut app.tools.danmaku);
                         }
                         ToolsTab::HotProgress => {
-                            widgets::section_header(ui, "进度图参数", "按弹幕密度分桶并归一化，输出上下两层的透明 PNG");
+                            widgets::section_header(ui, "进度图参数", "");
                             ui.grid(210.0).w_fill().gap(12).children(|ui| {
                                 ui.field("宽度 px").children(|ui| { ui.number_input(&mut app.tools.hot_width, 100_u32..=8000).step(10).w_fill(); });
                                 ui.field("单层高度 px").children(|ui| { ui.number_input(&mut app.tools.hot_height, 20_u32..=1000).step(5).w_fill(); });
@@ -166,10 +151,9 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                                     });
                                 });
                             });
-                            widgets::hint(ui, "PNG 尺寸为 宽度 × 单层高度×2；背景透明，上半部分是默认色曲线，下半部分是覆盖色曲线。素材总时长决定横轴时间范围。");
                         }
                         ToolsTab::Clip => {
-                            widgets::section_header(ui, "切片参数", "快切直接复制码流，起点会对齐到最近关键帧；精确切片会重新编码");
+                            widgets::section_header(ui, "切片参数", "");
                             ui.row().w_fill().gap(16).items_center().children(|ui| {
                                 ui.field("起点 秒").children(|ui| { ui.number_input(&mut app.tools.clip_start, 0.0..=200_000.0).decimals(2).step(1.0).w(150); });
                                 ui.switch(&mut app.tools.clip_use_duration, "限制时长");
@@ -181,20 +165,18 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                             if app.tools.clip_reencode {
                                 widgets::encode_fields(ui, &mut app.tools.clip_encode, false);
                             } else {
-                                widgets::hint(ui, "当前为快速切片：只复制码流，速度快且无损，但起点/终点可能落在最近关键帧上。");
                             }
                         }
                         ToolsTab::Merge => {
-                            widgets::section_header(ui, "合并参数", "按列表顺序使用 FFmpeg concat demuxer 拼接；复制码流前会用 ffprobe 检查编码/分辨率/帧率/音轨，不一致会拒绝并提示重新编码");
+                            widgets::section_header(ui, "合并参数", "");
                             ui.switch(&mut app.tools.merge_reencode, "重新编码（不同编码/分辨率/帧率时使用）");
                             if app.tools.merge_reencode {
                                 widgets::encode_fields(ui, &mut app.tools.merge_encode, false);
                             } else {
-                                widgets::hint(ui, "当前直接复制码流：只适合编码与参数一致的多个片段。列表顺序就是成片顺序。");
                             }
                         }
                         ToolsTab::Repair => {
-                            widgets::section_header(ui, "修复方式", "BililiveRecorder 的修复工具针对直播 FLV 更可靠；不可用时退回 FFmpeg 重封装");
+                            widgets::section_header(ui, "修复方式", "");
                             let v2_available = tool_info.available("recorder");
                             let mut prefer = app.tools.repair_prefer_bililive;
                             if ui.switch(&mut prefer, if v2_available { "优先使用 BililiveRecorder v2 修复工具" } else { "优先使用 BililiveRecorder v2 工具（当前未配置，将退回 FFmpeg）" }).changed() {
@@ -207,7 +189,6 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                             if app.tools.repair_prefer_bililive && v2_available && extension_lower(&app.tools.output) != "flv" {
                                 ui.alert("使用 BililiveRecorder 修复时，输出请使用 .flv；若需要 MP4，请关闭此开关改用 FFmpeg 重封装。").warning();
                             }
-                            widgets::hint(ui, "FFmpeg 重封装不会修复损坏的帧，只能重新整理可读的码流与时间戳。修复产生的额外分片会按 .part002.flv 形式一并发布。");
                         }
                     }
                 });
@@ -216,7 +197,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
             // ---- Execution rail ----
             ui.column().w(340.0).gap(16).children(|ui| {
                 widgets::card(ui, |ui| {
-                    widgets::section_header(ui, "执行", "加入队列后由后台工作线程运行");
+                    widgets::section_header(ui, "执行", "");
                     let summary = app.tools.build();
                     let input_text = if app.tools.tab == ToolsTab::Merge {
                         format!("{} 个输入文件", app.tools.merge_inputs.len())
@@ -265,7 +246,6 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                             Err(err) => app.async_rt.toast("参数尚不完整", err, ToastTone::Warning),
                         }
                     }
-                    widgets::hint(ui, "取消、重试、日志和输出位置都在“任务队列”。并发数在设置里调整。");
                 });
 
                 let recent: Vec<&TaskSnapshot> = all_tasks
@@ -276,7 +256,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                     .collect();
                 if !recent.is_empty() {
                     widgets::card(ui, |ui| {
-                        widgets::section_header(ui, "最近记录", "点开可查看完整日志");
+                        widgets::section_header(ui, "最近记录", "");
                         for task in recent {
                             ui.container(cpui::Style::row().w_fill().py(4).gap(8).items_center()).children(|ui| {
                                 let t = ui.theme();
@@ -297,8 +277,6 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
     if let Some(id) = open_task {
         app.tasks.selected_id = Some(id);
         app.navigate(Page::Tasks);
-    } else if let Some(page) = pending_nav {
-        app.navigate(page);
     }
 }
 
@@ -342,22 +320,44 @@ fn task_badge(status: TaskStatus, _t: &cpui::Theme) -> (&'static str, widgets::T
     (status.label(), tone)
 }
 
+fn drop_zone_for_tab(tab: ToolsTab) -> (&'static str, &'static str, &'static str, &'static [&'static str]) {
+    match tab {
+        ToolsTab::Transcode | ToolsTab::Audio | ToolsTab::Clip => (
+            "点击或拖拽文件到该区域",
+            "选择视频或音频文件；支持中文与空格路径，也可以直接把文件拖进窗口",
+            "音视频",
+            &["mp4", "flv", "mkv", "ts", "mov", "m4a", "mp3", "flac"],
+        ),
+        ToolsTab::Danmaku => (
+            "点击或拖拽 XML 弹幕到该区域",
+            "用 DanmakuFactory 把 B 站 XML 转成可编辑 ASS 字幕",
+            "B 站 XML 弹幕",
+            &["xml"],
+        ),
+        ToolsTab::HotProgress => (
+            "点击或拖拽弹幕/字幕到该区域",
+            "按弹幕密度画透明 PNG 曲线，无需打开播放器",
+            "弹幕或字幕",
+            &["xml", "ass", "ssa"],
+        ),
+        ToolsTab::Repair => (
+            "点击或拖拽 FLV 录播到该区域",
+            "录播姬工具优先，失败可改用 FFmpeg 重封装",
+            "FLV 视频",
+            &["flv"],
+        ),
+        ToolsTab::Merge => (
+            "点击或拖拽多个视频到该区域",
+            "按下方列表顺序拼接；至少两个同参数视频，也可以直接拖入窗口",
+            "视频文件",
+            &["mp4", "flv", "mkv", "ts", "mov", "m4v"],
+        ),
+    }
+}
+
 fn merge_inputs_ui(ui: &mut Ui<'_>, tools: &mut ToolsForm, backend: &bililiveloom_core::Backend) {
-    ui.row().w_fill().items_center().children(|ui| {
-        ui.text("输入视频（按合并顺序）").font_medium();
-        ui.spacer();
-        widgets::small_file_button(
-            ui,
-            "添加视频",
-            IconName::Plus,
-            "tools.merge_add",
-            FileDialog::open_files().filter("视频文件", &["mp4", "flv", "mkv", "ts", "mov", "m4v"]),
-        );
-    });
+    ui.text("输入视频（按合并顺序）").font_medium();
     if tools.merge_inputs.is_empty() {
-        widgets::inset(ui, |ui| {
-            widgets::hint(ui, "还没有输入。添加至少两个视频；也可以把多个文件一起拖进窗口。");
-        });
     } else {
         let mut remove: Option<usize> = None;
         let mut swap: Option<(usize, usize)> = None;

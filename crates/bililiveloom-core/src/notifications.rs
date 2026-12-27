@@ -20,7 +20,7 @@ fn agent() -> ureq::Agent {
         .timeout(Duration::from_secs(12))
         // Do not forward credentials/webhook paths to a redirect target.
         .redirects(0)
-        .user_agent("BiliLiveLoom/0.1.0-alpha-1226 notifications")
+        .user_agent("BiliLiveLoom/0.1.0-alpha-1227 notifications")
         .build()
 }
 
@@ -444,6 +444,7 @@ fn send_email_with_roots(channel: &NotificationChannel, title: &str, body: &str,
     })?;
     let _ = tcp.set_read_timeout(Some(Duration::from_secs(15)));
     let _ = tcp.set_write_timeout(Some(Duration::from_secs(15)));
+    #[allow(deprecated)]
     let config = std::sync::Arc::new(rustls::ClientConfig::builder().with_root_certificates(roots).with_no_client_auth());
     let server_name = rustls::pki_types::ServerName::try_from(host.clone()).map_err(|_| "邮件 SMTP 主机名无效".to_string())?;
     let username = channel.username.trim();
@@ -1184,6 +1185,7 @@ mod tests {
     const TLS_TEST_CERT: &[u8] = include_bytes!("../tests/fixtures/localhost-cert.der");
     const TLS_TEST_KEY: &[u8] = include_bytes!("../tests/fixtures/localhost-key.der");
 
+    #[allow(deprecated)]
     fn tls_test_server_config() -> Arc<rustls::ServerConfig> {
         let certs = vec![rustls::pki_types::CertificateDer::from(TLS_TEST_CERT.to_vec())];
         let key = rustls::pki_types::PrivateKeyDer::Pkcs1(rustls::pki_types::PrivatePkcs1KeyDer::from(TLS_TEST_KEY.to_vec()));

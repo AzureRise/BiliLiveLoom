@@ -33,7 +33,6 @@ fn test_backend(name: &str) -> (Backend, PathBuf) {
     let root = temp_root(name);
     let mut settings = Settings::for_dir(&root);
     settings.auto_start_webhook = false;
-    settings.auto_start_recorder = false;
     settings.max_concurrent = 1;
     settings.webhook_port = free_port();
     settings.recorder_api_port = free_port();

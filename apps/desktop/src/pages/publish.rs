@@ -1,6 +1,6 @@
 use crate::app::{DesktopApp, Page};
 use crate::async_rt::{Payload, ToastTone};
-use crate::forms::{PublishTab, DOWNLOAD_QUALITIES, DOWNLOAD_QUALITY_LABELS, SUB_QUALITIES};
+use crate::forms::{PublishTab, DOWNLOAD_QUALITY_LABELS, SUB_QUALITIES};
 use crate::pages;
 use crate::widgets;
 use bililiveloom_core::models::*;
@@ -24,13 +24,12 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
     let biliup_ready = app.snapshot.tools.available("biliup");
 
     pages::page_scroll(ui, |ui| {
-        pages::page_header(ui, "发布中心", app.page.subtitle(), |ui| {
+        pages::page_header(ui, app.publish.tab.label(), app.page.subtitle(), |ui| {
             if ui.button("任务队列").icon(IconName::Layers).outline().clicked() {
                 app.tasks.selected_id = None;
                 go_tasks = true;
             }
         });
-        ui.tabs(&mut app.publish.tab, &PublishTab::ALL);
         if !biliup_ready && !matches!(app.publish.tab, PublishTab::Sync | PublishTab::Webdav) {
             ui.alert("biliup CLI 不可用。上传、登录检查与视频下载会明确失败，直到在设置中配置 biliup.exe 或把它放到程序旁的 tools 目录。").title("缺少 biliup 引擎").warning();
         }
@@ -117,18 +116,22 @@ fn upload_tab(
                 *do_login = true;
             }
         });
-        widgets::hint(ui, "登录在独立终端中由 biliup 完成扫码；本应用不读取、保存或显示 Cookie。修改 biliup 账号名后，请重新检查登录态。");
     });
 
     ui.row().w_fill().gap(16).items_start().children(|ui| {
         ui.column().w_fill().gap(16).children(|ui| {
             widgets::card(ui, |ui| {
-                widgets::section_header(ui, "投稿视频", "可添加多个视频文件；分 P 与一致性由 biliup 提交接口处理");
-                if app.publish.upload_files.is_empty() {
-                    widgets::inset(ui, |ui| {
-                        widgets::hint(ui, "尚未添加文件。选择本地视频，或把视频拖进窗口；也可以从任务完成后点击“送去上传”。");
-                    });
-                } else {
+                widgets::section_header(ui, "投稿视频", "");
+                let chips: Vec<String> = app.publish.upload_files.iter().map(|f| crate::forms::path_file_name(f)).collect();
+                widgets::file_drop_zone(
+                    ui,
+                    "点击或拖拽视频到该区域",
+                    "选择本地视频文件，或把视频拖进窗口；也可以从任务完成后点击“送去上传”",
+                    &chips,
+                    "publish.upload.add",
+                    FileDialog::open_files().filter("视频文件", &["mp4", "flv", "mkv", "ts", "mov", "m4v", "webm"]),
+                );
+                if !app.publish.upload_files.is_empty() {
                     let mut remove: Option<usize> = None;
                     for (i, file) in app.publish.upload_files.iter().enumerate() {
                         let file_issue = match std::fs::metadata(file) {
@@ -155,20 +158,14 @@ fn upload_tab(
                         app.publish.preflight = None;
                     }
                 }
-                if ui.button("添加视频文件").icon(IconName::Plus).outline().clicked() {
-                    ui.show_file_dialog(
-                        "publish.upload.add",
-                        FileDialog::open_files().filter("视频文件", &["mp4", "flv", "mkv", "ts", "mov", "m4v", "webm"]),
-                    );
-                }
             });
 
             widgets::card(ui, |ui| {
                 let append_mode = app.publish.upload_append_mode;
                 if append_mode {
-                    widgets::section_header(ui, "追加设置", "只新增分 P；不修改原稿件的标题、简介、标签、封面与可见性");
+                    widgets::section_header(ui, "追加设置", "");
                 } else {
-                    widgets::section_header(ui, "投稿信息", "填写标题、简介与标签；其余参数会交给 biliup 提交");
+                    widgets::section_header(ui, "投稿信息", "");
                 }
                 if ui.switch(&mut app.publish.upload_append_mode, "追加分 P 到已有稿件（不新建投稿）").changed() {
                     info_changed = true;
@@ -217,9 +214,7 @@ fn upload_tab(
                             }
                         }
                     });
-                    widgets::hint(ui, "套用模板时会在标题/简介/标签渲染：{{filename}}（首个已选文件全名）、{{stem}}（去扩展名）、{{now}}（YYYY.MM.DD）以及 {{yyyy}}/{{MM}}/{{dd}}/{{HH}}/{{mm}}/{{ss}}；未选文件时 filename/stem 保留原样，{{user}}/{{roomId}}/{{title}} 等直播变量也保留原样（手动上传无直播上下文）。");
                     if upload_templates.is_empty() {
-                        widgets::hint(ui, "还没有投稿模板。填写名称并点击“保存模板”即可创建；之后可在下拉框选中并套用。");
                     }
                 });
                 ui.field("标题（必填，最多 80 字）").children(|ui| {
@@ -291,7 +286,6 @@ fn upload_tab(
                         info_changed |= ui.number_input(&mut app.publish.upload_limit, 1_u32..=16).w_fill().changed();
                     });
                 });
-                widgets::hint(ui, "上传线路与并发数会传给 biliup 的 upload / video append（--line / --limit）；并发保持默认 3 时不额外传参，模板会保存这两项。");
                 ui.column().gap(6).children(|ui| {
                     if app.publish.upload_copyright == 1 {
                         let mut no_reprint = app.publish.upload_no_reprint;
@@ -304,7 +298,6 @@ fn upload_tab(
                             app.publish.upload_no_reprint = false;
                             info_changed = true;
                         }
-                        widgets::hint(ui, "当前投稿类型为转载，不适用“禁止转载”选项。");
                     }
                     let mut only_self = app.publish.upload_only_self;
                     if ui.switch(&mut only_self, "仅自己可见（不公开投稿）").changed() {
@@ -348,15 +341,13 @@ fn upload_tab(
                             info_changed |= ui.number_input(&mut app.publish.upload_limit, 1_u32..=16).w_fill().changed();
                         });
                     });
-                    widgets::hint(ui, "追加分 P 同样会使用这里的上传线路与并发数（biliup video append 的 --line / --limit）；切换投稿/追加模式不会隐藏或重置已选值。");
-                    widgets::hint(ui, "追加会为已有稿件新增分 P，不替换原有分 P，也不更改标题/简介/标签/封面/动态/定时设置；请确认目标稿件属于当前登录账号。提交成功后会直接修改线上稿件，本应用不能撤回或删除新增分 P，如需移除请到 B 站稿件管理。");
                 }
             });
         });
 
         ui.column().w(340.0).gap(16).children(|ui| {
             widgets::card(ui, |ui| {
-                widgets::section_header(ui, "投稿前检查", "预检不会上传文件或创建稿件");
+                widgets::section_header(ui, "投稿前检查", "");
                 let title_len = app.publish.upload_title.trim().chars().count();
                 let total_bytes: u64 = app.publish.upload_files.iter().filter_map(|p| std::fs::metadata(p).ok()).map(|m| m.len()).sum();
                 let spec = app.publish.upload_spec();
@@ -402,7 +393,6 @@ fn upload_tab(
                         }
                     }
                 });
-                widgets::hint(ui, if append_mode { "预检只读检查登录态、目标与文件；真正追加以后台任务运行，进度和日志在任务队列。" } else { "预检只读核对登录态、文件与投稿信息，不上传、不创建稿件。真正上传以后台任务运行，进度和日志在任务队列。" });
             });
         });
     });
@@ -412,11 +402,10 @@ fn upload_tab(
 }
 
 fn download_tab(app: &mut DesktopApp, ui: &mut Ui<'_>, do_download: &mut bool) {
-    let biliup_ready = app.snapshot.tools.available("biliup");
     ui.row().w_fill().gap(16).items_start().children(|ui| {
         ui.column().w_fill().gap(16).children(|ui| {
             widgets::card(ui, |ui| {
-                widgets::section_header(ui, "B 站视频 / 直播回放下载", "调用 biliup 的解析与下载引擎，输出目录按标题生成文件");
+                widgets::section_header(ui, "B 站视频 / 直播回放下载", "");
                 ui.field("视频链接").children(|ui| {
                     ui.text_input(&mut app.publish.download_url).w_fill().placeholder("https://www.bilibili.com/video/BV… 或直播回放链接").icon(IconName::Link);
                 });
@@ -450,25 +439,16 @@ fn download_tab(app: &mut DesktopApp, ui: &mut Ui<'_>, do_download: &mut bool) {
                         ui.text_input(&mut app.publish.download_pages).w_fill().placeholder("留空默认第一 P；1-3 表示第 1 到 3 P；1-3,5");
                     });
                     if app.publish.download_mode == 3 {
-                        widgets::hint(ui, "仅字幕模式也可以指定分 P 范围；留空时由 biliup 按默认选集处理。");
                     } else if app.publish.download_pages.trim().is_empty() {
                         ui.switch(&mut app.publish.download_all_pages, "下载多 P 视频的全部选集");
                     } else {
-                        widgets::hint(ui, "已填写分 P 范围，将按范围下载；清空范围后可改用“全部选集”。");
                     }
                 }
-                let quality = DOWNLOAD_QUALITIES.get(app.publish.download_quality).copied().unwrap_or("best");
-                widgets::hint(ui, if app.publish.download_mode == 0 {
-                    format!("当前请求清晰度：{quality}。高清晰度与部分回放可能需要登录 biliup 账号或有对应权限；若平台只返回较低画质，biliup 会在日志中说明。")
-                } else {
-                    "音频、封面与字幕是独立的只下载模式，不会同时下载视频。字幕仅包含稿件提供或自动生成的字幕轨；没有字幕时会失败或没有输出。".into()
-                });
             });
         });
         ui.column().w(340.0).gap(16).children(|ui| {
             widgets::card(ui, |ui| {
-                widgets::section_header(ui, "下载任务", "完成后必须核对到真实的新文件");
-                widgets::summary_row(ui, "引擎", if biliup_ready { "biliup 可用" } else { "biliup 缺失" });
+                widgets::section_header(ui, "下载任务", "");
                 widgets::summary_row(ui, "保存到", app.publish.download_dir.clone());
                 let spec = app.publish.download_spec();
                 let validation = validate_spec(&TaskSpec::Download(spec));
@@ -476,7 +456,6 @@ fn download_tab(app: &mut DesktopApp, ui: &mut Ui<'_>, do_download: &mut bool) {
                 if ui.button("解析并下载").icon(IconName::Download).primary().w_fill().disabled(validation.is_err()).clicked() {
                     *do_download = true;
                 }
-                widgets::hint(ui, "下载在后台任务中进行，日志会实时写入任务详情。完成后会核对输出目录里新生成且非空的文件；缺失或为空时会报错。");
             });
         });
     });
@@ -487,7 +466,7 @@ fn sync_tab(app: &mut DesktopApp, ui: &mut Ui<'_>, do_preview: &mut bool, do_syn
     ui.row().w_fill().gap(16).items_start().children(|ui| {
         ui.column().w_fill().gap(16).children(|ui| {
             widgets::card(ui, |ui| {
-                widgets::section_header(ui, "本地文件夹同步", "不删除目标中的额外文件；每个文件先写临时副本，成功后再原子发布");
+                widgets::section_header(ui, "本地文件夹同步", "");
                 ui.field("同步源（目录或单个文件）").children(|ui| {
                     widgets::path_picker(
                         ui,
@@ -519,14 +498,15 @@ fn sync_tab(app: &mut DesktopApp, ui: &mut Ui<'_>, do_preview: &mut bool, do_syn
                     });
                 });
                 changed = changed || old_recursive != app.publish.sync_recursive || old_conflict != app.publish.sync_conflict;
-                widgets::hint(ui, "安全限制：目标不能等于源；当源是目录时，目标不能位于源目录内部。同步不会删除源文件。");
             });
             if let Some(plan) = &app.publish.sync_preview {
                 widgets::card(ui, |ui| {
-                    widgets::section_header(ui, "执行计划预览", "下面只是计划，尚未复制任何文件");
-                    ui.row().w_fill().gap(24).children(|ui| {
+                    widgets::section_header(ui, "执行计划预览", "");
+                    ui.row().w_fill().gap(20).children(|ui| {
                         widgets::stat_cell(ui, "待复制", plan.copy_count, &human_size(plan.bytes_to_copy()), None);
+                        widgets::stat_divider(ui);
                         widgets::stat_cell(ui, "将跳过", plan.skip_count, "目标已存在且策略为跳过", None);
+                        widgets::stat_divider(ui);
                         widgets::stat_cell(ui, "计划总量", plan.items.len(), "文件条目", None);
                     });
                     for item in plan.items.iter().take(10) {
@@ -545,7 +525,7 @@ fn sync_tab(app: &mut DesktopApp, ui: &mut Ui<'_>, do_preview: &mut bool, do_syn
         });
         ui.column().w(340.0).gap(16).children(|ui| {
             widgets::card(ui, |ui| {
-                widgets::section_header(ui, "同步控制", "先看计划，再决定是否复制");
+                widgets::section_header(ui, "同步控制", "");
                 widgets::summary_row(ui, "源", if app.publish.sync_source.trim().is_empty() { "未选择".into() } else { app.publish.sync_source.clone() });
                 widgets::summary_row(ui, "目标", if app.publish.sync_destination.trim().is_empty() { "未选择".into() } else { app.publish.sync_destination.clone() });
                 widgets::summary_row(ui, "策略", app.publish.sync_conflict.label());
@@ -561,7 +541,6 @@ fn sync_tab(app: &mut DesktopApp, ui: &mut Ui<'_>, do_preview: &mut bool, do_syn
                         *do_sync = true;
                     }
                 });
-                widgets::hint(ui, "同步在后台任务中执行：1 MiB 分块复制，支持取消；取消会删除当前不完整的临时文件，已完整发布的文件保留。");
             });
         });
     });
@@ -585,10 +564,10 @@ fn subscribe_tab(
     let any_checking = all_pending
         || app.async_rt.is_pending("publish.sub.auto")
         || app.async_rt.is_pending_prefix("publish.sub.check.");
-    let minutes = app.snapshot.settings.subscription_check_minutes.max(1);
+    let mut save_interval = false;
     let subs = app.snapshot.subscriptions.clone();
     widgets::card(ui, |ui| {
-        widgets::section_header(ui, "B 站合集与系列订阅", "自动发现合集/系列的新投稿，并逐条送入下载队列");
+        widgets::section_header(ui, "B 站合集与系列订阅", "");
         ui.field("合集或系列链接").children(|ui| {
             ui.row().w_fill().gap(8).items_center().children(|ui| {
                 ui.text_input(&mut app.publish.sub_url).w_fill().placeholder("https://space.bilibili.com/<UID>/lists/<ID>?type=season 或 series").icon(IconName::Link);
@@ -612,10 +591,28 @@ fn subscribe_tab(
                 let options: Vec<(usize, &str)> = SUB_QUALITIES.iter().enumerate().map(|(i, (_, label))| (i, *label)).collect();
                 ui.select(&mut app.publish.sub_quality, &options).w_fill();
             });
+            ui.field("自动检查间隔（分钟）").children(|ui| {
+                ui.row().w_fill().gap(6).items_center().children(|ui| {
+                    ui.number_input(&mut app.settings.draft.subscription_check_minutes, 1_u64..=1440).w_fill();
+                    if ui.button("保存间隔").outline().small().clicked() {
+                        save_interval = true;
+                    }
+                });
+            });
         });
-        widgets::hint(ui, format!("添加后会自动进行第一次基线检查：只记录已有视频，不下载旧投稿。之后每 {minutes} 分钟自动检查一次（也可在设置的“录制、自动化与投稿”里调整），只把新出现的 BV 号交给 biliup 下载。"));
-        ui.text("示例：https://space.bilibili.com/2132180406/lists/576913?type=season（合集） · https://space.bilibili.com/1891335475/lists/5157111?type=series（系列）").text_sm().muted().w_fill();
     });
+    if save_interval {
+        let minutes = app.settings.draft.subscription_check_minutes;
+        let mut settings = app.snapshot.settings.clone();
+        settings.subscription_check_minutes = minutes;
+        match app.backend.save_settings(settings) {
+            Ok(()) => {
+                app.settings.draft.subscription_check_minutes = minutes;
+                app.async_rt.toast("订阅检查间隔已保存", "", ToastTone::Success);
+            }
+            Err(err) => app.async_rt.toast("保存订阅检查间隔失败", err, ToastTone::Danger),
+        }
+    }
 
     if subs.is_empty() {
         widgets::card(ui, |ui| {
@@ -754,7 +751,7 @@ fn webdav_tab(app: &mut DesktopApp, ui: &mut Ui<'_>, do_webdav: &mut bool) {
     ui.row().w_fill().gap(16).items_start().children(|ui| {
         ui.column().w_fill().gap(16).children(|ui| {
             widgets::card(ui, |ui| {
-                widgets::section_header(ui, "WebDAV 远端同步", "把录播工作目录增量上传到 WebDAV 集合；只新增或按选择覆盖，绝不删除远端文件");
+                widgets::section_header(ui, "WebDAV 远端同步", "");
                 ui.field("本地源（目录或单个文件）").children(|ui| {
                     ui.row().w_fill().gap(6).items_center().children(|ui| {
                         ui.text_input(&mut app.publish.webdav_source).w_fill().placeholder("目录或单个文件路径").icon(IconName::Folder);
@@ -784,13 +781,11 @@ fn webdav_tab(app: &mut DesktopApp, ui: &mut Ui<'_>, do_webdav: &mut bool) {
                     ui.switch(&mut app.publish.webdav_recursive, "包含子目录（保留相对目录结构）");
                     ui.switch(&mut app.publish.webdav_skip_existing, "跳过远端已存在的文件（关闭则覆盖）");
                 });
-                widgets::hint(ui, "连接标准 WebDAV 服务（例如 Nextcloud，或 Alist 提供的 WebDAV 地址）；不跟随重定向，避免把账号信息发送到其它站点；不包含百度/夸克/123 等平台专有接口。");
-                widgets::hint(ui, "凭据提示：这里填写的密码会随任务保存在本机数据目录的 tasks.json。如果不希望落盘，请把密码留空，并设置环境变量 BLT_WEBDAV_PASSWORD 后重启应用。");
             });
         });
         ui.column().w(340.0).gap(16).children(|ui| {
             widgets::card(ui, |ui| {
-                widgets::section_header(ui, "远端同步任务", "先校验，再由后台任务逐文件上传");
+                widgets::section_header(ui, "远端同步任务", "");
                 let spec = app.publish.webdav_spec();
                 let source_ok = !spec.source.is_empty()
                     && std::fs::metadata(&spec.source).map(|m| m.is_file() || m.is_dir()).unwrap_or(false);
@@ -812,7 +807,6 @@ fn webdav_tab(app: &mut DesktopApp, ui: &mut Ui<'_>, do_webdav: &mut bool) {
                 if ui.button("开始 WebDAV 上传").icon(IconName::Cloud).primary().w_fill().disabled(validation.is_err()).clicked() {
                     *do_webdav = true;
                 }
-                widgets::hint(ui, "上传在后台任务中运行，单个文件较大时按流发送。取消会在当前读取块结束后中止上传；已经上传成功的文件会保留在任务输出里，重试时默认跳过它们。");
             });
         });
     });
