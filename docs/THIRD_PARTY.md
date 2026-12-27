@@ -9,6 +9,7 @@
 | FFmpeg / FFprobe | n7.1.1 系列 Windows 构建（`renmu123/FFmpeg-Builds` 来源） | 转码、压制、音频、切片、合并、重封装、FFprobe | GPL-3.0-or-later（所用构建启用了 GPL/version3 组件） |
 | DanmakuFactory | 2.1.2 CLI（`renmu123/DanmakuFactory` fork） | XML 弹幕 → ASS、样式/黑名单排版 | MIT |
 | BililiveRecorder CLI | v2 CLI 2.20.0（`BililiveRecorder/BililiveRecorder`） | B 站直播录制（GraphQL/HTTP 与 `run`）及 FLV 修复（`tool fix`）。发布目录 `tools/bililive-v2/` 需整体保留 | GPL-3.0 |
+| mesio CLI | 0.9.x（`hua0512/rust-srec` 的 `mesio-cli`；开发时参照 0.9.3 源码） | 可选直播 FLV 录制引擎；用户自行提供可执行文件，默认不随包 | 以可执行文件附带的上游许可为准（rust-srec 为 MIT OR Apache-2.0） |
 | biliup CLI | 1.5.1（`biliup/biliup-rs` 系列） | B 站登录凭据、上传、下载 | 以该构建附带的许可证/第三方声明为准（通常为 MIT） |
 | biliup `crates/danmaku` | `biliup/biliup` 参考源码（2025 快照） | 独立 B 站直播弹幕协议、WBI/Token 与 XML 写入的概念参考；`bililiveloom-danmaku` 为重新实现，未直接复制源码 | MIT OR Apache-2.0 |
 

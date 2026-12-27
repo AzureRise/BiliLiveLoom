@@ -912,6 +912,7 @@ impl Backend {
             || next.bili_recorder_max_concurrent != previous.bili_recorder_max_concurrent
             || next.bili_recorder_wait_ms != previous.bili_recorder_wait_ms
             || next.ffmpeg_path != previous.ffmpeg_path
+            || next.mesio_path != previous.mesio_path
             || next.recorder_path != previous.recorder_path
             || next.recorder_quality != previous.recorder_quality
             || next.recorder_stream_format != previous.recorder_stream_format
@@ -964,10 +965,11 @@ impl Backend {
             || next.danmaku_factory_path != previous.danmaku_factory_path
             || next.recorder_path != previous.recorder_path
             || next.recorder_v2_path != previous.recorder_v2_path
+            || next.mesio_path != previous.mesio_path
             || next.biliup_path != previous.biliup_path;
         *lock(&self.inner.settings) = next.clone();
         if next.recorder_engine != previous.recorder_engine
-            && previous.recorder_engine == RecorderEngine::Ffmpeg
+            && previous.recorder_engine.is_managed_process()
         {
             self.request_stop_all_danmaku(recording::DanmakuStopReason::Disabled);
             lock(&self.inner.danmaku_manual_stop).clear();
@@ -1472,6 +1474,10 @@ impl Backend {
         lock(&self.inner.settings).recorder_engine
     }
 
+    fn process_engine_name(&self) -> &'static str {
+        if self.recorder_engine() == RecorderEngine::Mesio { "mesio" } else { "FFmpeg" }
+    }
+
     /// Start whichever recording engine is selected in Settings. The desktop
     /// app calls this automatically at startup and after settings changes;
     /// users never need to press a global "start recorder" button.
@@ -1490,6 +1496,7 @@ impl Backend {
         let result = match engine {
             RecorderEngine::Bililive => self.start_bililive_recorder(),
             RecorderEngine::Ffmpeg => self.start_ffmpeg_recorder(),
+            RecorderEngine::Mesio => self.start_ffmpeg_recorder(),
         };
         if let Err(err) = &result {
             let mut rec = lock(&self.inner.recorder);
@@ -1641,7 +1648,8 @@ impl Backend {
     }
 
     fn ffmpeg_update_cached(&self) {
-        if !lock(&self.inner.recorder).cached.running || lock(&self.inner.recorder).cached.engine != RecorderEngine::Ffmpeg {
+        let engine = lock(&self.inner.recorder).cached.engine;
+        if !lock(&self.inner.recorder).cached.running || !engine.is_managed_process() {
             return;
         }
         let rooms = lock(&self.inner.ffmpeg_rooms).clone();
@@ -1651,7 +1659,7 @@ impl Backend {
             let info = cache.get(&room.room_id);
             let recording = active_set.contains(&room.room_id);
             RecorderRoom {
-                id: format!("ffmpeg-{}", room.room_id), room_id: room.room_id,
+                id: format!("{}-{}", if engine == RecorderEngine::Mesio { "mesio" } else { "ffmpeg" }, room.room_id), room_id: room.room_id,
                 short_id: info.map(|i| i.short_id).unwrap_or(0), uid: info.map(|i| i.uid).unwrap_or(0),
                 group_id: None,
                 name: info.map(|i| i.uname.clone()).filter(|s| !s.trim().is_empty()).unwrap_or_else(|| room.name.clone()),
@@ -1705,6 +1713,9 @@ impl Backend {
     }
 
     fn ffmpeg_reap_finished(&self) -> usize {
+        let engine = self.recorder_engine();
+        let engine_label = if engine == RecorderEngine::Mesio { "mesio" } else { "FFmpeg" };
+        let log_prefix = if engine == RecorderEngine::Mesio { "mesio-recorder" } else { "ffmpeg-recorder" };
         let mut finished: Vec<(u32, FfmpegActive)> = Vec::new();
         let mut failed = Vec::new();
         {
@@ -1732,8 +1743,8 @@ impl Backend {
             let duration = (now() - proc.started_at).num_milliseconds().max(0) as f64 / 1000.0;
             let size = fs::metadata(&proc.output).ok().map(|m| m.len());
             let quick_failure = size.unwrap_or(0) == 0;
-            if quick_failure && !proc.http_fallback {
-                let log = fs::read_to_string(self.inner.data_dir.join("logs").join(format!("ffmpeg-recorder-{id}.log"))).unwrap_or_default();
+            if quick_failure && !proc.http_fallback && engine == RecorderEngine::Ffmpeg {
+                let log = fs::read_to_string(self.inner.data_dir.join("logs").join(format!("{log_prefix}-{id}.log"))).unwrap_or_default();
                 let tail: String = log.chars().rev().take(4000).collect::<String>().chars().rev().collect();
                 if tail.contains("Unable to acquire security credentials") || tail.contains("tls") || tail.contains("SSL") {
                     retry_ids.push(id);
@@ -1741,7 +1752,7 @@ impl Backend {
                 }
             }
             if size.unwrap_or(0) == 0 {
-                lock(&self.inner.recorder).cached.error = Some(format!("FFmpeg 未能录制出有效文件：直播间 {id}（详见 logs/ffmpeg-recorder-{id}.log）"));
+                lock(&self.inner.recorder).cached.error = Some(format!("{engine_label} 未能录制出有效文件：直播间 {id}（详见 logs/{log_prefix}-{id}.log）"));
                 continue;
             }
             closed_ids.push(id);
@@ -1782,7 +1793,7 @@ impl Backend {
             }
         }
         if !failed.is_empty() {
-            lock(&self.inner.recorder).cached.error = Some(format!("FFmpeg 录制进程退出异常：直播间 {}", failed.iter().map(u32::to_string).collect::<Vec<_>>().join(", ")));
+            lock(&self.inner.recorder).cached.error = Some(format!("{engine_label} 录制进程退出异常：直播间 {}", failed.iter().map(u32::to_string).collect::<Vec<_>>().join(", ")));
         }
         count
     }
@@ -1820,7 +1831,7 @@ impl Backend {
                 }
             }
         }
-        if settings.recorder_engine != RecorderEngine::Ffmpeg || !lock(&self.inner.recorder).cached.running {
+        if !settings.recorder_engine.is_managed_process() || !lock(&self.inner.recorder).cached.running {
             return Ok(());
         }
         let managed = lock(&self.inner.ffmpeg_rooms).clone();
@@ -1869,14 +1880,16 @@ impl Backend {
             if metadata_changed { let _ = write_json(&ffmpeg_rooms_path(&self.inner.data_dir), &*rooms); }
         }
         if metadata_changed {
-            self.recording_adopt_engine_rooms(RecorderEngine::Ffmpeg);
+            self.recording_adopt_engine_rooms(settings.recorder_engine);
         }
         let transitions = live_start_transitions(&previous, &cache);
         if settings.notify_live_start && !transitions.is_empty() { self.notify_live_start(&transitions, &settings); }
         let max_concurrent = timing.max_concurrent.max(1) as usize;
         let mut active_count = lock(&self.inner.ffmpeg_active).len();
         let mut start_errors = Vec::new();
-        start_errors.extend(self.sync_danmaku_captures(&managed, &cache, &settings));
+        if settings.recorder_engine == RecorderEngine::Ffmpeg {
+            start_errors.extend(self.sync_danmaku_captures(&managed, &cache, &settings));
+        }
         for room in &managed {
             if !room.auto_record { continue; }
             if !cache.get(&room.room_id).is_some_and(|i| i.live_status == 1) {
@@ -1930,7 +1943,7 @@ impl Backend {
                 let mut msg = parts.join(" | ");
                 if msg.chars().count() > 500 { msg = msg.chars().take(500).collect(); }
                 rec.cached.error = Some(msg);
-            } else if rec.cached.error.as_deref().is_some_and(|e| e.starts_with("启动录制失败") || e.starts_with("刷新直播间失败") || e.starts_with("FFmpeg 录制进程退出异常")) {
+            } else if rec.cached.error.as_deref().is_some_and(|e| e.starts_with("启动录制失败") || e.starts_with("刷新直播间失败") || e.contains("录制进程退出异常")) {
                 rec.cached.error = None;
             }
         }
@@ -1951,6 +1964,12 @@ impl Backend {
         if lock(&self.inner.ffmpeg_active).contains_key(&room_id) { return Ok(()); }
         lock(&self.inner.ffmpeg_manual_stop).remove(&room_id);
         let settings = lock(&self.inner.settings).clone();
+        let engine = settings.recorder_engine;
+        if !engine.is_managed_process() {
+            return Err("当前录制引擎不是进程录制器".into());
+        }
+        let is_mesio = engine == RecorderEngine::Mesio;
+        let engine_label = if is_mesio { "mesio" } else { "FFmpeg" };
         let effective = recording::EffectiveConfig::resolve(
             &settings,
             &self.inner.recording_room_overrides(room_id),
@@ -1961,19 +1980,35 @@ impl Backend {
                 errors.iter().map(ToString::to_string).collect::<Vec<_>>().join("；")
             )
         })?;
+        if is_mesio && !crate::mesio::supports_stream_format(effective.stream_format.value) {
+            return Err("mesio 引擎当前仅支持 FLV 直播流；请在房间配置中把视频格式设为自动或 FLV".into());
+        }
+        if is_mesio && effective.only_audio.value {
+            return Err("mesio 引擎当前不支持仅录制音频；请切换到 FFmpeg 引擎或关闭该房间的仅音频覆盖".into());
+        }
         let resolved = tools::resolve(&settings);
-        let ffmpeg = resolved.ffmpeg().map_err(|err| err.clone())?;
+        let binary = if is_mesio { resolved.mesio() } else { resolved.ffmpeg() }.map_err(|err| err.clone())?;
         let info = lock(&self.inner.room_cache).get(&room_id).cloned().unwrap_or_default();
         let managed = lock(&self.inner.ffmpeg_rooms).iter().find(|r| r.room_id == room_id).cloned().unwrap_or(FfmpegManagedRoom { room_id, auto_record: false, name: info.uname.clone(), title: info.title.clone() });
         let retries = effective.quality_retry.value.min(10);
+        // mesio records FLV only. With "auto" the shared selector would rank
+        // an AVC fMP4 stream above an HEVC FLV stream and then fail the
+        // start, so mesio always restricts candidate selection to FLV.
+        let format_pref = if is_mesio { RecorderStreamFormat::FlvOnly } else { effective.stream_format.value };
         let mut choice_result: Result<ffmpeg_recorder::StreamChoice, String> = Err("未尝试获取直播流".into());
         for attempt in 0..=retries {
             choice_result = ffmpeg_recorder::fetch_play_info(room_id, effective.quality.value)
-                .and_then(|data| ffmpeg_recorder::parse_stream_choice(&data, effective.quality.value, effective.stream_format.value, effective.stream_codec.value));
+                .and_then(|data| ffmpeg_recorder::parse_stream_choice(&data, effective.quality.value, format_pref, effective.stream_codec.value));
             if choice_result.is_ok() { break; }
             if attempt < retries { thread::sleep(Duration::from_millis(effective.wait_ms.value.clamp(100, 5000))); }
         }
         let mut choice = choice_result?;
+        if is_mesio && choice.format != "flv" {
+            return Err(format!(
+                "mesio 引擎当前仅支持 FLV 直播流，但解析到的是 {}；请在房间配置中把视频格式设为自动或 FLV",
+                choice.format
+            ));
+        }
         if !effective.custom_host.value.trim().is_empty() {
             choice.url = ffmpeg_recorder::apply_custom_host(&choice.url, &effective.custom_host.value);
         }
@@ -1982,7 +2017,7 @@ impl Backend {
                 choice.url = format!("http://{rest}");
             }
         }
-        let ext = ffmpeg_recorder::recording_extension(&choice.format);
+        let ext = if is_mesio { "flv" } else { ffmpeg_recorder::recording_extension(&choice.format) };
         let ctx = RecordingNameContext {
             room_id,
             owner: if info.uname.trim().is_empty() { managed.name.clone() } else { info.uname.clone() },
@@ -1991,18 +2026,29 @@ impl Backend {
         };
         let configured_base = PathBuf::from(&effective.records_dir.value);
         let records_root = std::path::absolute(&configured_base).unwrap_or(configured_base);
-        let output = crate::fsutil::unique_path(&ffmpeg_recorder::recording_output_path(&records_root, &effective.name_rule.value, &ctx, chrono::Local::now(), ext));
+        let candidate = ffmpeg_recorder::recording_output_path(&records_root, &effective.name_rule.value, &ctx, chrono::Local::now(), ext);
+        // mesio re-sanitizes and byte-caps the final stem inside its writer;
+        // mirror that now so the stored media path is the file it will open.
+        let output = if is_mesio {
+            crate::mesio::unique_final_output_path(&candidate)
+        } else {
+            crate::fsutil::unique_path(&candidate)
+        };
         if let Some(parent) = output.parent() { ensure_dir(parent).map_err(|err| format!("无法创建录制子目录：{err}"))?; }
-        let args = ffmpeg_recorder::build_record_args_with_options(&choice, &output, effective.only_audio.value);
+        let args = if is_mesio {
+            crate::mesio::record_args(&choice, &output)
+        } else {
+            ffmpeg_recorder::build_record_args_with_options(&choice, &output, effective.only_audio.value)
+        };
         let log_dir = self.inner.data_dir.join("logs");
         let _ = fs::create_dir_all(&log_dir);
-        let log_path = log_dir.join(format!("ffmpeg-recorder-{room_id}.log"));
-        let log = fs::OpenOptions::new().create(true).append(true).open(&log_path).map_err(|err| format!("无法创建 FFmpeg 录制日志：{err}"))?;
-        let log_err = log.try_clone().map_err(|err| format!("无法复制 FFmpeg 日志句柄：{err}"))?;
-        let mut cmd = Command::new(ffmpeg);
+        let log_path = log_dir.join(format!("{}-recorder-{room_id}.log", if is_mesio { "mesio" } else { "ffmpeg" }));
+        let log = fs::OpenOptions::new().create(true).append(true).open(&log_path).map_err(|err| format!("无法创建 {engine_label} 录制日志：{err}"))?;
+        let log_err = log.try_clone().map_err(|err| format!("无法复制 {engine_label} 日志句柄：{err}"))?;
+        let mut cmd = Command::new(binary);
         cmd.args(&args).stdin(Stdio::piped()).stdout(Stdio::from(log)).stderr(Stdio::from(log_err));
         crate::process::hide_console(&mut cmd);
-        let mut child = cmd.spawn().map_err(|err| format!("无法启动 FFmpeg 录制进程：{err}"))?;
+        let mut child = cmd.spawn().map_err(|err| format!("无法启动 {engine_label} 录制进程：{err}"))?;
         let session_id = uuid::Uuid::new_v4().to_string();
         let started_at = now();
         let room_name = if info.uname.trim().is_empty() { managed.name.clone() } else { info.uname.clone() };
@@ -2016,6 +2062,7 @@ impl Backend {
             &title,
             trigger,
             started_at,
+            engine,
         ) {
             Ok(ids) => ids,
             Err(err) => {
@@ -2067,16 +2114,20 @@ impl Backend {
 
     fn start_ffmpeg_recorder(&self) -> Result<RecorderCached, String> {
         let _op = lock(&self.inner.recorder_op_lock);
-        if lock(&self.inner.recorder).cached.running && lock(&self.inner.recorder).cached.engine == RecorderEngine::Ffmpeg {
+        let engine = self.recorder_engine();
+        if !engine.is_managed_process() {
+            return Err("当前选择的录制引擎不是进程录制器".into());
+        }
+        if lock(&self.inner.recorder).cached.running && lock(&self.inner.recorder).cached.engine == engine {
             return Ok(self.recorder_cached());
         }
         let settings = lock(&self.inner.settings).clone();
         let resolved = tools::resolve(&settings);
-        let binary = match resolved.ffmpeg() {
+        let binary = match if engine == RecorderEngine::Mesio { resolved.mesio() } else { resolved.ffmpeg() } {
             Ok(path) => path.to_path_buf(),
             Err(err) => {
                 let mut rec = lock(&self.inner.recorder);
-                rec.cached = RecorderCached { running: false, engine: RecorderEngine::Ffmpeg, error: Some(err.clone()), ..RecorderCached::default() };
+                rec.cached = RecorderCached { running: false, engine, error: Some(err.clone()), ..RecorderCached::default() };
                 drop(rec);
                 self.inner.bump();
                 return Err(err);
@@ -2088,8 +2139,9 @@ impl Backend {
         }
         let engine_generation = self.inner.engine_generation.fetch_add(1, Ordering::SeqCst) + 1;
         let cached = RecorderCached {
-            running: true, engine: RecorderEngine::Ffmpeg, pid: None,
-            binary_path: binary.to_string_lossy().into_owned(), version: "FFmpeg 直播录制".into(),
+            running: true, engine, pid: None,
+            binary_path: binary.to_string_lossy().into_owned(),
+            version: if engine == RecorderEngine::Mesio { "mesio 直播录制" } else { "FFmpeg 直播录制" }.into(),
             error: None, rooms: Vec::new(), last_sync: Some(now()),
         };
         {
@@ -2182,7 +2234,7 @@ impl Backend {
     }
 
     pub fn refresh_recorder(&self) -> Result<RecorderCached, String> {
-        if self.recorder_engine() == RecorderEngine::Ffmpeg {
+        if self.recorder_engine().is_managed_process() {
             return self.refresh_ffmpeg_recorder();
         }
         if !self.check_recorder_process() {
@@ -2311,7 +2363,7 @@ impl Backend {
     /// inactive-engine rooms are never imported at startup.
     fn recording_adopt_engine_rooms(&self, engine: RecorderEngine) {
         let rooms = match engine {
-            RecorderEngine::Ffmpeg => lock(&self.inner.ffmpeg_rooms).clone(),
+            RecorderEngine::Ffmpeg | RecorderEngine::Mesio => lock(&self.inner.ffmpeg_rooms).clone(),
             RecorderEngine::Bililive => lock(&self.inner.v2_rooms).clone(),
         };
         for room in rooms {
@@ -2408,6 +2460,7 @@ impl Backend {
         title: &str,
         trigger: recording::AttemptTrigger,
         started_at: chrono::DateTime<chrono::Utc>,
+        engine: RecorderEngine,
     ) -> Result<(String, String), String> {
         let mut guard = lock(&self.inner.recording_store);
         let Some(store) = guard.as_mut() else {
@@ -2441,7 +2494,7 @@ impl Backend {
             room_id,
             seq,
             trigger,
-            recording::EngineKind::Ffmpeg,
+            recording::EngineKind::from(engine),
             started_at,
         );
         attempt.mark_running(started_at).map_err(|err| err.to_string())?;
@@ -3246,12 +3299,13 @@ impl Backend {
         if lock(&self.inner.recorder).cached.running {
             let _ = self.ffmpeg_tick();
         } else {
+            let engine = self.recorder_engine();
             let rooms = lock(&self.inner.ffmpeg_rooms).clone();
             let cache = lock(&self.inner.room_cache).clone();
             let views: Vec<RecorderRoom> = rooms.iter().map(|room| {
                 let info = cache.get(&room.room_id);
                 RecorderRoom {
-                    id: format!("ffmpeg-{}", room.room_id), room_id: room.room_id,
+                    id: format!("{}-{}", if engine == RecorderEngine::Mesio { "mesio" } else { "ffmpeg" }, room.room_id), room_id: room.room_id,
                     short_id: info.map(|i| i.short_id).unwrap_or(0), uid: info.map(|i| i.uid).unwrap_or(0),
                     group_id: None,
                     name: info.map(|i| i.uname.clone()).filter(|s| !s.trim().is_empty()).unwrap_or_else(|| room.name.clone()),
@@ -3261,11 +3315,11 @@ impl Backend {
                 }
             }).collect();
             let mut rec = lock(&self.inner.recorder);
-            rec.cached.engine = RecorderEngine::Ffmpeg;
+            rec.cached.engine = engine;
             rec.cached.rooms = views;
         }
         self.inner.bump();
-        self.recorder_cached().rooms.into_iter().find(|r| r.room_id == room_id).ok_or_else(|| format!("FFmpeg 录制引擎未返回直播间 {room_id}"))
+        self.recorder_cached().rooms.into_iter().find(|r| r.room_id == room_id).ok_or_else(|| format!("{} 录制引擎未返回直播间 {room_id}", self.process_engine_name()))
     }
 
     fn ffmpeg_remove_room(&self, room_id: u32) -> Result<(), String> {
@@ -3277,7 +3331,7 @@ impl Backend {
             if removed { let _ = write_json(&ffmpeg_rooms_path(&self.inner.data_dir), &*rooms); }
             removed
         };
-        if !removed { return Err(format!("FFmpeg 录制引擎中没有直播间 {room_id}")); }
+        if !removed { return Err(format!("{} 录制引擎中没有直播间 {room_id}", self.process_engine_name())); }
         if !lock(&self.inner.v2_rooms).iter().any(|room| room.room_id == room_id) {
             self.recording_remove_room(room_id);
         }
@@ -3294,7 +3348,7 @@ impl Backend {
     fn ffmpeg_set_room_auto(&self, room_id: u32, auto_record: bool) -> Result<(), String> {
         {
             let mut rooms = lock(&self.inner.ffmpeg_rooms);
-            let Some(room) = rooms.iter_mut().find(|r| r.room_id == room_id) else { return Err(format!("FFmpeg 录制引擎中没有直播间 {room_id}")); };
+            let Some(room) = rooms.iter_mut().find(|r| r.room_id == room_id) else { return Err(format!("{} 录制引擎中没有直播间 {room_id}", self.process_engine_name())); };
             room.auto_record = auto_record;
             let _ = write_json(&ffmpeg_rooms_path(&self.inner.data_dir), &*rooms);
         }
@@ -3307,7 +3361,7 @@ impl Backend {
     }
 
     pub fn add_room(&self, reference: &str, auto_record: bool) -> Result<RecorderRoom, String> {
-        if self.recorder_engine() == RecorderEngine::Ffmpeg { return self.ffmpeg_add_room(reference, auto_record); }
+        if self.recorder_engine().is_managed_process() { return self.ffmpeg_add_room(reference, auto_record); }
         let room_id = parse_room_reference(reference)?;
         let client = self.ensure_recorder_client()?;
         client.add_or_update_room(room_id, auto_record)?;
@@ -3350,7 +3404,7 @@ impl Backend {
     }
 
     pub fn remove_room(&self, room_id: u32) -> Result<(), String> {
-        if self.recorder_engine() == RecorderEngine::Ffmpeg { return self.ffmpeg_remove_room(room_id); }
+        if self.recorder_engine().is_managed_process() { return self.ffmpeg_remove_room(room_id); }
         let client = self.ensure_recorder_client()?;
         client.remove_room(room_id)?;
         {
@@ -3367,7 +3421,7 @@ impl Backend {
     }
 
     pub fn set_room_auto_record(&self, room_id: u32, auto_record: bool) -> Result<(), String> {
-        if self.recorder_engine() == RecorderEngine::Ffmpeg { return self.ffmpeg_set_room_auto(room_id, auto_record); }
+        if self.recorder_engine().is_managed_process() { return self.ffmpeg_set_room_auto(room_id, auto_record); }
         let client = self.ensure_recorder_client()?;
         client.set_auto_record(room_id, auto_record)?;
         {
@@ -3383,7 +3437,7 @@ impl Backend {
     }
 
     pub fn refresh_room(&self, room_id: u32) -> Result<(), String> {
-        if self.recorder_engine() == RecorderEngine::Ffmpeg {
+        if self.recorder_engine().is_managed_process() {
             let info = match fetch_room_info(room_id) {
                 Ok(info) => {
                     lock(&self.inner.room_cache).insert(room_id, info.clone());
@@ -3414,9 +3468,9 @@ impl Backend {
     }
 
     pub fn start_room_recording(&self, room_id: u32) -> Result<(), String> {
-        if self.recorder_engine() == RecorderEngine::Ffmpeg {
+        if self.recorder_engine().is_managed_process() {
             if !lock(&self.inner.ffmpeg_rooms).iter().any(|r| r.room_id == room_id) {
-                return Err(format!("FFmpeg 录制引擎中没有直播间 {room_id}"));
+                return Err(format!("{} 录制引擎中没有直播间 {room_id}", self.process_engine_name()));
             }
             return self.ffmpeg_start_recording(room_id, recording::AttemptTrigger::Manual);
         }
@@ -3427,7 +3481,7 @@ impl Backend {
     }
 
     pub fn stop_room_recording(&self, room_id: u32) -> Result<(), String> {
-        if self.recorder_engine() == RecorderEngine::Ffmpeg {
+        if self.recorder_engine().is_managed_process() {
             if self.ffmpeg_stop_active(Some(room_id)) == 0 { return Err(format!("直播间 {room_id} 当前没有在录制")); }
             // Do not immediately auto-restart while the same stream is still
             // live; clearing happens when it goes offline or the user starts
@@ -3452,7 +3506,7 @@ impl Backend {
                 self.inner.note_error(err);
             }
         }
-        if self.recorder_engine() == RecorderEngine::Ffmpeg {
+        if self.recorder_engine().is_managed_process() {
             self.ffmpeg_tick()?;
             let cached = self.recorder_cached();
             if !cached.running { return Ok("FFmpeg 录制引擎尚未就绪".into()); }
@@ -5930,6 +5984,7 @@ mod tests {
                 "标题",
                 recording::AttemptTrigger::Auto,
                 started,
+                RecorderEngine::Ffmpeg,
             )
             .unwrap();
         std::fs::write(&output, vec![7u8; 128]).unwrap();
@@ -5978,6 +6033,7 @@ mod tests {
                 "标题",
                 recording::AttemptTrigger::Retry,
                 failed_started,
+                RecorderEngine::Ffmpeg,
             )
             .unwrap();
         let mut failed_proc = FfmpegActive {
@@ -6020,6 +6076,7 @@ mod tests {
                 "标题",
                 recording::AttemptTrigger::Auto,
                 started,
+                RecorderEngine::Ffmpeg,
             )
             .expect("legacy recorder should continue without the additive store");
         assert!(attempt_id.is_empty() && media_id.is_empty());
@@ -6034,6 +6091,48 @@ mod tests {
         b.recording_adopt_engine_rooms(RecorderEngine::Bililive);
         let snap = b.snapshot();
         assert!(snap.recording.rooms.iter().any(|room| room.room_id == 7777 && room.auto_record));
+        // mesio reuses the managed room pool, so switching to it adopts the
+        // same rows the FFmpeg supervisor uses.
+        lock(&b.inner.ffmpeg_rooms).push(FfmpegManagedRoom {
+            room_id: 8888,
+            auto_record: false,
+            name: "mesio room".into(),
+            title: "title".into(),
+        });
+        b.recording_adopt_engine_rooms(RecorderEngine::Mesio);
+        let snap = b.snapshot();
+        assert!(snap.recording.rooms.iter().any(|room| room.room_id == 8888 && !room.auto_record));
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mesio_attempts_are_engine_tagged_and_keep_the_computed_output_path() {
+        let (b, dir) = backend();
+        let records = dir.join("mesio-records");
+        std::fs::create_dir_all(&records).unwrap();
+        let output = records.join("主播").join("100％i％u 标题.flv");
+        std::fs::create_dir_all(output.parent().unwrap()).unwrap();
+        let started = now();
+        let (attempt_id, media_id) = b
+            .recording_begin_ffmpeg_attempt(
+                7440,
+                "mesio-session",
+                &output,
+                &records,
+                "主播",
+                "标题",
+                recording::AttemptTrigger::Manual,
+                started,
+                RecorderEngine::Mesio,
+            )
+            .unwrap();
+        let snap = b.snapshot();
+        let attempt = snap.recording.attempts.iter().find(|attempt| attempt.id == attempt_id).unwrap();
+        assert_eq!(attempt.engine, recording::EngineKind::Mesio);
+        let media = snap.recording.media_files.iter().find(|media| media.id == media_id).unwrap();
+        assert_eq!(media.path, output.to_string_lossy());
+        assert_eq!(media.relative_path, "主播/100％i％u 标题.flv");
         b.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }

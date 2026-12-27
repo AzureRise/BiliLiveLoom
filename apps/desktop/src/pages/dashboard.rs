@@ -49,6 +49,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
     });
     let engine_label = match snapshot.settings.recorder_engine {
         RecorderEngine::Ffmpeg => "FFmpeg",
+        RecorderEngine::Mesio => "mesio",
         RecorderEngine::Bililive => "录播姬",
     };
 

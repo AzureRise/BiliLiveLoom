@@ -15,6 +15,7 @@ pub mod ffmpeg;
 pub mod ffmpeg_recorder;
 pub mod fsutil;
 pub mod media;
+pub mod mesio;
 pub mod models;
 pub mod notifications;
 pub mod process;

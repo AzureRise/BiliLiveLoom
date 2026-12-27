@@ -302,6 +302,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                     ("ffprobe", "FFprobe", "settings.ffprobe", "读取时长、编码、分辨率等媒体信息"),
                     ("danmaku", "DanmakuFactory", "settings.danmaku", "XML 弹幕转 ASS 与压制前转换"),
                     ("recorder", "录播姬 v2 CLI（BililiveRecorder）", "settings.recorder", "直播录制（本地 GraphQL/HTTP）与 FLV 修复；必须是 v2 CLI，v3 brec 已移除"),
+                    ("mesio", "mesio CLI", "settings.mesio", "直播 FLV 录制（实验性引擎）；需配置 mesio 0.9.x 可执行文件"),
                     ("biliup", "biliup CLI", "settings.biliup", "B 站账户登录、上传、下载"),
                 ];
                 for (key, label, dialog_key, purpose) in tool_keys {
@@ -311,6 +312,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                         "ffprobe" => &mut app.settings.draft.ffprobe_path,
                         "danmaku" => &mut app.settings.draft.danmaku_factory_path,
                         "recorder" => &mut app.settings.draft.recorder_path,
+                        "mesio" => &mut app.settings.draft.mesio_path,
                         _ => &mut app.settings.draft.biliup_path,
                     };
                     widgets::card(ui, |ui| {

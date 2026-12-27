@@ -373,7 +373,9 @@ fn rooms_tab(
                             };
                         }
                     }
-                    let supports_room_config = recorder.engine == RecorderEngine::Ffmpeg;
+                    // FFmpeg and mesio both use the per-room managed supervisor,
+                    // so inherited per-room configuration applies to either.
+                    let supports_room_config = recorder.engine.is_managed_process();
                     let more = ui
                         .button("更多")
                         .icon(IconName::More)
@@ -386,7 +388,11 @@ fn rooms_tab(
                         if ui
                             .menu_item("房间录制配置")
                             .disabled(!supports_room_config)
-                            .description("仅 FFmpeg 引擎支持逐房间配置；录播姬继续使用全局设置")
+                            .description(if supports_room_config {
+                                "逐字段继承全局设置，可按房间覆盖"
+                            } else {
+                                "仅 FFmpeg / mesio 引擎支持逐房间配置；录播姬继续使用全局设置"
+                            })
                             .clicked()
                         {
                             return Some(LiveAct::ConfigRoom(room.room_id));
@@ -768,6 +774,9 @@ fn room_config_sheet(app: &mut DesktopApp, ui: &mut Ui<'_>) {
         return;
     };
     let settings = app.snapshot.settings.clone();
+    let engine = settings.recorder_engine;
+    let is_mesio = engine == RecorderEngine::Mesio;
+    let is_ffmpeg = engine == RecorderEngine::Ffmpeg;
     let base = bililiveloom_core::recording::resolve_effective_config(
         &settings,
         &bililiveloom_core::recording::RoomOverrides::default(),
@@ -819,12 +828,22 @@ fn room_config_sheet(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                         base.as_ref().map(|c| c.quality.value).unwrap_or(settings.recorder_quality),
                         80..=30000,
                     );
+                    let mesio_formats = [
+                        (RecorderStreamFormat::Auto, "自动（强制 FLV）"),
+                        (RecorderStreamFormat::Flv, "优先 FLV"),
+                        (RecorderStreamFormat::FlvOnly, "强制 FLV"),
+                    ];
+                    let format_choices: &[(RecorderStreamFormat, &str)] = if is_mesio {
+                        &mesio_formats
+                    } else {
+                        &RecorderStreamFormat::ALL
+                    };
                     override_select(
                         ui,
                         "直播流格式",
                         &mut draft.stream_format,
                         base.as_ref().map(|c| c.stream_format.value).unwrap_or(settings.recorder_stream_format),
-                        &RecorderStreamFormat::ALL,
+                        format_choices,
                     );
                     override_select(
                         ui,
@@ -859,18 +878,22 @@ fn room_config_sheet(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                         &mut draft.record_retry_immediately,
                         base.as_ref().map(|c| c.record_retry_immediately.value).unwrap_or(settings.recorder_record_retry_immediately),
                     );
-                    override_bool(
-                        ui,
-                        "仅录制音频",
-                        &mut draft.only_audio,
-                        base.as_ref().map(|c| c.only_audio.value).unwrap_or(settings.recorder_only_audio),
-                    );
-                    override_bool(
-                        ui,
-                        "同时独立录制弹幕（XML）",
-                        &mut draft.danmaku_enabled,
-                        base.as_ref().map(|c| c.danmaku_enabled.value).unwrap_or(settings.recorder_danmaku),
-                    );
+                    if is_ffmpeg {
+                        override_bool(
+                            ui,
+                            "仅录制音频",
+                            &mut draft.only_audio,
+                            base.as_ref().map(|c| c.only_audio.value).unwrap_or(settings.recorder_only_audio),
+                        );
+                        override_bool(
+                            ui,
+                            "同时独立录制弹幕（XML）",
+                            &mut draft.danmaku_enabled,
+                            base.as_ref().map(|c| c.danmaku_enabled.value).unwrap_or(settings.recorder_danmaku),
+                        );
+                    } else if is_mesio {
+                        widgets::hint(ui, "mesio 引擎当前仅录制 FLV 视频，不支持仅音频与独立弹幕；这些字段只对 FFmpeg 房间生效。");
+                    }
                     override_text(
                         ui,
                         "自定义直播流 CDN 主机",

@@ -273,13 +273,12 @@ impl Default for RecordingStore {
 }
 
 /// The legacy roster file that belongs to the active engine, if any.
-/// Mesio has no legacy roster, so nothing is imported for it and the gate is
-/// left open for a later switch to an engine that does have one.
+/// Mesio and FFmpeg share the in-process managed room pool, so both import the
+/// same legacy roster.
 fn legacy_room_file(engine: EngineKind) -> Option<&'static str> {
     match engine {
-        EngineKind::Ffmpeg => Some(FFMPEG_ROOMS_FILE),
+        EngineKind::Ffmpeg | EngineKind::Mesio => Some(FFMPEG_ROOMS_FILE),
         EngineKind::Bililive => Some(V2_ROOMS_FILE),
-        EngineKind::Mesio => None,
     }
 }
 
@@ -1557,15 +1556,17 @@ mod tests {
         assert_eq!(room.title, "V2标题");
         assert!(loaded.store.rooms.iter().all(|room| room.room_id != 100));
 
-        // Mesio has no legacy roster: nothing is imported or sealed.
+        // Mesio shares FFmpeg's managed roster and imports it once.
         let dir3 = TempDir::new();
         fs::write(dir3.path().join(FFMPEG_ROOMS_FILE), ffmpeg_rooms).unwrap();
         fs::write(dir3.path().join(V2_ROOMS_FILE), v2_rooms).unwrap();
         let loaded = RecordingStore::load(dir3.path(), EngineKind::Mesio).unwrap();
         assert!(!loaded.import.failed());
-        assert!(!loaded.import.already_imported);
-        assert!(loaded.store.rooms.is_empty());
-        assert!(!loaded.store.legacy_rooms_imported);
+        assert_eq!(
+            loaded.store.rooms.iter().map(|room| room.room_id).collect::<Vec<_>>(),
+            vec![5440, 100]
+        );
+        assert!(loaded.store.legacy_rooms_imported);
     }
 
     #[test]

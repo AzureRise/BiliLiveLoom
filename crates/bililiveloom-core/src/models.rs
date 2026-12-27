@@ -84,15 +84,24 @@ pub enum RecorderEngine {
     #[default]
     Bililive,
     Ffmpeg,
+    /// mesio CLI (rust-srec): recorded as FLV by the in-process supervisor.
+    Mesio,
 }
 
 impl RecorderEngine {
-    pub const ALL: [(RecorderEngine, &'static str); 2] = [
+    pub const ALL: [(RecorderEngine, &'static str); 3] = [
         (RecorderEngine::Ffmpeg, "FFmpeg 内置录制器"),
+        (RecorderEngine::Mesio, "mesio CLI（FLV，需配置可执行文件）"),
         (RecorderEngine::Bililive, "录播姬 v2（BililiveRecorder CLI）"),
     ];
     pub fn label(self) -> &'static str {
         Self::ALL.iter().find(|(v, _)| *v == self).map(|(_, l)| *l).unwrap_or("录播姬引擎")
+    }
+    /// Engines run by our per-room process supervisor. They share the managed
+    /// room pool, per-room configuration and independent danmaku support
+    /// (independent danmaku itself is currently FFmpeg-only).
+    pub fn is_managed_process(self) -> bool {
+        matches!(self, Self::Ffmpeg | Self::Mesio)
     }
 }
 
@@ -250,6 +259,9 @@ pub struct Settings {
     pub recorder_notify_end: bool,
     /// Optional official BililiveRecorder v2 CLI, used for its FLV repair tool.
     pub recorder_v2_path: String,
+    /// mesio CLI (rust-srec) executable for the FLV recorder engine.
+    #[serde(default)]
+    pub mesio_path: String,
     pub biliup_path: String,
     pub biliup_account: String,
     pub max_concurrent: usize,
@@ -452,6 +464,7 @@ impl Default for Settings {
             recorder_notify_start: false,
             recorder_notify_end: false,
             recorder_v2_path: String::new(),
+            mesio_path: String::new(),
             biliup_path: String::new(),
             biliup_account: String::new(),
             max_concurrent: 2,

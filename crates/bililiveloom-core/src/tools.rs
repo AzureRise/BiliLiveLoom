@@ -12,6 +12,7 @@ pub struct ResolvedTools {
     pub ffprobe: Option<PathBuf>,
     pub danmaku_factory: Option<PathBuf>,
     pub recorder: Option<PathBuf>,
+    pub mesio: Option<PathBuf>,
     pub biliup: Option<PathBuf>,
 }
 
@@ -35,6 +36,11 @@ impl ResolvedTools {
         self.recorder
             .as_deref()
             .ok_or_else(|| "未找到录播姬 v2 CLI（BililiveRecorder.Cli.exe）。请在“设置 → 工具与引擎”配置路径，或把 v2 CLI 整个目录放到程序旁的 tools\\bililive-v2 目录。录播姬 v3 已不再支持。".to_string())
+    }
+    pub fn mesio(&self) -> Result<&Path, String> {
+        self.mesio
+            .as_deref()
+            .ok_or_else(|| "未找到 mesio CLI（mesio.exe）。请在“设置 → 工具与引擎”配置路径，或把 mesio 放到程序旁的 tools 目录。".to_string())
     }
     pub fn biliup(&self) -> Result<&Path, String> {
         self.biliup
@@ -138,6 +144,7 @@ fn discover(
             "ffprobe" => vec!["ffmpeg-bundled/ffprobe.exe", "ffmpeg/ffprobe.exe", "ffmpeg/bin/ffprobe.exe"],
             "danmaku" => vec!["danmaku-bundled/DanmakuFactory.exe", "danmaku/DanmakuFactory.exe"],
             "recorder" => vec!["bililive/cli/BililiveRecorder.Cli.exe"],
+            "mesio" => vec!["mesio/mesio.exe", "mesio/bin/mesio.exe"],
             "biliup" => vec![
                 "biliup/cli/biliupR-v1.5.1-x86_64-windows/biliup.exe",
                 "biliup/biliup.exe",
@@ -194,6 +201,7 @@ pub fn resolve(settings: &Settings) -> ResolvedTools {
             &["BLT_BILIREC_V2", "BLT_RECORDER_V2"],
             "recorder",
         ),
+        mesio: discover(&settings.mesio_path, &["mesio.exe", "mesio"], &["BLT_MESIO"], "mesio"),
         biliup: discover(
             &settings.biliup_path,
             &["biliup.exe", "biliup"],
@@ -294,6 +302,7 @@ pub fn probe(settings: &Settings) -> ToolsStatus {
         ("ffprobe", "FFprobe", "读取媒体元数据与时长", settings.ffprobe_path.as_str(), resolved.ffprobe.as_deref(), &["-version"][..]),
         ("danmaku", "DanmakuFactory", "XML 弹幕转 ASS、弹幕压制", settings.danmaku_factory_path.as_str(), resolved.danmaku_factory.as_deref(), &["--help"][..]),
         ("recorder", "录播姬 v2 CLI", "B 站直播录制（GraphQL/本地 HTTP）与 FLV 修复", settings.recorder_path.as_str(), resolved.recorder.as_deref(), &["--version"][..]),
+        ("mesio", "mesio CLI", "B 站直播 FLV 录制（实验性引擎）", settings.mesio_path.as_str(), resolved.mesio.as_deref(), &["--version"][..]),
         ("biliup", "biliup CLI", "B 站登录、上传与下载", settings.biliup_path.as_str(), resolved.biliup.as_deref(), &["--version"][..]),
     ];
     for (key, label, required_for, configured, path, args) in specs {

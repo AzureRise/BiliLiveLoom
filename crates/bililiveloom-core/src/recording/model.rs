@@ -42,6 +42,7 @@ impl From<RecorderEngine> for EngineKind {
         match value {
             RecorderEngine::Bililive => Self::Bililive,
             RecorderEngine::Ffmpeg => Self::Ffmpeg,
+            RecorderEngine::Mesio => Self::Mesio,
         }
     }
 }

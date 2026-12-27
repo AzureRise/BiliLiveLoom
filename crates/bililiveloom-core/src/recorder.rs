@@ -524,4 +524,14 @@ mod tests {
         assert_eq!(RecorderEngine::Bililive.label(), "录播姬 v2（BililiveRecorder CLI）");
         assert!(!RecorderEngine::Bililive.label().to_ascii_lowercase().contains("v3"));
     }
+
+    #[test]
+    fn mesio_is_a_managed_process_engine_distinct_from_bililive() {
+        assert!(RecorderEngine::Mesio.is_managed_process());
+        assert!(RecorderEngine::Ffmpeg.is_managed_process());
+        assert!(!RecorderEngine::Bililive.is_managed_process());
+        assert!(RecorderEngine::Mesio.label().starts_with("mesio"));
+        assert_eq!(RecorderEngine::ALL.len(), 3);
+        assert_eq!(crate::recording::EngineKind::from(RecorderEngine::Mesio), crate::recording::EngineKind::Mesio);
+    }
 }
