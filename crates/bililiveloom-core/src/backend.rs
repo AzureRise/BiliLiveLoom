@@ -1788,6 +1788,47 @@ impl Backend {
         let _ = self.inner.clone().ingest_webhook("/webhook/internal-ffmpeg", payload);
     }
 
+    /// At Bililive FLV engine start, rename leftover `_PARTnnn` files from a
+    /// crashed previous session so they are not hidden behind the fork's part
+    /// suffix. Checks the global and every room's effective records directory.
+    fn recover_bililive_flv_parts(&self, settings: &Settings) {
+        let mut roots = vec![PathBuf::from(&settings.records_dir)];
+        for room in lock(&self.inner.ffmpeg_rooms).clone() {
+            if let Ok(config) = recording::EffectiveConfig::resolve(
+                settings,
+                &self.inner.recording_room_overrides(room.room_id),
+            ) {
+                roots.push(PathBuf::from(config.records_dir.value));
+            }
+        }
+        roots.sort();
+        roots.dedup();
+        let mut report = crate::bililive_flv::RecoveryReport::default();
+        for root in roots {
+            let part = crate::bililive_flv::recover_leftover_parts(&root);
+            report.finalized.extend(part.finalized);
+            report.failures.extend(part.failures);
+            report.truncated |= part.truncated;
+        }
+        if !report.finalized.is_empty() {
+            self.inner.push_notification(
+                "已恢复录播姬 FLV 分段文件",
+                &format!(
+                    "启动前检查发现并改名保留了 {} 个上次异常退出遗留的分段文件；它们未关联到录制尝试。",
+                    report.finalized.len()
+                ),
+                "warning",
+            );
+            self.inner.bump();
+        }
+        if report.truncated {
+            self.inner.note_error("录播姬 FLV 遗留分段扫描达到目录上限，部分目录未检查；可在录制目录中手动查找 _PART 文件".into());
+        }
+        if !report.failures.is_empty() {
+            self.inner.note_error(format!("恢复录播姬 FLV 遗留分段失败：{}", report.failures.join("；")));
+        }
+    }
+
     /// Additional split parts become their own media rows under the same
     /// session/attempt, so the unified history and UI see every file.
     fn recording_register_extra_parts(&self, proc: &FfmpegActive, parts: &[PathBuf]) -> Result<(), String> {
@@ -2318,6 +2359,9 @@ impl Backend {
             return Ok(self.recorder_cached());
         }
         let settings = lock(&self.inner.settings).clone();
+        if engine == RecorderEngine::BililiveFlv {
+            self.recover_bililive_flv_parts(&settings);
+        }
         let resolved = tools::resolve(&settings);
         let binary = match match engine {
             RecorderEngine::Mesio => resolved.mesio(),

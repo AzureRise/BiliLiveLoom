@@ -8,6 +8,7 @@
 
 use crate::ffmpeg_recorder::{StreamChoice, RECORD_REFERER, RECORD_USER_AGENT};
 use std::fs;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::thread;
@@ -148,6 +149,79 @@ pub fn finalize_parts(final_path: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(targets)
 }
 
+/// Result of a bounded crash-recovery scan.
+#[derive(Debug, Default, Clone)]
+pub struct RecoveryReport {
+    /// Final paths produced from leftover `_PARTnnn` files.
+    pub finalized: Vec<PathBuf>,
+    pub failures: Vec<String>,
+    /// True when the scan hit its entry/depth limit.
+    pub truncated: bool,
+}
+
+fn intended_final_path(part: &Path) -> Option<PathBuf> {
+    let name = part.file_name()?.to_str()?;
+    let full_stem = name.strip_suffix(".flv")?;
+    let index = full_stem.rfind("_PART")?;
+    let digits = &full_stem[index + 5..];
+    if digits.len() != 3 || !digits.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let base = &full_stem[..index];
+    if base.is_empty() {
+        return None;
+    }
+    Some(part.parent().unwrap_or_else(|| Path::new(".")).join(format!("{base}.flv")))
+}
+
+/// Rename leftover fork part files found under `root` to their intended final
+/// names. Used at Bililive FLV engine start so a crashed session's files do
+/// not stay hidden behind `_PARTnnn`. The walk is bounded (50k entries, depth
+/// 8) to keep startup cheap on large recording libraries.
+pub fn recover_leftover_parts(root: &Path) -> RecoveryReport {
+    let mut report = RecoveryReport::default();
+    if !root.is_dir() {
+        return report;
+    }
+    let mut pending = vec![(root.to_path_buf(), 0u32)];
+    let mut groups: BTreeMap<PathBuf, u32> = BTreeMap::new();
+    let mut seen = 0usize;
+    while let Some((dir, depth)) = pending.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            seen += 1;
+            if seen > 50_000 {
+                report.truncated = true;
+                break;
+            }
+            let path = entry.path();
+            let Ok(file_type) = entry.file_type() else { continue };
+            if file_type.is_dir() {
+                if depth < 8 {
+                    pending.push((path, depth + 1));
+                }
+                continue;
+            }
+            if !file_type.is_file() {
+                continue;
+            }
+            if let Some(intended) = intended_final_path(&path) {
+                *groups.entry(intended).or_insert(0) += 1;
+            }
+        }
+        if report.truncated {
+            break;
+        }
+    }
+    for (intended, _) in groups {
+        match finalize_parts(&intended) {
+            Ok(targets) => report.finalized.extend(targets),
+            Err(err) => report.failures.push(err),
+        }
+    }
+    report
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -201,6 +275,26 @@ mod tests {
         assert_eq!(fs::read(&targets[1]).unwrap(), b"second");
         assert!(part_paths(&intended).is_empty());
         assert!(fs::read(dir.join("主播 20261228_PART000.backup.flv")).is_ok());
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn crash_recovery_finds_nested_parts_and_keeps_unrelated_files() {
+        let dir = std::env::temp_dir().join(format!("blt-bililive-flv-recover-{}", uuid::Uuid::new_v4()));
+        let nested = dir.join("主播").join("2026");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("直播_PART000.flv"), b"part0").unwrap();
+        fs::write(nested.join("直播_PART001.flv"), b"part1").unwrap();
+        fs::write(nested.join("说明.flv"), b"main").unwrap();
+        fs::write(nested.join("直播_PART000.backup.flv"), b"backup").unwrap();
+        let report = recover_leftover_parts(&dir);
+        assert!(report.failures.is_empty(), "{:?}", report.failures);
+        assert_eq!(report.finalized.len(), 2);
+        assert_eq!(fs::read(nested.join("直播.flv")).unwrap(), b"part0");
+        assert_eq!(fs::read(nested.join("直播 (2).flv")).unwrap(), b"part1");
+        assert_eq!(fs::read(nested.join("说明.flv")).unwrap(), b"main");
+        assert!(nested.join("直播_PART000.backup.flv").is_file());
+        assert!(part_paths(&nested.join("直播.flv")).is_empty());
         fs::remove_dir_all(&dir).ok();
     }
 }
