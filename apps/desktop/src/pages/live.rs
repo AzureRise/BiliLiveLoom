@@ -10,7 +10,6 @@ use cpui::{IconName, Style, Ui};
 
 enum LiveAct {
     None,
-    AddRoom,
     RefreshAll,
     Auto(u32, bool),
     StartRoom(u32),
@@ -79,7 +78,6 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
 fn apply_live_action(app: &mut DesktopApp, act: LiveAct) {
     match act {
         LiveAct::None => {}
-        LiveAct::AddRoom => app.add_live_room(),
         LiveAct::RefreshAll => app.refresh_live(),
         LiveAct::Auto(room_id, auto) => {
             let key = format!("live.room.auto.{room_id}");
@@ -206,7 +204,10 @@ fn rooms_tab(
         };
         matches_query && matches_record && matches_live
     });
-    rooms.sort_by_key(|r| (!r.is_recording, !r.is_streaming, !r.auto_record, r.room_id));
+    // Keep card positions stable while live/recording state changes: CPUI
+    // menus are bound to tree position, so reordering under an open "more"
+    // menu could otherwise retarget the next action to another room.
+    rooms.sort_by_key(|r| r.room_id);
     let danmaku_active_rooms: Vec<u32> = app
         .snapshot
         .recording
@@ -385,6 +386,7 @@ fn rooms_tab(
                         if ui
                             .menu_item("房间录制配置")
                             .disabled(!supports_room_config)
+                            .description("仅 FFmpeg 引擎支持逐房间配置；录播姬继续使用全局设置")
                             .clicked()
                         {
                             return Some(LiveAct::ConfigRoom(room.room_id));
@@ -955,6 +957,7 @@ fn room_add_sheet(app: &mut DesktopApp, ui: &mut Ui<'_>) {
         dialog_open = true;
     }
     if !app.live.add_open {
+        app.live.add_pending_request = None;
         if dialog_open {
             ui.close_dialog("room.add");
         }
@@ -964,6 +967,7 @@ fn room_add_sheet(app: &mut DesktopApp, ui: &mut Ui<'_>) {
         // Escape/scrim closes the CPUI dialog without a callback; keep the
         // draft flag in sync so the next frame does not reopen it.
         app.live.add_open = false;
+        app.live.add_pending_request = None;
         return;
     }
     let busy = app.async_rt.is_pending("live.add_room");
@@ -972,17 +976,33 @@ fn room_add_sheet(app: &mut DesktopApp, ui: &mut Ui<'_>) {
     let mut cancel = false;
     ui.sheet("room.add")
         .title("添加 B 站直播间")
-        .description("添加后会在当前引擎的常驻录制池中登记；弹幕独立录制与房间级画质/目录覆盖可在卡片“更多”菜单中配置。")
+        .description("添加后会在当前引擎的常驻录制池中登记；FFmpeg 房间的独立弹幕可用卡片按钮启停，逐房间画质、目录与自动弹幕等配置在“更多”菜单中。")
         .size(520.0)
         .children(|ui| {
-            ui.column().w_fill().gap(12).children(|ui| {
-                ui.field("直播间号或链接").children(|ui| {
-                    ui.text_input(&mut app.live.add_room_input)
-                        .w_fill()
-                        .placeholder("输入 B 站直播间号或 https://live.bilibili.com/5440")
-                        .icon(IconName::Link);
-                });
-                ui.switch(&mut app.live.auto_record, "开播后自动录制");
+            ui.scroll().fill().children(|ui| {
+                ui.column().w_fill().gap(12).children(|ui| {
+                if busy {
+                    ui.field("直播间号或链接").children(|ui| {
+                        ui.text(app.live.add_room_input.trim()).w_fill();
+                    });
+                    widgets::hint(ui, format!("自动录制：{}", if app.live.auto_record { "开启" } else { "关闭" }));
+                    widgets::hint(ui, "正在读取直播间信息，请稍候…");
+                } else {
+                    let mut submitted = false;
+                    ui.field("直播间号或链接").children(|ui| {
+                        submitted = ui
+                            .text_input(&mut app.live.add_room_input)
+                            .w_fill()
+                            .autofocus()
+                            .placeholder("输入 B 站直播间号或 https://live.bilibili.com/5440")
+                            .icon(IconName::Link)
+                            .submitted();
+                    });
+                    if submitted && can_add {
+                        add = true;
+                    }
+                    ui.switch(&mut app.live.auto_record, "开播后自动录制");
+                }
                 widgets::hint(ui, "只支持 B 站直播间。添加会请求一次公开直播间信息，用于显示主播与标题。");
                 ui.separator();
                 ui.row().w_fill().gap(8).justify_end().children(|ui| {
@@ -999,14 +1019,20 @@ fn room_add_sheet(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                         add = true;
                     }
                 });
+                });
             });
         });
     if cancel {
         app.live.add_open = false;
+        app.live.add_pending_request = None;
         ui.close_dialog("room.add");
     }
     if add {
         app.add_live_room();
+    }
+    if ui.dialog_dismissed("room.add") {
+        app.live.add_open = false;
+        app.live.add_pending_request = None;
     }
 }
 

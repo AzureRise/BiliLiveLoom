@@ -5,7 +5,7 @@ use crate::accounts;
 use crate::automation::{apply_event_to_live_store, plan_action, rule_matches, RuleEffect};
 use crate::bili_api::{fetch_room_info, parse_room_reference};
 use crate::biliup;
-use crate::events::{EventHub, EventSource, LoomEvent, RecordingEvent};
+use crate::events::{EventHub, EventSource, LoomEvent, RecordingEvent, SubscriptionId};
 use crate::ffmpeg_recorder::{self, RecordingNameContext};
 use crate::fsutil::{ensure_dir, read_json_or_default, write_json};
 use crate::media::MediaInfo;
@@ -1004,6 +1004,20 @@ impl Backend {
 
     pub fn resolved_tools(&self) -> ResolvedTools {
         tools::resolve(&lock(&self.inner.settings))
+    }
+
+    /// Subscribe to typed internal events. Handlers run synchronously on the
+    /// producer thread and must not block; the returned id can be removed with
+    /// [`Backend::unsubscribe_events`].
+    pub fn subscribe_events<F>(&self, handler: F) -> SubscriptionId
+    where
+        F: Fn(&LoomEvent) + Send + Sync + 'static,
+    {
+        self.inner.event_hub.subscribe(handler)
+    }
+
+    pub fn unsubscribe_events(&self, id: SubscriptionId) -> bool {
+        self.inner.event_hub.unsubscribe(id)
     }
 
     /// Called by the desktop app after opening: start the selected recorder
@@ -4993,16 +5007,10 @@ impl Inner {
         // drops, so late in-flight events cannot create new sessions that
         // would block FFmpeg. FFmpeg attempts are recorded by the supervisor
         // directly and must never be fed through this adapter.
+        let source = crate::webhook::ingest_source(path).unwrap_or(EventSource::External);
         let bililive_event = settings.recorder_engine == RecorderEngine::Bililive
             && lock(&self.recorder).cached.running
-            && matches!(
-                path,
-                crate::webhook::WEBHOOK_PATH
-                    | crate::webhook::LEGACY_WEBHOOK_PATH
-                    | "/webhook"
-                    | "/webhooks/bililiverecorder"
-                    | "/webhooks/biloliverecorder"
-        );
+            && source == EventSource::BililiveRecorder;
         if bililive_event {
             let backend = Backend { inner: self.clone() };
             if let Err(err) = backend.recording_expire_bililive_sessions() {
@@ -5079,13 +5087,8 @@ impl Inner {
             return Ok("重复事件，已幂等忽略".into());
         }
         let recorder_source = matches!(
-            path,
-            crate::webhook::WEBHOOK_PATH
-                | crate::webhook::LEGACY_WEBHOOK_PATH
-                | "/webhook"
-                | "/webhooks/bililiverecorder"
-                | "/webhooks/biloliverecorder"
-                | "/webhook/internal-ffmpeg"
+            source,
+            EventSource::BililiveRecorder | EventSource::FfmpegInternal
         );
         if recorder_source && settings.recorder_notify_start && event.event_type == "SessionStarted" {
             Backend { inner: self.clone() }.notify_recording_event(&event, &settings);
@@ -5094,21 +5097,16 @@ impl Inner {
             Backend { inner: self.clone() }.notify_recording_event(&event, &settings);
         }
         self.bump();
-        let source = if path == "/webhook/internal-ffmpeg" {
-            EventSource::FfmpegInternal
-        } else if path == CUSTOM_WEBHOOK_PATH {
-            EventSource::Custom
-        } else if path == BLREC_WEBHOOK_PATH {
-            EventSource::Blrec
-        } else if recorder_source {
-            EventSource::BililiveRecorder
-        } else {
-            EventSource::External
-        };
-        self.event_hub.publish(&LoomEvent::Recording(RecordingEvent {
+        let publish = self.event_hub.publish(&LoomEvent::Recording(RecordingEvent {
             source,
             event: event.clone(),
         }));
+        if publish.failed > 0 {
+            self.note_error(format!(
+                "事件分发时有 {} 个订阅者异常（成功 {} / {}），请查看任务与自动化状态",
+                publish.failed, publish.delivered, publish.attempted
+            ));
+        }
         Ok("事件已接收".into())
     }
 

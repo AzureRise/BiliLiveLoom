@@ -3,6 +3,7 @@
 //! general-purpose network service.
 
 use crate::models::WebhookStatus;
+use crate::events::EventSource;
 use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -18,6 +19,41 @@ pub const WEBHOOK_PATH: &str = "/webhook/bililiverecorder";
 pub const LEGACY_WEBHOOK_PATH: &str = "/webhook/biloliverecorder";
 pub const CUSTOM_WEBHOOK_PATH: &str = "/webhook/custom";
 pub const BLREC_WEBHOOK_PATH: &str = "/webhook/blrec";
+
+/// Single source of truth for WebHook route acceptance and ingress hints.
+#[derive(Debug, Clone, Copy)]
+pub struct WebhookRoute {
+    pub path: &'static str,
+    pub source: EventSource,
+    pub public: bool,
+}
+
+pub const WEBHOOK_ROUTES: &[WebhookRoute] = &[
+    WebhookRoute { path: WEBHOOK_PATH, source: EventSource::BililiveRecorder, public: true },
+    WebhookRoute { path: LEGACY_WEBHOOK_PATH, source: EventSource::BililiveRecorder, public: true },
+    WebhookRoute { path: "/webhook", source: EventSource::BililiveRecorder, public: true },
+    WebhookRoute { path: "/webhooks/bililiverecorder", source: EventSource::BililiveRecorder, public: true },
+    WebhookRoute { path: "/webhooks/biloliverecorder", source: EventSource::BililiveRecorder, public: true },
+    WebhookRoute { path: CUSTOM_WEBHOOK_PATH, source: EventSource::Custom, public: true },
+    WebhookRoute { path: BLREC_WEBHOOK_PATH, source: EventSource::Blrec, public: true },
+    WebhookRoute { path: "/webhook/internal-ffmpeg", source: EventSource::FfmpegInternal, public: false },
+];
+
+/// Source hint for a publicly reachable WebHook route.
+pub fn public_webhook_source(path: &str) -> Option<EventSource> {
+    WEBHOOK_ROUTES
+        .iter()
+        .find(|route| route.public && route.path == path)
+        .map(|route| route.source)
+}
+
+/// Source hint for any route accepted by in-process ingestion.
+pub fn ingest_source(path: &str) -> Option<EventSource> {
+    WEBHOOK_ROUTES
+        .iter()
+        .find(|route| route.path == path)
+        .map(|route| route.source)
+}
 const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 
@@ -271,16 +307,7 @@ where
         respond(&mut stream, 405, "Method Not Allowed", &json!({"ok": false, "error": "only POST is accepted"}));
         return Ok(());
     }
-    if !matches!(
-        request.path.as_str(),
-        WEBHOOK_PATH
-            | LEGACY_WEBHOOK_PATH
-            | "/webhook"
-            | "/webhooks/bililiverecorder"
-            | "/webhooks/biloliverecorder"
-            | CUSTOM_WEBHOOK_PATH
-            | BLREC_WEBHOOK_PATH
-    ) {
+    if public_webhook_source(&request.path).is_none() {
         counters.rejected.fetch_add(1, Ordering::SeqCst);
         let msg = format!("unknown webhook path: {}", request.path);
         *counters.last_error.lock().unwrap_or_else(|p| p.into_inner()) = Some(msg.clone());
@@ -379,5 +406,19 @@ mod tests {
     fn chunked_body_is_decoded() {
         assert_eq!(decode_chunked(b"4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n").unwrap(), b"Wikipedia");
         assert!(decode_chunked(b"zz\r\n").is_err());
+    }
+
+    #[test]
+    fn accepted_public_routes_share_one_source_table_and_never_expose_internal_ingress() {
+        for route in WEBHOOK_ROUTES.iter().filter(|route| route.public) {
+            assert_eq!(public_webhook_source(route.path), Some(route.source));
+            assert_eq!(ingest_source(route.path), Some(route.source));
+        }
+        assert_eq!(public_webhook_source("/webhook/internal-ffmpeg"), None);
+        assert_eq!(
+            ingest_source("/webhook/internal-ffmpeg"),
+            Some(EventSource::FfmpegInternal)
+        );
+        assert_eq!(public_webhook_source("/not-a-route"), None);
     }
 }

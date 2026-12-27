@@ -447,9 +447,12 @@ impl DesktopApp {
                     self.publish.sync_preview_note.clear();
                 }
             }
-            ("live.add_room", Payload::Room) => {
-                self.live.add_room_input.clear();
-                self.live.add_open = false;
+            ("live.add_room", Payload::Room(token)) => {
+                if self.live.add_pending_request == Some(token) {
+                    self.live.add_room_input.clear();
+                    self.live.add_open = false;
+                    self.live.add_pending_request = None;
+                }
             }
             (key, Payload::Subscription(sub)) if key == "publish.sub.add" => {
                 self.publish.sub_url.clear();
@@ -854,8 +857,16 @@ impl DesktopApp {
             self.toast("请输入直播间号或直播链接", "", ToastTone::Warning);
             return;
         }
+        // The busy sheet disables confirm, but a stale key or programmatic
+        // call must not arm a token for a spawn that AsyncRuntime will refuse.
+        if self.async_rt.is_pending("live.add_room") {
+            return;
+        }
+        self.live.add_request_seq = self.live.add_request_seq.wrapping_add(1);
+        let token = self.live.add_request_seq;
+        self.live.add_pending_request = Some(token);
         self.async_rt.spawn(self.backend.clone(), "live.add_room", false, Some("直播间已添加"), move |b| {
-            b.add_room(&reference, auto).map(|_| Payload::Room)
+            b.add_room(&reference, auto).map(|_| Payload::Room(token))
         });
     }
 

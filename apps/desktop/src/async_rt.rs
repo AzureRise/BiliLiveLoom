@@ -38,7 +38,7 @@ pub enum Payload {
     },
     LibraryTrash { source: String, trashed: String },
     LibraryRestore { original: String, trashed: String },
-    Room,
+    Room(u64),
     SyncPreview { spec: SyncSpec, plan: SyncPlan },
     Subscription(bililiveloom_core::models::Subscription),
     SubscriptionCheck(bililiveloom_core::models::SubscriptionCheck),

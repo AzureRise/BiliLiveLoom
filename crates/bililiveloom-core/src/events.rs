@@ -31,7 +31,10 @@ impl EventSource {
     }
 }
 
-/// A normalized recording event plus its trusted-origin classification.
+/// A normalized recording event plus an ingress classification hint.
+///
+/// Public WebHook routes are unauthenticated ingress hints only;
+/// `FfmpegInternal` is the sole source produced from a crate-private path.
 #[derive(Debug, Clone)]
 pub struct RecordingEvent {
     pub source: EventSource,
@@ -55,6 +58,14 @@ struct Entry {
 /// Opaque subscription returned by [`EventHub::subscribe`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SubscriptionId(u64);
+
+/// Result of one synchronous fan-out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PublishReport {
+    pub attempted: usize,
+    pub delivered: usize,
+    pub failed: usize,
+}
 
 /// Small synchronous fan-out hub. Publication never happens while the
 /// subscriber list lock is held, and a panicking subscriber cannot prevent
@@ -96,8 +107,10 @@ impl EventHub {
         self.handlers.read().unwrap_or_else(|p| p.into_inner()).len()
     }
 
-    /// Deliver to a snapshot of current subscribers. Returns delivery count.
-    pub fn publish(&self, event: &LoomEvent) -> usize {
+    /// Deliver to a snapshot of current subscribers. Returns per-handler
+    /// delivery counts; a panicking handler is counted as failed and does not
+    /// stop later handlers.
+    pub fn publish(&self, event: &LoomEvent) -> PublishReport {
         let handlers: Vec<Handler> = self
             .handlers
             .read()
@@ -105,10 +118,17 @@ impl EventHub {
             .iter()
             .map(|entry| entry.handler.clone())
             .collect();
+        let mut report = PublishReport {
+            attempted: handlers.len(),
+            ..PublishReport::default()
+        };
         for handler in &handlers {
-            let _ = catch_unwind(AssertUnwindSafe(|| handler(event)));
+            match catch_unwind(AssertUnwindSafe(|| handler(event))) {
+                Ok(()) => report.delivered += 1,
+                Err(_) => report.failed += 1,
+            }
         }
-        handlers.len()
+        report
     }
 }
 
@@ -149,21 +169,21 @@ mod tests {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let sink = seen.clone();
         let first = hub.subscribe(move |event| {
-            if let LoomEvent::Recording(recording) = event {
-                sink.lock().unwrap().push(recording.event.id.clone());
-            }
+            let LoomEvent::Recording(recording) = event;
+            sink.lock().unwrap().push(recording.event.id.clone());
         });
         let count = Arc::new(AtomicUsize::new(0));
         let counter = count.clone();
         hub.subscribe(move |_| {
             counter.fetch_add(1, Ordering::SeqCst);
         });
-        assert_eq!(hub.publish(&recording("e1")), 2);
+        let report = hub.publish(&recording("e1"));
+        assert_eq!((report.attempted, report.delivered, report.failed), (2, 2, 0));
         assert_eq!(*seen.lock().unwrap(), vec!["e1".to_string()]);
         assert_eq!(count.load(Ordering::SeqCst), 1);
         assert!(hub.unsubscribe(first));
         assert!(!hub.unsubscribe(first));
-        hub.publish(&recording("e2"));
+        assert_eq!(hub.publish(&recording("e2")).delivered, 1);
         assert_eq!(*seen.lock().unwrap(), vec!["e1".to_string()]);
         assert_eq!(count.load(Ordering::SeqCst), 2);
         assert_eq!(hub.subscriber_count(), 1);
@@ -178,7 +198,8 @@ mod tests {
         hub.subscribe(move |_| {
             counter.fetch_add(1, Ordering::SeqCst);
         });
-        assert_eq!(hub.publish(&recording("e")), 2);
+        let report = hub.publish(&recording("e"));
+        assert_eq!((report.attempted, report.delivered, report.failed), (2, 1, 1));
         assert_eq!(delivered.load(Ordering::SeqCst), 1);
     }
 }

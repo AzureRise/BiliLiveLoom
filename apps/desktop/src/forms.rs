@@ -852,6 +852,8 @@ pub struct LiveForm {
     pub record_filter: usize,
     pub live_filter: usize,
     pub add_open: bool,
+    pub add_request_seq: u64,
+    pub add_pending_request: Option<u64>,
     /// Room whose per-field overrides are being edited in the config sheet.
     pub room_config_id: Option<u32>,
     pub room_overrides: RoomOverrides,
@@ -869,6 +871,8 @@ impl LiveForm {
             record_filter: 0,
             live_filter: 0,
             add_open: false,
+            add_request_seq: 0,
+            add_pending_request: None,
             room_config_id: None,
             room_overrides: RoomOverrides::default(),
             room_config_error: None,
