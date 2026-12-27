@@ -2,24 +2,38 @@
 //! startup recovery.
 //!
 //! The store is a single JSON document at `<data_dir>/recording/store.json`,
-//! written atomically through [`crate::fsutil::write_json`]. Legacy
-//! `ffmpeg-rooms.json` / `v2-rooms.json` files are read exactly once (gated by
-//! `legacy_rooms_imported`) and are never modified. Recovery is a pure state
-//! pass with injectable file-size lookup so it can be tested without disk I/O.
+//! written atomically through [`crate::fsutil::write_json`]. A store file is
+//! accepted only when it explicitly declares the current `schema_version` and
+//! carries every required array; anything else is rejected without writing
+//! over it (call [`RecordingStore::quarantine_store`] explicitly if the caller
+//! wants to move a bad file aside before starting a fresh store).
+//!
+//! Only the **active** engine's legacy room file is imported, exactly once:
+//! FFmpeg reads `ffmpeg-rooms.json`, BililiveRecorder reads `v2-rooms.json`.
+//! Rooms that only existed in the inactive engine's legacy file are never
+//! activated. A failed read/parse does not seal the one-time gate; the next
+//! startup retries and the failure is surfaced in [`ImportReport`].
+//!
+//! Recovery is a pure state pass with an injectable file probe so it can be
+//! tested without disk I/O. Transient I/O errors leave files unresolved (and
+//! reported) instead of falsely marking them missing.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use super::model::{
-    DanmakuCapture, DanmakuCaptureState, DanmakuStopReason, EngineKind, LiveEndReason,
-    LiveSession, MediaFile, MediaFileState, RecordingAttempt, Room,
+    AttemptState, DanmakuCapture, DanmakuCaptureState, DanmakuStopReason, EngineKind, LiveEndReason,
+    LiveSession, LiveSessionState, MediaFile, MediaFileOwner, MediaFileState, RecordingAttempt, Room,
 };
 use crate::fsutil::write_json;
 
-/// Current on-disk schema version.
+/// Current on-disk schema version. Store files must declare exactly this value.
 pub const SCHEMA_VERSION: u32 = 1;
 /// Sub-directory under the app data directory that holds the store.
 pub const STORE_DIR: &str = "recording";
@@ -30,17 +44,70 @@ pub const FFMPEG_ROOMS_FILE: &str = "ffmpeg-rooms.json";
 /// Legacy room mirror written for the BililiveRecorder engine.
 pub const V2_ROOMS_FILE: &str = "v2-rooms.json";
 
+const REQUIRED_ARRAYS: [&str; 5] = [
+    "rooms",
+    "sessions",
+    "attempts",
+    "media_files",
+    "danmaku_captures",
+];
+
 /// `<data_dir>/recording/store.json`
 pub fn store_path(data_dir: &Path) -> PathBuf {
     data_dir.join(STORE_DIR).join(STORE_FILE)
 }
 
-/// Store I/O or schema failure.
+/// One violated store invariant. `code` is stable for programmatic handling;
+/// `message` is suitable for logs and user-facing diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoreViolation {
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl StoreViolation {
+    fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for StoreViolation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
+    }
+}
+
+/// Store I/O, schema, shape or invariant failure.
 #[derive(Debug)]
 pub enum StoreError {
-    Io { path: PathBuf, message: String },
-    Json { path: PathBuf, message: String },
-    UnsupportedSchema { found: u32, supported: u32 },
+    Io {
+        path: PathBuf,
+        message: String,
+    },
+    Json {
+        path: PathBuf,
+        message: String,
+    },
+    /// Numeric `schema_version` differs from [`SCHEMA_VERSION`].
+    UnsupportedSchema {
+        found: u32,
+        supported: u32,
+    },
+    /// The document is not a store at all (or lacks required shape fields).
+    /// The file is left untouched.
+    InvalidStore {
+        path: PathBuf,
+        message: String,
+    },
+    /// The document parsed but violates entity invariants. The file is left
+    /// untouched by load, and save refuses to write such a store.
+    InvalidInvariants {
+        path: PathBuf,
+        violations: Vec<StoreViolation>,
+    },
 }
 
 impl fmt::Display for StoreError {
@@ -54,7 +121,20 @@ impl fmt::Display for StoreError {
             }
             Self::UnsupportedSchema { found, supported } => write!(
                 f,
-                "录制存储版本 {found} 高于当前支持的版本 {supported}，已拒绝加载以免损坏数据"
+                "录制存储版本 {found} 与当前支持的版本 {supported} 不一致，已拒绝加载以免损坏数据"
+            ),
+            Self::InvalidStore { path, message } => {
+                write!(f, "录制存储 {} 不是可识别的录制存储：{message}", path.display())
+            }
+            Self::InvalidInvariants { path, violations } => write!(
+                f,
+                "录制存储 {} 不满足一致性约束（{} 项）：{}",
+                path.display(),
+                violations.len(),
+                violations
+                    .first()
+                    .map(|violation| violation.to_string())
+                    .unwrap_or_default()
             ),
         }
     }
@@ -73,24 +153,47 @@ pub struct LegacyManagedRoom {
     pub title: String,
 }
 
-/// Result of a legacy-room import pass.
+/// Result of one legacy-import pass.
+///
+/// A missing legacy file is success with zero rooms. A failed read/parse is
+/// reported through `error`; in that case the one-time gate stays open and the
+/// next load retries. `warnings` carries non-fatal anomalies (for example a
+/// duplicate room row). `already_imported` means the gate was already closed
+/// when this pass was requested, so nothing was read at all.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ImportReport {
-    /// The one-time gate had already been crossed; nothing was read.
     pub already_imported: bool,
     pub rooms_added: usize,
-    /// Legacy rows whose `room_id` was already present in the pool. Existing
+    /// Legacy rows whose room id was already present in the pool. Existing
     /// rows are never overwritten by the import.
     pub rooms_skipped_existing: usize,
-    /// Rooms present in both legacy files (whichever value won).
-    pub conflicts: usize,
+    pub error: Option<String>,
     pub warnings: Vec<String>,
 }
 
 impl ImportReport {
+    pub fn failed(&self) -> bool {
+        self.error.is_some()
+    }
+
     pub fn changed(&self) -> bool {
         self.rooms_added > 0
     }
+}
+
+/// What the recovery probe observed for a media path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileObservation {
+    /// A regular file exists with this size.
+    File { size_bytes: u64 },
+    /// The path definitely does not exist (`NotFound`/`NotADirectory`).
+    Missing,
+    /// Something exists at the path but it is not a regular file (directory,
+    /// device, ...). This is a definite failure, not a transient condition.
+    NotAFile,
+    /// The probe could not determine the state (permission denied, sharing
+    /// violation, ...). Recovery must leave the file untouched and retry later.
+    Unavailable { message: String },
 }
 
 /// Counts of entities repaired by startup recovery.
@@ -101,10 +204,15 @@ pub struct RecoveryReport {
     pub media_files_closed: usize,
     pub media_files_failed: usize,
     pub media_files_missing: usize,
+    /// Non-terminal files whose state could not be probed because of a
+    /// transient I/O error. They are left untouched for the next recovery.
+    pub media_files_unresolved: usize,
     pub danmaku_captures_stopped: usize,
 }
 
 impl RecoveryReport {
+    /// True when recovery changed at least one entity. `media_files_unresolved`
+    /// alone does not count as a change (nothing in the store changed).
     pub fn changed(&self) -> bool {
         self.sessions_ended > 0
             || self.attempts_interrupted > 0
@@ -115,14 +223,30 @@ impl RecoveryReport {
     }
 }
 
-/// The whole recording domain store. Unknown JSON fields are ignored and every
-/// missing field falls back to a default, so older/newer files stay readable
-/// within the supported schema version.
+/// Result of [`RecordingStore::load`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct LoadOutcome {
+    pub store: RecordingStore,
+    pub import: ImportReport,
+}
+
+/// Result of [`RecordingStore::open`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct OpenOutcome {
+    pub store: RecordingStore,
+    pub import: ImportReport,
+    pub recovery: RecoveryReport,
+}
+
+/// The whole recording domain store. Unknown JSON fields are ignored, every
+/// missing non-essential field falls back to a default, but the document as a
+/// whole must carry an explicit current `schema_version` and all required
+/// arrays (enforced by [`RecordingStore::load`], not by serde alone).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RecordingStore {
     pub schema_version: u32,
-    /// One-time gate for importing the legacy room files.
+    /// One-time gate for importing the active engine's legacy room file.
     pub legacy_rooms_imported: bool,
     pub rooms: Vec<Room>,
     pub sessions: Vec<LiveSession>,
@@ -145,34 +269,153 @@ impl Default for RecordingStore {
     }
 }
 
+/// The legacy roster file that belongs to the active engine, if any.
+/// Mesio has no legacy roster, so nothing is imported for it and the gate is
+/// left open for a later switch to an engine that does have one.
+fn legacy_room_file(engine: EngineKind) -> Option<&'static str> {
+    match engine {
+        EngineKind::Ffmpeg => Some(FFMPEG_ROOMS_FILE),
+        EngineKind::Bililive => Some(V2_ROOMS_FILE),
+        EngineKind::Mesio => None,
+    }
+}
+
+fn invalid_store(path: &Path, message: impl Into<String>) -> StoreError {
+    StoreError::InvalidStore {
+        path: path.to_path_buf(),
+        message: message.into(),
+    }
+}
+
+/// Strict parse of a legacy room list. Any malformed row rejects the whole
+/// file, so a partially understood file is never imported and then sealed.
+/// Unknown fields are tolerated; missing/empty `name`/`title` and
+/// `auto_record` default, matching the old row shape.
+fn parse_legacy_rooms(text: &str) -> Result<Vec<LegacyManagedRoom>, String> {
+    let value: Value = serde_json::from_str(text).map_err(|err| err.to_string())?;
+    let items = match value {
+        Value::Array(items) => items,
+        _ => return Err("旧版直播间文件必须是 JSON 数组".to_string()),
+    };
+    let mut rooms = Vec::with_capacity(items.len());
+    for (index, item) in items.into_iter().enumerate() {
+        let position = index + 1;
+        let object = item
+            .as_object()
+            .ok_or_else(|| format!("第 {position} 条记录不是对象"))?;
+        let room_id = object
+            .get("room_id")
+            .and_then(Value::as_u64)
+            .and_then(|value| u32::try_from(value).ok())
+            .filter(|room_id| *room_id != 0)
+            .ok_or_else(|| format!("第 {position} 条记录缺少合法的 room_id"))?;
+        let auto_record = match object.get("auto_record") {
+            None => false,
+            Some(value) => value
+                .as_bool()
+                .ok_or_else(|| format!("第 {position} 条记录的 auto_record 必须是布尔值"))?,
+        };
+        let name = match object.get("name") {
+            None => String::new(),
+            Some(value) => value
+                .as_str()
+                .ok_or_else(|| format!("第 {position} 条记录的 name 必须是字符串"))?
+                .to_string(),
+        };
+        let title = match object.get("title") {
+            None => String::new(),
+            Some(value) => value
+                .as_str()
+                .ok_or_else(|| format!("第 {position} 条记录的 title 必须是字符串"))?
+                .to_string(),
+        };
+        rooms.push(LegacyManagedRoom {
+            room_id,
+            auto_record,
+            name,
+            title,
+        });
+    }
+    Ok(rooms)
+}
+
 impl RecordingStore {
-    fn read(path: &Path) -> Result<Self, StoreError> {
-        let text = fs::read_to_string(path).map_err(|err| StoreError::Io {
+    /// Parse and validate a store document without writing anything.
+    fn from_text(path: &Path, text: &str) -> Result<Self, StoreError> {
+        let value: Value = serde_json::from_str(text).map_err(|err| StoreError::Json {
             path: path.to_path_buf(),
             message: err.to_string(),
         })?;
-        let store: Self = serde_json::from_str(&text).map_err(|err| StoreError::Json {
-            path: path.to_path_buf(),
-            message: err.to_string(),
-        })?;
-        if store.schema_version > SCHEMA_VERSION {
+        let Some(object) = value.as_object() else {
+            return Err(invalid_store(path, "顶层必须是 JSON 对象"));
+        };
+        let Some(raw_version) = object.get("schema_version") else {
+            return Err(invalid_store(path, "缺少 schema_version"));
+        };
+        let Some(version) = raw_version.as_u64() else {
+            return Err(invalid_store(path, "schema_version 必须是整数"));
+        };
+        if version != u64::from(SCHEMA_VERSION) {
             return Err(StoreError::UnsupportedSchema {
-                found: store.schema_version,
+                found: version.min(u64::from(u32::MAX)) as u32,
                 supported: SCHEMA_VERSION,
+            });
+        }
+        for field in REQUIRED_ARRAYS {
+            match object.get(field) {
+                Some(Value::Array(_)) => {}
+                Some(_) => return Err(invalid_store(path, format!("字段 {field} 必须是数组"))),
+                None => return Err(invalid_store(path, format!("缺少数组字段 {field}"))),
+            }
+        }
+        if let Some(marker) = object.get("legacy_rooms_imported") {
+            if !marker.is_boolean() {
+                return Err(invalid_store(path, "legacy_rooms_imported 必须是布尔值"));
+            }
+        }
+
+        let store: Self = serde_json::from_value(value).map_err(|err| StoreError::Json {
+            path: path.to_path_buf(),
+            message: err.to_string(),
+        })?;
+        let violations = store.validate();
+        if !violations.is_empty() {
+            return Err(StoreError::InvalidInvariants {
+                path: path.to_path_buf(),
+                violations,
             });
         }
         Ok(store)
     }
 
-    /// Load the store, creating it if missing. On the first successful load the
-    /// legacy room files are imported once; later loads never re-import, even
-    /// if the legacy files later change or reappear.
+    fn read(path: &Path) -> Result<Self, StoreError> {
+        let text = fs::read_to_string(path).map_err(|err| StoreError::Io {
+            path: path.to_path_buf(),
+            message: err.to_string(),
+        })?;
+        Self::from_text(path, &text)
+    }
+
+    /// Load the store, creating it if missing. On the first successful load
+    /// the active engine's legacy room file is imported once; later loads
+    /// never re-import, even if legacy files later change or reappear.
     ///
-    /// `preferred_engine` only decides which legacy file wins when both files
-    /// list the same room id. Startup recovery is **not** run here; use
-    /// [`Self::open`] for the load + recover + persist sequence.
-    pub fn load(data_dir: &Path, preferred_engine: EngineKind) -> Result<Self, StoreError> {
+    /// A legacy read/parse failure is **not** an error for the store: the
+    /// store stays usable and `LoadOutcome.import.error` explains what failed.
+    /// The one-time gate stays open so the next call retries. A corrupt or
+    /// foreign **store** file, in contrast, is rejected with an error and left
+    /// byte-for-byte untouched.
+    ///
+    /// Startup recovery is not run here; use [`Self::open`] for
+    /// load + legacy import + recover + persist.
+    pub fn load(
+        data_dir: &Path,
+        preferred_engine: EngineKind,
+    ) -> Result<LoadOutcome, StoreError> {
         let path = store_path(data_dir);
+        if path.exists() && !path.is_file() {
+            return Err(invalid_store(&path, "录制存储路径存在但不是文件"));
+        }
         let existed = path.is_file();
         let mut store = if existed {
             Self::read(&path)?
@@ -181,24 +424,34 @@ impl RecordingStore {
         };
         let mut dirty = !existed;
 
-        if store.schema_version < SCHEMA_VERSION {
-            store.schema_version = SCHEMA_VERSION;
+        let was_imported = store.legacy_rooms_imported;
+        let import = store.import_legacy_once(data_dir, preferred_engine);
+        if store.legacy_rooms_imported && !was_imported {
             dirty = true;
         }
-        if !store.legacy_rooms_imported {
-            let _ = store.import_legacy_once(data_dir, preferred_engine);
+        if import.rooms_added > 0 {
             dirty = true;
         }
         if dirty {
             store.save(data_dir)?;
         }
-        Ok(store)
+        Ok(LoadOutcome { store, import })
     }
 
-    /// Persist atomically to `<data_dir>/recording/store.json`. The current
-    /// schema version is always written, regardless of the in-memory value.
+    /// Persist atomically to `<data_dir>/recording/store.json`.
+    ///
+    /// The current schema version is always written. An inconsistent store is
+    /// refused with [`StoreError::InvalidInvariants`] and nothing is written,
+    /// so invalid references/duplicates can never be persisted.
     pub fn save(&self, data_dir: &Path) -> Result<(), StoreError> {
         let path = store_path(data_dir);
+        let violations = self.validate();
+        if !violations.is_empty() {
+            return Err(StoreError::InvalidInvariants {
+                path,
+                violations,
+            });
+        }
         let mut snapshot = self.clone();
         snapshot.schema_version = SCHEMA_VERSION;
         write_json(&path, &snapshot).map_err(|err| StoreError::Io {
@@ -207,26 +460,61 @@ impl RecordingStore {
         })
     }
 
-    /// Load/create and run startup recovery, persisting the store if recovery
-    /// changed anything.
+    /// Load/create, run startup recovery, and persist the store if recovery
+    /// changed anything. The returned outcome surfaces both the one-time import
+    /// report and the recovery report.
     pub fn open(
         data_dir: &Path,
         preferred_engine: EngineKind,
         now: DateTime<Utc>,
-    ) -> Result<(Self, RecoveryReport), StoreError> {
-        let mut store = Self::load(data_dir, preferred_engine)?;
-        let report = store.recover_after_restart(now);
-        if report.changed() {
+    ) -> Result<OpenOutcome, StoreError> {
+        let loaded = Self::load(data_dir, preferred_engine)?;
+        let LoadOutcome {
+            mut store,
+            import,
+        } = loaded;
+        let recovery = store.recover_after_restart(now);
+        if recovery.changed() {
             store.save(data_dir)?;
         }
-        Ok((store, report))
+        Ok(OpenOutcome {
+            store,
+            import,
+            recovery,
+        })
     }
 
-    /// One-time legacy import gate. Reads both legacy files, merges missing
-    /// rooms additively, sets `legacy_rooms_imported`, and returns a report.
-    /// It does not save; [`Self::load`] does. Calling it again is a no-op.
-    /// Unreadable/corrupt legacy files become warnings, not errors, so a bad
-    /// legacy file can never block startup.
+    /// Move the current store file aside for diagnosis. The original bytes are
+    /// preserved under `recording/store.invalid-<uuid>.json`. Returns the new
+    /// path. Callers normally invoke this after `load`/`open` returned an
+    /// `InvalidStore`, `InvalidInvariants` or `Json` error.
+    pub fn quarantine_store(data_dir: &Path) -> Result<PathBuf, StoreError> {
+        let path = store_path(data_dir);
+        if !path.is_file() {
+            return Err(StoreError::Io {
+                path,
+                message: "没有可隔离的录制存储文件".to_string(),
+            });
+        }
+        let target = path.with_file_name(format!(
+            "store.invalid-{}.json",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::rename(&path, &target).map_err(|err| StoreError::Io {
+            path,
+            message: format!("无法隔离录制存储：{err}"),
+        })?;
+        Ok(target)
+    }
+
+    /// One-time import of the active engine's legacy roster.
+    ///
+    /// The gate (`legacy_rooms_imported`) is sealed only after a successful
+    /// read+parse+merge. A failed read/parse leaves it open, returns an
+    /// `ImportReport` with `error`, and does not modify the pool. Missing
+    /// legacy file means success with zero rooms. This method does not save;
+    /// [`Self::load`] does. Calling it again after a successful pass returns
+    /// `already_imported = true` and reads nothing.
     pub fn import_legacy_once(
         &mut self,
         data_dir: &Path,
@@ -238,93 +526,75 @@ impl RecordingStore {
                 ..ImportReport::default()
             };
         }
+        let Some(file_name) = legacy_room_file(preferred_engine) else {
+            return ImportReport::default();
+        };
+        let path = data_dir.join(file_name);
+        let text = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                self.legacy_rooms_imported = true;
+                return ImportReport::default();
+            }
+            Err(err) => {
+                return ImportReport {
+                    error: Some(format!(
+                        "无法读取旧版直播间文件 {}：{err}",
+                        path.display()
+                    )),
+                    ..ImportReport::default()
+                };
+            }
+        };
+        let rooms = match parse_legacy_rooms(&text) {
+            Ok(rooms) => rooms,
+            Err(message) => {
+                return ImportReport {
+                    error: Some(format!(
+                        "旧版直播间文件 {} 无法使用：{message}",
+                        path.display()
+                    )),
+                    ..ImportReport::default()
+                };
+            }
+        };
 
-        let (ffmpeg, mut read_warnings) = read_legacy_rooms(&data_dir.join(FFMPEG_ROOMS_FILE));
-        let (v2, warnings) = read_legacy_rooms(&data_dir.join(V2_ROOMS_FILE));
-        read_warnings.extend(warnings);
-
-        let mut report = self.merge_legacy_rooms(&ffmpeg, &v2, preferred_engine);
-        read_warnings.append(&mut report.warnings);
-        report.warnings = read_warnings;
+        let report = self.merge_legacy_rooms(&rooms);
         self.legacy_rooms_imported = true;
         report
     }
 
-    /// Pure merge of legacy rows into the pool. Only missing rooms are added;
-    /// existing pool rows are left untouched, so repeated calls with the same
-    /// inputs are idempotent.
-    ///
-    /// When both legacy files list the same room, `preferred_engine` selects
-    /// whose `auto_record` and non-empty name/title win (FFmpeg -> 
-    /// `ffmpeg-rooms.json`; Bililive/Mesio -> `v2-rooms.json`). A mismatch in
-    /// `auto_record` is also reported as a warning.
-    pub fn merge_legacy_rooms(
-        &mut self,
-        ffmpeg: &[LegacyManagedRoom],
-        v2: &[LegacyManagedRoom],
-        preferred_engine: EngineKind,
-    ) -> ImportReport {
-        let (primary, secondary, primary_label) = match preferred_engine {
-            EngineKind::Ffmpeg => (ffmpeg, v2, "FFmpeg 引擎"),
-            EngineKind::Bililive | EngineKind::Mesio => (v2, ffmpeg, "录播姬引擎"),
-        };
+    /// Pure additive merge of legacy rows into the pool. Existing rooms are
+    /// never overwritten. Rows with `room_id == 0` are ignored with a warning;
+    /// duplicate ids within the batch keep the first row and warn about the
+    /// rest. Repeated calls with the same input are therefore idempotent.
+    pub fn merge_legacy_rooms(&mut self, rooms: &[LegacyManagedRoom]) -> ImportReport {
         let now = Utc::now();
         let mut report = ImportReport::default();
-
-        // Stable order: primary-file rooms first, then secondary-only rooms.
-        let mut order: Vec<u32> = Vec::new();
-        for legacy in primary.iter().chain(secondary.iter()) {
+        let mut seen_in_batch: HashSet<u32> = HashSet::new();
+        for legacy in rooms {
             if legacy.room_id == 0 {
                 report
                     .warnings
                     .push("忽略旧版直播间记录：直播间号为 0".to_string());
                 continue;
             }
-            if !order.contains(&legacy.room_id) {
-                order.push(legacy.room_id);
+            if !seen_in_batch.insert(legacy.room_id) {
+                report.warnings.push(format!(
+                    "旧版直播间 {} 重复出现，已忽略后续记录",
+                    legacy.room_id
+                ));
+                continue;
             }
-        }
-
-        for room_id in order {
-            let primary_row = primary.iter().find(|row| row.room_id == room_id);
-            let secondary_row = secondary.iter().find(|row| row.room_id == room_id);
-            let chosen = match (primary_row, secondary_row) {
-                (Some(primary_row), _) => primary_row,
-                (None, Some(secondary_row)) => secondary_row,
-                (None, None) => continue,
-            };
-            if primary_row.is_some() && secondary_row.is_some() {
-                report.conflicts += 1;
-                let primary_auto = primary_row.map(|row| row.auto_record);
-                let secondary_auto = secondary_row.map(|row| row.auto_record);
-                if primary_auto != secondary_auto {
-                    report.warnings.push(format!(
-                        "旧版直播间 {room_id} 的自动录制开关在两个引擎间不一致，已采用{primary_label}的设置"
-                    ));
-                }
-            }
-            if self.rooms.iter().any(|room| room.room_id == room_id) {
+            if self.rooms.iter().any(|room| room.room_id == legacy.room_id) {
                 report.rooms_skipped_existing += 1;
                 continue;
             }
-
-            let fallback = secondary_row.filter(|_| primary_row.is_some());
-            let name = if chosen.name.trim().is_empty() {
-                fallback.map(|row| row.name.clone()).unwrap_or_default()
-            } else {
-                chosen.name.clone()
-            };
-            let title = if chosen.title.trim().is_empty() {
-                fallback.map(|row| row.title.clone()).unwrap_or_default()
-            } else {
-                chosen.title.clone()
-            };
-
             self.rooms.push(Room {
-                room_id,
-                auto_record: chosen.auto_record,
-                name,
-                title,
+                room_id: legacy.room_id,
+                auto_record: legacy.auto_record,
+                name: legacy.name.clone(),
+                title: legacy.title.clone(),
                 created_at: now,
                 updated_at: now,
                 ..Room::default()
@@ -334,40 +604,407 @@ impl RecordingStore {
         report
     }
 
+    /// Validate entity identities, uniqueness, ownership and references.
+    /// An empty result means the store is internally consistent.
+    ///
+    /// Checked invariants:
+    /// - room ids are non-zero and unique;
+    /// - all entity ids are non-empty and unique per collection, media paths
+    ///   are non-empty;
+    /// - at most one non-ended `LiveSession` per room;
+    /// - every session/attempt/media-file/danmaku reference resolves and
+    ///   belongs to the same session/room it claims;
+    /// - a `Completed` attempt owns at least one `Closed` media file.
+    ///
+    /// Sessions deliberately do not require their `room_id` to still be in the
+    /// pool: removing a room must not invalidate recording history.
+    pub fn validate(&self) -> Vec<StoreViolation> {
+        let mut violations = Vec::new();
+
+        let mut room_ids: HashSet<u32> = HashSet::new();
+        for room in &self.rooms {
+            if room.room_id == 0 {
+                violations.push(StoreViolation::new(
+                    "invalid_room_id",
+                    "直播间池中存在 room_id 为 0 的房间",
+                ));
+            }
+            if !room_ids.insert(room.room_id) {
+                violations.push(StoreViolation::new(
+                    "duplicate_room",
+                    format!("直播间 {} 在房间池中重复出现", room.room_id),
+                ));
+            }
+        }
+
+        let mut session_by_id: HashMap<&str, &LiveSession> = HashMap::new();
+        let mut active_sessions: HashMap<u32, &str> = HashMap::new();
+        for session in &self.sessions {
+            if session.id.trim().is_empty() {
+                violations.push(StoreViolation::new(
+                    "empty_identity",
+                    "LiveSession 缺少非空 id",
+                ));
+            }
+            if session_by_id
+                .insert(session.id.as_str(), session)
+                .is_some()
+            {
+                violations.push(StoreViolation::new(
+                    "duplicate_session",
+                    format!("LiveSession id 重复：{}", session.id),
+                ));
+            }
+            if session.room_id == 0 {
+                violations.push(StoreViolation::new(
+                    "invalid_room_id",
+                    format!("LiveSession {} 的 room_id 为 0", session.id),
+                ));
+            }
+            if session.state != LiveSessionState::Ended {
+                if let Some(other) = active_sessions.insert(session.room_id, session.id.as_str())
+                {
+                    violations.push(StoreViolation::new(
+                        "duplicate_active_session",
+                        format!(
+                            "直播间 {} 同时存在多个未结束会话：{} 与 {}",
+                            session.room_id, other, session.id
+                        ),
+                    ));
+                }
+            }
+        }
+
+        let mut attempt_by_id: HashMap<&str, &RecordingAttempt> = HashMap::new();
+        for attempt in &self.attempts {
+            if attempt.id.trim().is_empty() {
+                violations.push(StoreViolation::new(
+                    "empty_identity",
+                    "RecordingAttempt 缺少非空 id",
+                ));
+            }
+            if attempt_by_id
+                .insert(attempt.id.as_str(), attempt)
+                .is_some()
+            {
+                violations.push(StoreViolation::new(
+                    "duplicate_attempt",
+                    format!("RecordingAttempt id 重复：{}", attempt.id),
+                ));
+            }
+            if attempt.room_id == 0 {
+                violations.push(StoreViolation::new(
+                    "invalid_room_id",
+                    format!("RecordingAttempt {} 的 room_id 为 0", attempt.id),
+                ));
+            }
+            match session_by_id.get(attempt.session_id.as_str()) {
+                None => violations.push(StoreViolation::new(
+                    "dangling_session_reference",
+                    format!(
+                        "RecordingAttempt {} 引用了不存在的 LiveSession {}",
+                        attempt.id, attempt.session_id
+                    ),
+                )),
+                Some(session) if session.room_id != attempt.room_id => {
+                    violations.push(StoreViolation::new(
+                        "mismatched_session_room",
+                        format!(
+                            "RecordingAttempt {} 的 room_id {} 与 LiveSession {} 的 room_id {} 不一致",
+                            attempt.id, attempt.room_id, session.id, session.room_id
+                        ),
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
+
+        let mut file_by_id: HashMap<&str, &MediaFile> = HashMap::new();
+        for file in &self.media_files {
+            if file.id.trim().is_empty() {
+                violations.push(StoreViolation::new(
+                    "empty_identity",
+                    "MediaFile 缺少非空 id",
+                ));
+            }
+            if file_by_id.insert(file.id.as_str(), file).is_some() {
+                violations.push(StoreViolation::new(
+                    "duplicate_media_file",
+                    format!("MediaFile id 重复：{}", file.id),
+                ));
+            }
+            if file.path.trim().is_empty() {
+                violations.push(StoreViolation::new(
+                    "empty_media_path",
+                    format!("MediaFile {} 缺少非空 path", file.id),
+                ));
+            }
+            if !session_by_id.contains_key(file.session_id.as_str()) {
+                violations.push(StoreViolation::new(
+                    "dangling_session_reference",
+                    format!(
+                        "MediaFile {} 引用了不存在的 LiveSession {}",
+                        file.id, file.session_id
+                    ),
+                ));
+            }
+        }
+
+        let mut capture_by_id: HashMap<&str, &DanmakuCapture> = HashMap::new();
+        for capture in &self.danmaku_captures {
+            if capture.id.trim().is_empty() {
+                violations.push(StoreViolation::new(
+                    "empty_identity",
+                    "DanmakuCapture 缺少非空 id",
+                ));
+            }
+            if capture_by_id
+                .insert(capture.id.as_str(), capture)
+                .is_some()
+            {
+                violations.push(StoreViolation::new(
+                    "duplicate_danmaku_capture",
+                    format!("DanmakuCapture id 重复：{}", capture.id),
+                ));
+            }
+            if capture.room_id == 0 {
+                violations.push(StoreViolation::new(
+                    "invalid_room_id",
+                    format!("DanmakuCapture {} 的 room_id 为 0", capture.id),
+                ));
+            }
+            match session_by_id.get(capture.session_id.as_str()) {
+                None => violations.push(StoreViolation::new(
+                    "dangling_session_reference",
+                    format!(
+                        "DanmakuCapture {} 引用了不存在的 LiveSession {}",
+                        capture.id, capture.session_id
+                    ),
+                )),
+                Some(session) if session.room_id != capture.room_id => {
+                    violations.push(StoreViolation::new(
+                        "mismatched_session_room",
+                        format!(
+                            "DanmakuCapture {} 的 room_id {} 与 LiveSession {} 的 room_id {} 不一致",
+                            capture.id, capture.room_id, session.id, session.room_id
+                        ),
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
+
+        // Ownership references from media files back to their owner entity.
+        for file in &self.media_files {
+            match &file.owner {
+                MediaFileOwner::Attempt(attempt_id) => {
+                    match attempt_by_id.get(attempt_id.as_str()) {
+                        None => violations.push(StoreViolation::new(
+                            "dangling_attempt_reference",
+                            format!(
+                                "MediaFile {} 的 owner 引用了不存在的 RecordingAttempt {}",
+                                file.id, attempt_id
+                            ),
+                        )),
+                        Some(attempt) if attempt.session_id != file.session_id => {
+                            violations.push(StoreViolation::new(
+                                "mismatched_session",
+                                format!(
+                                    "MediaFile {} 的会话 {} 与所属 RecordingAttempt {} 的会话 {} 不一致",
+                                    file.id, file.session_id, attempt.id, attempt.session_id
+                                ),
+                            ));
+                        }
+                        Some(_) => {}
+                    }
+                }
+                MediaFileOwner::DanmakuCapture(capture_id) => {
+                    match capture_by_id.get(capture_id.as_str()) {
+                        None => violations.push(StoreViolation::new(
+                            "dangling_capture_reference",
+                            format!(
+                                "MediaFile {} 的 owner 引用了不存在的 DanmakuCapture {}",
+                                file.id, capture_id
+                            ),
+                        )),
+                        Some(capture) if capture.session_id != file.session_id => {
+                            violations.push(StoreViolation::new(
+                                "mismatched_session",
+                                format!(
+                                    "MediaFile {} 的会话 {} 与所属 DanmakuCapture {} 的会话 {} 不一致",
+                                    file.id, file.session_id, capture.id, capture.session_id
+                                ),
+                            ));
+                        }
+                        Some(_) => {}
+                    }
+                }
+            }
+        }
+
+        // Attempt -> media references and completion evidence.
+        for attempt in &self.attempts {
+            for file_id in &attempt.media_files {
+                match file_by_id.get(file_id.as_str()) {
+                    None => violations.push(StoreViolation::new(
+                        "dangling_media_reference",
+                        format!(
+                            "RecordingAttempt {} 引用了不存在的 MediaFile {}",
+                            attempt.id, file_id
+                        ),
+                    )),
+                    Some(file) => {
+                        if file.session_id != attempt.session_id {
+                            violations.push(StoreViolation::new(
+                                "mismatched_session",
+                                format!(
+                                    "RecordingAttempt {} 的媒体 {} 属于其他会话 {}",
+                                    attempt.id, file.id, file.session_id
+                                ),
+                            ));
+                        }
+                        if !matches!(
+                            &file.owner,
+                            MediaFileOwner::Attempt(owner) if owner == &attempt.id
+                        ) {
+                            violations.push(StoreViolation::new(
+                                "mismatched_owner",
+                                format!(
+                                    "RecordingAttempt {} 的媒体 {} 的 owner 不是该尝试",
+                                    attempt.id, file.id
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+            if attempt.state == AttemptState::Completed {
+                let has_closed = self.media_files.iter().any(|file| {
+                    matches!(
+                        &file.owner,
+                        MediaFileOwner::Attempt(owner) if owner == &attempt.id
+                    ) && file.state == MediaFileState::Closed
+                });
+                if !has_closed {
+                    violations.push(StoreViolation::new(
+                        "completed_without_closed_media",
+                        format!(
+                            "RecordingAttempt {} 标记为 Completed，但没有属于它的 Closed 媒体文件",
+                            attempt.id
+                        ),
+                    ));
+                }
+            }
+        }
+
+        // Session -> entity references.
+        for session in &self.sessions {
+            for attempt_id in &session.attempts {
+                match attempt_by_id.get(attempt_id.as_str()) {
+                    None => violations.push(StoreViolation::new(
+                        "dangling_attempt_reference",
+                        format!(
+                            "LiveSession {} 引用了不存在的 RecordingAttempt {}",
+                            session.id, attempt_id
+                        ),
+                    )),
+                    Some(attempt)
+                        if attempt.session_id != session.id
+                            || attempt.room_id != session.room_id =>
+                    {
+                        violations.push(StoreViolation::new(
+                            "mismatched_session",
+                            format!(
+                                "LiveSession {} 引用的 RecordingAttempt {} 属于其他会话/直播间",
+                                session.id, attempt.id
+                            ),
+                        ));
+                    }
+                    Some(_) => {}
+                }
+            }
+            for file_id in &session.media_files {
+                match file_by_id.get(file_id.as_str()) {
+                    None => violations.push(StoreViolation::new(
+                        "dangling_media_reference",
+                        format!(
+                            "LiveSession {} 引用了不存在的 MediaFile {}",
+                            session.id, file_id
+                        ),
+                    )),
+                    Some(file) if file.session_id != session.id => {
+                        violations.push(StoreViolation::new(
+                            "mismatched_session",
+                            format!(
+                                "LiveSession {} 引用的 MediaFile {} 属于其他会话 {}",
+                                session.id, file.id, file.session_id
+                            ),
+                        ));
+                    }
+                    Some(_) => {}
+                }
+            }
+            for capture_id in &session.danmaku_captures {
+                match capture_by_id.get(capture_id.as_str()) {
+                    None => violations.push(StoreViolation::new(
+                        "dangling_capture_reference",
+                        format!(
+                            "LiveSession {} 引用了不存在的 DanmakuCapture {}",
+                            session.id, capture_id
+                        ),
+                    )),
+                    Some(capture)
+                        if capture.session_id != session.id
+                            || capture.room_id != session.room_id =>
+                    {
+                        violations.push(StoreViolation::new(
+                            "mismatched_session",
+                            format!(
+                                "LiveSession {} 引用的 DanmakuCapture {} 属于其他会话/直播间",
+                                session.id, capture.id
+                            ),
+                        ));
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+
+        violations
+    }
+
     /// Repair state left behind by an unclean shutdown. Uses the filesystem to
     /// observe sizes for non-terminal media files.
     ///
     /// - Live/Ending sessions become Ended with `Interrupted`.
     /// - Non-terminal attempts become Failed with `Interrupted`.
-    /// - Non-terminal media files are finalized: non-empty on-disk files become
-    ///   Closed (size refreshed), empty files become Failed, and missing files
-    ///   become Missing.
+    /// - Non-terminal media files: regular non-empty files become Closed (size
+    ///   refreshed), empty files and non-file paths become Failed, definitely
+    ///   missing files become Missing, and files whose state cannot be probed
+    ///   due to a transient I/O error are left untouched and counted as
+    ///   `media_files_unresolved`.
     /// - Non-terminal danmaku captures become Stopped with `Interrupted`.
     ///
     /// The pass is idempotent: running it again reports no changes.
     pub fn recover_after_restart(&mut self, now: DateTime<Utc>) -> RecoveryReport {
-        self.recover_after_restart_with(now, |path| {
-            fs::metadata(path).ok().map(|meta| meta.len())
-        })
+        self.recover_after_restart_with(now, observe_media_path)
     }
 
-    /// Same as [`Self::recover_after_restart`] with an injectable file-size
-    /// lookup (`Some(len)` if the file exists, `None` if it is missing).
+    /// Same as [`Self::recover_after_restart`] with an injectable file
+    /// observation function. `Unavailable` results never mutate a file.
     pub fn recover_after_restart_with<F>(
         &mut self,
         now: DateTime<Utc>,
-        file_size: F,
+        observe: F,
     ) -> RecoveryReport
     where
-        F: Fn(&str) -> Option<u64>,
+        F: Fn(&str) -> FileObservation,
     {
         let mut report = RecoveryReport::default();
 
         for session in &mut self.sessions {
             if !session.state.is_terminal()
-                && session
-                    .end(LiveEndReason::Interrupted, now)
-                    .is_ok()
+                && session.end(LiveEndReason::Interrupted, now).is_ok()
             {
                 report.sessions_ended += 1;
             }
@@ -376,10 +1013,7 @@ impl RecordingStore {
         for attempt in &mut self.attempts {
             if !attempt.state.is_terminal()
                 && attempt
-                    .interrupt(
-                        "应用上次退出时录制尝试尚未结束，已标记为中断",
-                        now,
-                    )
+                    .interrupt("应用上次退出时录制尝试尚未结束，已标记为中断", now)
                     .is_ok()
             {
                 report.attempts_interrupted += 1;
@@ -390,25 +1024,53 @@ impl RecordingStore {
             if file.state.is_terminal() {
                 continue;
             }
-            if file.state != MediaFileState::Finalizing
-                && file.begin_finalizing().is_err()
-            {
-                continue;
-            }
-            let observed = file_size(&file.path);
-            match observed {
-                Some(size) if size > 0 => {
-                    if file.close(now, size, None).is_ok() {
+            let observation = observe(&file.path);
+            let finalizing = file.state == MediaFileState::Finalizing;
+            match observation {
+                FileObservation::Unavailable { .. } => {
+                    // The path may still be perfectly fine; never turn a
+                    // temporary permission/sharing error into Missing/Failed.
+                    report.media_files_unresolved += 1;
+                }
+                FileObservation::File { size_bytes } if size_bytes > 0 => {
+                    if !finalizing && file.begin_finalizing().is_err() {
+                        report.media_files_unresolved += 1;
+                        continue;
+                    }
+                    if file.close(now, size_bytes, None).is_ok() {
                         report.media_files_closed += 1;
                     }
                 }
-                Some(_) => {
+                FileObservation::File { .. } => {
+                    if !finalizing && file.begin_finalizing().is_err() {
+                        report.media_files_unresolved += 1;
+                        continue;
+                    }
                     if file.fail(now, "录制文件为空，已标记为失败").is_ok() {
                         report.media_files_failed += 1;
                     }
                 }
-                None => {
-                    if file.mark_missing(now, "重启恢复时未找到录制文件").is_ok() {
+                FileObservation::NotAFile => {
+                    if !finalizing && file.begin_finalizing().is_err() {
+                        report.media_files_unresolved += 1;
+                        continue;
+                    }
+                    if file
+                        .fail(now, "录制路径存在但不是普通文件，已标记为失败")
+                        .is_ok()
+                    {
+                        report.media_files_failed += 1;
+                    }
+                }
+                FileObservation::Missing => {
+                    if !finalizing && file.begin_finalizing().is_err() {
+                        report.media_files_unresolved += 1;
+                        continue;
+                    }
+                    if file
+                        .mark_missing(now, "重启恢复时未找到录制文件")
+                        .is_ok()
+                    {
                         report.media_files_missing += 1;
                     }
                 }
@@ -429,26 +1091,18 @@ impl RecordingStore {
     }
 }
 
-fn read_legacy_rooms(path: &Path) -> (Vec<LegacyManagedRoom>, Vec<String>) {
-    match fs::read_to_string(path) {
-        Ok(text) => match serde_json::from_str::<Vec<LegacyManagedRoom>>(&text) {
-            Ok(rooms) => (rooms, Vec::new()),
-            Err(err) => (
-                Vec::new(),
-                vec![format!(
-                    "无法解析旧版直播间文件 {}：{err}",
-                    path.display()
-                )],
-            ),
+fn observe_media_path(path: &str) -> FileObservation {
+    match fs::metadata(path) {
+        Ok(meta) if meta.is_file() => FileObservation::File {
+            size_bytes: meta.len(),
         },
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => (Vec::new(), Vec::new()),
-        Err(err) => (
-            Vec::new(),
-            vec![format!(
-                "无法读取旧版直播间文件 {}：{err}",
-                path.display()
-            )],
-        ),
+        Ok(_) => FileObservation::NotAFile,
+        Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            FileObservation::Missing
+        }
+        Err(err) => FileObservation::Unavailable {
+            message: err.to_string(),
+        },
     }
 }
 
@@ -456,10 +1110,9 @@ fn read_legacy_rooms(path: &Path) -> (Vec<LegacyManagedRoom>, Vec<String>) {
 mod tests {
     use super::*;
     use crate::recording::model::{
-        AttemptEndCause, AttemptState, AttemptTrigger, DanmakuStopReason, LiveEndReason,
-        LiveSessionState, MediaFileKind, MediaFileOwner, MediaFileState, RecordingAttempt,
+        AttemptEndCause, AttemptError, AttemptTrigger, DanmakuStopReason, MediaFileKind,
+        MediaFileOwner,
     };
-    use std::fs;
     use std::path::PathBuf;
 
     fn at(offset_secs: i64) -> DateTime<Utc> {
@@ -487,6 +1140,16 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    fn write_raw_store(dir: &Path, text: &str) {
+        let path = store_path(dir);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, text).unwrap();
+    }
+
+    fn has_violation(violations: &[StoreViolation], code: &str) -> bool {
+        violations.iter().any(|violation| violation.code == code)
     }
 
     fn sample_store() -> RecordingStore {
@@ -517,6 +1180,7 @@ mod tests {
             EngineKind::Ffmpeg,
             now,
         );
+        attempt.media_files.push("f1".into());
         attempt.mark_running(at(1)).unwrap();
         store.attempts.push(attempt);
 
@@ -543,11 +1207,13 @@ mod tests {
     fn store_roundtrips_through_json_without_losing_fields() {
         let dir = TempDir::new();
         let store = sample_store();
+        assert!(store.validate().is_empty());
         store.save(dir.path()).unwrap();
         assert!(store_path(dir.path()).is_file());
 
         let loaded = RecordingStore::load(dir.path(), EngineKind::Bililive).unwrap();
-        assert_eq!(loaded, store);
+        assert!(loaded.import.already_imported);
+        assert_eq!(loaded.store, store);
 
         // JSON shape used by the UI/tests stays readable and compact.
         let value: serde_json::Value =
@@ -566,144 +1232,270 @@ mod tests {
     #[test]
     fn load_creates_and_persists_an_empty_store() {
         let dir = TempDir::new();
-        let store = RecordingStore::load(dir.path(), EngineKind::Ffmpeg).unwrap();
-        assert!(store.legacy_rooms_imported);
-        assert!(store.rooms.is_empty());
+        let loaded = RecordingStore::load(dir.path(), EngineKind::Ffmpeg).unwrap();
+        assert!(!loaded.import.already_imported);
+        assert!(!loaded.import.failed());
+        assert!(loaded.import.warnings.is_empty());
+        assert!(loaded.store.legacy_rooms_imported);
+        assert!(loaded.store.rooms.is_empty());
         assert!(store_path(dir.path()).is_file());
 
         let again = RecordingStore::load(dir.path(), EngineKind::Ffmpeg).unwrap();
-        assert_eq!(again, store);
+        assert!(again.import.already_imported);
+        assert_eq!(again.store, loaded.store);
     }
 
     #[test]
-    fn legacy_import_is_one_time_and_prefers_the_active_engine() {
-        let dir = TempDir::new();
-        fs::write(
-            dir.path().join(FFMPEG_ROOMS_FILE),
-            r#"[
-                {"room_id":5440,"auto_record":true,"name":"主播A","title":"标题A"},
-                {"room_id":100,"auto_record":false,"name":"仅FFmpeg","title":"F"}
-            ]"#,
-        )
-        .unwrap();
-        fs::write(
-            dir.path().join(V2_ROOMS_FILE),
-            r#"[
-                {"room_id":5440,"auto_record":false,"name":"","title":"标题B"},
-                {"room_id":200,"auto_record":true,"name":"仅录播姬","title":"V"}
-            ]"#,
-        )
-        .unwrap();
+    fn only_the_active_engines_legacy_file_is_imported() {
+        let ffmpeg_rooms = r#"[
+            {"room_id":5440,"auto_record":true,"name":"FF主播","title":"FF标题"},
+            {"room_id":100,"auto_record":true,"name":"仅FFmpeg","title":"F"}
+        ]"#;
+        let v2_rooms = r#"[
+            {"room_id":5440,"auto_record":false,"name":"V2主播","title":"V2标题"},
+            {"room_id":200,"auto_record":true,"name":"仅录播姬","title":"V2"}
+        ]"#;
 
-        // BililiveRecorder is the preferred engine: v2 wins conflicts, but the
-        // missing v2 name falls back to the FFmpeg row's non-empty name.
-        let store = RecordingStore::load(dir.path(), EngineKind::Bililive).unwrap();
-        assert!(store.legacy_rooms_imported);
+        // Active engine = FFmpeg: only ffmpeg-rooms.json is imported. Room 200
+        // exists with auto_record=true only in the inactive v2 file and must
+        // not be imported/activated.
+        let dir = TempDir::new();
+        fs::write(dir.path().join(FFMPEG_ROOMS_FILE), ffmpeg_rooms).unwrap();
+        fs::write(dir.path().join(V2_ROOMS_FILE), v2_rooms).unwrap();
+        let loaded = RecordingStore::load(dir.path(), EngineKind::Ffmpeg).unwrap();
+        assert!(!loaded.import.failed());
+        assert!(loaded.store.legacy_rooms_imported);
         assert_eq!(
-            store.rooms.iter().map(|r| r.room_id).collect::<Vec<_>>(),
-            vec![5440, 200, 100]
+            loaded
+                .store
+                .rooms
+                .iter()
+                .map(|room| room.room_id)
+                .collect::<Vec<_>>(),
+            vec![5440, 100]
         );
-        let room = store.rooms.iter().find(|r| r.room_id == 5440).unwrap();
-        assert!(!room.auto_record, "v2 setting must win for Bililive");
-        assert_eq!(room.name, "主播A");
-        assert_eq!(room.title, "标题B");
-        assert!(room.overrides.engine.is_none());
-        assert!(store.rooms.iter().all(|r| r.overrides == Default::default()));
-        assert!(store
+        let room = loaded
+            .store
             .rooms
             .iter()
-            .find(|r| r.room_id == 100)
-            .is_some_and(|r| !r.auto_record));
-        assert!(store
-            .rooms
-            .iter()
-            .find(|r| r.room_id == 200)
-            .is_some_and(|r| r.auto_record));
+            .find(|room| room.room_id == 5440)
+            .unwrap();
+        assert!(room.auto_record);
+        assert_eq!(room.name, "FF主播");
+        assert_eq!(room.title, "FF标题");
+        assert!(loaded.store.rooms.iter().all(|room| room.room_id != 200));
 
         // Changing/replacing legacy files later must not re-import.
         fs::write(
-            dir.path().join(V2_ROOMS_FILE),
+            dir.path().join(FFMPEG_ROOMS_FILE),
             r#"[{"room_id":999,"auto_record":true,"name":"新的","title":"新的"}]"#,
         )
         .unwrap();
-        let again = RecordingStore::load(dir.path(), EngineKind::Bililive).unwrap();
-        assert_eq!(again, store);
-        assert!(again.rooms.iter().all(|r| r.room_id != 999));
+        let again = RecordingStore::load(dir.path(), EngineKind::Ffmpeg).unwrap();
+        assert!(again.import.already_imported);
+        assert_eq!(again.store, loaded.store);
+        assert!(again.store.rooms.iter().all(|room| room.room_id != 999));
 
         // The legacy files themselves are never modified by the app.
         assert!(fs::read_to_string(dir.path().join(FFMPEG_ROOMS_FILE))
             .unwrap()
-            .contains("主播A"));
+            .contains("新的"));
+
+        // Active engine = BililiveRecorder on a fresh data dir: only
+        // v2-rooms.json is imported, and the FFmpeg-only room 100 is absent.
+        let dir2 = TempDir::new();
+        fs::write(dir2.path().join(FFMPEG_ROOMS_FILE), ffmpeg_rooms).unwrap();
+        fs::write(dir2.path().join(V2_ROOMS_FILE), v2_rooms).unwrap();
+        let loaded = RecordingStore::load(dir2.path(), EngineKind::Bililive).unwrap();
+        assert_eq!(
+            loaded
+                .store
+                .rooms
+                .iter()
+                .map(|room| room.room_id)
+                .collect::<Vec<_>>(),
+            vec![5440, 200]
+        );
+        let room = loaded
+            .store
+            .rooms
+            .iter()
+            .find(|room| room.room_id == 5440)
+            .unwrap();
+        assert!(!room.auto_record);
+        assert_eq!(room.name, "V2主播");
+        assert_eq!(room.title, "V2标题");
+        assert!(loaded.store.rooms.iter().all(|room| room.room_id != 100));
+
+        // Mesio has no legacy roster: nothing is imported or sealed.
+        let dir3 = TempDir::new();
+        fs::write(dir3.path().join(FFMPEG_ROOMS_FILE), ffmpeg_rooms).unwrap();
+        fs::write(dir3.path().join(V2_ROOMS_FILE), v2_rooms).unwrap();
+        let loaded = RecordingStore::load(dir3.path(), EngineKind::Mesio).unwrap();
+        assert!(!loaded.import.failed());
+        assert!(!loaded.import.already_imported);
+        assert!(loaded.store.rooms.is_empty());
+        assert!(!loaded.store.legacy_rooms_imported);
     }
 
     #[test]
-    fn legacy_import_never_overwrites_pool_rooms_and_is_idempotent() {
-        let ffmpeg = vec![
+    fn legacy_import_failures_leave_the_gate_open_and_are_reported() {
+        let dir = TempDir::new();
+        let legacy_path = dir.path().join(FFMPEG_ROOMS_FILE);
+
+        // Corrupt JSON: store still loads, the report carries the failure, and
+        // the one-time gate is not sealed.
+        fs::write(&legacy_path, "{not json").unwrap();
+        let first = RecordingStore::load(dir.path(), EngineKind::Ffmpeg).unwrap();
+        let error = first.import.error.as_deref().unwrap_or_else(|| {
+            panic!("corrupt legacy file must be reported");
+        });
+        assert!(error.contains("ffmpeg-rooms.json"), "{error}");
+        assert!(first.import.failed());
+        assert!(!first.import.already_imported);
+        assert!(!first.store.legacy_rooms_imported);
+        assert!(first.store.rooms.is_empty());
+        // The app created its own new-format store; the legacy file is untouched.
+        assert!(store_path(dir.path()).is_file());
+        assert_eq!(fs::read_to_string(&legacy_path).unwrap(), "{not json");
+        // The legacy file was not moved or deleted by the failed import.
+        assert!(!dir.path().join(STORE_DIR).join(FFMPEG_ROOMS_FILE).exists());
+
+        // Still broken: retried on the next load, still reported, still open.
+        let second = RecordingStore::load(dir.path(), EngineKind::Ffmpeg).unwrap();
+        assert!(second.import.failed());
+        assert!(!second.store.legacy_rooms_imported);
+
+        // A malformed row rejects the whole file: no partial import and no seal.
+        fs::write(
+            &legacy_path,
+            r#"[
+                {"room_id":5440,"auto_record":true,"name":"主播","title":"标题"},
+                {"room_id":0,"auto_record":true,"name":"坏行","title":"坏行"}
+            ]"#,
+        )
+        .unwrap();
+        let third = RecordingStore::load(dir.path(), EngineKind::Ffmpeg).unwrap();
+        assert!(third.import.failed());
+        assert!(third.store.rooms.is_empty());
+        assert!(!third.store.legacy_rooms_imported);
+
+        // Fixed file: the next startup retries and succeeds, then seals.
+        fs::write(
+            &legacy_path,
+            r#"[{"room_id":5440,"auto_record":true,"name":"主播","title":"标题"}]"#,
+        )
+        .unwrap();
+        let fourth = RecordingStore::load(dir.path(), EngineKind::Ffmpeg).unwrap();
+        assert!(!fourth.import.failed());
+        assert_eq!(fourth.import.rooms_added, 1);
+        assert!(fourth.store.legacy_rooms_imported);
+        assert_eq!(fourth.store.rooms.len(), 1);
+        assert_eq!(fourth.store.rooms[0].room_id, 5440);
+
+        let fifth = RecordingStore::load(dir.path(), EngineKind::Ffmpeg).unwrap();
+        assert!(fifth.import.already_imported);
+        assert_eq!(fifth.store, fourth.store);
+    }
+
+    #[test]
+    fn legacy_merge_never_overwrites_pool_rooms_and_is_idempotent() {
+        let mut store = RecordingStore {
+            legacy_rooms_imported: true,
+            ..RecordingStore::default()
+        };
+        let mut manual = Room::new(5440, false, at(0));
+        manual.name = "手动".into();
+        store.rooms.push(manual);
+
+        let rows = vec![
             LegacyManagedRoom {
                 room_id: 5440,
                 auto_record: true,
-                name: "主播A".into(),
-                title: "标题A".into(),
+                name: "旧主播".into(),
+                title: "旧标题".into(),
+            },
+            LegacyManagedRoom {
+                room_id: 100,
+                auto_record: true,
+                name: "旧房间".into(),
+                title: "旧".into(),
             },
             LegacyManagedRoom {
                 room_id: 100,
                 auto_record: false,
-                name: "仅FFmpeg".into(),
-                title: "F".into(),
-            },
-        ];
-        let v2 = vec![
-            LegacyManagedRoom {
-                room_id: 5440,
-                auto_record: false,
-                name: String::new(),
-                title: "标题B".into(),
+                name: "重复行".into(),
+                title: "重复".into(),
             },
             LegacyManagedRoom {
-                room_id: 200,
+                room_id: 0,
                 auto_record: true,
-                name: "仅录播姬".into(),
-                title: "V".into(),
+                name: String::new(),
+                title: String::new(),
             },
         ];
-
-        // FFmpeg preferred: ffmpeg wins the conflict and its order comes first.
-        let mut store = RecordingStore::default();
-        let first = store.merge_legacy_rooms(&ffmpeg, &v2, EngineKind::Ffmpeg);
-        assert_eq!(first.rooms_added, 3);
-        assert_eq!(first.conflicts, 1);
+        let first = store.merge_legacy_rooms(&rows);
+        assert_eq!(first.rooms_added, 1);
+        assert_eq!(first.rooms_skipped_existing, 1);
         assert!(!first.already_imported);
+        assert!(!first.failed());
         assert!(first
             .warnings
             .iter()
-            .any(|warning| warning.contains("不一致")));
-        assert_eq!(
-            store.rooms.iter().map(|r| r.room_id).collect::<Vec<_>>(),
-            vec![5440, 100, 200]
-        );
-        let room = store.rooms.iter().find(|r| r.room_id == 5440).unwrap();
-        assert!(room.auto_record);
-        assert_eq!(room.name, "主播A");
-        assert_eq!(room.title, "标题A");
+            .any(|warning| warning.contains("重复出现")));
+        assert!(first
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("直播间号为 0")));
+
+        // Pre-existing room keeps its value; only missing room 100 is added.
+        let existing = store
+            .rooms
+            .iter()
+            .find(|room| room.room_id == 5440)
+            .unwrap();
+        assert!(!existing.auto_record);
+        assert_eq!(existing.name, "手动");
+        let added = store
+            .rooms
+            .iter()
+            .find(|room| room.room_id == 100)
+            .unwrap();
+        assert!(added.auto_record);
+        assert_eq!(added.name, "旧房间");
+        assert_eq!(store.rooms.len(), 2);
 
         let snapshot = store.clone();
-        let second = store.merge_legacy_rooms(&ffmpeg, &v2, EngineKind::Ffmpeg);
+        let second = store.merge_legacy_rooms(&rows);
         assert_eq!(second.rooms_added, 0);
-        assert_eq!(second.rooms_skipped_existing, 3);
+        assert_eq!(second.rooms_skipped_existing, 2);
         assert_eq!(store, snapshot, "second merge must not change the pool");
-        assert_eq!(store.rooms.len(), 3);
+        assert_eq!(store.rooms.len(), 2);
+        assert!(store.validate().is_empty());
+    }
 
-        // Room 0 rows are ignored with a warning.
-        let zero = vec![LegacyManagedRoom {
-            room_id: 0,
-            auto_record: true,
-            name: String::new(),
-            title: String::new(),
-        }];
-        let report = store.merge_legacy_rooms(&zero, &[], EngineKind::Ffmpeg);
-        assert_eq!(report.rooms_added, 0);
-        assert_eq!(report.warnings.len(), 1);
-        assert_eq!(store, snapshot);
+    #[test]
+    fn open_surfaces_import_failures_without_sealing_or_blocking_startup() {
+        let dir = TempDir::new();
+        fs::write(dir.path().join(FFMPEG_ROOMS_FILE), "{not json").unwrap();
+
+        let outcome = RecordingStore::open(dir.path(), EngineKind::Ffmpeg, at(0)).unwrap();
+        assert!(outcome.import.failed());
+        assert!(outcome
+            .import
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("ffmpeg-rooms.json"));
+        assert!(!outcome.store.legacy_rooms_imported);
+        assert!(!outcome.recovery.changed());
+        assert!(outcome.store.rooms.is_empty());
+
+        // The one-time gate is still open, so the next open retries and keeps
+        // reporting the same actionable failure.
+        let again = RecordingStore::open(dir.path(), EngineKind::Ffmpeg, at(1)).unwrap();
+        assert!(again.import.failed());
+        assert!(!again.store.legacy_rooms_imported);
     }
 
     #[test]
@@ -718,6 +1510,7 @@ mod tests {
         let first = store.import_legacy_once(dir.path(), EngineKind::Ffmpeg);
         assert!(!first.already_imported);
         assert_eq!(first.rooms_added, 1);
+        assert!(!first.failed());
         assert!(store.legacy_rooms_imported);
 
         let snapshot = store.clone();
@@ -740,30 +1533,108 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_legacy_file_is_reported_but_does_not_block_import() {
+    fn invalid_store_files_are_rejected_without_overwriting() {
+        let empty_arrays = r#""rooms":[],"sessions":[],"attempts":[],"media_files":[],"danmaku_captures":[]"#;
+        let cases = [
+            ("empty object", "{}".to_string()),
+            ("foreign object", r#"{"hello":"world"}"#.to_string()),
+            (
+                "missing arrays",
+                r#"{"schema_version":1,"rooms":[],"sessions":[],"attempts":[],"media_files":[]}"#
+                    .to_string(),
+            ),
+            (
+                "array of wrong type",
+                r#"{"schema_version":1,"rooms":{},"sessions":[],"attempts":[],"media_files":[],"danmaku_captures":[]}"#
+                    .to_string(),
+            ),
+            ("top-level array", "[]".to_string()),
+            (
+                "missing schema_version with arrays",
+                format!("{{{empty_arrays}}}"),
+            ),
+            (
+                "non-integer schema_version",
+                format!(r#"{{"schema_version":"1",{empty_arrays}}}"#),
+            ),
+        ];
+
+        for (label, text) in cases {
+            let dir = TempDir::new();
+            write_raw_store(dir.path(), &text);
+            let error = RecordingStore::load(dir.path(), EngineKind::Ffmpeg)
+                .err()
+                .unwrap_or_else(|| panic!("{label} must be rejected"));
+            assert!(
+                matches!(error, StoreError::InvalidStore { .. }),
+                "{label}: unexpected error {error:?}"
+            );
+            assert_eq!(
+                fs::read_to_string(store_path(dir.path())).unwrap(),
+                text,
+                "{label}: rejected store must not be overwritten"
+            );
+        }
+    }
+
+    #[test]
+    fn unsupported_schema_versions_are_rejected_without_overwriting() {
+        for version in [0_u32, SCHEMA_VERSION + 1] {
+            let dir = TempDir::new();
+            let text = format!(
+                r#"{{"schema_version":{version},"rooms":[],"sessions":[],"attempts":[],"media_files":[],"danmaku_captures":[]}}"#
+            );
+            write_raw_store(dir.path(), &text);
+            let error = RecordingStore::load(dir.path(), EngineKind::Ffmpeg).unwrap_err();
+            assert!(
+                matches!(error, StoreError::UnsupportedSchema { .. }),
+                "version {version}: unexpected error {error:?}"
+            );
+            assert_eq!(
+                fs::read_to_string(store_path(dir.path())).unwrap(),
+                text,
+                "version {version}: rejected store must not be overwritten"
+            );
+        }
+    }
+
+    #[test]
+    fn quarantine_store_preserves_invalid_bytes_for_diagnosis() {
         let dir = TempDir::new();
-        fs::write(dir.path().join(FFMPEG_ROOMS_FILE), "{not json").unwrap();
-        fs::write(
-            dir.path().join(V2_ROOMS_FILE),
-            r#"[{"room_id":200,"auto_record":true,"name":"仅录播姬","title":"V"}]"#,
-        )
-        .unwrap();
-        let mut store = RecordingStore::default();
-        let report = store.import_legacy_once(dir.path(), EngineKind::Ffmpeg);
-        assert_eq!(report.rooms_added, 1);
-        assert!(report
-            .warnings
-            .iter()
-            .any(|warning| warning.contains("无法解析旧版直播间文件")));
-        assert!(store.legacy_rooms_imported);
-        assert_eq!(store.rooms[0].room_id, 200);
+        write_raw_store(dir.path(), "{}");
+        let backup = RecordingStore::quarantine_store(dir.path()).unwrap();
+        assert!(backup.is_file());
+        assert_eq!(fs::read_to_string(&backup).unwrap(), "{}");
+        assert!(!store_path(dir.path()).exists());
+        assert_eq!(backup.parent(), store_path(dir.path()).parent());
+
+        // After quarantine the app can create its own fresh, valid store.
+        let loaded = RecordingStore::load(dir.path(), EngineKind::Ffmpeg).unwrap();
+        assert!(loaded.store.rooms.is_empty());
+        assert!(store_path(dir.path()).is_file());
     }
 
     #[test]
     fn recovery_repairs_non_terminal_entities_and_is_idempotent() {
-        let mut store = RecordingStore::default();
+        let mut store = RecordingStore {
+            legacy_rooms_imported: true,
+            ..RecordingStore::default()
+        };
 
-        store.sessions.push(LiveSession::start("s-live", 5440, at(0)));
+        let mut live = LiveSession::start("s-live", 5440, at(0));
+        live.attempts = vec![
+            "a-preparing".into(),
+            "a-running".into(),
+            "a-done".into(),
+        ];
+        live.media_files = vec![
+            "f-ok".into(),
+            "f-empty".into(),
+            "f-gone".into(),
+            "f-closed".into(),
+        ];
+        live.danmaku_captures = vec!["d-active".into(), "d-done".into()];
+        store.sessions.push(live);
         let mut ended = LiveSession::start("s-ended", 5441, at(0));
         ended.end(LiveEndReason::Offline, at(1)).unwrap();
         let ended_before = ended.clone();
@@ -787,6 +1658,7 @@ mod tests {
             EngineKind::Ffmpeg,
             at(0),
         );
+        running.media_files = vec!["f-ok".into(), "f-empty".into(), "f-gone".into()];
         running.mark_running(at(1)).unwrap();
         let mut done = RecordingAttempt::new(
             "a-done",
@@ -797,10 +1669,11 @@ mod tests {
             EngineKind::Ffmpeg,
             at(0),
         );
+        done.media_files = vec!["f-closed".into()];
         done.mark_running(at(1)).unwrap();
         done.begin_finalizing(AttemptEndCause::EngineExited, at(2))
             .unwrap();
-        done.complete(at(3)).unwrap();
+        done.complete(1, at(3)).unwrap();
         let done_before = done.clone();
         store.attempts.extend([preparing, running, done]);
 
@@ -858,13 +1731,14 @@ mod tests {
         store
             .danmaku_captures
             .extend([active_capture, done_capture]);
+        assert!(store.validate().is_empty(), "{:?}", store.validate());
 
         let sizes: &[(&str, u64)] = &[("C:/rec/ok.flv", 100), ("C:/rec/empty.flv", 0)];
         let report = store.recover_after_restart_with(at(10), |path| {
-            sizes
-                .iter()
-                .find(|(known, _)| *known == path)
-                .map(|(_, size)| *size)
+            match sizes.iter().find(|(known, _)| *known == path) {
+                Some((_, size)) => FileObservation::File { size_bytes: *size },
+                None => FileObservation::Missing,
+            }
         });
         assert!(report.changed());
         assert_eq!(report.sessions_ended, 1);
@@ -872,6 +1746,7 @@ mod tests {
         assert_eq!(report.media_files_closed, 1);
         assert_eq!(report.media_files_failed, 1);
         assert_eq!(report.media_files_missing, 1);
+        assert_eq!(report.media_files_unresolved, 0);
         assert_eq!(report.danmaku_captures_stopped, 1);
 
         let live = store.sessions.iter().find(|s| s.id == "s-live").unwrap();
@@ -901,7 +1776,10 @@ mod tests {
         assert_eq!(running.state, AttemptState::Failed);
         assert_eq!(running.end_cause, Some(AttemptEndCause::Interrupted));
         assert_eq!(running.ended_at, Some(at(10)));
-        assert_eq!(running.error.as_ref().unwrap().kind.as_deref(), Some("interrupted"));
+        assert_eq!(
+            running.error.as_ref().unwrap().kind.as_deref(),
+            Some("interrupted")
+        );
         assert_eq!(
             store.attempts.iter().find(|a| a.id == "a-done").unwrap(),
             &done_before
@@ -955,13 +1833,110 @@ mod tests {
                 .unwrap(),
             &done_capture_before
         );
+        assert!(store.validate().is_empty(), "{:?}", store.validate());
 
         // Second pass changes nothing and reports nothing.
         let snapshot = store.clone();
-        let second = store.recover_after_restart_with(at(11), |_| Some(123));
+        let second = store.recover_after_restart_with(at(11), |_| {
+            FileObservation::Unavailable {
+                message: "must not be consulted for terminal files".into(),
+            }
+        });
         assert_eq!(second, RecoveryReport::default());
         assert!(!second.changed());
         assert_eq!(store, snapshot);
+    }
+
+    #[test]
+    fn recovery_distinguishes_transient_io_errors_from_missing_and_non_files() {
+        let mut store = RecordingStore {
+            legacy_rooms_imported: true,
+            ..RecordingStore::default()
+        };
+        store.sessions.push(LiveSession::start("s1", 5440, at(0)));
+        let mut attempt = RecordingAttempt::new(
+            "a1",
+            "s1",
+            5440,
+            0,
+            AttemptTrigger::Auto,
+            EngineKind::Ffmpeg,
+            at(0),
+        );
+        attempt.media_files = vec!["f-io".into(), "f-dir".into()];
+        attempt.mark_running(at(1)).unwrap();
+        store.attempts.push(attempt);
+        let io_file = MediaFile::new(
+            "f-io",
+            "s1",
+            MediaFileOwner::attempt("a1"),
+            MediaFileKind::Video,
+            "C:/rec/io.flv",
+            "io.flv",
+            at(0),
+        );
+        let dir_file = MediaFile::new(
+            "f-dir",
+            "s1",
+            MediaFileOwner::attempt("a1"),
+            MediaFileKind::Video,
+            "C:/rec/dir.flv",
+            "dir.flv",
+            at(0),
+        );
+        store.media_files.extend([io_file, dir_file]);
+        store.sessions[0].attempts.push("a1".into());
+        store.sessions[0]
+            .media_files
+            .extend(["f-io".into(), "f-dir".into()]);
+        assert!(store.validate().is_empty(), "{:?}", store.validate());
+
+        let report = store.recover_after_restart_with(at(10), |path| match path {
+            "C:/rec/io.flv" => FileObservation::Unavailable {
+                message: "access denied".into(),
+            },
+            "C:/rec/dir.flv" => FileObservation::NotAFile,
+            _ => FileObservation::Missing,
+        });
+        // Transient I/O error: unresolved, not Missing/Failed, no mutation.
+        assert_eq!(report.media_files_unresolved, 1);
+        assert_eq!(report.media_files_failed, 1);
+        assert_eq!(report.media_files_missing, 0);
+        assert_eq!(report.media_files_closed, 0);
+        assert_eq!(report.attempts_interrupted, 1);
+        let io_file = store.media_files.iter().find(|f| f.id == "f-io").unwrap();
+        assert_eq!(io_file.state, MediaFileState::Opening);
+        assert_eq!(io_file.closed_at, None);
+        assert_eq!(io_file.error, None);
+        assert_eq!(io_file.size_bytes, 0);
+        let dir_file = store.media_files.iter().find(|f| f.id == "f-dir").unwrap();
+        assert_eq!(dir_file.state, MediaFileState::Failed);
+        assert!(dir_file.error.is_some());
+        assert_eq!(dir_file.closed_at, Some(at(10)));
+        assert!(store.validate().is_empty(), "{:?}", store.validate());
+
+        // Next recovery: the transient error is gone, the file is closed; the
+        // already-failed non-file is terminal and untouched.
+        let retry = store.recover_after_restart_with(at(20), |path| {
+            if path == "C:/rec/io.flv" {
+                FileObservation::File { size_bytes: 5 }
+            } else {
+                FileObservation::Unavailable {
+                    message: "should not be consulted".into(),
+                }
+            }
+        });
+        assert_eq!(retry.media_files_closed, 1);
+        assert_eq!(retry.media_files_unresolved, 0);
+        assert_eq!(retry.media_files_failed, 0);
+        assert_eq!(retry.media_files_missing, 0);
+        let io_file = store.media_files.iter().find(|f| f.id == "f-io").unwrap();
+        assert_eq!(io_file.state, MediaFileState::Closed);
+        assert_eq!(io_file.size_bytes, 5);
+        assert_eq!(io_file.closed_at, Some(at(20)));
+        let dir_file = store.media_files.iter().find(|f| f.id == "f-dir").unwrap();
+        assert_eq!(dir_file.state, MediaFileState::Failed);
+        assert_eq!(dir_file.closed_at, Some(at(10)));
     }
 
     #[test]
@@ -1000,37 +1975,224 @@ mod tests {
         store.media_files.push(file);
         store.save(dir.path()).unwrap();
 
-        let (opened, report) =
-            RecordingStore::open(dir.path(), EngineKind::Ffmpeg, at(20)).unwrap();
-        assert_eq!(report.sessions_ended, 1);
-        assert_eq!(report.attempts_interrupted, 1);
-        assert_eq!(report.media_files_closed, 1);
-        assert_eq!(report.media_files_failed, 0);
-        assert_eq!(opened.sessions[0].state, LiveSessionState::Ended);
-        assert_eq!(opened.attempts[0].state, AttemptState::Failed);
-        assert_eq!(opened.media_files[0].state, MediaFileState::Closed);
-        assert_eq!(opened.media_files[0].size_bytes, 42);
-        assert_eq!(opened.media_files[0].closed_at, Some(at(20)));
+        let outcome = RecordingStore::open(dir.path(), EngineKind::Ffmpeg, at(20)).unwrap();
+        assert!(outcome.import.already_imported);
+        assert_eq!(outcome.recovery.sessions_ended, 1);
+        assert_eq!(outcome.recovery.attempts_interrupted, 1);
+        assert_eq!(outcome.recovery.media_files_closed, 1);
+        assert_eq!(outcome.recovery.media_files_failed, 0);
+        assert_eq!(outcome.store.sessions[0].state, LiveSessionState::Ended);
+        assert_eq!(outcome.store.attempts[0].state, AttemptState::Failed);
+        assert_eq!(outcome.store.media_files[0].state, MediaFileState::Closed);
+        assert_eq!(outcome.store.media_files[0].size_bytes, 42);
+        assert_eq!(outcome.store.media_files[0].closed_at, Some(at(20)));
 
         // Recovery result is persisted; a plain reload sees the repaired state.
         let reloaded = RecordingStore::load(dir.path(), EngineKind::Ffmpeg).unwrap();
-        assert_eq!(reloaded, opened);
+        assert_eq!(reloaded.store, outcome.store);
         let second = RecordingStore::open(dir.path(), EngineKind::Ffmpeg, at(21)).unwrap();
-        assert!(!second.1.changed());
-        assert_eq!(second.0, opened);
+        assert!(!second.recovery.changed());
+        assert_eq!(second.store, outcome.store);
     }
 
     #[test]
-    fn newer_schema_version_is_rejected() {
+    fn save_refuses_duplicate_active_sessions_and_load_rejects_them() {
+        let mut store = RecordingStore {
+            legacy_rooms_imported: true,
+            ..RecordingStore::default()
+        };
+        store
+            .sessions
+            .push(LiveSession::start("s1", 5440, at(0)));
+        store
+            .sessions
+            .push(LiveSession::start("s2", 5440, at(1)));
+        let violations = store.validate();
+        assert!(has_violation(&violations, "duplicate_active_session"));
+        assert!(!has_violation(&violations, "empty_identity"));
+
         let dir = TempDir::new();
-        let path = store_path(dir.path());
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let mut value: serde_json::Value = serde_json::to_value(RecordingStore::default()).unwrap();
-        value["schema_version"] = serde_json::json!(SCHEMA_VERSION + 1);
-        fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
-        let error = RecordingStore::load(dir.path(), EngineKind::Ffmpeg).unwrap_err();
-        assert!(matches!(error, StoreError::UnsupportedSchema { .. }));
-        assert!(error.to_string().contains("高于当前支持"));
+        let error = store.save(dir.path()).unwrap_err();
+        assert!(matches!(
+            error,
+            StoreError::InvalidInvariants { .. }
+        ));
+        assert!(!store_path(dir.path()).exists(), "invalid store must not be written");
+
+        // Even a store written by another actor is rejected on load, without
+        // overwriting it.
+        let invalid_json = serde_json::to_string(&store).unwrap();
+        write_raw_store(dir.path(), &invalid_json);
+        let load_error = RecordingStore::load(dir.path(), EngineKind::Ffmpeg).unwrap_err();
+        assert!(matches!(
+            load_error,
+            StoreError::InvalidInvariants { .. }
+        ));
+        assert_eq!(
+            fs::read_to_string(store_path(dir.path())).unwrap(),
+            invalid_json
+        );
     }
 
+    #[test]
+    fn store_validation_rejects_dangling_references_and_empty_identities() {
+        let mut store = sample_store();
+        assert!(store.validate().is_empty());
+
+        // Attempt -> missing session.
+        store.attempts[0].session_id = "missing".into();
+        assert!(has_violation(
+            &store.validate(),
+            "dangling_session_reference"
+        ));
+        store.attempts[0].session_id = "s1".into();
+
+        // Media file owner -> missing attempt.
+        store.media_files[0].owner = MediaFileOwner::attempt("missing-attempt");
+        assert!(has_violation(&store.validate(), "dangling_attempt_reference"));
+        store.media_files[0].owner = MediaFileOwner::attempt("a1");
+
+        // Session -> missing media file.
+        store.sessions[0].media_files.push("missing-file".into());
+        assert!(has_violation(&store.validate(), "dangling_media_reference"));
+        store.sessions[0].media_files.pop();
+
+        // Danmaku capture -> missing session.
+        store.danmaku_captures[0].session_id = "missing-session".into();
+        assert!(has_violation(
+            &store.validate(),
+            "dangling_session_reference"
+        ));
+        store.danmaku_captures[0].session_id = "s1".into();
+
+        // References that differ in session or room.
+        store.media_files[0].session_id = "other-session".into();
+        let violations = store.validate();
+        assert!(has_violation(&violations, "dangling_session_reference"));
+        store.media_files[0].session_id = "s1".into();
+
+        store.attempts[0].room_id = 1;
+        assert!(has_violation(&store.validate(), "mismatched_session_room"));
+        store.attempts[0].room_id = 5440;
+
+        // Empty identities and invalid room ids are rejected.
+        let mut room_zero = store.clone();
+        room_zero.rooms[0].room_id = 0;
+        assert!(has_violation(&room_zero.validate(), "invalid_room_id"));
+
+        let mut empty_session = store.clone();
+        empty_session.sessions[0].id = String::new();
+        assert!(has_violation(&empty_session.validate(), "empty_identity"));
+
+        let mut empty_attempt = store.clone();
+        empty_attempt.attempts[0].id = String::new();
+        assert!(has_violation(&empty_attempt.validate(), "empty_identity"));
+
+        let mut empty_path = store.clone();
+        empty_path.media_files[0].path = "   ".into();
+        assert!(has_violation(&empty_path.validate(), "empty_media_path"));
+
+        // save() refuses all of the above.
+        let dir = TempDir::new();
+        assert!(matches!(
+            room_zero.save(dir.path()).unwrap_err(),
+            StoreError::InvalidInvariants { .. }
+        ));
+        assert!(!store_path(dir.path()).exists());
+
+        // The unmodified sample store still saves.
+        store.save(dir.path()).unwrap();
+        assert!(store.validate().is_empty());
+    }
+
+    #[test]
+    fn completed_attempt_requires_a_closed_owned_media_file_in_the_store() {
+        let mut store = RecordingStore {
+            legacy_rooms_imported: true,
+            ..RecordingStore::default()
+        };
+        store.sessions.push(LiveSession::start("s1", 5440, at(0)));
+        store.sessions[0].attempts.push("a1".into());
+        let mut attempt = RecordingAttempt::new(
+            "a1",
+            "s1",
+            5440,
+            0,
+            AttemptTrigger::Auto,
+            EngineKind::Ffmpeg,
+            at(0),
+        );
+        attempt.mark_running(at(1)).unwrap();
+        attempt
+            .begin_finalizing(AttemptEndCause::EngineExited, at(2))
+            .unwrap();
+        // The entity-level method requires a positive count...
+        let error = attempt.complete(0, at(3)).unwrap_err();
+        assert_eq!(
+            error.reason,
+            Some("at least one closed owned media file is required")
+        );
+        assert_eq!(attempt.state, AttemptState::Finalizing);
+        attempt.complete(1, at(3)).unwrap();
+        store.attempts.push(attempt);
+
+        // ...but the store checks the actual owned file, not the caller's count.
+        let violations = store.validate();
+        assert!(has_violation(&violations, "completed_without_closed_media"));
+        let dir = TempDir::new();
+        assert!(matches!(
+            store.save(dir.path()).unwrap_err(),
+            StoreError::InvalidInvariants { .. }
+        ));
+        assert!(!store_path(dir.path()).exists());
+
+        // A closed media file owned by the attempt satisfies the invariant.
+        let mut file = MediaFile::new(
+            "f1",
+            "s1",
+            MediaFileOwner::attempt("a1"),
+            MediaFileKind::Video,
+            "C:/rec/a.flv",
+            "a.flv",
+            at(1),
+        );
+        file.mark_writing().unwrap();
+        file.begin_finalizing().unwrap();
+        let zero = file.close(at(3), 0, None).unwrap_err();
+        assert_eq!(zero.reason, Some("media file is empty"));
+        assert_eq!(file.state, MediaFileState::Finalizing);
+        file.close(at(3), 100, Some(1.0)).unwrap();
+        store.media_files.push(file);
+        store.attempts[0].media_files.push("f1".into());
+        store.sessions[0].media_files.push("f1".into());
+        assert!(store.validate().is_empty(), "{:?}", store.validate());
+        store.save(dir.path()).unwrap();
+
+        // A Failed attempt without media is fine; an owned closed media file
+        // is not required for non-completed terminal states.
+        let mut failed_store = RecordingStore::default();
+        failed_store.sessions.push(LiveSession::start("s1", 5440, at(0)));
+        let mut failed = RecordingAttempt::new(
+            "a1",
+            "s1",
+            5440,
+            0,
+            AttemptTrigger::Auto,
+            EngineKind::Ffmpeg,
+            at(0),
+        );
+        failed
+            .fail(
+                AttemptEndCause::StartFailed,
+                AttemptError::new("ffmpeg missing", false),
+                at(1),
+            )
+            .unwrap();
+        failed_store.attempts.push(failed);
+        assert!(
+            failed_store.validate().is_empty(),
+            "{:?}",
+            failed_store.validate()
+        );
+    }
 }

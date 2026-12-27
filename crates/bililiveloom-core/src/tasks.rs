@@ -133,6 +133,23 @@ pub(crate) fn run_task(inner: &Arc<Inner>, id: &str, spec: &TaskSpec, cancel: &C
     if let Err(err) = validate_io_targets(spec) {
         return TaskRunResult::failed(err);
     }
+    let account_bound = match spec {
+        TaskSpec::Upload(_) => true,
+        TaskSpec::Download(spec) => {
+            spec.account_id.trim() != ANONYMOUS_ACCOUNT_ID || !spec.account.trim().is_empty()
+        }
+        _ => false,
+    };
+    if account_bound {
+        // Cached metadata proves who was signed in when the task was queued,
+        // not who owns the provider alias right now. Verify immediately before
+        // the child process can use those credentials.
+        if let Err(err) = inner.refresh_accounts_from_provider() {
+            return TaskRunResult::failed(format!(
+                "开始前无法验证 B 站账户身份，已停止执行：{err}"
+            ));
+        }
+    }
     if let Err(err) = inner.validate_task_account(spec) {
         return TaskRunResult::failed(err);
     }

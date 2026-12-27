@@ -52,17 +52,40 @@ impl fmt::Display for EngineKind {
     }
 }
 
-/// A rejected state transition. `from`/`to` are lowercase state names.
+/// A rejected state transition. `from`/`to` are lowercase state names; an
+/// optional `reason` explains preconditions that are not about the state pair
+/// itself (for example "closed with zero bytes"). `reason` is omitted from
+/// serialized forms because this type is not persisted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransitionError {
     pub entity: &'static str,
     pub from: &'static str,
     pub to: &'static str,
+    pub reason: Option<&'static str>,
 }
 
 impl TransitionError {
     fn new(entity: &'static str, from: &'static str, to: &'static str) -> Self {
-        Self { entity, from, to }
+        Self {
+            entity,
+            from,
+            to,
+            reason: None,
+        }
+    }
+
+    fn because(
+        entity: &'static str,
+        from: &'static str,
+        to: &'static str,
+        reason: &'static str,
+    ) -> Self {
+        Self {
+            entity,
+            from,
+            to,
+            reason: Some(reason),
+        }
     }
 }
 
@@ -72,7 +95,11 @@ impl fmt::Display for TransitionError {
             f,
             "invalid {} transition: {} -> {}",
             self.entity, self.from, self.to
-        )
+        )?;
+        if let Some(reason) = self.reason {
+            write!(f, " ({reason})")?;
+        }
+        Ok(())
     }
 }
 
@@ -580,12 +607,30 @@ impl RecordingAttempt {
     }
 
     /// Output validation finished and the attempt produced usable media.
-    pub fn complete(&mut self, now: DateTime<Utc>) -> Result<(), TransitionError> {
+    ///
+    /// `closed_media` is the number of owned media files that are already in
+    /// [`MediaFileState::Closed`]. A completed attempt must have at least one;
+    /// an attempt without closed output is a failure or a cancellation, not a
+    /// completion. The store additionally verifies the actual media/owner
+    /// relationship.
+    pub fn complete(
+        &mut self,
+        closed_media: usize,
+        now: DateTime<Utc>,
+    ) -> Result<(), TransitionError> {
         if self.state != AttemptState::Finalizing {
             return Err(TransitionError::new(
                 "RecordingAttempt",
                 self.state.as_str(),
                 "completed",
+            ));
+        }
+        if closed_media == 0 {
+            return Err(TransitionError::because(
+                "RecordingAttempt",
+                self.state.as_str(),
+                "completed",
+                "at least one closed owned media file is required",
             ));
         }
         self.state = AttemptState::Completed;
@@ -819,9 +864,9 @@ impl MediaFile {
         Ok(())
     }
 
-    /// File is closed and its on-disk size has been observed. Emptiness is
-    /// checked by the caller (see store recovery); a closed file must be
-    /// non-empty by policy.
+    /// File is closed and its on-disk size has been observed. A closed media
+    /// file must be non-empty; `size_bytes == 0` is rejected and leaves the
+    /// file in `Finalizing` so the caller can mark it failed (or missing).
     pub fn close(
         &mut self,
         now: DateTime<Utc>,
@@ -833,6 +878,14 @@ impl MediaFile {
                 "MediaFile",
                 self.state.as_str(),
                 "closed",
+            ));
+        }
+        if size_bytes == 0 {
+            return Err(TransitionError::because(
+                "MediaFile",
+                self.state.as_str(),
+                "closed",
+                "media file is empty",
             ));
         }
         self.state = MediaFileState::Closed;
@@ -1107,7 +1160,7 @@ mod tests {
         assert_eq!(attempt.state, AttemptState::Preparing);
         assert!(attempt.request_stop().is_err(), "not running yet");
         assert!(attempt.begin_finalizing(AttemptEndCause::EngineExited, at(1)).is_err());
-        assert!(attempt.complete(at(1)).is_err());
+        assert!(attempt.complete(1, at(1)).is_err());
 
         attempt.mark_running(at(1)).unwrap();
         assert_eq!(attempt.state, AttemptState::Running);
@@ -1131,7 +1184,11 @@ mod tests {
         assert_eq!(attempt.end_cause, Some(AttemptEndCause::UserStopped));
         assert_eq!(attempt.ended_at, Some(at(2)));
 
-        attempt.complete(at(3)).unwrap();
+        // Completion requires at least one closed media file.
+        let empty = attempt.complete(0, at(3)).unwrap_err();
+        assert_eq!(empty.reason, Some("at least one closed owned media file is required"));
+        assert_eq!(attempt.state, AttemptState::Finalizing);
+        attempt.complete(1, at(3)).unwrap();
         assert_eq!(attempt.state, AttemptState::Completed);
         assert_eq!(attempt.ended_at, Some(at(2)), "completion keeps run end");
         assert!(attempt.mark_running(at(4)).is_err());
@@ -1194,7 +1251,7 @@ mod tests {
         assert_eq!(failed_run.state, AttemptState::Failed);
         assert_eq!(failed_run.end_cause, Some(AttemptEndCause::NoMedia));
         assert_eq!(failed_run.ended_at, Some(at(2)));
-        assert!(failed_run.complete(at(3)).is_err());
+        assert!(failed_run.complete(1, at(3)).is_err());
 
         // Cancelled before the engine starts.
         let mut cancelled = RecordingAttempt::new(
@@ -1294,6 +1351,9 @@ mod tests {
         assert!(file.mark_writing().is_err());
         file.begin_finalizing().unwrap();
         assert_eq!(file.state, MediaFileState::Finalizing);
+        let empty = file.close(at(2), 0, None).unwrap_err();
+        assert_eq!(empty.reason, Some("media file is empty"));
+        assert_eq!(file.state, MediaFileState::Finalizing, "zero-byte close must not change state");
         file.close(at(2), 100, Some(12.5)).unwrap();
         assert_eq!(file.state, MediaFileState::Closed);
         assert_eq!(file.size_bytes, 100);

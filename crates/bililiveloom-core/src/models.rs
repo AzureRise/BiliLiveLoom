@@ -2953,6 +2953,11 @@ pub struct AppSnapshot {
     pub settings: Settings,
     #[serde(default)]
     pub accounts: AccountStore,
+    /// New recording-domain store (room pool, overrides, sessions, attempts,
+    /// media files). The legacy `live` and `recorder` views remain for now
+    /// while the supervisor is migrated incrementally.
+    #[serde(default)]
+    pub recording: crate::recording::RecordingStore,
     pub tasks: Vec<TaskSnapshot>,
     pub presets: PresetStore,
     pub live: LiveStore,

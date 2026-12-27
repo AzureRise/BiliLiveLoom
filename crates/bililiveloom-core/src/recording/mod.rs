@@ -12,7 +12,7 @@ pub mod model;
 pub mod store;
 
 pub use config::{
-    ConfigSource, EffectiveConfig, Resolved, RoomOverrides, resolve_effective_config,
+    ConfigError, ConfigSource, EffectiveConfig, Resolved, RoomOverrides, resolve_effective_config,
 };
 pub use model::{
     AttemptEndCause, AttemptError, AttemptState, AttemptTrigger, DanmakuCapture,
@@ -21,6 +21,7 @@ pub use model::{
     RecordingAttempt, Room, TransitionError,
 };
 pub use store::{
-    FFMPEG_ROOMS_FILE, ImportReport, LegacyManagedRoom, RecoveryReport, RecordingStore,
-    SCHEMA_VERSION, STORE_DIR, STORE_FILE, StoreError, V2_ROOMS_FILE, store_path,
+    FFMPEG_ROOMS_FILE, FileObservation, ImportReport, LegacyManagedRoom, LoadOutcome, OpenOutcome,
+    RecoveryReport, RecordingStore, SCHEMA_VERSION, STORE_DIR, STORE_FILE, StoreError,
+    StoreViolation, V2_ROOMS_FILE, store_path,
 };

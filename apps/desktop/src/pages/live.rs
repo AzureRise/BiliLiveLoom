@@ -1,5 +1,5 @@
 use crate::app::DesktopApp;
-use crate::async_rt::Payload;
+use crate::async_rt::{Payload, ToastTone};
 use crate::forms::{LiveTab, ToolsTab};
 use crate::pages;
 use crate::theme;
@@ -22,9 +22,14 @@ enum LiveAct {
     ToolFrom(ToolsTab, String),
     UploadFrom(String),
     SwitchTab(LiveTab),
+    ConfigRoom(u32),
 }
 
 pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
+    if app.sheet_room_open {
+        app.sheet_room_open = false;
+        ui.open_dialog("room.config");
+    }
     let recorder = app.snapshot.recorder.clone();
     let infos = app.snapshot.room_cache.clone();
     let sessions = {
@@ -79,6 +84,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
     });
 
     apply_live_action(app, act);
+    room_config_sheet(app, ui);
     let _ = add_busy;
 }
 
@@ -125,6 +131,16 @@ fn apply_live_action(app: &mut DesktopApp, act: LiveAct) {
         }
         LiveAct::SwitchTab(tab) => {
             app.live.tab = tab;
+        }
+        LiveAct::ConfigRoom(room_id) => {
+            app.live.room_overrides = app.backend.room_overrides(room_id).unwrap_or_default();
+            app.live.room_config_error = if app.backend.room_overrides(room_id).is_some() {
+                None
+            } else {
+                Some("房间池中还没有该直播间的配置记录，请先刷新直播间。".into())
+            };
+            app.live.room_config_id = Some(room_id);
+            app.sheet_room_open = true;
         }
     }
 }
@@ -316,6 +332,14 @@ fn rooms_tab(
                         }
                     } else if ui.button("录制").icon(IconName::Play).outline().small().clicked() {
                         *act = LiveAct::StartRoom(room.room_id);
+                    }
+                    let supports_room_config = recorder.engine == RecorderEngine::Ffmpeg;
+                    if ui.button("配置").icon(IconName::Settings).ghost().small()
+                        .disabled(!supports_room_config)
+                        .tooltip(if supports_room_config { "房间录制配置（逐字段继承全局）" } else { "当前仅 FFmpeg 引擎应用逐房间录制配置；录播姬引擎继续使用全局设置" })
+                        .clicked()
+                    {
+                        *act = LiveAct::ConfigRoom(room.room_id);
                     }
                     if ui.button("刷新").icon(IconName::Refresh).ghost().small().icon_only().tooltip("刷新直播间").clicked() {
                         *act = LiveAct::RefreshRoom(room.room_id);
@@ -509,4 +533,284 @@ fn monitor_tab(
             });
         }
     });
+}
+
+fn room_config_sheet(app: &mut DesktopApp, ui: &mut Ui<'_>) {
+    let Some(room_id) = app.live.room_config_id else {
+        return;
+    };
+    let settings = app.snapshot.settings.clone();
+    let base = bililiveloom_core::recording::resolve_effective_config(
+        &settings,
+        &bililiveloom_core::recording::RoomOverrides::default(),
+    )
+    .ok();
+    let room_name = app
+        .snapshot
+        .recorder
+        .rooms
+        .iter()
+        .find(|room| room.room_id == room_id)
+        .map(|room| room.display_name())
+        .unwrap_or_else(|| format!("直播间 {room_id}"));
+    let mut draft = app.live.room_overrides.clone();
+    let previous_error = app.live.room_config_error.clone();
+    let mut save = false;
+    let mut cancel = false;
+    ui.sheet("room.config")
+        .title(format!("房间配置 · {room_name}"))
+        .description("未覆盖的字段逐项继承全局设置；这里只影响这个直播间，保存后从下一次录制尝试起生效。")
+        .size(680.0)
+        .children(|ui| {
+            ui.scroll().fill().children(|ui| {
+                ui.column().w_fill().gap(10).children(|ui| {
+                    if let Some(err) = &previous_error {
+                        widgets::inline_error(ui, err);
+                    }
+                    ui.row().w_fill().items_center().children(|ui| {
+                        widgets::hint(ui, "开关“覆盖”后该字段才使用房间值；关闭后恢复继承。");
+                        ui.spacer();
+                        if ui.button("全部恢复继承").ghost().small().clicked() {
+                            draft = bililiveloom_core::recording::RoomOverrides::default();
+                        }
+                    });
+                    override_text(
+                        ui,
+                        "录制目录",
+                        &mut draft.records_dir,
+                        base.as_ref().map(|c| c.records_dir.value.as_str()).unwrap_or(settings.records_dir.as_str()),
+                        "例如 D:\\录播",
+                    );
+                    override_u32(
+                        ui,
+                        "录制画质 qn（80–30000）",
+                        &mut draft.quality,
+                        base.as_ref().map(|c| c.quality.value).unwrap_or(settings.recorder_quality),
+                        80..=30000,
+                    );
+                    override_select(
+                        ui,
+                        "直播流格式",
+                        &mut draft.stream_format,
+                        base.as_ref().map(|c| c.stream_format.value).unwrap_or(settings.recorder_stream_format),
+                        &RecorderStreamFormat::ALL,
+                    );
+                    override_select(
+                        ui,
+                        "直播流编码",
+                        &mut draft.stream_codec,
+                        base.as_ref().map(|c| c.stream_codec.value).unwrap_or(settings.recorder_stream_codec),
+                        &RecorderStreamCodec::ALL,
+                    );
+                    override_text(
+                        ui,
+                        "录制文件命名模板",
+                        &mut draft.name_rule,
+                        base.as_ref().map(|c| c.name_rule.value.as_str()).unwrap_or(settings.recorder_name_rule.as_str()),
+                        "{room} {title} {time}",
+                    );
+                    override_bool(
+                        ui,
+                        "保存直播封面",
+                        &mut draft.save_cover,
+                        base.as_ref().map(|c| c.save_cover.value).unwrap_or(settings.recorder_save_cover),
+                    );
+                    override_u32(
+                        ui,
+                        "获取直播流重试次数（0–10）",
+                        &mut draft.quality_retry,
+                        base.as_ref().map(|c| c.quality_retry.value).unwrap_or(settings.recorder_quality_retry),
+                        0..=10,
+                    );
+                    override_bool(
+                        ui,
+                        "录制结束后立即重试",
+                        &mut draft.record_retry_immediately,
+                        base.as_ref().map(|c| c.record_retry_immediately.value).unwrap_or(settings.recorder_record_retry_immediately),
+                    );
+                    override_bool(
+                        ui,
+                        "仅录制音频",
+                        &mut draft.only_audio,
+                        base.as_ref().map(|c| c.only_audio.value).unwrap_or(settings.recorder_only_audio),
+                    );
+                    override_text(
+                        ui,
+                        "自定义直播流 CDN 主机",
+                        &mut draft.custom_host,
+                        base.as_ref().map(|c| c.custom_host.value.as_str()).unwrap_or(settings.recorder_custom_host.as_str()),
+                        "留空 = 使用 B 站返回的主机",
+                    );
+                    override_text(
+                        ui,
+                        "标题关键词过滤",
+                        &mut draft.title_keywords,
+                        base.as_ref().map(|c| c.title_keywords.value.as_str()).unwrap_or(settings.recorder_title_keywords.as_str()),
+                        "多个关键词用逗号分隔",
+                    );
+                    override_text(
+                        ui,
+                        "处理时段开始（HH:MM）",
+                        &mut draft.handle_time_start,
+                        base.as_ref().map(|c| c.handle_time_start.value.as_str()).unwrap_or(settings.recorder_handle_time_start.as_str()),
+                        "留空 = 不限制",
+                    );
+                    override_text(
+                        ui,
+                        "处理时段结束（HH:MM）",
+                        &mut draft.handle_time_end,
+                        base.as_ref().map(|c| c.handle_time_end.value.as_str()).unwrap_or(settings.recorder_handle_time_end.as_str()),
+                        "留空 = 不限制",
+                    );
+                    override_u64(
+                        ui,
+                        "直播间状态检查间隔（秒，5–3600）",
+                        &mut draft.monitor_interval_secs,
+                        base.as_ref().map(|c| c.monitor_interval_secs.value).unwrap_or(settings.monitor_interval_secs),
+                        5..=3600,
+                    );
+                    let validation = bililiveloom_core::recording::resolve_effective_config(&settings, &draft);
+                    match &validation {
+                        Ok(_) => widgets::hint(ui, "配置有效。未覆盖字段的来源由运行时逐项解析。"),
+                        Err(errors) => {
+                            for err in errors.iter().take(4) {
+                                widgets::inline_error(ui, &err.to_string());
+                            }
+                        }
+                    }
+                    ui.separator();
+                    ui.row().w_fill().gap(8).justify_end().children(|ui| {
+                        if ui.button("取消").outline().clicked() {
+                            cancel = true;
+                        }
+                        if ui.button("保存房间配置").icon(IconName::Save).primary().disabled(validation.is_err()).clicked() {
+                            save = true;
+                        }
+                    });
+                });
+            });
+        });
+    if cancel {
+        app.live.room_config_id = None;
+        app.live.room_config_error = None;
+        ui.close_dialog("room.config");
+    }
+    if save {
+        app.live.room_overrides = draft.clone();
+        match app.backend.set_room_overrides(room_id, draft) {
+            Ok(()) => {
+                app.live.room_config_id = None;
+                app.live.room_config_error = None;
+                app.async_rt.toast("房间配置已保存", "下一次录制尝试起按字段生效", ToastTone::Success);
+                ui.close_dialog("room.config");
+            }
+            Err(err) => {
+                app.live.room_config_error = Some(err.clone());
+                app.async_rt.toast("保存房间配置失败", err, ToastTone::Danger);
+            }
+        }
+    }
+}
+
+fn override_text(ui: &mut Ui<'_>, label: &str, value: &mut Option<String>, inherited: &str, placeholder: &str) {
+    let mut enabled = value.is_some();
+    ui.row().w_fill().items_center().children(|ui| {
+        ui.text(label).text_sm().font_medium();
+        ui.spacer();
+        if ui.switch(&mut enabled, "覆盖").changed() {
+            *value = enabled.then(|| inherited.to_string());
+        }
+    });
+    if let Some(value) = value.as_mut() {
+        ui.text_input(value).w_fill().placeholder(placeholder);
+    } else {
+        widgets::hint(ui, format!("继承：{}", if inherited.trim().is_empty() { "空" } else { inherited }));
+    }
+}
+
+fn override_bool(ui: &mut Ui<'_>, label: &str, value: &mut Option<bool>, inherited: bool) {
+    let mut enabled = value.is_some();
+    ui.row().w_fill().items_center().children(|ui| {
+        ui.text(label).text_sm().font_medium();
+        ui.spacer();
+        if ui.switch(&mut enabled, "覆盖").changed() {
+            *value = enabled.then_some(inherited);
+        }
+    });
+    if let Some(value) = value.as_mut() {
+        ui.switch(value, "为此直播间启用");
+    } else {
+        widgets::hint(ui, format!("继承：{}", if inherited { "启用" } else { "关闭" }));
+    }
+}
+
+fn override_u32(
+    ui: &mut Ui<'_>,
+    label: &str,
+    value: &mut Option<u32>,
+    inherited: u32,
+    range: std::ops::RangeInclusive<u32>,
+) {
+    let mut enabled = value.is_some();
+    ui.row().w_fill().items_center().children(|ui| {
+        ui.text(label).text_sm().font_medium();
+        ui.spacer();
+        if ui.switch(&mut enabled, "覆盖").changed() {
+            *value = enabled.then_some(inherited);
+        }
+    });
+    if let Some(value) = value.as_mut() {
+        ui.number_input(value, range).w_fill();
+    } else {
+        widgets::hint(ui, format!("继承：{inherited}"));
+    }
+}
+
+fn override_u64(
+    ui: &mut Ui<'_>,
+    label: &str,
+    value: &mut Option<u64>,
+    inherited: u64,
+    range: std::ops::RangeInclusive<u64>,
+) {
+    let mut enabled = value.is_some();
+    ui.row().w_fill().items_center().children(|ui| {
+        ui.text(label).text_sm().font_medium();
+        ui.spacer();
+        if ui.switch(&mut enabled, "覆盖").changed() {
+            *value = enabled.then_some(inherited);
+        }
+    });
+    if let Some(value) = value.as_mut() {
+        ui.number_input(value, range).w_fill();
+    } else {
+        widgets::hint(ui, format!("继承：{inherited}"));
+    }
+}
+
+fn override_select<T: Copy + PartialEq>(
+    ui: &mut Ui<'_>,
+    label: &str,
+    value: &mut Option<T>,
+    inherited: T,
+    options: &[(T, &'static str)],
+) {
+    let mut enabled = value.is_some();
+    ui.row().w_fill().items_center().children(|ui| {
+        ui.text(label).text_sm().font_medium();
+        ui.spacer();
+        if ui.switch(&mut enabled, "覆盖").changed() {
+            *value = enabled.then_some(inherited);
+        }
+    });
+    if let Some(value) = value.as_mut() {
+        ui.select(value, options).w_fill();
+    } else {
+        let inherited_label = options
+            .iter()
+            .find(|(candidate, _)| *candidate == inherited)
+            .map(|(_, label)| *label)
+            .unwrap_or("全局设置");
+        widgets::hint(ui, format!("继承：{inherited_label}"));
+    }
 }

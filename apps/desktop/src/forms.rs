@@ -2,6 +2,7 @@
 //! into core task specs and validates them through the same backend as the CLI.
 
 use bililiveloom_core::models::*;
+use bililiveloom_core::recording::RoomOverrides;
 use bililiveloom_core::sync::SyncPlan;
 use bililiveloom_core::Backend;
 use bililiveloom_core::MediaInfo;
@@ -850,6 +851,10 @@ pub struct LiveForm {
     pub record_filter: usize,
     pub live_filter: usize,
     pub add_open: bool,
+    /// Room whose per-field overrides are being edited in the config sheet.
+    pub room_config_id: Option<u32>,
+    pub room_overrides: RoomOverrides,
+    pub room_config_error: Option<String>,
 }
 
 impl LiveForm {
@@ -863,6 +868,9 @@ impl LiveForm {
             record_filter: 0,
             live_filter: 0,
             add_open: false,
+            room_config_id: None,
+            room_overrides: RoomOverrides::default(),
+            room_config_error: None,
         }
     }
 }

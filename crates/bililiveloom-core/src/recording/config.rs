@@ -4,16 +4,21 @@
 //! 1. `global`   - the existing flat [`Settings`] fields,
 //! 2. `platform` - Bilibili-specific defaults already present in `Settings`
 //!                 (`bili_monitor_interval_secs`, `bili_recorder_max_concurrent`,
-//!                 `bili_recorder_wait_ms`; `0` still means "inherit global"),
+//!                 `bili_recorder_wait_ms`); the thresholds mirror
+//!                 `resolve_recorder_timing`: monitor >= 5, max concurrent >= 1,
+//!                 wait >= 1, otherwise the global value applies,
 //! 3. `room`     - [`RoomOverrides`]. Here only `None` means inherit: an
 //!                 explicit `Some(false)` or `Some(0)` is a real override.
 //!
 //! Every resolved value carries the layer it came from so the UI can show
-//! "inherited from ..." without re-implementing the merge.
+//! "inherited from ..." without re-implementing the merge. Resolution validates
+//! the effective configuration against the ranges already enforced for the
+//! corresponding `Settings` fields and never returns a configuration with
+//! validation errors.
 
 use serde::{Deserialize, Serialize};
 
-use super::model::{EngineKind, Room};
+use super::model::Room;
 use crate::models::{RecorderStreamCodec, RecorderStreamFormat, Settings};
 
 /// Which configuration layer supplied a resolved value.
@@ -54,21 +59,46 @@ impl<T> Resolved<T> {
     }
 }
 
+/// One invalid effective configuration field.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigError {
+    pub field: &'static str,
+    pub message: String,
+}
+
+impl ConfigError {
+    fn new(field: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            field,
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.field, self.message)
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
 /// Per-room overrides for FFmpeg-relevant recording settings.
 ///
 /// Every field is optional and defaults to `None` ("inherit"). The fields map
-/// to the existing `Settings` fields named in their docs. BililiveRecorder-only
-/// knobs (`recorder_record_mode`, FLV repair switches, ...) and danmaku options
-/// are intentionally not part of this first layer.
+/// to the existing `Settings` fields named in their docs. The active recording
+/// engine is not room-selectable: the current runtime has a single global
+/// engine, so there is deliberately no `engine` override here. BililiveRecorder
+/// only knobs (`recorder_record_mode`, FLV repair switches, ...) and danmaku
+/// options are also intentionally absent.
 ///
-/// Serialization skips unset fields, so `{}` is a valid, fully-inheriting
-/// override object and explicit `null` is treated as inherit as well.
+/// Unknown fields are rejected instead of silently inheriting: a typo must not
+/// turn an intended override into "use the global value". Serialization skips
+/// unset fields, so `{}` is a valid, fully-inheriting override object and
+/// explicit `null` is treated as inherit as well.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct RoomOverrides {
-    /// Engine pinned for this room; `None` inherits the global engine.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub engine: Option<EngineKind>,
     /// Output root. Maps to `Settings::records_dir`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub records_dir: Option<String>,
@@ -118,8 +148,9 @@ pub struct RoomOverrides {
     pub handle_time_end: Option<String>,
     /// Live-status poll interval for this room. Maps to
     /// `Settings::monitor_interval_secs` (platform default:
-    /// `bili_monitor_interval_secs`). `Some(0)` is honored as an override here;
-    /// range validation belongs to the caller.
+    /// `bili_monitor_interval_secs`). Valid range is 5–3600 seconds, matching
+    /// the current settings validation; `Some(0)` is an override (not
+    /// "inherit") and is therefore rejected rather than silently falling back.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub monitor_interval_secs: Option<u64>,
 }
@@ -130,7 +161,6 @@ pub struct RoomOverrides {
 /// room layer and therefore only ever report `Global` or `Platform`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EffectiveConfig {
-    pub engine: Resolved<EngineKind>,
     pub records_dir: Resolved<String>,
     pub quality: Resolved<u32>,
     pub stream_format: Resolved<RecorderStreamFormat>,
@@ -159,15 +189,38 @@ fn pick<T>(global: T, platform: Option<T>, room: Option<T>) -> Resolved<T> {
     }
 }
 
+/// Mirrors the helper in `validate_settings`.
+fn valid_hhmm(text: &str) -> bool {
+    let Some((h, m)) = text.split_once(':') else {
+        return false;
+    };
+    if h.len() > 2 || m.len() != 2 {
+        return false;
+    }
+    matches!((h.parse::<u32>(), m.parse::<u32>()), (Ok(h), Ok(m)) if h < 24 && m < 60)
+}
+
 impl EffectiveConfig {
-    /// Resolve the effective configuration for a room.
+    /// Resolve and validate the effective configuration for a room.
     ///
-    /// Platform defaults are read from the three existing Bilibili override
-    /// fields on `Settings`; their existing "zero means inherit" convention is
-    /// preserved. Room overrides use strict `Option` semantics (only `None`
-    /// inherits).
-    pub fn resolve(settings: &Settings, overrides: &RoomOverrides) -> Self {
-        let platform_monitor = (settings.bili_monitor_interval_secs >= 1)
+    /// Platform defaults use the same thresholds as the current timing
+    /// resolver: `bili_monitor_interval_secs >= 5`,
+    /// `bili_recorder_max_concurrent >= 1`, `bili_recorder_wait_ms >= 1`.
+    /// Room overrides use strict `Option` semantics (only `None` inherits).
+    ///
+    /// Returns all validation errors instead of a configuration that the
+    /// current settings validation would reject.
+    pub fn resolve(
+        settings: &Settings,
+        overrides: &RoomOverrides,
+    ) -> Result<Self, Vec<ConfigError>> {
+        let effective = Self::layer(settings, overrides);
+        effective.validate()?;
+        Ok(effective)
+    }
+
+    fn layer(settings: &Settings, overrides: &RoomOverrides) -> Self {
+        let platform_monitor = (settings.bili_monitor_interval_secs >= 5)
             .then_some(settings.bili_monitor_interval_secs);
         let platform_max_concurrent = (settings.bili_recorder_max_concurrent >= 1)
             .then_some(settings.bili_recorder_max_concurrent);
@@ -175,11 +228,6 @@ impl EffectiveConfig {
             (settings.bili_recorder_wait_ms >= 1).then_some(settings.bili_recorder_wait_ms);
 
         Self {
-            engine: pick(
-                EngineKind::from(settings.recorder_engine),
-                None,
-                overrides.engine,
-            ),
             records_dir: pick(
                 settings.records_dir.clone(),
                 None,
@@ -246,19 +294,124 @@ impl EffectiveConfig {
             wait_ms: pick(settings.recorder_wait_ms, platform_wait_ms, None),
         }
     }
+
+    /// Reusable validation for an already resolved configuration.
+    ///
+    /// The ranges mirror the checks currently applied to `Settings`:
+    /// records dir non-empty; quality 80–30000; name rule non-empty, no NUL,
+    /// at most 240 chars; quality retries at most 10; monitor interval 5–3600s;
+    /// max concurrent 1–16; wait at most 10s; custom host without whitespace
+    /// and at most 255 chars; title keywords at most 2000 chars; and a handle
+    /// window that is either both empty or two valid `HH:MM` values.
+    pub fn validate(&self) -> Result<(), Vec<ConfigError>> {
+        let errors = self.validation_errors();
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors)
+        }
+    }
+
+    /// All validation errors for this configuration (empty means valid).
+    pub fn validation_errors(&self) -> Vec<ConfigError> {
+        let mut errors = Vec::new();
+
+        if self.records_dir.value.trim().is_empty() {
+            errors.push(ConfigError::new("records_dir", "录制目录不能为空"));
+        }
+        if !(80..=30000).contains(&self.quality.value) {
+            errors.push(ConfigError::new(
+                "quality",
+                "录制画质 qn 不在支持范围（80–30000）",
+            ));
+        }
+        let name_rule = &self.name_rule.value;
+        if name_rule.trim().is_empty()
+            || name_rule.contains('\0')
+            || name_rule.chars().count() > 240
+        {
+            errors.push(ConfigError::new(
+                "name_rule",
+                "录制文件命名规则不能为空、不能含 NUL，且不超过 240 个字符",
+            ));
+        }
+        if self.quality_retry.value > 10 {
+            errors.push(ConfigError::new(
+                "quality_retry",
+                "流匹配重试次数需在 0–10 之间",
+            ));
+        }
+        if !(5..=3600).contains(&self.monitor_interval_secs.value) {
+            errors.push(ConfigError::new(
+                "monitor_interval_secs",
+                "直播间监控间隔需在 5–3600 秒之间",
+            ));
+        }
+        if !(1..=16).contains(&self.max_concurrent.value) {
+            errors.push(ConfigError::new(
+                "max_concurrent",
+                "最大并发录制数需在 1–16 之间",
+            ));
+        }
+        if self.wait_ms.value > 10_000 {
+            errors.push(ConfigError::new(
+                "wait_ms",
+                "开始录制前等待需在 0–10000 毫秒之间",
+            ));
+        }
+        let host = &self.custom_host.value;
+        if host.chars().any(char::is_whitespace) || host.chars().count() > 255 {
+            errors.push(ConfigError::new(
+                "custom_host",
+                "自定义 CDN Host 不能含空白且不超过 255 个字符",
+            ));
+        }
+        if self.title_keywords.value.chars().count() > 2000 {
+            errors.push(ConfigError::new(
+                "title_keywords",
+                "禁止自动录制的标题关键词不能超过 2000 个字符",
+            ));
+        }
+
+        let start = self.handle_time_start.value.trim();
+        let end = self.handle_time_end.value.trim();
+        if start.is_empty() != end.is_empty() {
+            errors.push(ConfigError::new(
+                "handle_time_window",
+                "录制监控时段需同时填写合法的 HH:MM 开始与结束时间，或两者都留空",
+            ));
+        }
+        if !start.is_empty() && !valid_hhmm(start) {
+            errors.push(ConfigError::new(
+                "handle_time_start",
+                "录制监控时段开始时间需为合法的 HH:MM",
+            ));
+        }
+        if !end.is_empty() && !valid_hhmm(end) {
+            errors.push(ConfigError::new(
+                "handle_time_end",
+                "录制监控时段结束时间需为合法的 HH:MM",
+            ));
+        }
+
+        errors
+    }
 }
 
-/// Resolve the effective configuration for a room.
+/// Resolve (and validate) the effective configuration for a room.
 pub fn resolve_effective_config(
     settings: &Settings,
     overrides: &RoomOverrides,
-) -> EffectiveConfig {
+) -> Result<EffectiveConfig, Vec<ConfigError>> {
     EffectiveConfig::resolve(settings, overrides)
 }
 
 impl Room {
     /// Resolve this room's effective recording configuration.
-    pub fn effective_config(&self, settings: &Settings) -> EffectiveConfig {
+    pub fn effective_config(
+        &self,
+        settings: &Settings,
+    ) -> Result<EffectiveConfig, Vec<ConfigError>> {
         EffectiveConfig::resolve(settings, &self.overrides)
     }
 }
@@ -266,7 +419,6 @@ impl Room {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::RecorderEngine;
     use chrono::{DateTime, Utc};
 
     fn at(offset_secs: i64) -> DateTime<Utc> {
@@ -275,7 +427,6 @@ mod tests {
 
     fn sample_settings() -> Settings {
         let mut settings = Settings::default();
-        settings.recorder_engine = RecorderEngine::Ffmpeg;
         settings.records_dir = "D:/rec".into();
         settings.recorder_quality = 10_000;
         settings.recorder_stream_format = RecorderStreamFormat::Auto;
@@ -298,11 +449,26 @@ mod tests {
         settings
     }
 
+    fn errors_for(
+        settings: &Settings,
+        mutate: impl FnOnce(&mut RoomOverrides),
+    ) -> Vec<ConfigError> {
+        let mut overrides = RoomOverrides::default();
+        mutate(&mut overrides);
+        match EffectiveConfig::resolve(settings, &overrides) {
+            Ok(_) => panic!("configuration should have been rejected"),
+            Err(errors) => errors,
+        }
+    }
+
+    fn fields(errors: &[ConfigError]) -> Vec<&'static str> {
+        errors.iter().map(|error| error.field).collect()
+    }
+
     #[test]
     fn room_overrides_win_per_field_and_explicit_values_do_not_inherit() {
         let settings = sample_settings();
         let overrides = RoomOverrides {
-            engine: Some(EngineKind::Mesio),
             records_dir: Some("E:/room-rec".into()),
             quality: Some(25_000),
             stream_format: Some(RecorderStreamFormat::Fmp4Only),
@@ -316,24 +482,17 @@ mod tests {
             title_keywords: Some(String::new()),
             handle_time_start: None,
             handle_time_end: None,
-            monitor_interval_secs: Some(0),
+            monitor_interval_secs: Some(45),
         };
 
-        let effective = EffectiveConfig::resolve(&settings, &overrides);
+        let effective = EffectiveConfig::resolve(&settings, &overrides).unwrap();
 
         // Overridden fields: value and source both come from the room.
-        assert_eq!(
-            effective.engine,
-            Resolved::new(EngineKind::Mesio, ConfigSource::Room)
-        );
         assert_eq!(
             effective.records_dir,
             Resolved::new("E:/room-rec".into(), ConfigSource::Room)
         );
-        assert_eq!(
-            effective.quality,
-            Resolved::new(25_000, ConfigSource::Room)
-        );
+        assert_eq!(effective.quality, Resolved::new(25_000, ConfigSource::Room));
         assert_eq!(
             effective.stream_format,
             Resolved::new(RecorderStreamFormat::Fmp4Only, ConfigSource::Room)
@@ -342,24 +501,15 @@ mod tests {
             effective.stream_codec,
             Resolved::new(RecorderStreamCodec::HevcOnly, ConfigSource::Room)
         );
-        assert_eq!(
-            effective.save_cover,
-            Resolved::new(true, ConfigSource::Room)
-        );
+        assert_eq!(effective.save_cover, Resolved::new(true, ConfigSource::Room));
 
         // Explicit false and zero must override global true / non-zero values.
-        assert_eq!(
-            effective.quality_retry,
-            Resolved::new(0, ConfigSource::Room)
-        );
+        assert_eq!(effective.quality_retry, Resolved::new(0, ConfigSource::Room));
         assert_eq!(
             effective.record_retry_immediately,
             Resolved::new(false, ConfigSource::Room)
         );
-        assert_eq!(
-            effective.only_audio,
-            Resolved::new(false, ConfigSource::Room)
-        );
+        assert_eq!(effective.only_audio, Resolved::new(false, ConfigSource::Room));
         assert_eq!(
             effective.custom_host,
             Resolved::new(String::new(), ConfigSource::Room)
@@ -370,7 +520,7 @@ mod tests {
         );
         assert_eq!(
             effective.monitor_interval_secs,
-            Resolved::new(0, ConfigSource::Room)
+            Resolved::new(45, ConfigSource::Room)
         );
 
         // Fields left unset inherit, and say where from.
@@ -393,16 +543,13 @@ mod tests {
             effective.max_concurrent,
             Resolved::new(2, ConfigSource::Platform)
         );
-        assert_eq!(
-            effective.wait_ms,
-            Resolved::new(250, ConfigSource::Platform)
-        );
+        assert_eq!(effective.wait_ms, Resolved::new(250, ConfigSource::Platform));
     }
 
     #[test]
     fn empty_room_overrides_inherit_platform_then_global() {
         let settings = sample_settings();
-        let effective = EffectiveConfig::resolve(&settings, &RoomOverrides::default());
+        let effective = EffectiveConfig::resolve(&settings, &RoomOverrides::default()).unwrap();
 
         assert_eq!(
             effective.monitor_interval_secs,
@@ -412,23 +559,13 @@ mod tests {
             effective.max_concurrent,
             Resolved::new(2, ConfigSource::Platform)
         );
-        assert_eq!(
-            effective.wait_ms,
-            Resolved::new(250, ConfigSource::Platform)
-        );
+        assert_eq!(effective.wait_ms, Resolved::new(250, ConfigSource::Platform));
 
-        assert_eq!(
-            effective.engine,
-            Resolved::new(EngineKind::Ffmpeg, ConfigSource::Global)
-        );
         assert_eq!(
             effective.records_dir,
             Resolved::new("D:/rec".to_string(), ConfigSource::Global)
         );
-        assert_eq!(
-            effective.quality,
-            Resolved::new(10_000, ConfigSource::Global)
-        );
+        assert_eq!(effective.quality, Resolved::new(10_000, ConfigSource::Global));
         assert_eq!(
             effective.stream_format,
             Resolved::new(RecorderStreamFormat::Auto, ConfigSource::Global)
@@ -441,22 +578,13 @@ mod tests {
             effective.name_rule,
             Resolved::new("{owner}/{title}".to_string(), ConfigSource::Global)
         );
-        assert_eq!(
-            effective.save_cover,
-            Resolved::new(false, ConfigSource::Global)
-        );
-        assert_eq!(
-            effective.quality_retry,
-            Resolved::new(3, ConfigSource::Global)
-        );
+        assert_eq!(effective.save_cover, Resolved::new(false, ConfigSource::Global));
+        assert_eq!(effective.quality_retry, Resolved::new(3, ConfigSource::Global));
         assert_eq!(
             effective.record_retry_immediately,
             Resolved::new(true, ConfigSource::Global)
         );
-        assert_eq!(
-            effective.only_audio,
-            Resolved::new(true, ConfigSource::Global)
-        );
+        assert_eq!(effective.only_audio, Resolved::new(true, ConfigSource::Global));
         assert_eq!(
             effective.custom_host,
             Resolved::new("global.cdn".to_string(), ConfigSource::Global)
@@ -474,7 +602,7 @@ mod tests {
         settings.bili_recorder_max_concurrent = 0;
         settings.bili_recorder_wait_ms = 0;
 
-        let effective = EffectiveConfig::resolve(&settings, &RoomOverrides::default());
+        let effective = EffectiveConfig::resolve(&settings, &RoomOverrides::default()).unwrap();
         assert_eq!(
             effective.monitor_interval_secs,
             Resolved::new(30, ConfigSource::Global)
@@ -483,9 +611,32 @@ mod tests {
             effective.max_concurrent,
             Resolved::new(3, ConfigSource::Global)
         );
+        assert_eq!(effective.wait_ms, Resolved::new(500, ConfigSource::Global));
+    }
+
+    #[test]
+    fn platform_monitor_threshold_mirrors_timing_resolution() {
+        let mut settings = sample_settings();
+        settings.monitor_interval_secs = 30;
+
+        // Values below 5 are ignored by resolve_recorder_timing, so they must
+        // not win here either.
+        for ignored in [1, 2, 3, 4] {
+            settings.bili_monitor_interval_secs = ignored;
+            let effective =
+                EffectiveConfig::resolve(&settings, &RoomOverrides::default()).unwrap();
+            assert_eq!(
+                effective.monitor_interval_secs,
+                Resolved::new(30, ConfigSource::Global),
+                "bili_monitor_interval_secs={ignored} must fall back to global"
+            );
+        }
+
+        settings.bili_monitor_interval_secs = 5;
+        let effective = EffectiveConfig::resolve(&settings, &RoomOverrides::default()).unwrap();
         assert_eq!(
-            effective.wait_ms,
-            Resolved::new(500, ConfigSource::Global)
+            effective.monitor_interval_secs,
+            Resolved::new(5, ConfigSource::Platform)
         );
     }
 
@@ -496,7 +647,7 @@ mod tests {
             monitor_interval_secs: Some(45),
             ..RoomOverrides::default()
         };
-        let effective = EffectiveConfig::resolve(&settings, &overrides);
+        let effective = EffectiveConfig::resolve(&settings, &overrides).unwrap();
         assert_eq!(
             effective.monitor_interval_secs,
             Resolved::new(45, ConfigSource::Room)
@@ -506,10 +657,7 @@ mod tests {
             effective.max_concurrent,
             Resolved::new(2, ConfigSource::Platform)
         );
-        assert_eq!(
-            effective.quality,
-            Resolved::new(10_000, ConfigSource::Global)
-        );
+        assert_eq!(effective.quality, Resolved::new(10_000, ConfigSource::Global));
     }
 
     #[test]
@@ -517,11 +665,16 @@ mod tests {
         let settings = sample_settings();
         let mut room = Room::new(5440, true, at(0));
         room.overrides.quality = Some(400);
-        let effective = room.effective_config(&settings);
+        let effective = room.effective_config(&settings).unwrap();
         assert_eq!(effective.quality, Resolved::new(400, ConfigSource::Room));
-        assert_eq!(effective.quality, EffectiveConfig::resolve(&settings, &room.overrides).quality);
         assert_eq!(
-            resolve_effective_config(&settings, &room.overrides),
+            effective.quality,
+            EffectiveConfig::resolve(&settings, &room.overrides)
+                .unwrap()
+                .quality
+        );
+        assert_eq!(
+            resolve_effective_config(&settings, &room.overrides).unwrap(),
             effective
         );
     }
@@ -529,11 +682,9 @@ mod tests {
     #[test]
     fn overrides_json_omits_unset_fields_and_reads_explicit_values() {
         let parsed: RoomOverrides =
-            serde_json::from_str(r#"{"only_audio":false,"quality_retry":0,"engine":"mesio"}"#)
-                .unwrap();
+            serde_json::from_str(r#"{"only_audio":false,"quality_retry":0}"#).unwrap();
         assert_eq!(parsed.only_audio, Some(false));
         assert_eq!(parsed.quality_retry, Some(0));
-        assert_eq!(parsed.engine, Some(EngineKind::Mesio));
         assert_eq!(parsed.quality, None);
         assert_eq!(parsed.custom_host, None);
 
@@ -546,9 +697,19 @@ mod tests {
         let empty: RoomOverrides = serde_json::from_str("{}").unwrap();
         assert_eq!(empty, RoomOverrides::default());
         let explicit_nulls: RoomOverrides =
-            serde_json::from_str(r#"{"only_audio":null,"engine":null}"#).unwrap();
+            serde_json::from_str(r#"{"only_audio":null,"quality_retry":null}"#).unwrap();
         assert_eq!(explicit_nulls, RoomOverrides::default());
         assert_eq!(serde_json::to_value(&empty).unwrap(), serde_json::json!({}));
+    }
+
+    #[test]
+    fn unknown_or_removed_override_fields_are_rejected() {
+        // Typos must not silently inherit the global value.
+        assert!(serde_json::from_str::<RoomOverrides>(r#"{"quality_typo":100}"#).is_err());
+        // Mesio is not routable from the current single-engine runtime, so the
+        // removed engine override must not be accepted from old/foreign JSON.
+        assert!(serde_json::from_str::<RoomOverrides>(r#"{"engine":"mesio"}"#).is_err());
+        assert!(serde_json::from_str::<RoomOverrides>(r#"{"engine":"ffmpeg"}"#).is_err());
     }
 
     #[test]
@@ -569,6 +730,93 @@ mod tests {
         // Missing timestamps are filled with "now", not the Unix epoch.
         assert!(room.created_at > at(0));
         assert!(room.updated_at > at(0));
+    }
+
+    #[test]
+    fn invalid_overrides_are_rejected_with_actionable_errors() {
+        let settings = sample_settings();
+
+        // Monitor interval: 0 is an explicit override, not inherit, and is
+        // invalid like every value outside 5..=3600.
+        for interval in [0, 4, 3601] {
+            let errors = errors_for(&settings, |o| o.monitor_interval_secs = Some(interval));
+            assert!(
+                fields(&errors).contains(&"monitor_interval_secs"),
+                "interval {interval}: {errors:?}"
+            );
+        }
+        // 5 and 3600 are the boundaries accepted by the current validation.
+        for interval in [5, 3600] {
+            let overrides = RoomOverrides {
+                monitor_interval_secs: Some(interval),
+                ..RoomOverrides::default()
+            };
+            assert!(EffectiveConfig::resolve(&settings, &overrides).is_ok());
+        }
+
+        let errors = errors_for(&settings, |o| o.records_dir = Some("   ".into()));
+        assert!(fields(&errors).contains(&"records_dir"));
+
+        for quality in [0, 79, 30001] {
+            let errors = errors_for(&settings, |o| o.quality = Some(quality));
+            assert!(fields(&errors).contains(&"quality"), "quality {quality}");
+        }
+
+        let errors = errors_for(&settings, |o| o.quality_retry = Some(11));
+        assert!(fields(&errors).contains(&"quality_retry"));
+
+        let errors = errors_for(&settings, |o| o.name_rule = Some(String::new()));
+        assert!(fields(&errors).contains(&"name_rule"));
+        let long_name = "x".repeat(241);
+        let errors = errors_for(&settings, |o| o.name_rule = Some(long_name.clone()));
+        assert!(fields(&errors).contains(&"name_rule"));
+
+        let errors = errors_for(&settings, |o| o.custom_host = Some("bad host".into()));
+        assert!(fields(&errors).contains(&"custom_host"));
+        let long_host = "a".repeat(256);
+        let errors = errors_for(&settings, |o| o.custom_host = Some(long_host.clone()));
+        assert!(fields(&errors).contains(&"custom_host"));
+
+        let long_keywords = "x".repeat(2001);
+        let errors = errors_for(&settings, |o| o.title_keywords = Some(long_keywords.clone()));
+        assert!(fields(&errors).contains(&"title_keywords"));
+    }
+
+    #[test]
+    fn invalid_time_windows_are_rejected() {
+        let settings = sample_settings();
+
+        // Global start+end are set; an explicit empty start from the room
+        // produces a half-filled window and must fail.
+        let errors = errors_for(&settings, |o| o.handle_time_start = Some(String::new()));
+        assert!(fields(&errors).contains(&"handle_time_window"));
+
+        let errors = errors_for(&settings, |o| o.handle_time_start = Some("25:00".into()));
+        assert!(fields(&errors).contains(&"handle_time_start"));
+
+        let errors = errors_for(&settings, |o| o.handle_time_end = Some("6:0".into()));
+        assert!(fields(&errors).contains(&"handle_time_end"));
+
+        // Both sides empty is valid and disables the window.
+        let mut settings = sample_settings();
+        settings.recorder_handle_time_start = String::new();
+        settings.recorder_handle_time_end = String::new();
+        assert!(EffectiveConfig::resolve(&settings, &RoomOverrides::default()).is_ok());
+    }
+
+    #[test]
+    fn invalid_global_values_do_not_resolve_and_validate_is_reusable() {
+        let mut settings = sample_settings();
+        settings.recorder_quality = 1;
+        let errors = EffectiveConfig::resolve(&settings, &RoomOverrides::default()).unwrap_err();
+        assert!(fields(&errors).contains(&"quality"));
+
+        let mut effective = EffectiveConfig::resolve(&sample_settings(), &RoomOverrides::default())
+            .unwrap();
+        assert!(effective.validate().is_ok());
+        effective.wait_ms.value = 10_001;
+        let errors = effective.validate().unwrap_err();
+        assert!(fields(&errors).contains(&"wait_ms"));
     }
 
     #[test]
