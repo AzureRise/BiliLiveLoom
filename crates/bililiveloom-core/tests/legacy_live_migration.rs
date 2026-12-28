@@ -482,8 +482,22 @@ fn unreadable_live_path_is_left_untouched_and_retried() {
 #[test]
 fn wrong_shape_live_file_is_rejected_without_sealing_the_gate() {
     let now = now();
+    // Missing `sessions` / `events` arrays default to empty, matching the old
+    // `#[serde(default)]` reader; an empty object is a valid empty history.
+    {
+        let dir = temp("shape-empty");
+        fs::write(dir.join(LEGACY_LIVE_FILE), "{}").unwrap();
+        let mut store = RecordingStore::default();
+        let mut ledger = WebhookLedger::default();
+        let report = import_legacy_live(&mut store, &mut ledger, &dir, now);
+        assert!(!report.failed(), "an empty object must be accepted: {:?}", report.error);
+        assert_eq!(report.imported_sessions, 0);
+        assert!(store.legacy_live_imported, "an accepted empty history seals the gate");
+        assert!(ledger.entries.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+    // Strict types remain: wrongly-typed arrays or rows still reject the file.
     for text in [
-        "{}",
         r#"{"sessions": [], "events": {}}"#,
         r#"{"sessions": "nope", "events": []}"#,
         r#"{"sessions": [{"id": "s"}], "events": []}"#,

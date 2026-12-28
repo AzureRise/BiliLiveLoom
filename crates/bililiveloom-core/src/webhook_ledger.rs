@@ -23,7 +23,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use crate::fsutil::{backup_corrupt_file, write_json};
+use crate::fsutil::{backup_corrupt_file, preserve_unreadable_file, write_json};
 use crate::models::WebhookEvent;
 
 /// Current on-disk schema version for the ledger document.
@@ -90,9 +90,11 @@ impl WebhookLedger {
     /// Load the ledger from the data directory.
     ///
     /// A missing file is a clean empty ledger. A file that cannot be read is
-    /// reported as a warning and treated as empty. A file that cannot be
-    /// parsed, or that declares an unsupported schema version, is copied
-    /// beside the original with a timestamp (the same backup behavior as
+    /// reported as a warning, preserved beside the original (copied, or moved
+    /// aside when it cannot be copied), and treated as empty so the next save
+    /// cannot silently destroy it. A file that cannot be parsed, or that
+    /// declares an unsupported schema version, is copied beside the original
+    /// with a unique timestamped name (the same backup behavior as
     /// `read_json_or_default`) and reported as a warning; the original file is
     /// left untouched. The returned ledger is pruned to the current bounds.
     pub fn load(data_dir: &Path, now: DateTime<Utc>) -> (Self, Option<String>) {
@@ -101,11 +103,15 @@ impl WebhookLedger {
             Ok(text) => text,
             Err(err) if err.kind() == ErrorKind::NotFound => return (Self::default(), None),
             Err(err) => {
+                let preserved = preserve_unreadable_file(&path);
+                let backup_note = preserved
+                    .map(|path| format!("，原文件已保留到 {}", path.display()))
+                    .unwrap_or_else(|| "，保留原文件失败".to_string());
                 return (
                     Self::default(),
                     Some(format!(
-                        "无法读取 WebHook 幂等账本 {}：{err}；本次以空账本运行，重启后会重试。",
-                        path.display()
+                        "无法读取 WebHook 幂等账本 {}：{err}{backup_note}；本次以空账本运行，重启后会重试。",
+                        path.display(),
                     )),
                 );
             }
@@ -451,6 +457,45 @@ mod tests {
         assert!(warning.is_none());
         assert_eq!(loaded.entries.len(), 1, "expired, duplicate and empty-id rows are dropped");
         assert_eq!(loaded.entries[0].id, "keep");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unreadable_ledger_is_preserved_before_the_next_save_can_replace_it() {
+        let dir = temp("unreadable");
+        let path = ledger_path(&dir);
+        // A directory at the ledger path cannot be read as a file, so the
+        // load hits an I/O error rather than a parse error.
+        fs::create_dir_all(&path).unwrap();
+        fs::write(path.join("inside.txt"), b"keep me").unwrap();
+        let (mut ledger, warning) = WebhookLedger::load(&dir, at(0));
+        let warning = warning.expect("unreadable ledger must warn");
+        assert!(warning.contains("无法读取"), "{warning}");
+        assert!(warning.contains("保留"), "{warning}");
+        // The unreadable original is moved aside (a directory cannot be
+        // copied), so the next save creates a fresh ledger file instead of
+        // replacing it.
+        assert!(!path.is_dir(), "the unreadable path must be free for the next save");
+        let preserved: Vec<PathBuf> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("webhook-ledger.json.corrupt-")
+            })
+            .collect();
+        assert_eq!(preserved.len(), 1, "{preserved:?}");
+        assert_eq!(fs::read(preserved[0].join("inside.txt")).unwrap(), b"keep me");
+        assert!(ledger.insert("custom", &event("after-unreadable", at(1)), at(1)));
+        ledger.save(&dir).unwrap();
+        assert!(path.is_file());
+        let (reloaded, warning) = WebhookLedger::load(&dir, at(2));
+        assert!(warning.is_none(), "{warning:?}");
+        assert!(reloaded.is_seen("custom", "after-unreadable"));
         let _ = fs::remove_dir_all(&dir);
     }
 

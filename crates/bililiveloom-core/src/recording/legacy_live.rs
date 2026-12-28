@@ -123,7 +123,9 @@ fn failed(error: String, warnings: Vec<String>) -> LegacyLiveReport {
 // required fields reject the whole file (it is never treated as empty).
 #[derive(Debug, Deserialize)]
 struct LegacyLiveFile {
+    #[serde(default)]
     sessions: Vec<LegacyLiveSession>,
+    #[serde(default)]
     events: Vec<LegacyLiveEvent>,
 }
 
@@ -543,5 +545,32 @@ mod tests {
         assert!(reloaded.store.legacy_live_imported);
         assert!(reloaded.store.sessions.is_empty());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_document_arrays_default_when_absent_but_strict_types_still_reject() {
+        // The old `#[serde(default)]` reader accepted documents that omitted
+        // either array; keep that tolerance while still rejecting wrong types.
+        let only_events: LegacyLiveFile = serde_json::from_str(
+            r#"{"events":[{"id":"e1","received_at":"2023-11-14T22:13:20Z"}]}"#,
+        )
+        .unwrap();
+        assert!(only_events.sessions.is_empty());
+        assert_eq!(only_events.events.len(), 1);
+
+        let only_sessions: LegacyLiveFile = serde_json::from_str(
+            r#"{"sessions":[{"id":"s1","room_id":1,"updated_at":"2023-11-14T22:13:20Z"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(only_sessions.sessions.len(), 1);
+        assert!(only_sessions.events.is_empty());
+
+        let empty: LegacyLiveFile = serde_json::from_str("{}").unwrap();
+        assert!(empty.sessions.is_empty() && empty.events.is_empty());
+
+        assert!(serde_json::from_str::<LegacyLiveFile>(r#"{"sessions":{},"events":[]}"#).is_err());
+        assert!(
+            serde_json::from_str::<LegacyLiveFile>(r#"{"sessions":[],"events":"nope"}"#).is_err()
+        );
     }
 }

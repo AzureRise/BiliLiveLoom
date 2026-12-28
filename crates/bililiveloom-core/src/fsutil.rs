@@ -115,16 +115,84 @@ pub fn write_json<T: Serialize + ?Sized>(path: &Path, value: &T) -> io::Result<(
     write_atomic(path, &text)
 }
 
+/// Candidate `<stem>.<ext>.corrupt-<timestamp>[-<n>]` backup path. The name is
+/// informative only: callers reserve it with `create_new` so an existing
+/// backup is never overwritten.
+fn corrupt_backup_candidate(path: &Path, stamp: &str, n: u32) -> PathBuf {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| format!("{e}."))
+        .unwrap_or_default();
+    let suffix = if n == 0 {
+        format!("{ext}corrupt-{stamp}")
+    } else {
+        format!("{ext}corrupt-{stamp}-{n}")
+    };
+    path.with_extension(suffix)
+}
+
 /// Keep a timestamped copy of a file that could not be parsed beside the
 /// original, so user data is never silently destroyed. Returns the backup path
 /// when the copy succeeded. The original file is left untouched.
+///
+/// The backup name is unique even when several corrupt files are preserved in
+/// the same second (or an older backup from a previous run already exists):
+/// the destination is reserved with `create_new` and a numeric suffix is added
+/// on collision, so an older diagnostic copy is never overwritten.
 pub fn backup_corrupt_file(path: &Path) -> Option<PathBuf> {
-    let backup = path.with_extension(format!(
-        "{}corrupt-{}",
-        path.extension().and_then(|e| e.to_str()).map(|e| format!("{e}.")).unwrap_or_default(),
-        chrono::Utc::now().format("%Y%m%d-%H%M%S")
-    ));
-    fs::copy(path, &backup).ok().map(|_| backup)
+    let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S").to_string();
+    for n in 0..10_000u32 {
+        let backup = corrupt_backup_candidate(path, &stamp, n);
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&backup)
+        {
+            Ok(mut target) => {
+                let copied = fs::File::open(path)
+                    .and_then(|mut source| io::copy(&mut source, &mut target))
+                    .is_ok();
+                if copied {
+                    return Some(backup);
+                }
+                // The copy failed after reserving the name: remove the empty
+                // placeholder so it cannot look like a real backup.
+                let _ = fs::remove_file(&backup);
+                return None;
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+/// Preserve a file that exists but cannot be read (an I/O error, not a parse
+/// error) before a later save can replace it. A readable-but-corrupt file is
+/// copied by [`backup_corrupt_file`]; an unreadable one cannot be copied, so
+/// the original is moved aside instead (still preserved byte-for-byte, and the
+/// original path becomes free for the next save). Returns the preserved path
+/// when either operation succeeded. The original is never deleted.
+pub fn preserve_unreadable_file(path: &Path) -> Option<PathBuf> {
+    if let Some(backup) = backup_corrupt_file(path) {
+        return Some(backup);
+    }
+    let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S").to_string();
+    for n in 0..10_000u32 {
+        let candidate = corrupt_backup_candidate(path, &stamp, n);
+        if candidate.exists() {
+            continue;
+        }
+        // `rename` fails instead of replacing an existing destination on
+        // Windows; the `exists` check above only narrows the race.
+        match fs::rename(path, &candidate) {
+            Ok(()) => return Some(candidate),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        }
+    }
+    None
 }
 
 /// Load JSON. Missing or corrupt files yield `default`; a corrupt file is kept
@@ -406,6 +474,33 @@ mod tests {
         let value: crate::models::Settings = read_json_or_default(&f);
         assert_eq!(value.max_concurrent, 2);
         assert!(fs::read_dir(&dir).unwrap().filter_map(Result::ok).count() >= 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_backups_get_unique_names_and_never_overwrite_earlier_copies() {
+        let dir = std::env::temp_dir().join(format!("blt-backup-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("webhook-ledger.json");
+        fs::write(&file, b"first").unwrap();
+        let first = backup_corrupt_file(&file).expect("first backup");
+        fs::write(&file, b"second").unwrap();
+        let second = backup_corrupt_file(&file).expect("second backup");
+        let third = backup_corrupt_file(&file).expect("third backup");
+        assert_ne!(first, second);
+        assert_ne!(second, third);
+        assert_ne!(first, third);
+        assert_eq!(fs::read(&first).unwrap(), b"first", "an older backup is never clobbered");
+        assert_eq!(fs::read(&second).unwrap(), b"second");
+        assert_eq!(fs::read(&third).unwrap(), b"second");
+        assert_eq!(fs::read(&file).unwrap(), b"second", "the original stays in place");
+        let names: Vec<String> = [&first, &second, &third]
+            .iter()
+            .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        for name in &names {
+            assert!(name.starts_with("webhook-ledger.json.corrupt-"), "{name}");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -180,6 +180,24 @@ struct PartReconcile {
     closed_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
+/// Upper bound on retained unfinished-finish records. A finish is retried
+/// until it completes; old entries are dropped (with a visible error) only if
+/// the store has been rejecting writes across this many distinct attempts.
+const MAX_PENDING_FINISHES: usize = 64;
+
+/// One attempt whose `recording_finish_ffmpeg_attempt` could not be completed
+/// yet (for example a terminal XML record is still waiting for a store write).
+/// Retried by the supervisor; the attempt stays non-terminal and the session
+/// stays open until the retry succeeds, so nothing is lost or wedged.
+#[derive(Debug, Clone)]
+struct PendingFinish {
+    room_id: u32,
+    attempt_id: String,
+    session_id: String,
+    user_stopped: bool,
+    end_session: bool,
+}
+
 enum ActiveRuntime {
     /// FFmpeg or mesio external recorder.
     Process(Child),
@@ -266,6 +284,9 @@ struct StartReservation {
     /// Whether the in-flight start belongs to an explicit manual chain.
     /// Leaving Auto/Stop-monitoring cancels only non-manual preparations.
     manual: bool,
+    /// A runtime fallback that continues an already-active chain. Mode-leave
+    /// (Off/Manual) must not cancel it; stop/remove/shutdown/barrier still do.
+    fallback: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -283,6 +304,9 @@ struct StartGuard {
     room_id: u32,
     token: u64,
     generation: u64,
+    /// Monitor-state generation when this start was approved. An automatic
+    /// start whose room generation changed since then is cancelled at commit.
+    monitor_generation: u64,
     cancelled: std::sync::Arc<AtomicBool>,
     finished: bool,
 }
@@ -458,6 +482,19 @@ pub(crate) struct Inner {
     /// survives segment switches, retries and engine fallback (R1).
     pub(crate) danmaku_runtimes:
         Mutex<HashMap<String, Arc<crate::danmaku_binding::DanmakuRuntime>>>,
+    /// Drained terminal XML records whose store write has not succeeded yet.
+    /// Kept on the backend (not on one runtime) so `stop_session` removing the
+    /// runtime cannot drop them; bounded by the dispatcher and retried by
+    /// dispatcher passes, finish/stop paths and the supervisor tick.
+    pub(crate) pending_terminal_records: Mutex<Vec<bililiveloom_danmaku::SegmentXmlRecord>>,
+    /// Attempts whose finish could not complete yet (for example terminal XML
+    /// records still waiting for a store write). Retried by the supervisor tick
+    /// and by refresh/start; bounded and deduplicated by attempt id.
+    pending_finishes: Mutex<Vec<PendingFinish>>,
+    /// Serializes supervisor reconcile/finalize/open-binding work with
+    /// `recording_finish_ffmpeg_attempt`, so a tick cannot create a video row
+    /// or binding for an attempt after Phase 2 of its finish.
+    finish_lock: Mutex<()>,
     ffmpeg_active: Mutex<HashMap<u32, FfmpegActive>>,
     /// Starts/fallbacks in preparation, before they have an active runtime.
     start_reservations: Mutex<HashMap<u32, StartReservation>>,
@@ -467,6 +504,14 @@ pub(crate) struct Inner {
     ffmpeg_manual_stop: Mutex<HashMap<u32, ()>>,
     ffmpeg_retry_at: Mutex<HashMap<u32, chrono::DateTime<chrono::Utc>>>,
     ffmpeg_tick_lock: Mutex<()>,
+    /// Serializes user/API monitoring-mode and skip-marker mutations against
+    /// the start gate and start commit, so a stale tick can never overwrite a
+    /// newer mode or start a recording against it.
+    monitor_transition_lock: Mutex<()>,
+    /// Per-room generation bumped on every authoritative monitor-mode /
+    /// skip-marker mutation. Supervisor decisions captured before the bump are
+    /// rejected at the start gate/commit.
+    monitor_generation: Mutex<HashMap<u32, u64>>,
     /// Incremented whenever the selected recorder engine is stopped/switched;
     /// supervisor threads exit when it no longer matches their generation.
     engine_generation: AtomicU64,
@@ -513,6 +558,12 @@ pub(crate) struct Inner {
     /// touching the network.
     #[cfg(test)]
     test_cover_jobs: Mutex<Option<Vec<(String, PathBuf)>>>,
+    /// Test-only switches that simulate infrastructure failures at otherwise
+    /// hard-to-reach boundaries (actor thread spawn, terminal-record save).
+    #[cfg(test)]
+    pub(crate) fail_danmaku_actor_spawn: AtomicBool,
+    #[cfg(test)]
+    pub(crate) test_fail_record_applies: std::sync::atomic::AtomicUsize,
     tools: Mutex<ToolsStatus>,
     webhook: Mutex<Option<WebhookServer>>,
     webhook_stopped: Mutex<WebhookStatus>,
@@ -1317,6 +1368,32 @@ impl Backend {
         }
 
         let initial_default_engine = settings.recorder_engine;
+        // Hydrate the managed-room mirror from the authoritative recording
+        // store: a room that exists only in `recording/store.json` (lost or
+        // stale mirror file) must still be listed, polled and rendered. Mirror
+        // rows absent from the store are left untouched here (the store may
+        // simply not be loaded).
+        if let Some(store) = recording_store.as_ref() {
+            let mut changed = false;
+            for room in &store.rooms {
+                if ffmpeg_rooms.iter().any(|row| row.room_id == room.room_id) {
+                    continue;
+                }
+                let mode = room.effective_monitor_mode();
+                ffmpeg_rooms.push(FfmpegManagedRoom {
+                    room_id: room.room_id,
+                    auto_record: mode == recording::MonitorMode::Auto,
+                    name: room.name.clone(),
+                    title: room.title.clone(),
+                    monitor_mode: Some(mode),
+                    skip_live: room.skip_live.clone(),
+                });
+                changed = true;
+            }
+            if changed {
+                let _ = write_json(&ffmpeg_rooms_path(&data_dir), &ffmpeg_rooms);
+            }
+        }
         let inner = Arc::new(Inner {
             data_dir: data_dir.clone(),
             _instance_lock: instance_lock,
@@ -1341,6 +1418,9 @@ impl Backend {
             ffmpeg_rooms: Mutex::new(ffmpeg_rooms),
             recording_store: Mutex::new(recording_store),
             danmaku_runtimes: Mutex::new(HashMap::new()),
+            pending_terminal_records: Mutex::new(Vec::new()),
+            pending_finishes: Mutex::new(Vec::new()),
+            finish_lock: Mutex::new(()),
             ffmpeg_active: Mutex::new(HashMap::new()),
             start_reservations: Mutex::new(HashMap::new()),
             next_start_token: AtomicU64::new(1),
@@ -1349,6 +1429,8 @@ impl Backend {
             ffmpeg_manual_stop: Mutex::new(HashMap::new()),
             ffmpeg_retry_at: Mutex::new(HashMap::new()),
             ffmpeg_tick_lock: Mutex::new(()),
+            monitor_transition_lock: Mutex::new(()),
+            monitor_generation: Mutex::new(HashMap::new()),
             engine_generation: AtomicU64::new(0),
             recorder_stopping: std::sync::atomic::AtomicUsize::new(0),
             embedded_recovery_done: AtomicBool::new(false),
@@ -1363,6 +1445,10 @@ impl Backend {
             polled_rooms: Mutex::new(Vec::new()),
             #[cfg(test)]
             test_cover_jobs: Mutex::new(None),
+            #[cfg(test)]
+            fail_danmaku_actor_spawn: AtomicBool::new(false),
+            #[cfg(test)]
+            test_fail_record_applies: std::sync::atomic::AtomicUsize::new(0),
             fallback_pre_start: Mutex::new(crate::engine::FallbackTracker::default()),
             fallback_session: Mutex::new(crate::engine::FallbackTracker::default()),
             #[cfg(test)]
@@ -2148,8 +2234,21 @@ impl Backend {
     /// together; `auto_record` is kept as `mode == Auto`.
     ///
     /// Callers own barrier/pre-start-allowance side effects. Leaving `Auto`
-    /// cancels only non-manual in-flight start preparations here.
+    /// cancels only non-manual/protected in-flight start preparations here.
     fn persist_room_monitor_state(
+        &self,
+        room_id: u32,
+        mode: recording::MonitorMode,
+        skip: Option<&recording::SkipMarker>,
+    ) -> Result<(), String> {
+        let _monitor = lock(&self.inner.monitor_transition_lock);
+        self.persist_room_monitor_state_locked(room_id, mode, skip)
+    }
+
+    /// [`Self::persist_room_monitor_state`] with the monitor transition lock
+    /// already held by the caller (mode mutations hold it across the cache
+    /// clear + persist so a tick cannot observe a half-applied transition).
+    fn persist_room_monitor_state_locked(
         &self,
         room_id: u32,
         mode: recording::MonitorMode,
@@ -2200,13 +2299,109 @@ impl Backend {
             }
         }
         if previous_mode == recording::MonitorMode::Auto && mode != recording::MonitorMode::Auto {
-            // Turning monitoring off/manual only cancels automatic and fallback
-            // preparations. A manual start in flight keeps its user intent, and
-            // an active runtime is never interrupted here.
+            // Turning monitoring off/manual only cancels automatic preparations
+            // (and HTTPS retries). A manual start and an in-flight runtime
+            // fallback of the active chain keep their intent, and an active
+            // runtime is never interrupted here.
             self.cancel_non_manual_starts(room_id);
         }
+        self.bump_monitor_generation(room_id);
         self.refresh_stopped_room_view(room_id);
         Ok(())
+    }
+
+    /// Update ONLY the skip marker (never the monitoring mode or `auto_record`).
+    ///
+    /// Poll/skip paths must never rewrite the mode from a value they read
+    /// earlier: a stale tick clearing a marker used to persist `Auto` over a
+    /// newer Off/Manual choice. The mode is therefore not a parameter here.
+    ///
+    /// When `expected_mode` / `expected_marker` are supplied, the update is
+    /// conditional under the store lock and only applies when the persisted
+    /// room still matches them; `Ok(false)` means the condition no longer
+    /// holds (for example the user changed mode or installed a new marker).
+    /// `bump_generation` is false only for the supervisor's own poll-driven
+    /// clear so the same tick may still start a room whose marker it cleared.
+    fn persist_room_skip_marker(
+        &self,
+        room_id: u32,
+        skip: Option<&recording::SkipMarker>,
+        expected_mode: Option<recording::MonitorMode>,
+        expected_marker: Option<&recording::SkipMarker>,
+        bump_generation: bool,
+    ) -> Result<bool, String> {
+        let mut condition_failed = false;
+        let mut applied = false;
+        {
+            let mut guard = lock(&self.inner.recording_store);
+            if let Some(store) = guard.as_mut() {
+                let current = store
+                    .rooms
+                    .iter()
+                    .find(|room| room.room_id == room_id)
+                    .cloned();
+                let mode_ok = expected_mode.is_none_or(|expected| {
+                    current
+                        .as_ref()
+                        .is_some_and(|room| room.effective_monitor_mode() == expected)
+                });
+                let marker_ok = expected_marker.is_none_or(|expected| {
+                    current
+                        .as_ref()
+                        .is_some_and(|room| room.skip_live.as_ref() == Some(expected))
+                });
+                if !mode_ok || !marker_ok {
+                    condition_failed = true;
+                } else if let Some(room) = current {
+                    if room.skip_live.as_ref() != skip {
+                        let mut next = store.clone();
+                        let stamp = now();
+                        if let Some(slot) = next
+                            .rooms
+                            .iter_mut()
+                            .find(|room| room.room_id == room_id)
+                        {
+                            slot.skip_live = skip.cloned();
+                            slot.updated_at = stamp;
+                        }
+                        next.save(&self.inner.data_dir)
+                            .map_err(|err| err.to_string())?;
+                        *store = next;
+                    }
+                    applied = true;
+                } else {
+                    // No store row for this room (store failed to load): the
+                    // mirror is the only durable place; fall through to it.
+                    applied = expected_mode.is_none();
+                }
+            } else {
+                applied = true;
+            }
+        }
+        if condition_failed {
+            return Ok(false);
+        }
+        if !applied {
+            return Ok(false);
+        }
+        {
+            let mut rooms = lock(&self.inner.ffmpeg_rooms);
+            if let Some(room) = rooms.iter_mut().find(|room| room.room_id == room_id) {
+                if room.skip_live.as_ref() != skip {
+                    room.skip_live = skip.cloned();
+                    if let Err(err) =
+                        write_json(&ffmpeg_rooms_path(&self.inner.data_dir), &*rooms)
+                    {
+                        self.inner.note_error(format!("保存录制房间镜像失败：{err}"));
+                    }
+                }
+            }
+        }
+        if bump_generation {
+            self.bump_monitor_generation(room_id);
+        }
+        self.refresh_stopped_room_view(room_id);
+        Ok(true)
     }
 
     fn offline_streak_for(&self, room_id: u32) -> u32 {
@@ -2240,6 +2435,19 @@ impl Backend {
         } else {
             streaks.insert(room_id, streak);
         }
+    }
+
+    fn monitor_generation(&self, room_id: u32) -> u64 {
+        lock(&self.inner.monitor_generation)
+            .get(&room_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn bump_monitor_generation(&self, room_id: u32) {
+        let mut generations = lock(&self.inner.monitor_generation);
+        let slot = generations.entry(room_id).or_insert(0);
+        *slot = slot.wrapping_add(1);
     }
 
     /// Live-status poll source. Unit tests install a deterministic map so
@@ -3072,12 +3280,17 @@ impl Backend {
             }
         } else {
             // A tick that raced a finalizer must not add a new part row to an
-            // already-ended local session.
+            // already-ended local session/terminal attempt.
             let session_terminal = next
                 .sessions
                 .iter()
                 .find(|session| session.id == ctx.session_id)
-                .is_some_and(|session| session.state.is_terminal());
+                .is_some_and(|session| session.state.is_terminal())
+                || next
+                    .attempts
+                    .iter()
+                    .find(|attempt| attempt.id == ctx.attempt_id)
+                    .is_some_and(|attempt| attempt.state.is_terminal());
             if session_terminal {
                 return Ok(PartReconcile::default());
             }
@@ -3152,6 +3365,20 @@ impl Backend {
     /// active: rows are deduplicated by owner/path and events are only emitted
     /// for row transitions.
     fn reconcile_recording_parts(
+        &self,
+        ctx: &PartContext,
+        finished: bool,
+        emit_events: bool,
+    ) -> PartSummary {
+        // Serialize with finish/finalize: a tick that already observed the
+        // runtime must not create/close a row or binding for an attempt while
+        // (or after) its finish Phase 2 seals the bindings. Terminal
+        // sessions/attempts are also refused below.
+        let _finish = lock(&self.inner.finish_lock);
+        self.reconcile_recording_parts_locked(ctx, finished, emit_events)
+    }
+
+    fn reconcile_recording_parts_locked(
         &self,
         ctx: &PartContext,
         finished: bool,
@@ -3291,7 +3518,8 @@ impl Backend {
         }
         if proc.uses_part_files() {
             let ctx = proc.part_context();
-            self.reconcile_recording_parts(&ctx, true, emit_events)
+            let _finish = lock(&self.inner.finish_lock);
+            self.reconcile_recording_parts_locked(&ctx, true, emit_events)
         } else {
             let bytes = fs::metadata(&proc.output).map(|meta| meta.len()).unwrap_or(0);
             PartSummary {
@@ -3372,6 +3600,8 @@ impl Backend {
         opened_at: chrono::DateTime<chrono::Utc>,
         emit_events: bool,
     ) {
+        // The pump thread must not race finish/reconcile for this room.
+        let _finish = lock(&self.inner.finish_lock);
         match self.recording_reconcile_part(ctx, path, Some(index), opened_at, false, 0) {
             Ok(result) => {
                 if emit_events && result.created {
@@ -3412,6 +3642,7 @@ impl Backend {
         size_bytes: u64,
         emit_events: bool,
     ) {
+        let _finish = lock(&self.inner.finish_lock);
         match self.recording_reconcile_part(ctx, path, Some(index), opened_at, true, size_bytes) {
             Ok(result) => {
                 // A row created only now (the open update was not applied, for
@@ -3466,6 +3697,7 @@ impl Backend {
         if ctx.attempt_id.is_empty() {
             return;
         }
+        let _finish = lock(&self.inner.finish_lock);
         let message = format!("分段转封装失败：{reason}");
         let stamp = now();
         let opened_at = self.split_part_opened_at(ctx, index);
@@ -3504,7 +3736,12 @@ impl Backend {
                     .sessions
                     .iter()
                     .find(|session| session.id == ctx.session_id)
-                    .is_some_and(|session| session.state.is_terminal());
+                    .is_some_and(|session| session.state.is_terminal())
+                    || next
+                        .attempts
+                        .iter()
+                        .find(|attempt| attempt.id == ctx.attempt_id)
+                        .is_some_and(|attempt| attempt.state.is_terminal());
                 if session_terminal {
                     return;
                 }
@@ -3644,7 +3881,11 @@ impl Backend {
         // fallback preparation and cancel it; the reservation also counts
         // toward concurrency.
         let guard = self
-            .begin_start(proc.room_id, proc.trigger == recording::AttemptTrigger::Manual)
+            .begin_start_protected(
+                proc.room_id,
+                proc.trigger == recording::AttemptTrigger::Manual,
+                true,
+            )
             .ok()?;
         #[cfg(test)]
         {
@@ -3798,7 +4039,7 @@ impl Backend {
                 // Keep the preferred attempt in history and the LiveSession open
                 // for the fallback attempt. A valid output file is still
                 // announced once via its normal closed event.
-                self.recording_finish_ffmpeg_attempt(&proc, false, false);
+                let finalized = self.recording_finish_ffmpeg_attempt(&proc, false, false);
                 if !part_layout && bytes > 0 {
                     self.ffmpeg_emit_event(
                         id,
@@ -3809,6 +4050,15 @@ impl Backend {
                         Some(duration),
                         size,
                     );
+                }
+                if !finalized {
+                    // The attempt could not be finalized yet (for example a
+                    // terminal XML record is still waiting for a store write).
+                    // Do not start the fallback against a non-terminal attempt
+                    // or leave the session open: the queued finish retry will
+                    // end it once the store accepts the write.
+                    self.mark_pending_finish_end_session(&proc.attempt_id);
+                    continue;
                 }
                 let settings = lock(&self.inner.settings).clone();
                 // A fallback continues the same recording session, so it keeps
@@ -3837,7 +4087,12 @@ impl Backend {
                 }
                 continue;
             }
-            self.recording_finish_ffmpeg_attempt(&proc, false, true);
+            if !self.recording_finish_ffmpeg_attempt(&proc, false, true) {
+                // Queued for retry (pending terminal records). Skip the
+                // retry-immediately/error bookkeeping; the retry completes the
+                // attempt and ends the session once the store accepts it.
+                continue;
+            }
             let engine_label = managed_engine_label(proc.engine);
             let log_prefix = managed_engine_log_prefix(proc.engine);
             let quick_failure = bytes == 0;
@@ -3898,13 +4153,23 @@ impl Backend {
                 trigger: recording::AttemptTrigger::Fallback,
                 prefetched_choice: None,
             };
-            let mut guard = match self.begin_start(id, false) {
-                Ok(guard) => guard,
-                Err(_) => {
-                    lock(&self.inner.recorder).cached.error = Some(format!(
-                        "HTTPS 直播流失败，HTTP 回退也未成功：直播间 {id}：录制正在启动或已达并发上限"
-                    ));
+            // This retry creates a NEW LiveSession, so it is an automatic start:
+            // it must pass the same Auto/skip/live/barrier gates as the normal
+            // auto-start. Switching the room to Off/Manual while the TLS-failed
+            // attempt was running must not start a fresh recording.
+            let mut guard = {
+                let _monitor = lock(&self.inner.monitor_transition_lock);
+                if !self.https_retry_auto_gate_allows(id) {
                     continue;
+                }
+                match self.begin_start(id, false) {
+                    Ok(guard) => guard,
+                    Err(_) => {
+                        lock(&self.inner.recorder).cached.error = Some(format!(
+                            "HTTPS 直播流失败，HTTP 回退也未成功：直播间 {id}：录制正在启动或已达并发上限"
+                        ));
+                        continue;
+                    }
                 }
             };
             if let Err(err) =
@@ -3924,6 +4189,7 @@ impl Backend {
                 // it additionally requires the room to be Auto and not skipped
                 // at this moment (and a still-live, un-stopped room).
                 if !attempt_config.record_retry_immediately { continue; }
+                let approved_generation = self.monitor_generation(id);
                 if self.room_monitor_mode(id) != recording::MonitorMode::Auto { continue; }
                 let info = cache.get(&id);
                 if !info.is_some_and(|i| i.live_status == 1) { continue; }
@@ -3942,7 +4208,11 @@ impl Backend {
                     if retries.get(&id).is_some_and(|last| (now() - *last).num_seconds() < 15) { continue; }
                     retries.insert(id, now());
                 }
-                if let Err(err) = self.ffmpeg_start_recording(id, recording::AttemptTrigger::Retry) {
+                if let Err(err) = self.ffmpeg_start_recording_checked(
+                    id,
+                    recording::AttemptTrigger::Retry,
+                    Some(approved_generation),
+                ) {
                     lock(&self.inner.recorder).cached.error = Some(format!("录制结束后立即重试失败：直播间 {id}：{err}"));
                 }
             }
@@ -3970,6 +4240,15 @@ impl Backend {
             // that window; the stop path finalizes its own runtimes.
             return Ok(());
         }
+        // Retry any attempt whose finish could not complete earlier (pending
+        // terminal XML records after a store write failure).
+        self.retry_pending_finishes();
+        // Monitor generation snapshot for this tick's auto-start decisions.
+        // Any user mode/skip mutation after this point invalidates them.
+        let monitor_generations: HashMap<u32, u64> = lock(&self.inner.ffmpeg_rooms)
+            .iter()
+            .map(|room| (room.room_id, self.monitor_generation(room.room_id)))
+            .collect();
         let settings = lock(&self.inner.settings).clone();
         self.ffmpeg_reap_finished();
         {
@@ -4081,14 +4360,31 @@ impl Backend {
             if observation.clear_skip {
                 // New broadcast identity, or confirmed offline: clear the
                 // persisted marker and the transient stop barrier together.
-                if marker.is_some() {
-                    if let Err(err) = self.persist_room_monitor_state(*room_id, mode, None) {
+                // Skip-only + conditional: never rewrite the mode from the
+                // value read before the poll, and do nothing if the user
+                // changed the mode/marker meanwhile.
+                let cleared = if let Some(marker) = marker.as_ref() {
+                    match self.persist_room_skip_marker(
+                        *room_id,
+                        None,
+                        Some(mode),
+                        Some(marker),
+                        false,
+                    ) {
+                        Ok(applied) => applied,
+                        Err(err) => {
                         self.inner.note_error(format!(
                             "清除直播间 {room_id} 的本场跳过标记失败：{err}"
                         ));
+                            false
+                        }
                     }
+                } else {
+                    true
+                };
+                if cleared {
+                    lock(&self.inner.ffmpeg_manual_stop).remove(room_id);
                 }
-                lock(&self.inner.ffmpeg_manual_stop).remove(room_id);
             } else if observation.confirmed_offline {
                 // No marker, but a barrier from a legacy stop may still exist.
                 lock(&self.inner.ffmpeg_manual_stop).remove(room_id);
@@ -4185,7 +4481,12 @@ impl Backend {
             if let Some(info) = cache.get(&room.room_id) {
                 if ffmpeg_recorder::title_keyword_matches(&effective.title_keywords.value, &info.title) { continue; }
             }
-            match self.ffmpeg_start_recording(room.room_id, recording::AttemptTrigger::Auto) {
+            let approved_generation = monitor_generations.get(&room.room_id).copied();
+            match self.ffmpeg_start_recording_checked(
+                room.room_id,
+                recording::AttemptTrigger::Auto,
+                approved_generation,
+            ) {
                 Ok(()) => {
                     active_count += 1;
                     if effective.wait_ms.value > 0 {
@@ -4217,6 +4518,17 @@ impl Backend {
         self.ffmpeg_start_recording_mode(room_id, false, trigger)
     }
 
+    /// As [`Self::ffmpeg_start_recording`], carrying the monitor generation
+    /// the supervisor based its automatic-start decision on.
+    fn ffmpeg_start_recording_checked(
+        &self,
+        room_id: u32,
+        trigger: recording::AttemptTrigger,
+        approved_monitor_generation: Option<u64>,
+    ) -> Result<(), String> {
+        self.start_room_attempt_checked(room_id, trigger, false, approved_monitor_generation)
+    }
+
     /// Start a normal attempt: resolve the room's effective engine, try it, and
     /// apply the single FFmpeg fallback on eligible start failures.
     fn ffmpeg_start_recording_mode(
@@ -4232,6 +4544,17 @@ impl Backend {
     /// preparation. Stop/remove/shutdown can cancel this reservation and the
     /// final commit revalidates under the same lock.
     fn begin_start(&self, room_id: u32, manual: bool) -> Result<StartGuard, StartAcquireError> {
+        self.begin_start_protected(room_id, manual, false)
+    }
+
+    /// As [`Self::begin_start`], with `fallback` marking a runtime fallback
+    /// that continues an active chain (protected from mode-leave cancellation).
+    fn begin_start_protected(
+        &self,
+        room_id: u32,
+        manual: bool,
+        fallback: bool,
+    ) -> Result<StartGuard, StartAcquireError> {
         if self.inner.recorder_stopping.load(Ordering::SeqCst) > 0
             || self.inner.shutting_down.load(Ordering::SeqCst)
         {
@@ -4251,6 +4574,7 @@ impl Backend {
         }
         let token = self.inner.next_start_token.fetch_add(1, Ordering::SeqCst);
         let generation = self.inner.engine_generation.load(Ordering::SeqCst);
+        let monitor_generation = self.monitor_generation(room_id);
         let cancelled = std::sync::Arc::new(AtomicBool::new(false));
         reservations.insert(
             room_id,
@@ -4258,6 +4582,7 @@ impl Backend {
                 token,
                 cancelled: cancelled.clone(),
                 manual,
+                fallback,
             },
         );
         Ok(StartGuard {
@@ -4265,6 +4590,7 @@ impl Backend {
             room_id,
             token,
             generation,
+            monitor_generation,
             cancelled,
             finished: false,
         })
@@ -4295,7 +4621,7 @@ impl Backend {
     fn cancel_non_manual_starts(&self, room_id: u32) {
         let reservations = lock(&self.inner.start_reservations);
         if let Some(reservation) = reservations.get(&room_id) {
-            if !reservation.manual {
+            if !reservation.manual && !reservation.fallback {
                 reservation.cancelled.store(true, Ordering::SeqCst);
             }
         }
@@ -4303,6 +4629,32 @@ impl Backend {
 
     fn start_in_flight(&self, room_id: u32) -> bool {
         lock(&self.inner.start_reservations).contains_key(&room_id)
+    }
+
+    /// Gate for an HTTPS→HTTP retry, which creates a NEW LiveSession and is
+    /// therefore an automatic start: it requires the room to be Auto right
+    /// now, currently live, not skipped for this live and without a stop
+    /// barrier. Callers take `monitor_transition_lock` around this gate and
+    /// `begin_start`.
+    fn https_retry_auto_gate_allows(&self, room_id: u32) -> bool {
+        if self.room_monitor_mode(room_id) != recording::MonitorMode::Auto {
+            return false;
+        }
+        let info = lock(&self.inner.room_cache).get(&room_id).cloned();
+        if !info.as_ref().is_some_and(|info| info.live_status == 1) {
+            return false;
+        }
+        let skip = self.room_monitor_state(room_id).1;
+        if skip
+            .as_ref()
+            .is_some_and(|marker| info.as_ref().is_some_and(|info| marker.applies(info)))
+        {
+            return false;
+        }
+        if lock(&self.inner.ffmpeg_manual_stop).contains_key(&room_id) {
+            return false;
+        }
+        true
     }
 
     fn start_concurrency_exceeded(&self, settings: &Settings) -> bool {
@@ -4325,14 +4677,24 @@ impl Backend {
     /// attempt is closed instead of being left untracked.
     fn commit_start(&self, guard: &mut StartGuard, active: FfmpegActive) -> Result<(), String> {
         let room_id = active.room_id;
+        // Serialize with monitor-mode mutations: the automatic gate below and
+        // the insertion into `ffmpeg_active` are atomic w.r.t. Off/Manual.
+        let _monitor = lock(&self.inner.monitor_transition_lock);
         let mut reservations = lock(&self.inner.start_reservations);
         let token_matches = reservations
             .get(&room_id)
             .is_some_and(|reservation| reservation.token == guard.token);
+        let automatic = matches!(
+            active.trigger,
+            recording::AttemptTrigger::Auto | recording::AttemptTrigger::Retry
+        );
         let cancelled = guard.cancelled.load(Ordering::SeqCst)
             || self.inner.shutting_down.load(Ordering::SeqCst)
             || self.inner.recorder_stopping.load(Ordering::SeqCst) > 0
             || self.inner.engine_generation.load(Ordering::SeqCst) != guard.generation
+            || (automatic
+                && (self.room_monitor_mode(room_id) != recording::MonitorMode::Auto
+                    || self.monitor_generation(room_id) != guard.monitor_generation))
             || lock(&self.inner.ffmpeg_manual_stop).contains_key(&room_id)
             || !lock(&self.inner.ffmpeg_rooms)
                 .iter()
@@ -4393,16 +4755,31 @@ impl Backend {
         trigger: recording::AttemptTrigger,
         http_fallback: bool,
     ) -> Result<(), String> {
+        self.start_room_attempt_checked(room_id, trigger, http_fallback, None)
+    }
+
+    /// `approved_monitor_generation` is the per-room monitor generation the
+    /// supervisor captured when it decided to auto-start (with the poll result
+    /// it based that decision on). An automatic start is refused at the gate
+    /// if the user changed mode/skip state in the meantime, closing the
+    /// stale-cache Off→Auto race.
+    fn start_room_attempt_checked(
+        &self,
+        room_id: u32,
+        trigger: recording::AttemptTrigger,
+        http_fallback: bool,
+        approved_monitor_generation: Option<u64>,
+    ) -> Result<(), String> {
+        let automatic = matches!(
+            trigger,
+            recording::AttemptTrigger::Auto | recording::AttemptTrigger::Retry
+        );
         // A supervisor/retry start (Auto/Retry) only begins while the room is
         // still Auto. This closes the race where the tick observed Auto and the
         // user switches to Manual/Off before the reservation is created. It
         // never gates explicit manual starts, and a fallback that continues an
         // already-started chain goes through start_fallback_attempt instead.
-        if matches!(
-            trigger,
-            recording::AttemptTrigger::Auto | recording::AttemptTrigger::Retry
-        ) && self.room_monitor_mode(room_id) != recording::MonitorMode::Auto
-        {
+        if automatic && self.room_monitor_mode(room_id) != recording::MonitorMode::Auto {
             return Ok(());
         }
         // Only a new manual start is a user intent that overrides a previous
@@ -4416,8 +4793,11 @@ impl Backend {
                 // Explicit manual start clears the persisted "skip this live"
                 // marker too (a manual start while Off is allowed and leaves the
                 // mode Off; the user's explicit start is the override).
-                let mode = self.room_monitor_mode(room_id);
-                if let Err(err) = self.persist_room_monitor_state(room_id, mode, None) {
+                // Skip-only update: a manual start must never rewrite the
+                // monitoring mode (it may be Off and must stay Off).
+                if let Err(err) =
+                    self.persist_room_skip_marker(room_id, None, None, None, true)
+                {
                     self.inner.note_error(format!(
                         "清除直播间 {room_id} 的本场跳过标记失败：{err}"
                     ));
@@ -4425,13 +4805,24 @@ impl Backend {
                 self.set_offline_streak(room_id, 0);
             }
         }
-        let mut guard = match self.begin_start(room_id, trigger == recording::AttemptTrigger::Manual) {
-            Ok(guard) => guard,
-            // Idempotent: an active recording or another start/fallback
-            // preparation already owns this room.
-            Err(StartAcquireError::Busy) => return Ok(()),
-            Err(StartAcquireError::Concurrency(limit)) => {
-                return Err(format!("已达到并发录制上限 {limit}"));
+        // Gate + reservation are atomic w.r.t. monitor-mode/skip mutations.
+        let mut guard = {
+            let _monitor = lock(&self.inner.monitor_transition_lock);
+            if automatic
+                && (self.room_monitor_mode(room_id) != recording::MonitorMode::Auto
+                    || approved_monitor_generation
+                        .is_some_and(|expected| self.monitor_generation(room_id) != expected))
+            {
+                return Ok(());
+            }
+            match self.begin_start(room_id, trigger == recording::AttemptTrigger::Manual) {
+                Ok(guard) => guard,
+                // Idempotent: an active recording or another start/fallback
+                // preparation already owns this room.
+                Err(StartAcquireError::Busy) => return Ok(()),
+                Err(StartAcquireError::Concurrency(limit)) => {
+                    return Err(format!("已达到并发录制上限 {limit}"));
+                }
             }
         };
         let settings = lock(&self.inner.settings).clone();
@@ -5039,6 +5430,7 @@ impl Backend {
 
     fn start_ffmpeg_recorder(&self) -> Result<RecorderCached, String> {
         let _op = lock(&self.inner.recorder_op_lock);
+        self.retry_pending_finishes();
         let engine = self.recorder_engine();
         if lock(&self.inner.recorder).cached.running {
             let cached = {
@@ -5118,6 +5510,7 @@ impl Backend {
     }
 
     fn refresh_ffmpeg_recorder(&self) -> Result<RecorderCached, String> {
+        self.retry_pending_finishes();
         self.ffmpeg_reap_finished();
         self.ffmpeg_update_cached();
         Ok(self.recorder_cached())
@@ -6043,31 +6436,114 @@ impl Backend {
     /// size decides between a completed attempt and a no-media failure.
     /// `end_session` is false only when the caller is about to start an FFmpeg
     /// fallback attempt in the same LiveSession.
-    fn recording_finish_ffmpeg_attempt(&self, proc: &FfmpegActive, user_stopped: bool, end_session: bool) {
+    ///
+    /// Returns `true` when the attempt (and session, when `end_session`) is
+    /// terminal in the persisted store. Returns `false` when the finish could
+    /// not complete (for example a terminal XML record is still waiting for a
+    /// store write): the attempt is then queued in `pending_finishes` and
+    /// retried by the supervisor tick / refresh / start, so it can never wedge
+    /// un-finalizable after the runtime left `ffmpeg_active`. Serialized with
+    /// supervisor reconcile via `finish_lock`.
+    fn recording_finish_ffmpeg_attempt(&self, proc: &FfmpegActive, user_stopped: bool, end_session: bool) -> bool {
         if proc.attempt_id.is_empty() {
-            return;
+            return true;
         }
-        if end_session {
-            lock(&self.inner.fallback_session).finish(&proc.session_id);
+        let target = PendingFinish {
+            room_id: proc.room_id,
+            attempt_id: proc.attempt_id.clone(),
+            session_id: proc.session_id.clone(),
+            user_stopped,
+            end_session,
+        };
+        let ok = {
+            let _finish = lock(&self.inner.finish_lock);
+            self.finish_attempt_inner(&target)
+        };
+        if ok {
+            lock(&self.inner.pending_finishes)
+                .retain(|pending| pending.attempt_id != target.attempt_id);
+        } else {
+            self.queue_pending_finish(target);
+        }
+        ok
+    }
+
+    /// Retry every queued finish once. Called by the supervisor tick and by
+    /// refresh/start; bounded by `MAX_PENDING_FINISHES`.
+    fn retry_pending_finishes(&self) {
+        let pending = lock(&self.inner.pending_finishes).clone();
+        for target in pending {
+            let ok = {
+                let _finish = lock(&self.inner.finish_lock);
+                self.finish_attempt_inner(&target)
+            };
+            if ok {
+                lock(&self.inner.pending_finishes)
+                    .retain(|pending| pending.attempt_id != target.attempt_id);
+            }
+        }
+    }
+
+    fn queue_pending_finish(&self, target: PendingFinish) {
+        let dropped = {
+            let mut pending = lock(&self.inner.pending_finishes);
+            if let Some(slot) = pending
+                .iter_mut()
+                .find(|pending| pending.attempt_id == target.attempt_id)
+            {
+                *slot = target;
+                return;
+            }
+            let dropped = if pending.len() >= MAX_PENDING_FINISHES {
+                Some(pending.remove(0))
+            } else {
+                None
+            };
+            pending.push(target);
+            dropped
+        };
+        if let Some(dropped) = dropped {
+            self.inner.note_error(format!(
+                "待重试的录制收尾队列已满（{MAX_PENDING_FINISHES}），丢弃最早的尝试 {} 的收尾；请检查录制存储写入",
+                dropped.attempt_id
+            ));
+        }
+    }
+
+    /// A finish that was queued with `end_session=false` (fallback hand-off)
+    /// but whose fallback could not start must end the session once the retry
+    /// succeeds; otherwise the open session would block all future attempts.
+    fn mark_pending_finish_end_session(&self, attempt_id: &str) {
+        if let Some(pending) = lock(&self.inner.pending_finishes)
+            .iter_mut()
+            .find(|pending| pending.attempt_id == attempt_id)
+        {
+            pending.end_session = true;
+        }
+    }
+
+    fn finish_attempt_inner(&self, target: &PendingFinish) -> bool {
+        if target.end_session {
+            lock(&self.inner.fallback_session).finish(&target.session_id);
             // A pre-start fallback chain ends with the session it started. If
             // that session ends while the room is still live (for example the
             // fallback process exits after producing some media), the next
             // fresh auto attempt is a new fault chain and must not be denied
             // its one fallback because the old room-keyed allowance leaked.
-            lock(&self.inner.fallback_pre_start).finish(&format!("room:{}", proc.room_id));
+            lock(&self.inner.fallback_pre_start).finish(&format!("room:{}", target.room_id));
         }
         let stamp = now();
         let interrupted = self.inner.shutting_down.load(Ordering::SeqCst);
         let mut problems: Vec<String> = Vec::new();
-        let owner = recording::MediaFileOwner::attempt(proc.attempt_id.clone());
+        let owner = recording::MediaFileOwner::attempt(target.attempt_id.clone());
         // Phase 1: close/fail this attempt's non-terminal *video* media rows
         // from the files that actually exist. Rows whose file is empty/missing
         // fail and never count as valid output. XML (Danmaku) media rows are
         // owned by the binding lifecycle below, not by filesystem probing.
-        let closed_videos: Vec<(String, bool, i64)>;
+        let closed_videos: Vec<(String, bool)>;
         {
             let mut guard = lock(&self.inner.recording_store);
-            let Some(store) = guard.as_mut() else { return };
+            let Some(store) = guard.as_mut() else { return true };
             let mut next = store.clone();
             for media in next.media_files.iter_mut().filter(|media| {
                 media.owner == owner && media.kind == recording::MediaFileKind::Video
@@ -6106,7 +6582,7 @@ impl Backend {
                 .filter(|media| media.owner == owner)
                 .map(|media| media.id.clone())
                 .collect();
-            if let Some(attempt) = next.attempts.iter_mut().find(|attempt| attempt.id == proc.attempt_id) {
+            if let Some(attempt) = next.attempts.iter_mut().find(|attempt| attempt.id == target.attempt_id) {
                 for id in owned_ids {
                     if !attempt.media_files.contains(&id) {
                         attempt.media_files.push(id);
@@ -6121,7 +6597,6 @@ impl Backend {
                     (
                         media.id.clone(),
                         media.state == recording::MediaFileState::Closed && media.size_bytes > 0,
-                        media.opened_at.timestamp_millis(),
                     )
                 })
                 .collect();
@@ -6134,44 +6609,110 @@ impl Backend {
         if !problems.is_empty() {
             self.inner.note_error(format!(
                 "更新录制会话 {} 失败：{}",
-                proc.session_id,
+                target.session_id,
                 problems.join("；")
             ));
-            return;
+            return false;
         }
         // Phase 2: completion barrier (R6). Close every accepted video
         // segment's XML binding and wait for its terminal record (Sealed or
         // visibly Failed) before the attempt/session may be finalized complete.
         // Video FileClosed events were already emitted by the caller/reconcile.
-        for (video_media_id, accepted, opened_unix_ms) in &closed_videos {
+        for (video_media_id, accepted) in &closed_videos {
             if *accepted {
                 // H4 backfill: a Closed non-empty video row without a binding
                 // (for example a single-file attempt finalized before its first
-                // tick observed `started_now`) gets its binding here, with an
-                // anchor derived from the media row's open time (H1), and is
-                // sealed before the attempt can complete.
+                // tick observed `started_now`) gets its binding here, anchored
+                // to the file's creation time / first observation (never the
+                // attempt start), and is sealed before the attempt can complete.
                 crate::danmaku_binding::open_binding_for_video(
                     &self.inner,
                     video_media_id,
-                    Some(*opened_unix_ms),
+                    None,
                     recording::DanmakuAnchorQuality::Observed,
                 );
             }
             crate::danmaku_binding::close_binding_for_video(&self.inner, video_media_id, *accepted);
         }
+        crate::danmaku_binding::flush_pending_records(&self.inner);
         // Phase 3: a LiveSession that ends stops its danmaku transport/actor
         // after all segment closes, and checkpoints the DanmakuSession row.
-        if end_session {
+        if target.end_session {
             let reason = if interrupted {
                 recording::DanmakuSessionStopReason::Interrupted
             } else {
                 recording::DanmakuSessionStopReason::SessionEnded
             };
-            crate::danmaku_binding::stop_session(&self.inner, &proc.session_id, reason);
+            crate::danmaku_binding::stop_session(&self.inner, &target.session_id, reason);
+        }
+        // Terminal XML records drained by the stop path (or still pending) get
+        // another apply attempt; anything left non-terminal means the store
+        // rejected the save. Do not complete the attempt in that case: queue a
+        // retry instead of failing validation forever after the proc is gone.
+        crate::danmaku_binding::flush_pending_records(&self.inner);
+        let unresolved: Vec<String> = {
+            let guard = lock(&self.inner.recording_store);
+            guard
+                .as_ref()
+                .map(|store| {
+                    store
+                        .danmaku_bindings
+                        .iter()
+                        .filter(|binding| {
+                            binding.attempt_id == target.attempt_id && !binding.state.is_terminal()
+                        })
+                        .map(|binding| binding.id.clone())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        // Defensive: a binding with no live runtime and no pending terminal
+        // record can never become terminal by itself (for example a record that
+        // was dropped by an older build). Fail it visibly instead of retrying
+        // forever; a pending record is never overwritten.
+        for binding_id in &unresolved {
+            let session_has_runtime = {
+                let guard = lock(&self.inner.recording_store);
+                guard.as_ref().and_then(|store| {
+                    store
+                        .danmaku_bindings
+                        .iter()
+                        .find(|binding| &binding.id == binding_id)
+                        .map(|binding| binding.session_id.clone())
+                })
+            };
+            if session_has_runtime
+                .as_deref()
+                .is_some_and(|session_id| {
+                    lock(&self.inner.danmaku_runtimes).contains_key(session_id)
+                })
+            {
+                continue;
+            }
+            crate::danmaku_binding::fail_stalled_binding(
+                &self.inner,
+                binding_id,
+                "恢复收尾时弹幕绑定没有终结记录，按失败处理",
+            );
+        }
+        let still_unresolved = {
+            let guard = lock(&self.inner.recording_store);
+            guard.as_ref().is_some_and(|store| {
+                store.danmaku_bindings.iter().any(|binding| {
+                    binding.attempt_id == target.attempt_id && !binding.state.is_terminal()
+                })
+            })
+        };
+        if still_unresolved {
+            self.inner.note_error(format!(
+                "录制尝试 {} 的弹幕终结记录尚未保存，收尾将在存储恢复后重试",
+                target.attempt_id
+            ));
+            return false;
         }
         // Phase 4: finalize attempt + session state using the persisted media.
         let mut guard = lock(&self.inner.recording_store);
-        let Some(store) = guard.as_mut() else { return };
+        let Some(store) = guard.as_mut() else { return true };
         let mut next = store.clone();
         let valid_count = next
             .media_files
@@ -6183,10 +6724,10 @@ impl Backend {
                     && media.size_bytes > 0
             })
             .count();
-        if let Some(attempt) = next.attempts.iter_mut().find(|attempt| attempt.id == proc.attempt_id) {
+        if let Some(attempt) = next.attempts.iter_mut().find(|attempt| attempt.id == target.attempt_id) {
             let cause = if interrupted {
                 recording::AttemptEndCause::Interrupted
-            } else if user_stopped {
+            } else if target.user_stopped {
                 recording::AttemptEndCause::UserStopped
             } else if valid_count > 0 {
                 recording::AttemptEndCause::EngineExited
@@ -6194,7 +6735,7 @@ impl Backend {
                 recording::AttemptEndCause::NoMedia
             };
             let mut run = || -> Result<(), recording::TransitionError> {
-                if user_stopped && attempt.state == recording::AttemptState::Running {
+                if target.user_stopped && attempt.state == recording::AttemptState::Running {
                     attempt.request_stop()?;
                 }
                 if matches!(
@@ -6222,12 +6763,12 @@ impl Backend {
         } else {
             problems.push("找不到本次尝试记录".into());
         }
-        if let Some(session) = next.sessions.iter_mut().find(|session| session.id == proc.session_id) {
-            if end_session {
+        if let Some(session) = next.sessions.iter_mut().find(|session| session.id == target.session_id) {
+            if target.end_session {
                 if !session.state.is_terminal() {
                     let reason = if interrupted {
                         recording::LiveEndReason::Interrupted
-                    } else if user_stopped {
+                    } else if target.user_stopped {
                         recording::LiveEndReason::UserStopped
                     } else if valid_count > 0 {
                         recording::LiveEndReason::Offline
@@ -6256,10 +6797,12 @@ impl Backend {
         if !problems.is_empty() {
             self.inner.note_error(format!(
                 "更新录制会话 {} 失败：{}",
-                proc.session_id,
+                target.session_id,
                 problems.join("；")
             ));
+            return false;
         }
+        true
     }
 
     /// Persist expiry of external BililiveRecorder WebHook sessions stuck in
@@ -6447,6 +6990,7 @@ impl Backend {
         if !lock(&self.inner.ffmpeg_rooms).iter().any(|r| r.room_id == room_id) {
             return Err(format!("录制池中没有直播间 {room_id}"));
         }
+        let _monitor = lock(&self.inner.monitor_transition_lock);
         let previous_mode = self.room_monitor_mode(room_id);
         // Auto (re-)enables automatic monitoring: clear the skip marker and
         // barrier. Manual/Off keep any existing marker (Manual has no auto
@@ -6456,7 +7000,21 @@ impl Backend {
         } else {
             self.room_monitor_state(room_id).1
         };
-        self.persist_room_monitor_state(room_id, mode, skip.as_ref())?;
+        // Clear stale poll cache BEFORE the new mode is published: a tick must
+        // not auto-start from a live observation taken before an Off→Auto /
+        // Manual→Auto transition. A fresh poll + live-start transition is
+        // required. (Holding the monitor transition lock keeps the clear and
+        // the mode publish atomic w.r.t. start gates.)
+        if (mode == recording::MonitorMode::Auto
+            && previous_mode != recording::MonitorMode::Auto)
+            || (previous_mode == recording::MonitorMode::Off
+                && mode != recording::MonitorMode::Off)
+        {
+            lock(&self.inner.room_cache).remove(&room_id);
+            lock(&self.inner.room_last_poll).remove(&room_id);
+            self.set_offline_streak(room_id, 0);
+        }
+        self.persist_room_monitor_state_locked(room_id, mode, skip.as_ref())?;
         match mode {
             recording::MonitorMode::Auto => {
                 lock(&self.inner.ffmpeg_manual_stop).remove(&room_id);
@@ -6471,14 +7029,6 @@ impl Backend {
                 lock(&self.inner.room_last_poll).remove(&room_id);
                 self.set_offline_streak(room_id, 0);
             }
-        }
-        if previous_mode == recording::MonitorMode::Off && mode != recording::MonitorMode::Off {
-            // The cache may be stale from before monitoring was stopped. Require
-            // a fresh poll (and a fresh live-start transition) before this room
-            // can be treated as live again.
-            lock(&self.inner.room_cache).remove(&room_id);
-            lock(&self.inner.room_last_poll).remove(&room_id);
-            self.set_offline_streak(room_id, 0);
         }
         self.ffmpeg_update_cached();
         self.refresh_stopped_room_view(room_id);
@@ -6499,6 +7049,7 @@ impl Backend {
                 "录制房间池中没有直播间 {room_id} 的可持久化记录，无法跳过本场"
             ));
         }
+        let _monitor = lock(&self.inner.monitor_transition_lock);
         let (mode, _) = self.room_monitor_state(room_id);
         if mode != recording::MonitorMode::Auto {
             return Err("只有自动监控的直播间可以跳过本场".into());
@@ -6512,6 +7063,14 @@ impl Backend {
         if lock(&self.inner.ffmpeg_active).contains_key(&room_id) {
             return Err("正在录制，请使用停止录制".into());
         }
+        // An explicit manual start is the user's latest intent: never cancel it
+        // from the skip action (the user can stop it explicitly instead).
+        if lock(&self.inner.start_reservations)
+            .get(&room_id)
+            .is_some_and(|reservation| reservation.manual)
+        {
+            return Err("直播间正在手动开始录制，请先停止或等待启动完成后再跳过本场".into());
+        }
         let marker = recording::SkipMarker::for_live(&info, now());
         // Install the barrier BEFORE cancelling/committing so a start already
         // past its checks cannot create a runtime, then cancel any in-flight
@@ -6519,11 +7078,27 @@ impl Backend {
         let had_barrier = lock(&self.inner.ffmpeg_manual_stop).contains_key(&room_id);
         lock(&self.inner.ffmpeg_manual_stop).insert(room_id, ());
         self.cancel_start(room_id);
-        if let Err(err) = self.persist_room_monitor_state(room_id, mode, Some(&marker)) {
+        // Skip-only + conditional on the still-Auto mode (never rewrite mode).
+        let applied = match self.persist_room_skip_marker(
+            room_id,
+            Some(&marker),
+            Some(recording::MonitorMode::Auto),
+            None,
+            true,
+        ) {
+            Ok(applied) => applied,
+            Err(err) => {
+                if !had_barrier {
+                    lock(&self.inner.ffmpeg_manual_stop).remove(&room_id);
+                }
+                return Err(err);
+            }
+        };
+        if !applied {
             if !had_barrier {
                 lock(&self.inner.ffmpeg_manual_stop).remove(&room_id);
             }
-            return Err(err);
+            return Err("直播间监控状态已变化，未跳过本场".into());
         }
         self.clear_pre_start_fallback(room_id);
         self.set_offline_streak(room_id, 0);
@@ -6539,8 +7114,8 @@ impl Backend {
                 "录制房间池中没有直播间 {room_id} 的可持久化记录，无法恢复本场"
             ));
         }
-        let (mode, _) = self.room_monitor_state(room_id);
-        self.persist_room_monitor_state(room_id, mode, None)?;
+        // Skip-only: clearing a marker must never rewrite the monitoring mode.
+        self.persist_room_skip_marker(room_id, None, None, None, true)?;
         lock(&self.inner.ffmpeg_manual_stop).remove(&room_id);
         self.set_offline_streak(room_id, 0);
         self.ffmpeg_update_cached();
@@ -6615,6 +7190,7 @@ impl Backend {
         let had_manual_stop = lock(&self.inner.ffmpeg_manual_stop).contains_key(&room_id);
         lock(&self.inner.ffmpeg_manual_stop).insert(room_id, ());
         let cancelled_pending = self.cancel_start(room_id);
+        let monitor_mode_before_stop = self.room_monitor_mode(room_id);
         let stopped_active = self.ffmpeg_stop_active(Some(room_id));
         if stopped_active == 0 && !cancelled_pending {
             if !had_manual_stop {
@@ -6627,7 +7203,6 @@ impl Backend {
         // unknown) together with the in-memory stop barrier. It clears on a new
         // broadcast, confirmed offline, an explicit manual start, or when Auto
         // monitoring is (re-)enabled. The monitoring mode itself is unchanged.
-        let (mode, _) = self.room_monitor_state(room_id);
         let marker = lock(&self.inner.room_cache)
             .get(&room_id)
             .cloned()
@@ -6636,17 +7211,39 @@ impl Backend {
                 live_started_at: None,
                 skipped_at: now(),
             });
-        if self.store_has_room(room_id) {
-            if let Err(err) = self.persist_room_monitor_state(room_id, mode, Some(&marker)) {
-                self.inner.note_error(format!(
-                    "直播间 {room_id} 已停止录制，但保存本场跳过标记失败：{err}"
-                ));
+        // Skip-only and conditional on the mode observed before the blocking
+        // stop: if the user switched to Auto meanwhile, that newer choice wins
+        // and no marker may be written over it.
+        let persist_error = if self.store_has_room(room_id) {
+            match self.persist_room_skip_marker(
+                room_id,
+                Some(&marker),
+                Some(monitor_mode_before_stop),
+                None,
+                true,
+            ) {
+                Ok(applied) => {
+                    if !applied {
+                        self.inner.note_error(format!(
+                            "直播间 {room_id} 已停止录制；期间监控模式已变化，未写入本场跳过标记"
+                        ));
+                    }
+                    None
+                }
+                Err(err) => Some(err),
             }
-        }
+        } else {
+            None
+        };
         self.set_offline_streak(room_id, 0);
         self.clear_pre_start_fallback(room_id);
         self.ffmpeg_update_cached();
         self.inner.bump();
+        if let Some(err) = persist_error {
+            return Err(format!(
+                "直播间 {room_id} 已停止录制，但保存本场跳过标记失败：{err}"
+            ));
+        }
         Ok(())
     }
 
@@ -8359,8 +8956,14 @@ impl Inner {
     /// `event_type`, `room_id`); the full event (including its `raw` payload)
     /// stays in memory for subscribers and is never written by this pipeline.
     /// A ledger persist error is a backend warning: the event is still
-    /// accepted in memory and published. A failed domain save is likewise only
-    /// a warning and never drops the event from notifications/automation.
+    /// accepted in memory and published. A failed BililiveRecorder domain
+    /// mapping/save is different: the recording domain is the only history
+    /// store for that provider, so the error is returned BEFORE the event is
+    /// marked seen. The provider's retry is then processed normally instead of
+    /// being swallowed as a duplicate; mapping is idempotent, so a retry after
+    /// a failed save cannot duplicate rows. The other providers (DDTV,
+    /// oneLiveRec, blrec, custom) never touch the domain store and are
+    /// unaffected.
     ///
     /// Automation is an EventHub subscriber (`run_rules_for_event`) and keeps
     /// its own `automation_paused` gate, so DDTV/oneLiveRec events follow the
@@ -8430,10 +9033,15 @@ impl Inner {
                 self.bump();
             }
             if let Some(err) = domain_error {
-                // The domain store is additive during migration. A bad domain
-                // write must not drop the provider's event from legacy history
-                // and automation; surface it as a backend warning instead.
-                self.note_error(err);
+                // Do not mark this event seen in the idempotency ledger and do
+                // not publish it: the recording domain is the only history for
+                // BililiveRecorder, so silently accepting would lose the
+                // recording forever once the provider stops retrying. Returning
+                // the error lets the provider retry; the mapping above is
+                // idempotent. (Zero domain changes without a store is not an
+                // error: degraded mode keeps the provider working.)
+                self.bump();
+                return Err(err);
             }
         }
         // Re-check and record acceptance under one lock: the WebHook thread and
@@ -14033,6 +14641,60 @@ mod tests {
     }
 
     #[test]
+    fn bililive_domain_mapping_failure_does_not_mark_the_event_seen_and_retry_succeeds() {
+        let (b, dir) = backend();
+        let emitted = capture_events(&b);
+        // Make the next recording-store save fail validation (duplicate rooms).
+        {
+            let mut guard = lock(&b.inner.recording_store);
+            let store = guard.as_mut().unwrap();
+            store.rooms.push(recording::Room::new(9997, true, now()));
+            store.rooms.push(recording::Room::new(9997, true, now()));
+        }
+        let payload = ledger_test_payload("evt-domain-retry", 5440, "5440/domain-retry.flv");
+        let error = b
+            .inner
+            .clone()
+            .ingest_webhook(crate::webhook::WEBHOOK_PATH, payload.clone())
+            .expect_err("a failed domain save must be reported to the provider");
+        assert!(error.contains("录播姬"), "unexpected error: {error}");
+        assert!(
+            !lock(&b.inner.webhook_ledger).is_seen("bililive_recorder", "evt-domain-retry"),
+            "a mapping/save failure must not permanently mark the event seen"
+        );
+        assert!(emitted.lock().unwrap().is_empty(), "the failed event is not published");
+        assert!(b.snapshot().recording.sessions.is_empty());
+
+        // Repair the store; the provider's retry must be accepted and mapped.
+        {
+            let mut guard = lock(&b.inner.recording_store);
+            guard.as_mut().unwrap().rooms.retain(|room| room.room_id != 9997);
+        }
+        let message = b
+            .inner
+            .clone()
+            .ingest_webhook(crate::webhook::WEBHOOK_PATH, payload.clone())
+            .expect("retry after repair");
+        assert_eq!(message, "事件已接收");
+        assert!(lock(&b.inner.webhook_ledger).is_seen("bililive_recorder", "evt-domain-retry"));
+        assert_eq!(emitted.lock().unwrap().len(), 1, "the retried event is published exactly once");
+        let snap = b.snapshot();
+        assert_eq!(snap.recording.sessions.len(), 1, "the retry maps the recording exactly once");
+        assert!(snap.recording.validate().is_empty(), "{:?}", snap.recording.validate());
+        // Once durably accepted, redelivery is an ordinary duplicate again.
+        let again = b
+            .inner
+            .clone()
+            .ingest_webhook(crate::webhook::WEBHOOK_PATH, payload)
+            .unwrap();
+        assert!(again.contains("重复"), "{again}");
+        assert_eq!(emitted.lock().unwrap().len(), 1);
+        assert_eq!(b.snapshot().recording.sessions.len(), 1);
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn embedded_case_variant_paths_dedupe_media_rows_and_anchor_from_callback() {
         if !cfg!(windows) {
             return;
@@ -14097,6 +14759,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
     fn corrupt_ledger_is_backed_up_warned_and_does_not_block_ingest() {
         let (b, dir) = backend();
         b.shutdown();
@@ -14441,13 +15104,25 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    fn ledger_write_failure_warns_but_never_blocks_ingest() {
+    #[test]
+    fn unreadable_ledger_is_preserved_and_ingest_keeps_working() {
         let (b, dir) = backend();
         b.shutdown();
         drop(b);
-        // A directory in place of the ledger file makes both load and save fail.
+        // A directory in place of the ledger file makes load hit an I/O error.
         std::fs::create_dir_all(dir.join(crate::webhook_ledger::LEDGER_FILE)).unwrap();
         let b = Backend::open(&dir).unwrap();
+        // Startup preserved the unreadable path (moved aside) so the next save
+        // cannot silently replace it.
+        let preserved: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("webhook-ledger.json.corrupt-"))
+            .collect();
+        assert_eq!(preserved.len(), 1, "{preserved:?}");
+        let load_warning = b.snapshot().state_error.unwrap_or_default();
+        assert!(load_warning.contains("无法读取 WebHook 幂等账本"), "{load_warning}");
         let emitted = capture_events(&b);
         let payload = ledger_test_payload("evt-ledger-io", 5440, "5440/ledger-io.flv");
         let message = b
@@ -14458,8 +15133,8 @@ mod tests {
         assert_eq!(message, "事件已接收", "ledger I/O must not block ingest");
         assert_eq!(emitted.lock().unwrap().len(), 1, "the event is still published");
         assert!(lock(&b.inner.webhook_ledger).is_seen("bililive_recorder", "evt-ledger-io"));
-        let error = b.snapshot().state_error.unwrap_or_default();
-        assert!(error.contains("保存 WebHook 幂等账本失败"), "unexpected state_error: {error}");
+        // The ledger path is now free, so the event is durably recorded.
+        assert!(dir.join(crate::webhook_ledger::LEDGER_FILE).is_file());
         // In-memory dedupe still prevents a second publish in this process.
         let again = b
             .inner
@@ -15277,6 +15952,220 @@ mod tests {
     }
 
     #[test]
+    fn off_single_file_anchor_uses_file_creation_when_created_after_attempt_start() {
+        let (b, dir) = backend();
+        enable_danmaku(&b, |_| {});
+        let records = dir.join("off-deferred-anchor");
+        let room_dir = records.join("6712");
+        std::fs::create_dir_all(&room_dir).unwrap();
+        let video = room_dir.join("late.flv");
+        let started = now();
+        let (attempt_id, media_id) = b
+            .recording_begin_ffmpeg_attempt(
+                6712, "dm-off-late", &video, Some(&video), &records, "主播", "标题",
+                recording::AttemptTrigger::Manual, started, RecorderEngine::Ffmpeg,
+                RecorderEngine::Ffmpeg, None,
+            )
+            .unwrap();
+        let initial = b.snapshot();
+        let binding0 = initial
+            .recording
+            .danmaku_bindings
+            .iter()
+            .find(|binding| binding.video_media_id == media_id)
+            .expect("H4: the durable binding row still exists from attempt start")
+            .clone();
+        assert_eq!(binding0.state, recording::DanmakuBindingState::Open);
+        let temp = PathBuf::from(binding0.temp_path.clone().unwrap());
+        assert!(!video.exists(), "fixture: the output file does not exist at attempt start");
+        assert!(
+            !temp.exists(),
+            "the actor open (and its temp XML) is deferred until the file exists"
+        );
+        // The recorder creates the file noticeably after the attempt started.
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        std::fs::write(&video, vec![9u8; 64]).unwrap();
+        let created_ms = std::fs::metadata(&video)
+            .unwrap()
+            .created()
+            .map(|time| chrono::DateTime::<chrono::Utc>::from(time).timestamp_millis())
+            .expect("fixture filesystem provides a creation time");
+        assert!(created_ms > started.timestamp_millis(), "fixture: file created after attempt start");
+
+        // First non-empty bytes: the tick path re-anchors and opens the actor.
+        b.recording_mark_ffmpeg_writing(&media_id);
+        let snap = b.snapshot();
+        let binding = snap
+            .recording
+            .danmaku_bindings
+            .iter()
+            .find(|binding| binding.video_media_id == media_id)
+            .unwrap()
+            .clone();
+        assert_eq!(
+            binding.anchor_quality,
+            recording::DanmakuAnchorQuality::FileCreation,
+            "the anchor comes from file creation"
+        );
+        assert_eq!(
+            binding.anchor_unix_ms, created_ms,
+            "recording_start_time_ms must be the file creation time, not the attempt start"
+        );
+        assert!(binding.anchor_unix_ms > started.timestamp_millis());
+        assert!(temp.is_file(), "temp XML exists once the file is observed");
+
+        let recv_tick = bililiveloom_danmaku::host_tick_ms();
+        assert!(crate::danmaku_binding::push_transport_event(
+            &b.inner,
+            "dm-off-late",
+            danmaku_chat_event(recv_tick, "late-row"),
+        ));
+        crate::danmaku_binding::tick_active_sessions(&b.inner);
+        let proc = danmaku_proc(
+            &attempt_id, "dm-off-late", 6712, &records, &video, &media_id,
+            RecorderEngine::Ffmpeg, RecorderSegmentMode::Off, started, None,
+        );
+        b.recording_finish_ffmpeg_attempt(&proc, false, true);
+        let text = std::fs::read_to_string(video.with_extension("xml")).unwrap();
+        assert!(
+            text.contains(&format!("recording_start_time_ms=\"{created_ms}\"")),
+            "XML root must carry the file-creation anchor: {text}"
+        );
+        assert_eq!(
+            first_danmaku_row_offset(&text),
+            expected_offset_ms(recv_tick.saturating_sub(binding.anchor_tick_ms)),
+            "row offset must be relative to the re-anchored (file creation) tick: {text}"
+        );
+        let snap = b.snapshot();
+        assert_eq!(
+            snap.recording.attempts.iter().find(|a| a.id == attempt_id).unwrap().state,
+            recording::AttemptState::Completed
+        );
+        assert!(snap.recording.validate().is_empty(), "{:?}", snap.recording.validate());
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finish_stays_retryable_when_terminal_xml_record_saves_keep_failing() {
+        let (b, dir) = backend();
+        enable_danmaku(&b, |_| {});
+        let (attempt_id, media_id, video, records) =
+            begin_danmaku_attempt(&b, &dir, 6713, "dm-finish-retry", RecorderEngine::Ffmpeg);
+        let anchor = b.snapshot().recording.danmaku_bindings[0].anchor_tick_ms;
+        assert!(crate::danmaku_binding::push_transport_event(
+            &b.inner,
+            "dm-finish-retry",
+            danmaku_chat_event(anchor + 300, "retry-finish-row"),
+        ));
+        crate::danmaku_binding::tick_active_sessions(&b.inner);
+        let events: Arc<Mutex<Vec<crate::events::DanmakuFileClosed>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = events.clone();
+        let sub = b.subscribe_events(move |event| {
+            if let LoomEvent::Danmaku(closed) = event {
+                sink.lock().unwrap().push(closed.clone());
+            }
+        });
+        close_video_row(&b, &media_id, 64);
+        // Every drained terminal-record store write fails through the close and
+        // finish paths (simulating a transiently failing/rejecting store).
+        crate::danmaku_binding::fail_next_record_applies(&b.inner, 32);
+        crate::danmaku_binding::close_binding_for_video(&b.inner, &media_id, true);
+        let proc = danmaku_proc(
+            &attempt_id, "dm-finish-retry", 6713, &records, &video, &media_id,
+            RecorderEngine::Ffmpeg, RecorderSegmentMode::Off, now(), None,
+        );
+        assert!(
+            !b.recording_finish_ffmpeg_attempt(&proc, false, true),
+            "a finish with unsaved terminal records must not report completion"
+        );
+        let snap = b.snapshot();
+        let attempt = snap.recording.attempts.iter().find(|a| a.id == attempt_id).unwrap();
+        assert_ne!(
+            attempt.state,
+            recording::AttemptState::Completed,
+            "the attempt must not wedge as Completed while XML records are unsaved"
+        );
+        let binding = snap
+            .recording
+            .danmaku_bindings
+            .iter()
+            .find(|binding| binding.video_media_id == media_id)
+            .unwrap();
+        assert!(!binding.state.is_terminal(), "the terminal record is still pending");
+        assert!(events.lock().unwrap().is_empty(), "no event before the terminal state is saved");
+        assert!(!lock(&b.inner.pending_terminal_records).is_empty(), "records are retained after stop_session");
+        assert!(snap.recording.validate().is_empty(), "{:?}", snap.recording.validate());
+        // The runtime was already removed by stop_session, yet the pending
+        // record and the queued finish survive and recover on the next retry.
+        assert!(crate::danmaku_binding::active_session_ids(&b.inner).is_empty());
+        crate::danmaku_binding::fail_next_record_applies(&b.inner, 0);
+        b.retry_pending_finishes();
+        let snap = b.snapshot();
+        assert_eq!(
+            snap.recording.attempts.iter().find(|a| a.id == attempt_id).unwrap().state,
+            recording::AttemptState::Completed
+        );
+        let binding = snap
+            .recording
+            .danmaku_bindings
+            .iter()
+            .find(|binding| binding.video_media_id == media_id)
+            .unwrap();
+        assert_eq!(binding.state, recording::DanmakuBindingState::Sealed);
+        assert_eq!(binding.rows, 1);
+        assert!(video.with_extension("xml").is_file());
+        let recorded = events.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 1, "the terminal event is published once after recovery");
+        assert_eq!(recorded[0].state, recording::DanmakuBindingState::Sealed);
+        assert!(lock(&b.inner.pending_terminal_records).is_empty());
+        assert!(lock(&b.inner.pending_finishes).is_empty());
+        assert!(snap.recording.validate().is_empty(), "{:?}", snap.recording.validate());
+        b.unsubscribe_events(sub);
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn danmaku_actor_spawn_failure_turns_the_session_into_a_completable_non_danmaku_one() {
+        let (b, dir) = backend();
+        enable_danmaku(&b, |_| {});
+        // Force the same path as a failed actor-thread spawn in `start_session`.
+        b.inner.fail_danmaku_actor_spawn.store(true, Ordering::SeqCst);
+        let (attempt_id, media_id, video, records) =
+            begin_danmaku_attempt(&b, &dir, 6714, "dm-spawn-fail", RecorderEngine::Ffmpeg);
+        let snap = b.snapshot();
+        let session = snap.recording.sessions.iter().find(|s| s.id == "dm-spawn-fail").unwrap();
+        assert_eq!(session.danmaku_session, None, "M4: the session is converted to non-danmaku");
+        assert!(snap.recording.danmaku_sessions.is_empty());
+        assert!(snap.recording.danmaku_bindings.is_empty());
+        assert!(crate::danmaku_binding::active_session_ids(&b.inner).is_empty());
+        let proc = danmaku_proc(
+            &attempt_id, "dm-spawn-fail", 6714, &records, &video, &media_id,
+            RecorderEngine::Ffmpeg, RecorderSegmentMode::Off, now(), None,
+        );
+        assert!(b.recording_finish_ffmpeg_attempt(&proc, false, true));
+        let snap = b.snapshot();
+        assert_eq!(
+            snap.recording.attempts.iter().find(|a| a.id == attempt_id).unwrap().state,
+            recording::AttemptState::Completed,
+            "M4: the attempt must still be completable"
+        );
+        assert_eq!(
+            snap.recording.sessions.iter().find(|s| s.id == "dm-spawn-fail").unwrap().state,
+            recording::LiveSessionState::Ended
+        );
+        assert!(snap.recording.validate().is_empty(), "{:?}", snap.recording.validate());
+        assert!(
+            !video.with_extension("xml").exists(),
+            "no danmaku runtime means no XML (the session behaves as danmaku-off)"
+        );
+        b.inner.fail_danmaku_actor_spawn.store(false, Ordering::SeqCst);
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn m2_drained_terminal_record_survives_a_failed_store_write_and_is_retried() {
         let (b, dir) = backend();
         enable_danmaku(&b, |_| {});
@@ -15836,6 +16725,9 @@ mod tests {
         let err = b.skip_current_live(7707).unwrap_err();
         assert!(err.contains("自动监控"), "{err}");
         b.set_room_monitor_mode(7707, recording::MonitorMode::Auto).unwrap();
+        // Entering Auto deliberately discards the stale poll cache; restore a
+        // fresh observation for the skip test below.
+        lock(&b.inner.room_cache).insert(7707, live_poll_info(7707, Some(live_start)));
 
         b.skip_current_live(7707).unwrap();
         {
@@ -15880,6 +16772,211 @@ mod tests {
         lock(&b.inner.room_cache).remove(&7707);
         let err = b.skip_current_live(7707).unwrap_err();
         assert!(err.contains("未开播"), "{err}");
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_skip_clear_cannot_resurrect_auto_over_a_newer_mode_choice() {
+        let (b, dir) = backend();
+        add_live_room(&b, 7710, Some(RecorderEngine::Ffmpeg), true);
+        let live_start = now() - chrono::Duration::minutes(10);
+        lock(&b.inner.room_cache).get_mut(&7710).unwrap().live_started_at = Some(live_start);
+        b.skip_current_live(7710).unwrap();
+        let marker = b
+            .snapshot()
+            .recording
+            .rooms
+            .iter()
+            .find(|room| room.room_id == 7710)
+            .unwrap()
+            .skip_live
+            .clone()
+            .unwrap();
+        // The user leaves Auto before the tick's poll-driven clear is applied.
+        b.set_room_monitor_mode(7710, recording::MonitorMode::Off).unwrap();
+        // What a stale tick would do: clear the skip ONLY, conditional on the
+        // state it observed (Auto + this marker). It must be a no-op now.
+        let applied = b
+            .persist_room_skip_marker(
+                7710,
+                None,
+                Some(recording::MonitorMode::Auto),
+                Some(&marker),
+                false,
+            )
+            .unwrap();
+        assert!(!applied, "a stale tick must not clear/rewrite state after a mode change");
+        let snap = b.snapshot();
+        let room = snap.recording.rooms.iter().find(|room| room.room_id == 7710).unwrap();
+        assert_eq!(room.effective_monitor_mode(), recording::MonitorMode::Off);
+        assert_eq!(room.skip_live, Some(marker), "the marker survives until the user resumes");
+        let mirror: Vec<FfmpegManagedRoom> = read_json_or_default(&ffmpeg_rooms_path(&dir));
+        let mirror_room = mirror.iter().find(|room| room.room_id == 7710).unwrap();
+        assert!(!mirror_room.auto_record, "the mirror must not be rewritten as Auto");
+        assert_eq!(mirror_room.monitor_mode, Some(recording::MonitorMode::Off));
+
+        // Clearing the skip marker explicitly is skip-only too: it must never
+        // change Off back to Auto.
+        b.clear_skip_current_live(7710).unwrap();
+        let snap = b.snapshot();
+        let room = snap.recording.rooms.iter().find(|room| room.room_id == 7710).unwrap();
+        assert!(room.skip_live.is_none());
+        assert_eq!(room.effective_monitor_mode(), recording::MonitorMode::Off);
+        assert!(snap.recording.attempts.iter().all(|attempt| attempt.room_id != 7710));
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mode_switch_during_automatic_start_preparation_wins_and_stale_generation_is_rejected() {
+        let (b, dir) = backend();
+        let mut settings = b.snapshot().settings;
+        settings.ffmpeg_path = fake_recorder_binary().to_string_lossy().into_owned();
+        b.save_settings(settings).unwrap();
+        add_live_room(&b, 7711, Some(RecorderEngine::Ffmpeg), true);
+        install_play_info_seam(&b);
+        let gate = StartProbe::new();
+        *lock(&b.inner.test_start_gate) = Some(gate.clone());
+        let b2 = b.clone();
+        let handle = thread::spawn(move || {
+            b2.ffmpeg_start_recording(7711, recording::AttemptTrigger::Auto)
+        });
+        gate.wait_entered();
+        // The user switches to Off while the automatic start is blocked in
+        // stream selection; the reservation is cancelled and commit must not
+        // insert a runtime even after preparation completes.
+        b.set_room_monitor_mode(7711, recording::MonitorMode::Off).unwrap();
+        gate.release();
+        let _ = handle.join().unwrap();
+        *lock(&b.inner.test_start_gate) = None;
+        assert!(!lock(&b.inner.ffmpeg_active).contains_key(&7711));
+        let snap = b.snapshot();
+        assert!(snap.recording.attempts.iter().all(|attempt| attempt.room_id != 7711));
+        assert!(snap.recording.sessions.is_empty());
+        assert_eq!(b.room_monitor_mode(7711), recording::MonitorMode::Off);
+
+        // Off→Auto clears the stale poll cache and bumps the monitor
+        // generation; an automatic start approved before that transition is
+        // refused even though the mode is Auto again.
+        b.set_room_monitor_mode(7711, recording::MonitorMode::Auto).unwrap();
+        assert!(
+            lock(&b.inner.room_cache).get(&7711).is_none(),
+            "entering Auto must discard the pre-transition live cache"
+        );
+        let stale_generation = b.monitor_generation(7711) - 1;
+        // Provide a fresh live observation, then try the stale approval.
+        lock(&b.inner.room_cache)
+            .insert(7711, live_poll_info(7711, Some(now())));
+        assert!(b.https_retry_auto_gate_allows(7711));
+        let _ = b
+            .ffmpeg_start_recording_checked(
+                7711,
+                recording::AttemptTrigger::Auto,
+                Some(stale_generation),
+            )
+            .unwrap();
+        assert!(
+            !lock(&b.inner.ffmpeg_active).contains_key(&7711),
+            "a stale monitor generation must not start"
+        );
+        // The current generation is accepted.
+        let current = b.monitor_generation(7711);
+        b.ffmpeg_start_recording_checked(
+            7711,
+            recording::AttemptTrigger::Auto,
+            Some(current),
+        )
+        .unwrap();
+        assert!(lock(&b.inner.ffmpeg_active).contains_key(&7711));
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn runtime_fallback_reservation_is_protected_from_mode_leave_but_auto_is_cancelled() {
+        let (b, dir) = backend();
+        add_live_room(&b, 7712, Some(RecorderEngine::Ffmpeg), true);
+        add_live_room(&b, 7713, Some(RecorderEngine::Ffmpeg), true);
+        // A runtime fallback continuing an active chain (non-manual, fallback).
+        let fallback = b.begin_start_protected(7712, false, true).unwrap();
+        // An ordinary automatic start reservation.
+        let automatic = b.begin_start(7713, false).unwrap();
+        b.set_room_monitor_mode(7712, recording::MonitorMode::Off).unwrap();
+        b.set_room_monitor_mode(7713, recording::MonitorMode::Off).unwrap();
+        assert!(
+            !fallback.is_cancelled(),
+            "Auto→Off must not cancel the in-flight runtime fallback of the active chain"
+        );
+        assert!(
+            automatic.is_cancelled(),
+            "Auto→Off still cancels an ordinary automatic start preparation"
+        );
+        // Stop/skip still cancels the protected fallback.
+        assert!(b.cancel_start(7712));
+        assert!(fallback.is_cancelled());
+        drop(fallback);
+        drop(automatic);
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn https_retry_gate_obeys_auto_live_skip_and_stop_barrier() {
+        let (b, dir) = backend();
+        add_live_room(&b, 7714, Some(RecorderEngine::Ffmpeg), true);
+        lock(&b.inner.room_cache)
+            .insert(7714, live_poll_info(7714, Some(now())));
+        assert!(b.https_retry_auto_gate_allows(7714));
+        // Off/Manual never allow a new LiveSession retry.
+        b.set_room_monitor_mode(7714, recording::MonitorMode::Manual).unwrap();
+        lock(&b.inner.room_cache)
+            .insert(7714, live_poll_info(7714, Some(now())));
+        assert!(!b.https_retry_auto_gate_allows(7714));
+        b.set_room_monitor_mode(7714, recording::MonitorMode::Off).unwrap();
+        lock(&b.inner.room_cache)
+            .insert(7714, live_poll_info(7714, Some(now())));
+        assert!(!b.https_retry_auto_gate_allows(7714));
+        // Auto but not live: no retry from stale cache.
+        b.set_room_monitor_mode(7714, recording::MonitorMode::Auto).unwrap();
+        lock(&b.inner.room_cache).insert(
+            7714,
+            LiveRoomInfo { room_id: 7714, live_status: 0, ..Default::default() },
+        );
+        assert!(!b.https_retry_auto_gate_allows(7714));
+        // Live again, but a skip marker for this live blocks it.
+        let live_start = now();
+        lock(&b.inner.room_cache).insert(
+            7714,
+            live_poll_info(7714, Some(live_start)),
+        );
+        b.skip_current_live(7714).unwrap();
+        assert!(!b.https_retry_auto_gate_allows(7714));
+        b.clear_skip_current_live(7714).unwrap();
+        assert!(b.https_retry_auto_gate_allows(7714));
+        // A stop barrier blocks it too.
+        lock(&b.inner.ffmpeg_manual_stop).insert(7714, ());
+        assert!(!b.https_retry_auto_gate_allows(7714));
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_hydrates_a_store_only_room_into_the_managed_mirror() {
+        let (b, dir) = backend();
+        add_live_room(&b, 7715, Some(RecorderEngine::Ffmpeg), true);
+        // Remove the mirror file: the authoritative store still has the room.
+        b.shutdown();
+        let _ = std::fs::remove_file(ffmpeg_rooms_path(&dir));
+        drop(b);
+        let b = Backend::open(&dir).unwrap();
+        let mirror: Vec<FfmpegManagedRoom> = read_json_or_default(&ffmpeg_rooms_path(&dir));
+        let room = mirror.iter().find(|room| room.room_id == 7715);
+        assert!(room.is_some(), "store-only room must be hydrated into the mirror");
+        let room = room.unwrap();
+        assert_eq!(room.monitor_mode, Some(recording::MonitorMode::Auto));
+        assert!(room.auto_record);
+        assert!(b.snapshot().recording.rooms.iter().any(|room| room.room_id == 7715));
         b.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -15970,6 +17067,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
     fn one_offline_poll_keeps_skip_and_two_confirmed_offline_polls_clear_it() {
         let (b, dir) = backend();
         add_live_room(&b, 7708, Some(RecorderEngine::Ffmpeg), true);
@@ -16209,6 +17307,7 @@ mod tests {
                 token: 1,
                 cancelled: Arc::new(AtomicBool::new(false)),
                 manual: false,
+                fallback: false,
             },
         );
         b2.recover_split_intermediates(&settings2);

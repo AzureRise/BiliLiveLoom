@@ -54,12 +54,12 @@ use crate::recording_credentials::DanmakuCredentialLease;
 use bililiveloom_danmaku::{
     CoordinatorError, DanmakuCaptureOptions as CrateCaptureOptions, DanmakuCredentials,
     DanmakuEvent, DanmakuLiveSession, DanmakuSegmentActor, KindCounts, LiveAuthMode,
-    LiveSessionConfig, SegmentMediaProbe, SegmentOpen, SegmentOpened, SegmentXmlFailure,
-    SegmentXmlRecord, SegmentXmlState, SessionCaptureOptions, SessionStats, SessionSummary,
-    host_tick_ms, temp_xml_path_for, xml_path_for_video,
+    LiveDisconnectReason, LiveSessionConfig, SegmentMediaProbe, SegmentOpen, SegmentOpened,
+    SegmentXmlFailure, SegmentXmlRecord, SegmentXmlState, SessionCaptureOptions, SessionStats,
+    SessionSummary, host_tick_ms, temp_xml_path_for, xml_path_for_video,
 };
 use chrono::{DateTime, TimeZone, Utc};
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
@@ -229,10 +229,18 @@ pub(crate) struct DanmakuRuntime {
     actor_failure: Mutex<Option<String>>,
     last_persist: Mutex<LastPersist>,
     /// Terminal XML records already drained from the actor whose store update
-    /// failed (for example a transient save/validation error). They are retried
-    /// on later dispatcher passes and never silently lost or turned into a
-    /// generic failure.
-    unsaved_records: Mutex<Vec<SegmentXmlRecord>>,
+    /// failed (for example a transient save/validation error). They now live in
+    /// the backend-level queue (`Inner::pending_terminal_records`) so they
+    /// survive this runtime's removal by `stop_session`; retried by dispatcher
+    /// passes, finish/stop paths and the supervisor tick. Never silently lost
+    /// or turned into a generic failure while the queue has capacity.
+    ///
+    /// Binding ids that have a durable binding row + XML media row but whose
+    /// actor `SegmentOpen` is still deferred (the Off/single-file file did not
+    /// exist yet when the attempt was recorded, so no honest anchor was
+    /// available). The anchor is fixed and the actor opened at file creation /
+    /// first non-empty bytes, or by close/finish before accepting.
+    unopened: Mutex<HashSet<String>>,
 }
 
 #[derive(Default)]
@@ -341,6 +349,27 @@ fn record_failure_text(failure: Option<&SegmentXmlFailure>) -> String {
     }
 }
 
+/// Fixed, non-secret category persisted in `DanmakuSession.last_error` for a
+/// transport error.
+///
+/// A `LiveDisconnectReason` may carry a server-controlled message (for example
+/// the `message` field of a `getDanmuInfo` error body). A malicious or
+/// compromised API could reflect the `Cookie` header in that text, so the
+/// persisted row never stores it verbatim: only a fixed category, plus the
+/// numeric auth code (which is not free-form text), is kept. Full diagnostics
+/// stay in-memory/console error state, never in the recording store.
+fn persisted_transport_error(error: &LiveDisconnectReason) -> String {
+    match error {
+        LiveDisconnectReason::Connection(_) => "connection_error".to_string(),
+        LiveDisconnectReason::Token(_) => "token_error".to_string(),
+        LiveDisconnectReason::AuthRejected { code } => format!("auth_rejected:{code}"),
+        LiveDisconnectReason::Protocol(_) => "protocol_error".to_string(),
+        LiveDisconnectReason::UpstreamClosed => "upstream_closed".to_string(),
+        LiveDisconnectReason::IdleTimeout => "idle_timeout".to_string(),
+        LiveDisconnectReason::Internal(_) => "internal_error".to_string(),
+    }
+}
+
 fn unix_ms_to_datetime(ms: i64) -> Option<DateTime<Utc>> {
     Utc.timestamp_millis_opt(ms).single()
 }
@@ -406,15 +435,6 @@ impl DanmakuRuntime {
         response.recv().map_err(|_| CoordinatorError::ActorStopped)
     }
 
-    /// True when a drained terminal record for `binding_id` is waiting for a
-    /// successful store write. Callers must not overwrite such a binding with
-    /// a generic failure; the dispatcher retries the apply on later passes.
-    fn has_pending_terminal_record(&self, binding_id: &str) -> bool {
-        lock(&self.unsaved_records)
-            .iter()
-            .any(|record| record.binding_id == binding_id)
-    }
-
     /// Record an actor/transport failure once (visible through `state_error`
     /// and the session `last_error`).
     fn note_actor_failure(&self, inner: &Arc<Inner>, message: String) {
@@ -450,7 +470,11 @@ impl DanmakuRuntime {
             bililiveloom_danmaku::LiveSessionState::Reconnecting => DanmakuSessionState::Reconnecting,
             bililiveloom_danmaku::LiveSessionState::Stopped => DanmakuSessionState::Stopped,
         };
-        let last_error = status.last_error.as_ref().map(|err| err.to_string());
+        // Only the fixed category is persisted; see `persisted_transport_error`.
+        let last_error = status
+            .last_error
+            .as_ref()
+            .map(persisted_transport_error);
         let reported_auth = match status.auth_mode {
             LiveAuthMode::Anonymous => DanmakuAuthMode::Anonymous,
             LiveAuthMode::Authenticated => DanmakuAuthMode::Authenticated,
@@ -622,16 +646,31 @@ pub(crate) fn start_session(
     lease: DanmakuCredentialLease,
 ) {
     let options = SessionCaptureOptions::new(room_id as u64, live_session_id, crate_options(&content));
-    let actor = match DanmakuSegmentActor::spawn(options.clone()) {
+    #[cfg(test)]
+    let forced_spawn_failure = inner.fail_danmaku_actor_spawn.load(Ordering::SeqCst);
+    #[cfg(not(test))]
+    let forced_spawn_failure = false;
+    let actor_result = if forced_spawn_failure {
+        Err("测试注入：无法启动弹幕分段线程".to_string())
+    } else {
+        DanmakuSegmentActor::spawn(options.clone()).map_err(|err| err.to_string())
+    };
+    let actor = match actor_result {
         Ok(actor) => Arc::new(actor),
         Err(err) => {
             let message = format!("无法启动弹幕分段线程：{err}");
-            mark_session_stopped(
+            // M4: without an actor there is no runtime and no segment can ever
+            // get a binding. Leaving the LiveSession linked to a stopped
+            // DanmakuSession would make every later Completed attempt fail the
+            // H4 validation (a video without a binding). Convert the session to
+            // a non-danmaku one instead: unlink it and drop the empty
+            // DanmakuSession row, so the recording behaves like danmaku-off and
+            // can complete without XML.
+            convert_session_to_non_danmaku(
                 inner,
                 live_session_id,
                 danmaku_session_id,
-                DanmakuSessionStopReason::WriterFailed,
-                Some(message.clone()),
+                &message,
             );
             inner.note_error(format!("直播间 {room_id}：{message}"));
             return;
@@ -652,7 +691,7 @@ pub(crate) fn start_session(
         stop_flag: AtomicBool::new(false),
         actor_failure: Mutex::new(None),
         last_persist: Mutex::new(LastPersist::default()),
-        unsaved_records: Mutex::new(Vec::new()),
+        unopened: Mutex::new(HashSet::new()),
     });
     // The dispatcher is the only thread that mutates the actor.
     let weak_inner = Arc::downgrade(inner);
@@ -916,6 +955,28 @@ fn handle_control(
 }
 
 impl DanmakuRuntime {
+    /// Add one drained terminal record to the backend-level retry queue. The
+    /// newest record for a binding replaces an older one; the queue is bounded
+    /// and an overflow drops the oldest record with a visible error rather than
+    /// growing without bound.
+    fn push_pending_record(inner: &Arc<Inner>, pending: &mut Vec<SegmentXmlRecord>, record: SegmentXmlRecord) {
+        if let Some(slot) = pending
+            .iter_mut()
+            .find(|existing| existing.binding_id == record.binding_id)
+        {
+            *slot = record;
+            return;
+        }
+        if pending.len() >= MAX_PENDING_TERMINAL_RECORDS {
+            let dropped = pending.remove(0);
+            inner.note_error(format!(
+                "弹幕终结记录待保存队列已满（{MAX_PENDING_TERMINAL_RECORDS}），丢弃最早的绑定 {} 的记录；请检查录制存储写入失败",
+                dropped.binding_id
+            ));
+        }
+        pending.push(record);
+    }
+
     /// Drain terminal records (writer failures from events/ticks or
     /// seal/accept outcomes) and checkpoint the actor counters. Only called
     /// from the dispatcher thread.
@@ -928,8 +989,12 @@ impl DanmakuRuntime {
             }
         };
         let stats = actor.stats().ok().map(|stats| self.stats_from(&stats));
-        let mut pending = lock(&self.unsaved_records);
-        pending.extend(drained);
+        // The queue lives on the backend so records survive this runtime's
+        // removal by `stop_session` and can be retried by the supervisor.
+        let mut pending = lock(&inner.pending_terminal_records);
+        for record in drained {
+            Self::push_pending_record(inner, &mut pending, record);
+        }
         if pending.is_empty() && stats.is_none() {
             return;
         }
@@ -941,6 +1006,44 @@ impl DanmakuRuntime {
             pending.clear();
         }
     }
+}
+
+/// Upper bound on drained terminal XML records waiting for a store write.
+const MAX_PENDING_TERMINAL_RECORDS: usize = 512;
+
+/// Retry every drained terminal XML record that is still waiting for a
+/// successful store write. One bounded pass per call; records stay queued when
+/// the store still rejects them. Called by the dispatcher, the finish/stop
+/// paths and the supervisor tick. Returns true when nothing remains pending
+/// (also true when there was nothing to do).
+pub(crate) fn flush_pending_records(inner: &Arc<Inner>) -> bool {
+    let mut pending = lock(&inner.pending_terminal_records);
+    if pending.is_empty() {
+        return true;
+    }
+    let records = pending.clone();
+    if apply_records(inner, "", &records, None) {
+        pending.clear();
+        true
+    } else {
+        false
+    }
+}
+
+/// Test seam: make the next `times` terminal-record store writes fail as if
+/// the filesystem/validation rejected them. Used to exercise retry paths.
+#[cfg(test)]
+pub(crate) fn fail_next_record_applies(inner: &Arc<Inner>, times: usize) {
+    inner.test_fail_record_applies.store(times, Ordering::SeqCst);
+}
+
+/// True when a drained terminal record for `binding_id` is waiting for a
+/// successful store write. Callers must not overwrite such a binding with a
+/// generic failure.
+fn has_pending_terminal_record(inner: &Arc<Inner>, binding_id: &str) -> bool {
+    lock(&inner.pending_terminal_records)
+        .iter()
+        .any(|record| record.binding_id == binding_id)
 }
 
 /// Mark one `DanmakuSession` row stopped when no live runtime exists for it
@@ -994,6 +1097,64 @@ fn mark_session_stopped(
     inner.bump();
 }
 
+/// Convert a LiveSession whose danmaku runtime could not be created into a
+/// normal non-danmaku session (M4): unlink the `DanmakuSession` from the
+/// LiveSession and remove its empty row in one store transaction. Any binding
+/// would mean the actor did run, so that (unexpected) case only marks the row
+/// stopped instead of destroying evidence.
+pub(crate) fn convert_session_to_non_danmaku(
+    inner: &Arc<Inner>,
+    live_session_id: &str,
+    danmaku_session_id: &str,
+    message: &str,
+) {
+    let has_bindings = lock(&inner.recording_store).as_ref().is_some_and(|store| {
+        store
+            .danmaku_bindings
+            .iter()
+            .any(|binding| binding.danmaku_session_id == danmaku_session_id)
+    });
+    if has_bindings {
+        mark_session_stopped(
+            inner,
+            live_session_id,
+            danmaku_session_id,
+            DanmakuSessionStopReason::WriterFailed,
+            Some(message.to_string()),
+        );
+        return;
+    }
+    let mut guard = lock(&inner.recording_store);
+    let Some(store) = guard.as_mut() else {
+        return;
+    };
+    let mut next = store.clone();
+    next.danmaku_sessions
+        .retain(|session| session.id != danmaku_session_id);
+    if let Some(session) = next
+        .sessions
+        .iter_mut()
+        .find(|session| session.id == live_session_id)
+    {
+        if session.danmaku_session.as_deref() == Some(danmaku_session_id) {
+            session.danmaku_session = None;
+        }
+    }
+    match next.save(&inner.data_dir) {
+        Ok(()) => {
+            *store = next;
+            drop(guard);
+            inner.bump();
+        }
+        Err(err) => {
+            drop(guard);
+            inner.note_error(format!(
+                "无法将弹幕会话降级为无弹幕会话：{err}"
+            ));
+        }
+    }
+}
+
 /// Resolve the current values needed to open a binding for a video media row.
 struct VideoBindingContext {
     session_id: String,
@@ -1003,8 +1164,11 @@ struct VideoBindingContext {
     video_path: PathBuf,
     relative_path: String,
     segment_index: Option<u32>,
-    video_opened_at: DateTime<Utc>,
-    already_bound: bool,
+    /// Existing binding for this video media row, if any.
+    existing_binding: Option<(String, DanmakuBindingState)>,
+    /// New opens are refused once the LiveSession/attempt is terminal.
+    session_terminal: bool,
+    attempt_terminal: bool,
 }
 
 fn video_binding_context(
@@ -1031,18 +1195,60 @@ fn video_binding_context(
         video_path: PathBuf::from(&media.path),
         relative_path: media.relative_path.clone(),
         segment_index: media.segment_index,
-        video_opened_at: media.opened_at,
-        already_bound: store
+        existing_binding: store
             .danmaku_bindings
             .iter()
-            .any(|binding| binding.video_media_id == video_media_id),
+            .find(|binding| binding.video_media_id == video_media_id)
+            .map(|binding| (binding.id.clone(), binding.state)),
+        session_terminal: session.state.is_terminal(),
+        attempt_terminal: attempt.state.is_terminal(),
     })
+}
+
+/// Resolve the best available anchor for a video segment.
+///
+/// An explicit callback/splitter timestamp always wins. Otherwise the
+/// validated file-creation time is used (`FileCreation`), and only when the
+/// filesystem cannot provide one does the first observation (`now`) become the
+/// anchor (`Observed`). The attempt start / media row's `opened_at` is never
+/// used as an anchor for an eagerly-created Off single-file row: the file is
+/// created later, so that would shift `recording_start_time_ms`/row `p[0]` by
+/// the file-open delay (R7/R14).
+fn resolve_anchor(
+    video_path: &Path,
+    opened_unix_ms: Option<i64>,
+    anchor_quality: DanmakuAnchorQuality,
+) -> (i64, DanmakuAnchorQuality) {
+    match opened_unix_ms {
+        Some(ms) => (ms, anchor_quality),
+        None => match file_created_unix_ms(video_path) {
+            Some(ms) => (ms, DanmakuAnchorQuality::FileCreation),
+            None => (Utc::now().timestamp_millis(), DanmakuAnchorQuality::Observed),
+        },
+    }
+}
+
+/// H1: derive the anchor tick from the anchor wall time so `recv_tick -
+/// anchor_tick` describes the same instant as the XML root's
+/// `recording_start_time_ms`.
+fn anchor_tick_for(anchor_unix_ms: i64, observation_unix_ms: i64, observation_tick: u64) -> u64 {
+    let anchor_age_ms = observation_unix_ms
+        .saturating_sub(anchor_unix_ms)
+        .max(0) as u64;
+    observation_tick.saturating_sub(anchor_age_ms)
 }
 
 /// Open the XML binding for a video segment after its video `MediaFile` row is
 /// durable. The binding + XML `MediaFile` (state `Opening`) are persisted
 /// before the dispatcher forwards the actor `open` command (which creates the
 /// temp file). Idempotent: a video media row is bound at most once.
+///
+/// Eager Off/single-file rows are created at attempt start before the video
+/// file exists. Their binding row is still persisted immediately (H4), but the
+/// actor `SegmentOpen` and the anchor are **deferred** until the file is
+/// created / first non-empty bytes are observed (or close/finish activates it
+/// with the best available anchor before accepting), because attempt start is
+/// not the file's open time. Already terminal sessions/attempts are refused.
 pub(crate) fn open_binding_for_video(
     inner: &Arc<Inner>,
     video_media_id: &str,
@@ -1055,7 +1261,7 @@ pub(crate) fn open_binding_for_video(
     let Some(context) = video_binding_context(inner, video_media_id) else {
         return;
     };
-    if context.already_bound {
+    if context.session_terminal || context.attempt_terminal {
         return;
     }
     let Some(runtime) = runtime_for_session(inner, &context.session_id) else {
@@ -1065,7 +1271,29 @@ pub(crate) fn open_binding_for_video(
     let Some(context) = video_binding_context(inner, video_media_id) else {
         return;
     };
-    if context.already_bound {
+    if context.session_terminal || context.attempt_terminal {
+        return;
+    }
+    if let Some((binding_id, state)) = &context.existing_binding {
+        if state.is_terminal() {
+            return;
+        }
+        // Only a binding whose actor open was deferred is (re)opened here; an
+        // already actor-opened binding is left untouched (idempotent).
+        let deferred = lock(&runtime.unopened).contains(binding_id.as_str());
+        if !deferred {
+            return;
+        }
+        let (anchor_ms, quality) =
+            resolve_anchor(&context.video_path, opened_unix_ms, anchor_quality);
+        open_deferred_binding(
+            inner,
+            runtime.as_ref(),
+            &context,
+            binding_id,
+            anchor_ms,
+            quality,
+        );
         return;
     }
     let xml_path = xml_path_for_video(&context.video_path);
@@ -1074,11 +1302,14 @@ pub(crate) fn open_binding_for_video(
     let ordinal = runtime.next_ordinal.fetch_add(1, Ordering::SeqCst);
     let observation_unix_ms = Utc::now().timestamp_millis();
     let observation_tick = host_tick_ms();
-    let (opened_unix_ms, anchor_quality) = match opened_unix_ms {
-        Some(ms) => (ms, anchor_quality),
+    // A binding needs an honest anchor before the actor can open it. Without an
+    // explicit anchor and with no file yet there is none: persist the row with
+    // a provisional anchor and defer the actor open.
+    let (opened_unix_ms, anchor_quality, has_anchor) = match opened_unix_ms {
+        Some(ms) => (ms, anchor_quality, true),
         None => match file_created_unix_ms(&context.video_path) {
-            Some(ms) => (ms, DanmakuAnchorQuality::FileCreation),
-            None => (context.video_opened_at.timestamp_millis(), anchor_quality),
+            Some(ms) => (ms, DanmakuAnchorQuality::FileCreation, true),
+            None => (observation_unix_ms, DanmakuAnchorQuality::Observed, false),
         },
     };
     // H1: rows are positioned as `recv_tick - anchor_tick`, while the XML root
@@ -1086,10 +1317,7 @@ pub(crate) fn open_binding_for_video(
     // anchor wall time, not the (possibly much later) instant this binding is
     // opened. Derive it by subtracting the anchor's wall-clock age from the
     // host monotonic tick observed now (clamped at zero).
-    let anchor_age_ms = observation_unix_ms
-        .saturating_sub(opened_unix_ms)
-        .max(0) as u64;
-    let opened_tick = observation_tick.saturating_sub(anchor_age_ms);
+    let opened_tick = anchor_tick_for(opened_unix_ms, observation_unix_ms, observation_tick);
     let opened_at = unix_ms_to_datetime(opened_unix_ms).unwrap_or_else(Utc::now);
     let temp_path = temp_xml_path_for(&context.video_path, &binding_id)
         .map(|path| path.to_string_lossy().into_owned())
@@ -1180,6 +1408,14 @@ pub(crate) fn open_binding_for_video(
         *store = next;
     }
     inner.bump();
+    if !has_anchor {
+        // No file yet: keep the durable binding row, but do not send the actor
+        // open with a false attempt-start anchor. `recording_mark_ffmpeg_writing`
+        // (first non-empty bytes), `close_binding_for_video` (finish) or a
+        // later reconcile will re-anchor and open it.
+        lock(&runtime.unopened).insert(binding_id);
+        return;
+    }
     // 2. Only after the rows are durable: ask the dispatcher/actor to create
     //    the temp XML.
     let open = SegmentOpen::new(
@@ -1197,6 +1433,83 @@ pub(crate) fn open_binding_for_video(
         Err(err) => {
             let message = format!("无法打开弹幕 XML 分段：{err}");
             fail_binding(inner, &binding_id, &message);
+        }
+    }
+}
+
+/// Open the actor segment of a binding whose actor open was deferred, after
+/// persisting the now-known anchor. Holds no `open_lock` itself; callers do.
+fn open_deferred_binding(
+    inner: &Arc<Inner>,
+    runtime: &DanmakuRuntime,
+    context: &VideoBindingContext,
+    binding_id: &str,
+    anchor_unix_ms: i64,
+    anchor_quality: DanmakuAnchorQuality,
+) {
+    let observation_unix_ms = Utc::now().timestamp_millis();
+    let observation_tick = host_tick_ms();
+    let opened_tick = anchor_tick_for(anchor_unix_ms, observation_unix_ms, observation_tick);
+    let opened_at = unix_ms_to_datetime(anchor_unix_ms).unwrap_or_else(Utc::now);
+    let ordinal = {
+        let mut guard = lock(&inner.recording_store);
+        let Some(store) = guard.as_mut() else {
+            return;
+        };
+        let mut next = store.clone();
+        let Some(index) = next
+            .danmaku_bindings
+            .iter()
+            .position(|binding| binding.id == binding_id)
+        else {
+            return;
+        };
+        if next.danmaku_bindings[index].state.is_terminal() {
+            return;
+        }
+        let ordinal = next.danmaku_bindings[index].ordinal;
+        let xml_media_id = next.danmaku_bindings[index].xml_media_id.clone();
+        let slot = &mut next.danmaku_bindings[index];
+        slot.anchor_unix_ms = anchor_unix_ms;
+        slot.anchor_tick_ms = opened_tick;
+        slot.anchor_quality = anchor_quality;
+        slot.opened_at = opened_at;
+        if let Some(media) = next
+            .media_files
+            .iter_mut()
+            .find(|media| media.id == xml_media_id)
+        {
+            media.opened_at = opened_at;
+        }
+        if let Err(err) = next.save(&inner.data_dir) {
+            drop(guard);
+            inner.note_error(format!(
+                "保存弹幕绑定锚点失败（视频 {}）：{err}",
+                context.video_path.display()
+            ));
+            return;
+        }
+        *store = next;
+        ordinal
+    };
+    inner.bump();
+    let open = SegmentOpen::new(
+        binding_id.to_string(),
+        u64::from(ordinal),
+        ordinal,
+        context.video_path.clone(),
+        opened_tick,
+        anchor_unix_ms,
+    );
+    match runtime.request_open(open) {
+        Ok(_) => {
+            lock(&runtime.unopened).remove(binding_id);
+            mark_xml_writing(inner, binding_id);
+        }
+        Err(err) => {
+            lock(&runtime.unopened).remove(binding_id);
+            let message = format!("无法打开弹幕 XML 分段：{err}");
+            fail_binding(inner, binding_id, &message);
         }
     }
 }
@@ -1376,6 +1689,28 @@ pub(crate) fn close_binding_for_video(inner: &Arc<Inner>, video_media_id: &str, 
     // concurrent stop/tick could send Accept before the actor processed Open
     // (UnknownSegment), failing the binding and leaving an orphan temp.
     let _open = lock(&runtime.open_lock);
+    // A deferred (never actor-opened) binding must be opened with the best
+    // anchor available before Accept: finish/close is the last chance to give
+    // the segment an honest `recording_start_time_ms` (file creation if the
+    // file exists, otherwise this first observation). This is also what makes
+    // an early stop before the file exists fail cleanly with NoMedia.
+    if lock(&runtime.unopened).contains(binding_id.as_str()) {
+        if let Some(context) = video_binding_context(inner, video_media_id) {
+            let (anchor_ms, quality) = resolve_anchor(
+                &context.video_path,
+                None,
+                DanmakuAnchorQuality::Observed,
+            );
+            open_deferred_binding(
+                inner,
+                runtime.as_ref(),
+                &context,
+                &binding_id,
+                anchor_ms,
+                quality,
+            );
+        }
+    }
     let binding = {
         let guard = lock(&inner.recording_store);
         let Some(store) = guard.as_ref() else {
@@ -1477,12 +1812,33 @@ fn fail_binding_if_open(inner: &Arc<Inner>, binding_id: &str, message: &str) {
     // M2: a terminal record already drained from the actor whose store write
     // failed is retried by the dispatcher. Never replace that known seal
     // outcome with a generic failure.
-    if let Some(runtime) = runtime_for_session(inner, &session_id) {
-        if runtime.has_pending_terminal_record(binding_id) {
-            return;
-        }
+    if runtime_for_session(inner, &session_id).is_some()
+        && has_pending_terminal_record(inner, binding_id)
+    {
+        return;
     }
     fail_binding(inner, binding_id, message);
+}
+
+/// Fail a non-terminal binding that has no live runtime and no pending terminal
+/// record (a genuinely stalled binding, for example one whose record was lost
+/// by an older build). A pending terminal record is never overwritten. Returns
+/// true when the binding was failed.
+pub(crate) fn fail_stalled_binding(inner: &Arc<Inner>, binding_id: &str, message: &str) -> bool {
+    if has_pending_terminal_record(inner, binding_id) {
+        return false;
+    }
+    let non_terminal = lock(&inner.recording_store).as_ref().is_some_and(|store| {
+        store
+            .danmaku_bindings
+            .iter()
+            .any(|binding| binding.id == binding_id && !binding.state.is_terminal())
+    });
+    if !non_terminal {
+        return false;
+    }
+    fail_binding(inner, binding_id, message);
+    true
 }
 
 /// One reconcile step for a video segment: open its binding when the video row
@@ -1677,8 +2033,8 @@ pub(crate) fn stop_session(
             bililiveloom_danmaku::LiveAuthMode::Authenticated => DanmakuAuthMode::Authenticated,
             bililiveloom_danmaku::LiveAuthMode::Degraded => DanmakuAuthMode::Degraded,
         });
-        if let Some(error) = outcome.last_error {
-            transport_error = Some(error.to_string());
+        if let Some(error) = &outcome.last_error {
+            transport_error = Some(persisted_transport_error(error));
         }
         transport_stats = Some(outcome.stats);
     }
@@ -2013,7 +2369,27 @@ fn apply_records(
             }
         }
         if changed {
-            match next.save(&inner.data_dir) {
+            #[cfg(test)]
+            let forced_failure = {
+                let remaining = inner.test_fail_record_applies.load(Ordering::SeqCst);
+                if remaining > 0 {
+                    inner
+                        .test_fail_record_applies
+                        .store(remaining - 1, Ordering::SeqCst);
+                    true
+                } else {
+                    false
+                }
+            };
+            #[cfg(not(test))]
+            let forced_failure = false;
+            let save_result: Result<(), String> = if forced_failure {
+                Err("测试注入：弹幕终结记录保存失败".to_string())
+            } else {
+                next.save(&inner.data_dir)
+                    .map_err(|err| err.to_string())
+            };
+            match save_result {
                 Ok(()) => {
                     *store = next;
                     persisted = true;
@@ -2061,6 +2437,7 @@ fn publish_danmaku_event(inner: &Arc<Inner>, event: DanmakuFileClosed) {
 mod tests {
     use super::*;
     use bililiveloom_danmaku::DanmakuEventKind;
+    use crate::recording::DanmakuSession;
 
     fn chat(tick: u64) -> DanmakuEvent {
         DanmakuEvent {
@@ -2177,5 +2554,41 @@ mod tests {
         assert_eq!(merge(Degraded, Anonymous), Degraded);
         assert_eq!(merge(Degraded, Authenticated), Degraded);
         assert_eq!(merge(Degraded, Degraded), Degraded);
+    }
+
+    #[test]
+    fn persisted_transport_errors_are_fixed_categories_without_reflected_credentials() {
+        const SESSDATA: &str = "FIXTURE_REFLECTED_SESSDATA_9c3e";
+        const REFRESH: &str = "FIXTURE_REFLECTED_REFRESH_5a1f";
+        let reflected = format!("cookie=SESSDATA={SESSDATA}; refresh={REFRESH}");
+        let reasons = [
+            (LiveDisconnectReason::Token(reflected.clone()), "token_error"),
+            (LiveDisconnectReason::Connection(reflected.clone()), "connection_error"),
+            (LiveDisconnectReason::Protocol(reflected.clone()), "protocol_error"),
+            (LiveDisconnectReason::Internal(reflected.clone()), "internal_error"),
+            (LiveDisconnectReason::UpstreamClosed, "upstream_closed"),
+            (LiveDisconnectReason::IdleTimeout, "idle_timeout"),
+            (LiveDisconnectReason::AuthRejected { code: -101 }, "auth_rejected:-101"),
+        ];
+        for (reason, expected) in reasons {
+            let text = persisted_transport_error(&reason);
+            assert_eq!(text, expected);
+            assert!(!text.contains(SESSDATA), "persisted error leaked a cookie: {text}");
+            assert!(!text.contains(REFRESH), "persisted error leaked a refresh token: {text}");
+            assert!(text.len() <= 32, "persisted error must stay a short fixed category: {text}");
+        }
+        // A server message reflected into an auth-error-ish string can only
+        // reach the row through this category, never verbatim.
+        let row = DanmakuSession::new(
+            "ds-error",
+            "live-error",
+            5440,
+            DanmakuCaptureOptions::default(),
+            Utc::now(),
+        );
+        let mut row = row;
+        row.last_error = Some(persisted_transport_error(&LiveDisconnectReason::Token(reflected)));
+        let json = serde_json::to_string(&row).unwrap();
+        assert!(!json.contains(SESSDATA) && !json.contains(REFRESH), "{json}");
     }
 }
