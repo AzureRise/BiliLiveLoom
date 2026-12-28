@@ -219,9 +219,10 @@ At the time of this document:
 * FFmpeg/mesio output-container and time-segment arguments — wired; the
   supervisor uses the format-aware builders and segment naming helpers.
   Size segmentation remains embedded-only;
-* Rust embedded-engine host — implemented and tested via hostfxr (six host
-  tests including the product embedded adapter); NativeAOT build/CI is wired
-  but its first linked run remains pending;
+* Rust embedded-engine host — implemented and tested via hostfxr (eight host
+  tests including the product embedded adapter, embedded FLV repair task and
+  manual cut); NativeAOT build/CI is wired but its first linked run remains
+  pending;
 * supervisor per-room selection, one-shot fallback, embedded runtime transport,
   native final-part registration/events (no rename), crash recovery,
   per-segment MediaFile rows, manual cut and start hand-off reservations —
