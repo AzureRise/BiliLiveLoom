@@ -79,7 +79,6 @@ fn escape_into(out: &mut String, input: &str, attribute: bool) {
 }
 
 /// Escape text content for XML. Quotes need no escaping in text nodes.
-#[cfg(test)]
 pub(crate) fn escape_text(input: &str) -> String {
     let mut out = String::with_capacity(input.len() + 8);
     escape_into(&mut out, input, false);
@@ -87,7 +86,6 @@ pub(crate) fn escape_text(input: &str) -> String {
 }
 
 /// Escape a value for a double-quoted XML attribute.
-#[cfg(test)]
 pub(crate) fn escape_attr(input: &str) -> String {
     let mut out = String::with_capacity(input.len() + 8);
     escape_into(&mut out, input, true);

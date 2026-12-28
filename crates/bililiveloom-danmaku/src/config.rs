@@ -6,6 +6,8 @@
 
 //! Configuration accepted by [`crate::Recorder`].
 
+use crate::auth::DanmakuCredentials;
+use crate::event::{DEFAULT_RAW_MAX_BYTES, RawRetention};
 use std::fmt;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -49,6 +51,11 @@ pub struct DanmakuIdentity {
     pub uid: u64,
     /// WebSocket auth token (`AUTH` body field `key`); empty when anonymous.
     pub token: String,
+    /// Optional `buvid3` value sent as the WebSocket auth body's `buvid` field
+    /// and as the `buvid3` cookie on the token request. Reference clients always
+    /// send one (without it some server edges stop delivering notifications);
+    /// the recorder generates a local one for the attempt when this is empty.
+    pub buvid: String,
 }
 
 impl Default for DanmakuIdentity {
@@ -56,6 +63,7 @@ impl Default for DanmakuIdentity {
         Self {
             uid: 0,
             token: String::new(),
+            buvid: String::new(),
         }
     }
 }
@@ -67,9 +75,15 @@ impl fmt::Debug for DanmakuIdentity {
         } else {
             "<redacted>"
         };
+        let buvid = if self.buvid.is_empty() {
+            "<empty>"
+        } else {
+            "<redacted>"
+        };
         f.debug_struct("DanmakuIdentity")
             .field("uid", &self.uid)
             .field("token", &token)
+            .field("buvid", &buvid)
             .finish()
     }
 }
@@ -90,7 +104,16 @@ impl DanmakuIdentity {
         Self {
             uid,
             token: token.into(),
+            buvid: String::new(),
         }
+    }
+
+    /// Attach a `buvid3` value for the auth packet and token request. The
+    /// value is a device id, not an auth token, but it is still redacted from
+    /// `Debug` output to keep all credential-like values out of logs.
+    pub fn with_buvid(mut self, buvid: impl Into<String>) -> Self {
+        self.buvid = buvid.into();
+        self
     }
 }
 
@@ -226,6 +249,75 @@ impl Timeouts {
     }
 }
 
+/// Danmaku content options resolved once for a live session.
+///
+/// This is the crate-side structure a future session binding (the core
+/// `DanmakuCaptureOptions` in `docs/phase0-danmaku-binding.md`) can pass. It is
+/// intentionally independent of the settings/serde types in the backend: the
+/// backend maps its `recorder_danmaku*` switches onto it once per live session,
+/// and it is not wired to settings here.
+///
+/// Mapping from the existing settings:
+///
+/// | Field | Current setting | Default |
+/// |---|---|---|
+/// | master enabled | `recorder_danmaku` / room `danmaku_enabled` (checked by the caller) | false |
+/// | `gift` | `recorder_danmaku_gift` | false |
+/// | `super_chat` | `recorder_danmaku_superchat` | true |
+/// | `guard` | `recorder_danmaku_guard` | true |
+/// | `room_changes` | new setting | true |
+/// | `server_timestamp` | new setting | true |
+/// | `raw` | `recorder_danmaku_raw` | false |
+///
+/// A disabled kind is meant to be filtered *before* XML/stat reporting and
+/// counted as "filtered disabled kind", not as a dropped/failed row. Use
+/// [`Self::records`] (available as an inherent method from the XML row module)
+/// and [`Self::raw_retention`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DanmakuCaptureOptions {
+    /// Record `SEND_GIFT` rows.
+    pub gift: bool,
+    /// Record `SUPER_CHAT_MESSAGE` rows.
+    pub super_chat: bool,
+    /// Record `GUARD_BUY` rows.
+    pub guard: bool,
+    /// Record `ROOM_CHANGE` rows.
+    pub room_changes: bool,
+    /// Put validated platform timestamps into `p[4]`/`server_ts` and mark rows
+    /// with `ts_src="server"`. When false, rows use host receive time and
+    /// `ts_src="host"`.
+    pub server_timestamp: bool,
+    /// Attach bounded raw JSON attributes to rows and keep raw JSON on parsed
+    /// events/notifications.
+    pub raw: bool,
+}
+
+impl Default for DanmakuCaptureOptions {
+    fn default() -> Self {
+        Self {
+            gift: false,
+            super_chat: true,
+            guard: true,
+            room_changes: true,
+            server_timestamp: true,
+            raw: false,
+        }
+    }
+}
+
+impl DanmakuCaptureOptions {
+    /// Raw retention to pass to [`crate::parse_notification`]. The row raw and
+    /// the full notification raw are each bounded by
+    /// [`DEFAULT_RAW_MAX_BYTES`] when enabled; disabled means nothing is kept.
+    pub fn raw_retention(&self) -> RawRetention {
+        if self.raw {
+            RawRetention::bounded(DEFAULT_RAW_MAX_BYTES)
+        } else {
+            RawRetention::off()
+        }
+    }
+}
+
 /// Where the capture file should be created.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OutputTarget {
@@ -275,6 +367,18 @@ pub struct RecorderConfig {
     /// caller-supplied token skips that fetch and is also the extension point
     /// for later authenticated uid/token support.
     pub identity: DanmakuIdentity,
+    /// Optional in-memory account cookie for authenticated token acquisition.
+    /// When set (and no caller-supplied token is present) each connection
+    /// attempt fetches its token from `getDanmuInfo` with these cookies. The
+    /// value is never logged or persisted; only the token request and the
+    /// derived uid/buvid are used. A caller-supplied `identity.token` takes
+    /// precedence over this field.
+    pub credentials: Option<DanmakuCredentials>,
+    /// If authenticated token acquisition fails, retry that attempt's token
+    /// with the anonymous flow. Defaults to `true`. Only meaningful when
+    /// `credentials` is set and no token was supplied. Auth degradation is
+    /// reported through [`crate::RecorderOutcome::auth_degraded`].
+    pub anonymous_fallback: bool,
 }
 
 impl RecorderConfig {
@@ -289,6 +393,8 @@ impl RecorderConfig {
             timeouts: Timeouts::default(),
             endpoints: vec![DEFAULT_WS_ENDPOINT.to_string()],
             identity: DanmakuIdentity::default(),
+            credentials: None,
+            anonymous_fallback: true,
         }
     }
 
@@ -331,6 +437,20 @@ impl RecorderConfig {
     /// Supply a non-anonymous identity from a future authenticated flow.
     pub fn with_identity(mut self, identity: DanmakuIdentity) -> Self {
         self.identity = identity;
+        self
+    }
+
+    /// Supply in-memory account credentials for authenticated token
+    /// acquisition. They are used only when `identity.token` is empty.
+    pub fn with_credentials(mut self, credentials: DanmakuCredentials) -> Self {
+        self.credentials = Some(credentials);
+        self
+    }
+
+    /// Enable or disable falling back to the anonymous token flow when
+    /// authenticated token acquisition fails. Defaults to enabled.
+    pub fn with_anonymous_fallback(mut self, enabled: bool) -> Self {
+        self.anonymous_fallback = enabled;
         self
     }
 
@@ -390,6 +510,8 @@ mod tests {
         assert_eq!(config.retry, RetryPolicy::default());
         assert_eq!(config.timeouts, Timeouts::default());
         assert_eq!(config.output, OutputTarget::Directory(PathBuf::from("captures")));
+        assert!(config.credentials.is_none());
+        assert!(config.anonymous_fallback);
     }
 
     #[test]
@@ -406,13 +528,15 @@ mod tests {
             .with_retry(retry.clone())
             .with_timeouts(timeouts.clone())
             .with_endpoints(["wss://one.example/sub", "wss://two.example:8443/sub"])
-            .with_identity(identity.clone());
+            .with_identity(identity.clone())
+            .with_anonymous_fallback(false);
         config.validate().unwrap();
         assert_eq!(config.output, OutputTarget::File(PathBuf::from("a/b.xml")));
         assert_eq!(config.retry, retry);
         assert_eq!(config.timeouts, timeouts);
         assert_eq!(config.identity, identity);
         assert_eq!(config.endpoints.len(), 2);
+        assert!(!config.anonymous_fallback);
     }
 
     #[test]
@@ -557,6 +681,21 @@ mod tests {
         let config = RecorderConfig::new(1, "room", "dir")
             .with_identity(DanmakuIdentity::authenticated(1, "another-secret"));
         assert!(!format!("{config:?}").contains("another-secret"));
+    }
+
+    #[test]
+    fn credentials_are_redacted_from_config_debug_and_never_serialized_here() {
+        let credentials = DanmakuCredentials::from_cookie(
+            "SESSDATA=FIXTURE_SESSDATA_VALUE; DedeUserID=12345; buvid3=FIXTURE-BUVID-infoc",
+        )
+        .unwrap();
+        let config = RecorderConfig::new(1, "room", "dir").with_credentials(credentials.clone());
+        assert_eq!(config.credentials, Some(credentials));
+        let rendered = format!("{config:?}");
+        assert!(rendered.contains("<redacted>"));
+        for secret in ["FIXTURE_SESSDATA_VALUE", "FIXTURE-BUVID-infoc"] {
+            assert!(!rendered.contains(secret), "config Debug leaked {secret}");
+        }
     }
 
     #[test]

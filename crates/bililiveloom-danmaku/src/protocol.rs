@@ -233,9 +233,11 @@ pub fn encode_packet(operation: u32, version: u16, body: &[u8]) -> Vec<u8> {
 /// Build the auth packet for `room_id` and `identity`.
 ///
 /// The body is JSON with `uid`, `roomid`, `protover: 2`, `platform: "web"`,
-/// `type: 2` and `key`. Anonymous mode uses `uid: 0` and an empty `key`.
+/// `type: 2` and `key`. When [`DanmakuIdentity::buvid`] is non-empty it is sent
+/// as `buvid`, matching BililiveRecorder's auth body. Anonymous mode uses
+/// `uid: 0` and an empty `key`.
 pub fn auth_packet(room_id: u64, identity: &DanmakuIdentity) -> Vec<u8> {
-    let body = json!({
+    let mut body = json!({
         "uid": identity.uid,
         "roomid": room_id,
         "protover": AUTH_PROTOVER,
@@ -243,6 +245,9 @@ pub fn auth_packet(room_id: u64, identity: &DanmakuIdentity) -> Vec<u8> {
         "type": 2,
         "key": identity.token,
     });
+    if !identity.buvid.is_empty() {
+        body["buvid"] = json!(identity.buvid);
+    }
     // Serializing a `Value` made only of strings, integers and booleans cannot
     // fail.
     let body = serde_json::to_vec(&body).expect("auth payload serialization cannot fail");
@@ -812,6 +817,17 @@ mod tests {
         assert_eq!(body["roomid"], 42);
         assert_eq!(body["protover"], 2);
         assert_eq!(body["type"], 2);
+        assert_eq!(body["key"], "fixture-token");
+        assert!(body.get("buvid").is_none(), "an empty buvid is omitted");
+
+        // A buvid3 supplied by the caller/account is sent as the reference
+        // clients' `buvid` auth field.
+        let identity = DanmakuIdentity::authenticated(777, "fixture-token")
+            .with_buvid("FIXTURE-BUVID3-infoc");
+        let packet = auth_packet(42, &identity);
+        let body: serde_json::Value = serde_json::from_slice(&packet[16..]).unwrap();
+        assert_eq!(body["uid"], 777);
+        assert_eq!(body["buvid"], "FIXTURE-BUVID3-infoc");
         assert_eq!(body["key"], "fixture-token");
     }
 

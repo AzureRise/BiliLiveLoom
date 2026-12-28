@@ -7,7 +7,8 @@
 // and no user cookies or credentials are used. This file is part of
 // BiliLiveLoom and is licensed GPL-3.0-or-later.
 
-//! Anonymous Bilibili danmaku token acquisition.
+//! Blocking Bilibili danmaku token acquisition for anonymous and
+//! cookie-authenticated attempts.
 //!
 //! Current Bilibili servers reject a WebSocket auth packet with an empty
 //! `key` (the connection is closed before an auth reply). To stay anonymous
@@ -22,13 +23,17 @@
 //! 3. `GET .../getDanmuInfo?...&w_rid=...` returns the token placed in the
 //!    auth packet's `key` field.
 //!
-//! Only the public API is contacted. No `Cookie`, `Authorization` or browser
-//! data is read or sent; the probe/fixture tests verify that requests contain
-//! no cookie header. A caller that already has a token (for example from a
-//! future authenticated flow, or a pre-fetched anonymous token) can supply it
-//! through `DanmakuIdentity`, in which case this module is not used.
+//! Anonymous requests send no `Cookie`, `Authorization` or browser data. For
+//! an authenticated attempt the caller supplies an in-memory
+//! [`DanmakuCredentials`] (never read from the environment by this crate and
+//! never logged); only then is a `Cookie` header with the account cookies and
+//! a `buvid3` sent on the `getDanmuInfo` request. A caller that already has a
+//! token (for example from a host-side account lease, or a pre-fetched
+//! anonymous token) can supply it through `DanmakuIdentity`, in which case
+//! this module is not used.
 
-use crate::config::Timeouts;
+use crate::auth::DanmakuCredentials;
+use crate::config::{DanmakuIdentity, Timeouts};
 use crate::md5::md5_hex;
 use chrono::Utc;
 use serde_json::Value;
@@ -52,22 +57,51 @@ const KEY_MAP: [usize; 64] = [
     54, 21, 56, 59, 6, 63, 57, 62, 11, 36, 20, 34, 44, 52,
 ];
 
-/// An anonymous token returned by `getDanmuInfo`. `Debug` redacts it.
+/// A room token plus the server's advertised WebSocket hosts.
+///
+/// `Debug` redacts the token. The token is held in memory only; avoid logging
+/// [`Self::token`]. A token acquired with account cookies must be paired with
+/// the matching non-zero uid in the WebSocket auth packet (see
+/// [`Self::into_identity`]).
 #[derive(Clone, PartialEq, Eq)]
-pub(crate) struct AnonymousToken {
-    pub(crate) token: String,
+pub struct DanmuToken {
+    token: String,
+    hosts: Vec<String>,
 }
 
-impl fmt::Debug for AnonymousToken {
+impl fmt::Debug for DanmuToken {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let token = if self.token.is_empty() {
             "<empty>"
         } else {
             "<redacted>"
         };
-        f.debug_struct("AnonymousToken")
+        f.debug_struct("DanmuToken")
             .field("token", &token)
+            .field("hosts", &self.hosts.len())
             .finish()
+    }
+}
+
+impl DanmuToken {
+    /// The `getDanmuInfo` token for the WebSocket auth packet's `key` field.
+    /// The value is a credential: do not log it.
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+
+    /// WebSocket endpoints advertised by `getDanmuInfo.host_list`, in server
+    /// order (`wss://host:port/sub`). May be empty; callers fall back to their
+    /// configured endpoint list.
+    pub fn hosts(&self) -> &[String] {
+        &self.hosts
+    }
+
+    /// Convert the token into a [`DanmakuIdentity`] for the given uid. The
+    /// resulting identity has no `buvid`; attach one with
+    /// [`DanmakuIdentity::with_buvid`] if the connection attempt has one.
+    pub fn into_identity(self, uid: u64) -> DanmakuIdentity {
+        DanmakuIdentity::authenticated(uid, self.token)
     }
 }
 
@@ -155,9 +189,13 @@ pub(crate) fn mixin_key_from_nav(json: &str) -> Result<String, String> {
         .ok_or_else(|| "Bilibili WBI keys are too short to build a mixin key".to_string())
 }
 
-/// Parse a `getDanmuInfo` response. Only the token is used this round. Error
+/// Maximum number of `host_list` entries kept. Bilibili returns a handful; the
+/// cap keeps a hostile/looping API response from growing unbounded state.
+const MAX_HOSTS: usize = 16;
+
+/// Parse a `getDanmuInfo` response into a token and advertised hosts. Error
 /// messages include the API code and message but never a token.
-pub(crate) fn parse_danmu_info(json: &str) -> Result<AnonymousToken, String> {
+pub(crate) fn parse_danmu_info(json: &str) -> Result<DanmuToken, String> {
     let value: Value = serde_json::from_str(json)
         .map_err(|error| format!("invalid Bilibili getDanmuInfo JSON: {error}"))?;
     let code = value.get("code").and_then(Value::as_i64).unwrap_or(-1);
@@ -176,13 +214,56 @@ pub(crate) fn parse_danmu_info(json: &str) -> Result<AnonymousToken, String> {
         .and_then(Value::as_str)
         .filter(|token| !token.is_empty())
         .ok_or_else(|| "Bilibili getDanmuInfo response has no token".to_string())?;
-    Ok(AnonymousToken {
+    let hosts = value
+        .pointer("/data/host_list")
+        .and_then(Value::as_array)
+        .map(|hosts| {
+            hosts
+                .iter()
+                .filter_map(|host| {
+                    let name = host.get("host").and_then(Value::as_str)?.trim();
+                    let port = host
+                        .get("wss_port")
+                        .and_then(Value::as_u64)
+                        .filter(|port| (1..=u16::MAX as u64).contains(port))?;
+                    (!name.is_empty()
+                        && !name.contains(['/', ' ', '\t', '\r', '\n', '\0'])
+                        && !name.contains('@'))
+                    .then(|| format!("wss://{name}:{port}/sub"))
+                })
+                .take(MAX_HOSTS)
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(DanmuToken {
         token: token.to_string(),
+        hosts,
     })
 }
 
-/// Blocking anonymous token source with a per-session WBI key cache.
-pub(crate) struct TokenSource {
+/// WBI-signed query string for `getDanmuInfo`, shared by anonymous and
+/// authenticated attempts. The cookie never participates in the signature;
+/// it is only an HTTP header on the request.
+pub(crate) fn danmu_info_query(room_id: u64, mixin_key: &str, wts: u64) -> String {
+    wbi_signed_query(
+        &[
+            ("id", room_id.to_string()),
+            ("type", "0".to_string()),
+            ("web_location", "444.8".to_string()),
+        ],
+        mixin_key,
+        wts,
+    )
+}
+
+/// Blocking token source with a per-session WBI key cache.
+///
+/// Construct with [`Self::new`], then call [`Self::anonymous_danmu_token`] or
+/// [`Self::authenticated_danmu_token`] once per connection attempt. The WBI
+/// mixin key is cached for two hours; tokens are not cached so an expired token
+/// cannot wedge reconnects. All network I/O is blocking and bounded by the
+/// supplied [`Timeouts`]; no OS DNS deadline is imposed by this crate.
+pub struct TokenSource {
     agent: ureq::Agent,
     nav_url: String,
     danmu_info_url: String,
@@ -191,8 +272,8 @@ pub(crate) struct TokenSource {
 
 impl TokenSource {
     /// Create a source for the production Bilibili endpoints. No network I/O
-    /// happens until [`Self::anonymous_danmu_token`] is called.
-    pub(crate) fn new(timeouts: &Timeouts) -> Self {
+    /// happens until a token method is called.
+    pub fn new(timeouts: &Timeouts) -> Self {
         Self::with_urls(timeouts, NAV_URL, DANMU_INFO_URL)
     }
 
@@ -210,23 +291,40 @@ impl TokenSource {
         }
     }
 
-    /// Fetch a fresh anonymous token for `room_id`. The WBI mixin key is
-    /// cached for two hours; the token itself is fetched for every connection
-    /// attempt so an expired token cannot wedge reconnects.
-    pub(crate) fn anonymous_danmu_token(&mut self, room_id: u64) -> Result<AnonymousToken, String> {
+    /// Fetch a fresh anonymous token for `room_id`. No cookie header is sent.
+    /// The WBI mixin key is cached for two hours; the token itself is fetched
+    /// for every connection attempt so an expired token cannot wedge reconnects.
+    pub fn anonymous_danmu_token(&mut self, room_id: u64) -> Result<DanmuToken, String> {
+        self.danmu_token(room_id, None)
+    }
+
+    /// Fetch a fresh token with the supplied account cookies. The Cookie
+    /// header contains the account cookies (without OAuth refresh tokens) and a
+    /// `buvid3`; token/credential values are never put into error messages.
+    pub fn authenticated_danmu_token(
+        &mut self,
+        room_id: u64,
+        credentials: &DanmakuCredentials,
+    ) -> Result<DanmuToken, String> {
+        self.danmu_token(room_id, Some(credentials))
+    }
+
+    fn danmu_token(
+        &mut self,
+        room_id: u64,
+        credentials: Option<&DanmakuCredentials>,
+    ) -> Result<DanmuToken, String> {
         let mixin = self.mixin_key()?;
         let wts = Utc::now().timestamp().max(0) as u64;
-        let query = wbi_signed_query(
-            &[
-                ("id", room_id.to_string()),
-                ("type", "0".to_string()),
-                ("web_location", "444.8".to_string()),
-            ],
-            &mixin,
-            wts,
-        );
+        let query = danmu_info_query(room_id, &mixin, wts);
         let url = format!("{}?{query}", self.danmu_info_url);
-        let body = self.get_text(&url)?;
+        // The only place a cookie value is materialized for transport. The
+        // generated/local buvid3 is used when the cookie has none.
+        let cookie = credentials.map(|credentials| {
+            let buvid3 = credentials.request_buvid3();
+            credentials.request_cookie(&buvid3)
+        });
+        let body = self.get_text(&url, cookie.as_deref())?;
         parse_danmu_info(&body)
     }
 
@@ -237,20 +335,24 @@ impl TokenSource {
             }
         }
         let url = self.nav_url.clone();
-        let body = self.get_text(&url)?;
+        let body = self.get_text(&url, None)?;
         let key = mixin_key_from_nav(&body)?;
         self.cached_mixin = Some((key.clone(), Instant::now()));
         Ok(key)
     }
 
-    fn get_text(&self, url: &str) -> Result<String, String> {
-        let response = self
+    fn get_text(&self, url: &str, cookie: Option<&str>) -> Result<String, String> {
+        let mut request = self
             .agent
             .get(url)
             .set("Referer", REFERER)
             .set("Origin", "https://live.bilibili.com")
             .set("Accept", "application/json, text/plain, */*")
-            .set("Accept-Language", "zh-CN,zh;q=0.9")
+            .set("Accept-Language", "zh-CN,zh;q=0.9");
+        if let Some(cookie) = cookie {
+            request = request.set("Cookie", cookie);
+        }
+        let response = request
             .call()
             .map_err(|error| match error {
                 ureq::Error::Status(code, _) => format!("Bilibili API returned HTTP {code}"),
@@ -388,10 +490,73 @@ mod tests {
     fn get_danmu_info_success_returns_the_token() {
         let body = r#"{"code":0,"message":"0","data":{"token":"fixture-token-value","host_list":[{"host":"a.example","wss_port":443}]}}"#;
         let token = parse_danmu_info(body).unwrap();
-        assert_eq!(token.token, "fixture-token-value");
+        assert_eq!(token.token(), "fixture-token-value");
+        assert_eq!(token.hosts(), ["wss://a.example:443/sub"]);
         let rendered = format!("{token:?}");
         assert!(!rendered.contains("fixture-token-value"));
         assert!(rendered.contains("<redacted>"));
+        // The safe conversion keeps the token out of Debug even inside an
+        // identity.
+        let identity = token.into_identity(12345);
+        assert_eq!(identity.uid, 12345);
+        assert_eq!(identity.token, "fixture-token-value");
+        assert!(identity.buvid.is_empty());
+        assert!(!format!("{identity:?}").contains("fixture-token-value"));
+    }
+
+    #[test]
+    fn get_danmu_info_hosts_are_validated_and_bounded() {
+        let mut hosts = Vec::new();
+        for index in 0..(MAX_HOSTS + 5) {
+            hosts.push(format!(
+                r#"{{"host":"h{index}.example","wss_port":{},"ws_port":2244,"tcp_port":2243}}"#,
+                443 + (index % 2)
+            ));
+        }
+        hosts.push(r#"{"host":"","wss_port":443}"#.to_string());
+        hosts.push(r#"{"host":"bad host","wss_port":443}"#.to_string());
+        hosts.push(r#"{"host":"bad/path","wss_port":443}"#.to_string());
+        hosts.push(r#"{"host":"user@host","wss_port":443}"#.to_string());
+        hosts.push(r#"{"host":"badport.example","wss_port":70000}"#.to_string());
+        hosts.push(r#"{"host":"noport.example"}"#.to_string());
+        let body = format!(
+            r#"{{"code":0,"data":{{"token":"t","host_list":[{}]}}}}"#,
+            hosts.join(",")
+        );
+        let token = parse_danmu_info(&body).unwrap();
+        assert_eq!(token.hosts().len(), MAX_HOSTS);
+        assert!(token.hosts().iter().all(|host| {
+            host.starts_with("wss://h")
+                && host.ends_with("/sub")
+                && !host.contains(' ')
+                && !host.contains('@')
+        }));
+        // Missing host_list is fine: callers use their configured endpoints.
+        let token = parse_danmu_info(r#"{"code":0,"data":{"token":"t"}}"#).unwrap();
+        assert!(token.hosts().is_empty());
+    }
+
+    #[test]
+    fn danmu_info_query_is_the_signed_wbi_query_for_the_room() {
+        let query = danmu_info_query(22490788, "1022a87ffdaf532cb45ee953dce8c96d", 1_700_000_000);
+        assert_eq!(
+            query,
+            "id=22490788&type=0&web_location=444.8&wts=1700000000&w_rid=f426851852bd2847491be89c7912aa09"
+        );
+        // Any account cookie is added only as a header by the token source; it
+        // cannot influence the signed query.
+        let credentials = DanmakuCredentials::from_cookie(
+            "SESSDATA=FIXTURE_SESSDATA; DedeUserID=12345; buvid3=FIXTURE-BUVID3-infoc; refresh_token=DROP_ME",
+        )
+        .unwrap();
+        let header = credentials.request_cookie("GENERATED-infoc");
+        assert!(header.contains("buvid3=FIXTURE-BUVID3-infoc"));
+        assert!(!header.contains("DROP_ME"));
+        assert!(!header.contains("refresh_token"));
+        assert_eq!(
+            danmu_info_query(22490788, "1022a87ffdaf532cb45ee953dce8c96d", 1_700_000_000),
+            query
+        );
     }
 
     #[test]

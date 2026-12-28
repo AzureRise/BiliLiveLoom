@@ -27,6 +27,7 @@
 //! a stop request; its DNS lookup is an OS lookup as well. See the README for
 //! the same caveat.
 
+use crate::auth::generate_buvid3;
 use crate::backoff::ReconnectBackoff;
 use crate::config::{ConfigError, RecorderConfig};
 use crate::message::DanmakuMessage;
@@ -129,6 +130,12 @@ pub struct RecorderOutcome {
     /// Last connection failure for `RetriesExhausted`/`Fatal` sessions; `None`
     /// for a requested stop and for recovered earlier failures.
     pub last_error: Option<String>,
+    /// `true` when an authenticated token attempt failed and the recorder fell
+    /// back to the anonymous token flow because `anonymous_fallback` was
+    /// enabled. The session still connected anonymously; optional `ts_src` and
+    /// content options are unaffected. Always `false` when no credentials were
+    /// configured or the fallback was disabled.
+    pub auth_degraded: bool,
 }
 
 /// Progress events delivered to the callback, in order, on the worker thread.
@@ -223,6 +230,7 @@ struct SharedControl {
     wait_cv: Condvar,
     socket: Mutex<Option<TcpStream>>,
     connected: AtomicBool,
+    auth_degraded: AtomicBool,
     messages: AtomicU64,
     attempts: AtomicU32,
 }
@@ -241,6 +249,7 @@ impl SharedControl {
             wait_cv: Condvar::new(),
             socket: Mutex::new(None),
             connected: AtomicBool::new(false),
+            auth_degraded: AtomicBool::new(false),
             messages: AtomicU64::new(0),
             attempts: AtomicU32::new(0),
         }
@@ -461,6 +470,7 @@ impl Recorder {
             attempts: self.shared.attempts.load(Ordering::SeqCst),
             stop_reason: StopReason::Fatal,
             last_error: Some("danmaku recorder thread panicked".into()),
+            auth_degraded: self.shared.auth_degraded.load(Ordering::SeqCst),
         }
     }
 
@@ -496,6 +506,12 @@ impl Recorder {
     /// `true` after a successful authentication and before the connection ends.
     pub fn is_connected(&self) -> bool {
         self.shared.connected.load(Ordering::SeqCst)
+    }
+
+    /// `true` if at least one attempt fell back from authenticated token
+    /// acquisition to the anonymous flow.
+    pub fn auth_degraded(&self) -> bool {
+        self.shared.auth_degraded.load(Ordering::SeqCst)
     }
 
     /// Whether a stop has been requested.
@@ -640,14 +656,50 @@ impl Session<'_> {
     ) -> AttemptEnd {
         let room_id = self.config.room_id;
         if self.identity.token.is_empty() {
-            match self.token_source.anonymous_danmu_token(room_id) {
-                Ok(token) => self.identity.token = token.token,
-                Err(error) => {
-                    return AttemptEnd::Failed(DisconnectReason::Connection(format!(
-                        "fetch anonymous danmaku token: {error}"
-                    )));
+            let fetched = if let Some(credentials) = self.config.credentials.as_ref() {
+                match self
+                    .token_source
+                    .authenticated_danmu_token(room_id, credentials)
+                {
+                    Ok(token) => {
+                        self.identity.uid = credentials.uid();
+                        self.identity.buvid = credentials.request_buvid3();
+                        Ok(token)
+                    }
+                    // Auth acquisition failed: public rooms may still be
+                    // readable anonymously. This is recorded so the caller can
+                    // distinguish an anonymous session caused by a
+                    // rejected/expired account from a deliberate anonymous
+                    // configuration. No cookie/token is included in either
+                    // error message.
+                    Err(error) if self.config.anonymous_fallback => {
+                        self.shared.auth_degraded.store(true, Ordering::SeqCst);
+                        self.token_source
+                            .anonymous_danmu_token(room_id)
+                            .map_err(|fallback_error| {
+                                format!(
+                                    "authenticated token acquisition failed ({error}); anonymous fallback failed ({fallback_error})"
+                                )
+                            })
+                    }
+                    Err(error) => Err(format!("fetch authenticated danmaku token: {error}")),
                 }
+            } else {
+                self.token_source
+                    .anonymous_danmu_token(room_id)
+                    .map_err(|error| format!("fetch anonymous danmaku token: {error}"))
+            };
+            match fetched {
+                Ok(token) => self.identity.token = token.token().to_owned(),
+                Err(error) => return AttemptEnd::Failed(DisconnectReason::Connection(error)),
             }
+        }
+        // Reference clients include a `buvid` in the auth body; without one
+        // some server edges stop delivering most notifications shortly after
+        // the connection opens. Generate a local one when the caller/account
+        // did not supply one.
+        if self.identity.buvid.is_empty() {
+            self.identity.buvid = generate_buvid3();
         }
         if self.shared.is_stopped() {
             return AttemptEnd::Stopped;
@@ -1231,6 +1283,7 @@ fn finish_worker(
         attempts,
         stop_reason,
         last_error: last_error.clone(),
+        auth_degraded: shared.auth_degraded.load(Ordering::SeqCst),
     };
     emit(
         on_event,
@@ -1681,6 +1734,14 @@ mod tests {
             assert_eq!(auth["platform"], "web");
             assert_eq!(auth["type"], 2);
             assert_eq!(auth["key"], "fixture-token");
+            // The recorder supplies a locally generated buvid3 when the caller
+            // did not; reference clients always send this field.
+            assert!(
+                auth["buvid"]
+                    .as_str()
+                    .is_some_and(|buvid| !buvid.is_empty() && buvid.ends_with("infoc")),
+                "auth body must carry a buvid: {auth}"
+            );
             connection.send_auth_reply(0);
             if index == 0 {
                 connection.send_compressed_notifications(&[
