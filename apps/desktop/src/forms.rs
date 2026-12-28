@@ -2,7 +2,7 @@
 //! into core task specs and validates them through the same backend as the CLI.
 
 use bililiveloom_core::models::*;
-use bililiveloom_core::recording::{MonitorMode, RoomOverrides};
+use bililiveloom_core::recording::RoomOverrides;
 use bililiveloom_core::sync::SyncPlan;
 use bililiveloom_core::Backend;
 use bililiveloom_core::MediaInfo;
@@ -145,10 +145,20 @@ impl CreateForm {
     }
 
     pub fn sync_output(&mut self, backend: &Backend) {
-        if self.output_edited || self.video.trim().is_empty() {
+        if self.output_edited {
             return;
         }
-        self.output = backend.suggest_output(self.video.trim(), "-成片", "mp4");
+        let video = self.video.trim();
+        let subtitle = self.subtitle.trim();
+        if !video.is_empty() {
+            // Video + subtitle burns; video alone is a plain transcode.
+            let (suffix, ext) = if subtitle.is_empty() { ("-转码", "mp4") } else { ("-成片", "mp4") };
+            self.output = backend.suggest_output(video, suffix, ext);
+        } else if !subtitle.is_empty() && extension_lower(subtitle) == "xml" {
+            self.output = backend.suggest_output(subtitle, "", "ass");
+        } else {
+            self.output.clear();
+        }
     }
 
     pub fn clear_media(&mut self) {
@@ -157,6 +167,14 @@ impl CreateForm {
         self.output.clear();
         self.output_edited = false;
         self.trim_enabled = false;
+        // Hot-progress overlay state belongs to the current burn materials; the
+        // reusable interval/size/colour settings stay in the form.
+        self.burn_hot_progress = false;
+        self.preview_path = None;
+        self.preview_bitmap = None;
+        self.preview_error = None;
+        self.preview_applied_spec = None;
+        self.preview_pending_spec = None;
     }
 
     pub fn burn_spec(&self) -> BurnSpec {
@@ -218,19 +236,106 @@ impl CreateForm {
         }
     }
 
-    /// Validate the burn task and, when enabled, its durable upload follow-up.
-    pub fn validate_for_submit(&self) -> Result<(BurnSpec, Option<UploadSpec>), String> {
-        let spec = self.burn_spec();
-        validate_spec(&TaskSpec::Burn(spec.clone()))?;
-        let follow_up = if self.auto_upload {
-            let draft = self.upload_draft();
-            validate_spec(&TaskSpec::Upload(draft.clone()))?;
-            Some(draft)
-        } else {
-            None
-        };
-        Ok((spec, follow_up))
+    pub fn transcode_spec(&self) -> TranscodeSpec {
+        TranscodeSpec {
+            input: self.video.trim().to_string(),
+            output: self.output.trim().to_string(),
+            encode: self.encode.clone(),
+            trim_start: 0.0,
+            trim_duration: None,
+            overwrite: self.overwrite,
+        }
     }
+
+    pub fn danmaku_convert_spec(&self) -> DanmakuConvertSpec {
+        DanmakuConvertSpec {
+            input: self.subtitle.trim().to_string(),
+            output: self.output.trim().to_string(),
+            options: self.danmaku.clone(),
+            overwrite: self.overwrite,
+        }
+    }
+
+    /// Which workbench flow the current materials select. This is the single
+    /// source of truth for the submit handler, summary text and validation.
+    pub fn planned_flow(&self) -> Result<CreateFlow, String> {
+        let video = self.video.trim();
+        let subtitle = self.subtitle.trim();
+        match (video.is_empty(), subtitle.is_empty()) {
+            (true, true) => Err("请选择视频，或 XML 弹幕文件".into()),
+            (false, false) => Ok(CreateFlow::Burn),
+            (false, true) => Ok(CreateFlow::Transcode),
+            (true, false) => {
+                let ext = extension_lower(subtitle);
+                if ext == "xml" {
+                    Ok(CreateFlow::DanmakuConvert)
+                } else if matches!(ext.as_str(), "ass" | "ssa" | "srt") {
+                    Err("仅选择字幕不能单独处理：需要同时选择视频".into())
+                } else {
+                    Err("弹幕/字幕文件只支持 .xml、.ass、.ssa、.srt".into())
+                }
+            }
+        }
+    }
+
+    /// Validate the task selected by the current materials and, for the
+    /// video flows, the optional durable upload follow-up. XML-only conversion
+    /// never uploads, so `auto_upload` is ignored there.
+    pub fn validate_for_submit(&self) -> Result<CreateSubmission, String> {
+        let flow = self.planned_flow()?;
+        let upload = |auto: bool| -> Result<Option<UploadSpec>, String> {
+            if auto {
+                let draft = self.upload_draft();
+                validate_spec(&TaskSpec::Upload(draft.clone()))?;
+                Ok(Some(draft))
+            } else {
+                Ok(None)
+            }
+        };
+        let (spec, upload) = match flow {
+            CreateFlow::Burn => {
+                let spec = self.burn_spec();
+                validate_spec(&TaskSpec::Burn(spec.clone()))?;
+                (TaskSpec::Burn(spec), upload(self.auto_upload)?)
+            }
+            CreateFlow::Transcode => {
+                let spec = self.transcode_spec();
+                validate_spec(&TaskSpec::Transcode(spec.clone()))?;
+                (TaskSpec::Transcode(spec), upload(self.auto_upload)?)
+            }
+            CreateFlow::DanmakuConvert => {
+                let spec = self.danmaku_convert_spec();
+                validate_spec(&TaskSpec::DanmakuConvert(spec.clone()))?;
+                (TaskSpec::DanmakuConvert(spec), None)
+            }
+        };
+        Ok(CreateSubmission { flow, spec, upload })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CreateFlow {
+    Burn,
+    Transcode,
+    DanmakuConvert,
+}
+
+impl CreateFlow {
+    /// Customer-facing description of what pressing “启动！” will enqueue.
+    pub fn label(self) -> &'static str {
+        match self {
+            CreateFlow::Burn => "视频 + 弹幕 → 压制并可选上传",
+            CreateFlow::Transcode => "仅视频 → 转码",
+            CreateFlow::DanmakuConvert => "仅 XML → 弹幕转换（不上传）",
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct CreateSubmission {
+    pub flow: CreateFlow,
+    pub spec: TaskSpec,
+    pub upload: Option<UploadSpec>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -852,7 +957,6 @@ pub enum LiveTab {
     Rooms,
     History,
     Attempts,
-    Monitor,
 }
 
 pub struct LiveForm {
@@ -870,13 +974,14 @@ pub struct LiveForm {
     /// Room whose per-field overrides are being edited in the config sheet.
     pub room_config_id: Option<u32>,
     pub room_overrides: RoomOverrides,
-    /// Per-room monitor mode draft and the authoritative mode captured when
-    /// the sheet opened. The mode is intentionally not part of
-    /// `RoomOverrides`: it is saved with a separate `set_room_monitor_mode`
-    /// call, and only when the draft differs from the captured mode.
-    pub room_config_mode: MonitorMode,
-    pub room_config_initial_mode: MonitorMode,
     pub room_config_error: Option<String>,
+    /// Live cover thumbnails keyed by room id: `(cover_url, bitmap)`. A
+    /// missing/None bitmap means the cover is loading or failed; cards show a
+    /// flat placeholder in both cases and never block the UI.
+    pub covers: std::collections::HashMap<u32, (String, Option<Bitmap>)>,
+    /// Last cover URL requested for a room, so a failed/empty cover is not
+    /// re-downloaded every frame until the room's cover URL changes.
+    pub cover_requested: std::collections::HashMap<u32, String>,
 }
 
 impl LiveForm {
@@ -894,10 +999,20 @@ impl LiveForm {
             add_pending_request: None,
             room_config_id: None,
             room_overrides: RoomOverrides::default(),
-            room_config_mode: MonitorMode::Manual,
-            room_config_initial_mode: MonitorMode::Manual,
             room_config_error: None,
+            covers: std::collections::HashMap::new(),
+            cover_requested: std::collections::HashMap::new(),
         }
+    }
+
+    pub fn cover_bitmap(&self, room_id: u32, url: &str) -> Option<&Bitmap> {
+        self.covers.get(&room_id).and_then(|(cached_url, bitmap)| {
+            (cached_url == url).then_some(bitmap.as_ref()).flatten()
+        })
+    }
+
+    pub fn set_cover(&mut self, room_id: u32, url: String, bitmap: Option<Bitmap>) {
+        self.covers.insert(room_id, (url, bitmap));
     }
 }
 
@@ -1322,20 +1437,143 @@ mod live_form_tests {
     use super::*;
 
     #[test]
-    fn add_room_switch_only_seeds_initial_mode_and_monitor_mode_is_not_an_override() {
-        // The add-room dialog keeps its "auto record" switch (default on) as
-        // the initial Auto/Manual choice. Later mode changes go through the
-        // dedicated backend API, never through RoomOverrides.
+    fn add_room_switch_seeds_auto_record_and_overrides_ignore_legacy_fields() {
+        // The add-room dialog seeds the authoritative boolean auto-record flag.
+        // Later toggles go through `set_room_auto_record`, never RoomOverrides.
         let form = LiveForm::new();
         assert!(form.auto_record);
         assert!(form.tab == LiveTab::Rooms);
-        // The config-sheet monitor-mode draft is local state initialized only
-        // when the sheet opens for a room.
-        assert_eq!(form.room_config_mode, MonitorMode::Manual);
-        assert_eq!(form.room_config_initial_mode, MonitorMode::Manual);
         assert!(form.room_config_id.is_none());
         let overrides = serde_json::to_value(RoomOverrides::default()).unwrap();
         assert_eq!(overrides, serde_json::json!({}));
         assert!(overrides.get("monitor_mode").is_none());
+        // Old per-room records/name-rule keys are ignored and never written back.
+        let legacy: RoomOverrides =
+            serde_json::from_str(r#"{"records_dir":"D:/old","name_rule":"{title}"}"#).unwrap();
+        assert_eq!(legacy, RoomOverrides::default());
+        let serialized = serde_json::to_value(&legacy).unwrap();
+        assert!(serialized.get("records_dir").is_none());
+        assert!(serialized.get("name_rule").is_none());
+        // The new per-room danmaku content overrides default to inherit.
+        for key in [
+            "danmaku_gift",
+            "danmaku_superchat",
+            "danmaku_guard",
+            "danmaku_room_change",
+            "danmaku_server_timestamp",
+            "danmaku_raw",
+        ] {
+            assert!(serialized.get(key).is_none(), "{key} defaults to inherit");
+        }
+        let json = serde_json::to_value(RoomOverrides {
+            danmaku_gift: Some(false),
+            danmaku_raw: Some(true),
+            save_cover: Some(true),
+            ..RoomOverrides::default()
+        })
+        .unwrap();
+        assert_eq!(json["danmaku_gift"], false);
+        assert_eq!(json["danmaku_raw"], true);
+        assert_eq!(json["save_cover"], true);
+    }
+}
+
+#[cfg(test)]
+mod create_flow_tests {
+    use super::*;
+
+    fn form(video: &str, subtitle: &str, output: &str) -> CreateForm {
+        let mut form = CreateForm::new(&Settings::default());
+        form.video = video.into();
+        form.subtitle = subtitle.into();
+        form.output = output.into();
+        form.output_edited = true;
+        form
+    }
+
+    #[test]
+    fn single_file_flows_are_selected_by_materials() {
+        assert_eq!(
+            form("", "", "").planned_flow().unwrap_err(),
+            "请选择视频，或 XML 弹幕文件"
+        );
+        assert_eq!(
+            form("C:/rec/a.mp4", "", "").planned_flow().unwrap(),
+            CreateFlow::Transcode
+        );
+        assert_eq!(
+            form("C:/rec/a.mp4", "C:/rec/a.xml", "").planned_flow().unwrap(),
+            CreateFlow::Burn
+        );
+        assert_eq!(
+            form("", "C:/rec/a.xml", "").planned_flow().unwrap(),
+            CreateFlow::DanmakuConvert
+        );
+        assert_eq!(
+            form("", "C:/rec/a.ass", "").planned_flow().unwrap_err(),
+            "仅选择字幕不能单独处理：需要同时选择视频"
+        );
+    }
+
+    #[test]
+    fn validate_for_submit_builds_the_right_task_and_follow_up() {
+        // Video only → Transcode, auto upload applies to the suggested output.
+        let mut video_only = form("C:/rec/a.mp4", "", "C:/out/a-转码.mp4");
+        video_only.auto_upload = true;
+        let submission = video_only.validate_for_submit().unwrap();
+        assert_eq!(submission.flow, CreateFlow::Transcode);
+        assert!(matches!(submission.spec, TaskSpec::Transcode(_)));
+        assert!(submission.upload.is_some());
+        let TaskSpec::Transcode(spec) = submission.spec else { unreachable!() };
+        assert_eq!(spec.input, "C:/rec/a.mp4");
+        assert_eq!(spec.output, "C:/out/a-转码.mp4");
+        assert_eq!(spec.encode, video_only.encode);
+
+        // XML only → DanmakuConvert with the XML input and .ass output; the
+        // auto-upload preference is ignored (not applicable).
+        let mut xml_only = form("", "C:/rec/a.xml", "C:/out/a.ass");
+        xml_only.auto_upload = true;
+        let submission = xml_only.validate_for_submit().unwrap();
+        assert_eq!(submission.flow, CreateFlow::DanmakuConvert);
+        assert!(submission.upload.is_none());
+        let TaskSpec::DanmakuConvert(spec) = submission.spec else { unreachable!() };
+        assert_eq!(spec.input, "C:/rec/a.xml");
+        assert_eq!(spec.output, "C:/out/a.ass");
+        assert_eq!(spec.options, xml_only.danmaku);
+
+        // XML-only output must be a .ass file.
+        let mut wrong_ext = form("", "C:/rec/a.xml", "C:/out/a.mp4");
+        wrong_ext.auto_upload = true;
+        assert!(wrong_ext.validate_for_submit().unwrap_err().contains(".ass"));
+
+        // Video + subtitle → Burn; auto upload still applies.
+        let mut burn = form("C:/rec/a.mp4", "C:/rec/a.xml", "C:/out/a-成片.mp4");
+        burn.auto_upload = true;
+        let submission = burn.validate_for_submit().unwrap();
+        assert_eq!(submission.flow, CreateFlow::Burn);
+        assert!(matches!(submission.spec, TaskSpec::Burn(_)));
+        assert!(submission.upload.is_some());
+        let TaskSpec::Burn(spec) = submission.spec else { unreachable!() };
+        assert_eq!(spec.subtitle, "C:/rec/a.xml");
+    }
+
+    #[test]
+    fn clear_media_clears_materials_and_output_but_keeps_settings() {
+        let mut form = form("C:/rec/a.mp4", "C:/rec/a.xml", "C:/out/a-成片.mp4");
+        form.auto_upload = true;
+        form.burn_hot_progress = true;
+        form.trim_enabled = true;
+        form.encode.encoder = Encoder::Hevc;
+        form.danmaku.font_name = "保留字体".into();
+        form.clear_media();
+        assert!(form.video.is_empty());
+        assert!(form.subtitle.is_empty());
+        assert!(form.output.is_empty());
+        assert!(!form.output_edited);
+        assert!(!form.trim_enabled);
+        assert!(!form.burn_hot_progress);
+        assert!(form.auto_upload);
+        assert_eq!(form.encode.encoder, Encoder::Hevc);
+        assert_eq!(form.danmaku.font_name, "保留字体");
     }
 }

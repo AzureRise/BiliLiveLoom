@@ -5,7 +5,7 @@ use bililiveloom_core::models::SyncSpec;
 use bililiveloom_core::sync::SyncPlan;
 use bililiveloom_core::Backend;
 use bililiveloom_core::MediaInfo;
-use cpui::Waker;
+use cpui::{Bitmap, Waker};
 use std::collections::{HashSet, VecDeque};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -45,6 +45,8 @@ pub enum Payload {
     SubscriptionsChecked(Vec<bililiveloom_core::models::SubscriptionCheck>),
     Preview { spec: bililiveloom_core::models::PreviewSpec, path: String },
     Preflight { spec: bililiveloom_core::models::UploadSpec, text: String },
+    /// A finished room-cover fetch; `bitmap=None` means failed/undecodable.
+    Cover { room_id: u32, url: String, bitmap: Option<Bitmap> },
 }
 
 pub struct Completed {

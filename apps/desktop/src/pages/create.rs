@@ -1,6 +1,6 @@
 use crate::app::DesktopApp;
 use crate::async_rt::ToastTone;
-use crate::forms::{CreateTab, ToolsTab};
+use crate::forms::{CreateFlow, CreateTab};
 use crate::pages;
 use crate::widgets;
 use bililiveloom_core::models::*;
@@ -11,6 +11,10 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
     let accounts = app.snapshot.accounts.accounts.clone();
     let has_biliup = app.snapshot.tools.available("biliup");
     let upload_paused = app.snapshot.settings.execution.upload_paused;
+    let flow = app.create.planned_flow().ok();
+    // XML-only materials run DanmakuConvert and never upload; the auto-upload
+    // switch is ignored for that flow.
+    let xml_only = flow == Some(CreateFlow::DanmakuConvert);
     app.create.upload_account =
         widgets::account_choice_id(&accounts, &app.create.upload_account);
     if app.create.auto_upload && app.create.upload_account.trim().is_empty() {
@@ -20,7 +24,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
             .map(|account| account.id.clone())
             .unwrap_or_default();
     }
-    let upload_account_ok = upload_paused || !app.create.auto_upload
+    let upload_account_ok = upload_paused || xml_only || !app.create.auto_upload
         || accounts.iter().any(|account| {
             account.id == app.create.upload_account && account.is_usable()
         });
@@ -30,7 +34,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
     pages::page_scroll(ui, |ui| {
         pages::page_header(ui, "工作台", app.page.subtitle(), |_ui| {});
 
-        if app.create.encode.encoder.is_copy() {
+        if app.create.encode.encoder.is_copy() && flow != Some(CreateFlow::Transcode) {
             ui.alert("当前编码是“仅封装”，弹幕压制需要重新编码视频。请在“ffmpeg设置”里换成 H.264 / H.265 / AV1。").title("弹幕压制前需要重编码").warning();
         }
 
@@ -57,16 +61,16 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                     widgets::file_drop_zone(
                         ui,
                         "点击或拖拽文件到该区域",
-                        "将视频和弹幕压制到一个文件中，需选择视频以及弹幕文件，如果为 XML 将自动转换为 ASS",
+                        "视频 + 弹幕/字幕 = 压制并可选上传；仅视频 = 转码；仅 XML = 弹幕转换（不上传）。只添加你选中的文件，不会自动带出同名字幕。",
                         &chips,
                         "create.files",
                         FileDialog::open_files().filter("视频与弹幕/字幕", &["mp4", "flv", "mkv", "ts", "mov", "m4v", "webm", "xml", "ass", "ssa", "srt"]),
                     );
                     app.create.sync_output(&app.backend);
-                    ui.field("成片输出").children(|ui| {
+                    ui.field("输出文件").children(|ui| {
                         ui.row().w_fill().gap(6).items_center().children(|ui| {
                             let edited_before = app.create.output.clone();
-                            ui.text_input(&mut app.create.output).w_fill().placeholder("选择输出 MP4 路径");
+                            ui.text_input(&mut app.create.output).w_fill().placeholder(if xml_only { "选择输出 ASS 路径" } else { "选择输出 MP4 路径" });
                             if app.create.output != edited_before {
                                 app.create.output_edited = true;
                             }
@@ -74,22 +78,23 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                                 let name = std::path::Path::new(app.create.output.trim())
                                     .file_name()
                                     .map(|s| s.to_string_lossy().into_owned())
-                                    .unwrap_or_else(|| "成片.mp4".into());
+                                    .unwrap_or_else(|| if xml_only { "弹幕.ass".into() } else { "成片.mp4".into() });
+                                let (save_label, save_ext): (&str, &[&str]) = if xml_only {
+                                    ("ASS 字幕", &["ass"])
+                                } else {
+                                    ("MP4 视频", &["mp4"])
+                                };
                                 ui.show_file_dialog(
                                     "create.output",
-                                    FileDialog::save_file().title("选择成片保存位置").file_name(name).filter("MP4 视频", &["mp4"]),
+                                    FileDialog::save_file().title("选择输出保存位置").file_name(name).filter(save_label, save_ext),
                                 );
                             }
                         });
                     });
                     if !app.create.video.trim().is_empty() && app.create.subtitle.trim().is_empty() {
-                        ui.row().w_fill().gap(8).items_center().children(|ui| {
-                            ui.text("还没有弹幕/字幕。若只想转码，不需要留在这里。").text_sm().muted().w_fill();
-                            if ui.button("改用转码工具").icon(IconName::Wrench).outline().small().clicked() {
-                                let video = app.create.video.clone();
-                                app.use_in_tools(ToolsTab::Transcode, &video);
-                            }
-                        });
+                        widgets::hint(ui, "仅选择视频时将按当前编码参数直接转码为 MP4；如需压制弹幕，请再添加弹幕/字幕文件。");
+                    } else if xml_only {
+                        widgets::hint(ui, "仅选择 XML 时将转换为 ASS 字幕；自动上传不适用，本次提交会忽略“完成后自动上传”。");
                     }
                 });
 
@@ -113,6 +118,10 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                                 }
                                 if upload_paused {
                                     widgets::hint(ui, "完成后自动上传：当前阶段已暂停执行");
+                                } else if xml_only {
+                                    let mut auto = app.create.auto_upload;
+                                    let _ = ui.switch(&mut auto, "完成后自动上传").disabled(true);
+                                    widgets::hint(ui, "仅 XML → 弹幕转换：自动上传不适用，本次提交会忽略“完成后自动上传”。");
                                 } else {
                                     let mut auto = app.create.auto_upload;
                                     if ui.switch(&mut auto, "完成后自动上传").changed() {
@@ -297,8 +306,16 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
             ui.column().w(340.0).gap(16).children(|ui| {
                 widgets::card(ui, |ui| {
                     widgets::section_header(ui, "提交摘要", "");
+                    widgets::summary_row(
+                        ui,
+                        "流程",
+                        match app.create.planned_flow() {
+                            Ok(flow) => flow.label().to_string(),
+                            Err(_) => "未选择素材".to_string(),
+                        },
+                    );
                     widgets::summary_row(ui, "视频", if app.create.video.trim().is_empty() { "未选择".into() } else { crate::forms::path_file_name(&app.create.video) });
-                    widgets::summary_row(ui, "弹幕/字幕", if app.create.subtitle.trim().is_empty() { "未选择".into() } else { crate::forms::path_file_name(&app.create.subtitle) });
+                    widgets::summary_row(ui, "弹幕/字幕", if app.create.subtitle.trim().is_empty() { if app.create.video.trim().is_empty() { "未选择".into() } else { "未选择（将直接转码）".into() } } else { crate::forms::path_file_name(&app.create.subtitle) });
                     widgets::summary_row(ui, "编码", format!("{} · {}", app.create.encode.encoder.label(), match app.create.encode.quality { QualityMode::Crf { value } => format!("CRF {value}"), QualityMode::Bitrate { kbps } => format!("{kbps} kbps") }));
                     widgets::summary_row(ui, "帧率", if app.create.encode.fps == 0 { "保持源帧率".to_string() } else { format!("{} fps", app.create.encode.fps) });
                     if app.create.burn_hot_progress {
@@ -316,11 +333,13 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                     if app.create.trim_enabled {
                         widgets::summary_row(ui, "范围", format!("{:.2}s 起 · {:.2}s 长", app.create.trim_start, app.create.trim_duration));
                     }
-                    if app.create.auto_upload && !upload_paused {
+                    if app.create.auto_upload && !upload_paused && !xml_only {
                         widgets::summary_row(ui, "自动上传", format!("tid {} · {}", app.create.upload_tid, if app.create.upload_account.trim().is_empty() { "默认账号" } else { app.create.upload_account.trim() }));
                         if !upload_account_ok {
                             ui.alert("请先在账户页登录可用的 B 站账号，并在“上传设置”中选择自动上传账户。").title("需要可用账户").warning();
                         }
+                    } else if app.create.auto_upload && xml_only {
+                        widgets::summary_row(ui, "自动上传", "不适用（仅弹幕转换）");
                     }
                     let validation = if upload_paused {
                         let previous_auto_upload = app.create.auto_upload;
@@ -378,6 +397,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
     }
     if do_submit {
         if !upload_paused
+            && !xml_only
             && app.create.auto_upload
             && !app.create.upload_account.trim().is_empty()
             && !app.snapshot.accounts.accounts.iter().any(|account| {
@@ -390,7 +410,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                 ToastTone::Warning,
             );
         } else {
-            // While uploads are paused, validate and submit only the burn step;
+            // While uploads are paused, validate and submit only the media step;
             // keep the form's saved auto-upload preference untouched.
             let previous_auto_upload = app.create.auto_upload;
             if upload_paused {
@@ -398,21 +418,39 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
             }
             let validation = app.create.validate_for_submit();
             app.create.auto_upload = previous_auto_upload;
-            if let Ok((burn, upload)) = validation {
-            let follow = if upload_paused { None } else { upload.map(TaskSpec::Upload) };
-            match app.backend.add_task_with_follow_up(TaskSpec::Burn(burn), follow) {
-                Ok(task) => {
-                    let detail = if app.backend.queue_paused() {
-                        format!("任务 {} · 队列当前已暂停，请到任务队列点击“继续队列”后才会启动", &task.id[..8.min(task.id.len())])
+            match validation {
+                Ok(submission) => {
+                    let flow = submission.flow;
+                    let upload_attached = !upload_paused && submission.upload.is_some();
+                    let follow = if upload_paused {
+                        None
                     } else {
-                        format!("任务 {}，可在任务队列查看进度与日志", &task.id[..8.min(task.id.len())])
+                        submission.upload.map(TaskSpec::Upload)
                     };
-                    app.async_rt.toast("已加入压制队列", detail, ToastTone::Success);
-                    app.create.output_edited = false;
-                    app.create.sync_output(&app.backend);
+                    match app.backend.add_task_with_follow_up(submission.spec, follow) {
+                        Ok(task) => {
+                            let detail = if app.backend.queue_paused() {
+                                format!("任务 {} · 队列当前已暂停，请到任务队列点击“继续队列”后才会启动", &task.id[..8.min(task.id.len())])
+                            } else if upload_attached {
+                                format!("任务 {}，完成后会自动上传；可在任务队列查看进度与日志", &task.id[..8.min(task.id.len())])
+                            } else {
+                                format!("任务 {}，可在任务队列查看进度与日志", &task.id[..8.min(task.id.len())])
+                            };
+                            let title = match flow {
+                                CreateFlow::Burn => "已加入压制队列",
+                                CreateFlow::Transcode => "已加入转码队列",
+                                CreateFlow::DanmakuConvert => "已加入弹幕转换队列",
+                            };
+                            app.async_rt.toast(title, detail, ToastTone::Success);
+                            // Accepted: clear materials and reset the output path
+                            // but keep encoding/danmaku/upload settings.
+                            app.create.clear_media();
+                            app.create.sync_output(&app.backend);
+                        }
+                        Err(err) => app.async_rt.toast("无法加入任务队列", err, ToastTone::Danger),
+                    }
                 }
-                Err(err) => app.async_rt.toast("无法加入压制队列", err, ToastTone::Danger),
-            }
+                Err(err) => app.async_rt.toast("工作台参数尚不完整", err, ToastTone::Warning),
             }
         }
     }

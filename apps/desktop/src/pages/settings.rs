@@ -162,7 +162,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                                     ui.text("毫秒").text_sm().muted();
                                 });
                             });
-                            recorder_field(ui, "保存封面", |ui| {
+                            recorder_field(ui, "保存直播间封面", |ui| {
                                 ui.switch(&mut d.recorder_save_cover, "");
                             });
                             recorder_field(ui, "视频格式", |ui| {
@@ -245,80 +245,17 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
 
                         widgets::card(ui, |ui| {
                             widgets::section_header(ui, "弹幕（随录制会话采集）", "无录制会话就不采集");
-                            // Explicit capture-account picker: anonymous default plus
-                            // accounts that the same credential eligibility check as
-                            // session-start resolution accepts (provider/platform,
-                            // usable UID and a valid credential-file backend key).
-                            // The upload default (`biliup_account`) and biliup's
-                            // active account are never offered or used here.
-                            // The selector is normalized like the backend does so a
-                            // whitespace-padded saved value matches its option.
-                            let padded = app.settings.draft.recorder_danmaku_account_id.clone();
-                            let trimmed = padded.trim().to_string();
-                            if trimmed != padded {
-                                app.settings.draft.recorder_danmaku_account_id = trimmed;
-                            }
-                            let mut account_options: Vec<(String, String)> =
-                                vec![(String::new(), "匿名（默认）".to_string())];
-                            for account in app
-                                .snapshot
-                                .accounts
-                                .accounts
-                                .iter()
-                                .filter(|account| {
-                                    bililiveloom_core::danmaku_capture_account_eligible(account)
-                                })
-                            {
-                                let uid = account
-                                    .uid
-                                    .map(|uid| format!(" · UID {uid}"))
-                                    .unwrap_or_default();
-                                account_options.push((
-                                    account.id.clone(),
-                                    format!("{}{}", account.display_name(), uid),
-                                ));
-                            }
-                            let selected_account_id =
-                                app.settings.draft.recorder_danmaku_account_id.trim().to_string();
-                            let selected_unusable = !selected_account_id.trim().is_empty()
-                                && !account_options
-                                    .iter()
-                                    .any(|(id, _)| id == &selected_account_id);
-                            if selected_unusable {
-                                // Keep the explicit selection visible even after the
-                                // account was deleted/expired; never auto-switch.
-                                let label = app
-                                    .snapshot
-                                    .accounts
-                                    .accounts
-                                    .iter()
-                                    .find(|account| account.id == selected_account_id)
-                                    .map(|account| format!("{}（当前不可用）", account.display_name()))
-                                    .unwrap_or_else(|| "已删除的账户".to_string());
-                                account_options.push((selected_account_id.clone(), label));
-                            }
                             let d = &mut app.settings.draft;
                             ui.column().w_fill().gap(8).children(|ui| {
                                 recorder_field(ui, "启用弹幕采集", |ui| {
                                     ui.switch(&mut d.recorder_danmaku, "随录制会话采集弹幕（默认匿名）；没有录制会话就不采集");
                                 });
-                                widgets::hint(ui, "这是全局开关，并被没有在房间配置中覆盖“随录像保存弹幕”的直播间继承；房间可单独设为启用或停用。采集随直播录制会话启动/结束，没有录制会话就不采集，不能单独手动启停。");
-                                recorder_field(ui, "弹幕采集账户", |ui| {
-                                    ui.select(&mut d.recorder_danmaku_account_id, &account_options).w(300);
-                                });
+                                widgets::hint(ui, "这是全局开关，并被没有在房间配置中覆盖“聊天（随录像保存弹幕）”的直播间继承；房间可单独设为继承/开/关。采集随直播录制会话启动/结束，没有录制会话就不采集，不能单独手动启停。");
                                 if !d.recorder_danmaku {
-                                    widgets::hint(ui, "全局“启用弹幕采集”当前关闭：此账户选择暂不生效，直到开启全局弹幕采集，或某个直播间在房间配置中单独开启“随录像保存弹幕”（全局关闭时账户选择仅对单独开启的房间生效）。");
-                                }
-                                if selected_unusable {
-                                    widgets::hint(ui, "当前选择的弹幕账户已不可用或已删除：下一次直播会话将改用匿名采集并标记为“已降级为匿名”，不会自动切换到其他账户；请重新选择或刷新账户。");
-                                }
-                                widgets::hint(ui, "选择“匿名（默认）”时不读取任何登录 Cookie。选择某个账户即明确同意：仅用该 biliup 命名账户的登录 Cookie 请求弹幕 token；Cookie 只在直播会话开始时读入内存，不写入录制数据、设置、日志或快照，会话结束即释放。");
-                                widgets::hint(ui, "弹幕账户与上传账户（biliup 的默认账户 / “biliup_account”）完全无关，不会读取或修改上传账户。账户过期、被删除或登录失效时，下一次直播会话将改用匿名采集并显示“已降级为匿名”；会话中修改或删除账户从下一次直播会话起生效，当前会话仍使用开始时读入的凭据直到结束。");
-                                if account_options.len() == 1 {
-                                    widgets::hint(ui, "还没有可用的 biliup 账户：请先到“账户”页面登录并刷新，再回到这里选择；现在保持匿名采集即可。");
+                                    widgets::hint(ui, "全局“启用弹幕采集”当前关闭：此设置仅对在房间配置中单独开启“聊天（随录像保存弹幕）”的直播间生效。");
                                 }
                                 widgets::hint(ui, "一个直播会话只建立一条弹幕 WebSocket（匿名或所选账户），分段、重试与引擎回退都不会新开连接；只有被接受的有效视频分段才生成同名 .xml，空分段/无媒体尾部不生成。");
-                                widgets::hint(ui, "以下内容开关是全局的：修改后从下一次直播会话起生效（采集配置在会话开始时冻结；逐房间可覆盖启用/停用与弹幕采集账户）。");
+                                widgets::hint(ui, "下面的内容开关是全局默认值，可在房间配置的“弹幕录制”中逐项继承或覆盖（继承/开/关）；修改后从下一次直播会话起生效。直播录制账户在“B站”分栏中选择，也可在房间配置中按房间覆盖。");
                                 ui.flow().w_fill().gap(16).items_center().children(|ui| {
                                     ui.switch(&mut d.recorder_danmaku_gift, "礼物（默认开）");
                                     ui.switch(&mut d.recorder_danmaku_superchat, "SuperChat（默认开）");
@@ -401,6 +338,8 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                                 let global = d.recorder_wait_ms;
                                 inherit_stepper(ui, &mut d.bili_recorder_wait_ms, global, 1, 10000, 100, "毫秒");
                             });
+                            ui.separator();
+                            recorder_account_field(app, ui);
                         });
                     }
 
@@ -428,19 +367,12 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                     ("ffprobe", "FFprobe", "settings.ffprobe", "读取时长、编码、分辨率等媒体信息"),
                     ("danmaku", "DanmakuFactory", "settings.danmaku", "XML 弹幕转 ASS 与压制前转换"),
                     ("mesio", "mesio CLI", "settings.mesio", "直播 FLV 录制（实验性引擎）与 FLV 修复；需配置 mesio 0.9.x 可执行文件"),
-                    ("bililive_engine", "内嵌录播姬引擎", "settings.bililive_engine", "直播 FLV 录制与 FLV 修复（进程内嵌）；NativeAOT 优先，hostfxr + 随附运行时回退"),
+                    ("bililive_engine", "内嵌录播姬引擎", "settings.bililive_engine", "直播 FLV 录制与 FLV 修复（进程内嵌）；NativeAOT 或 hostfxr + 随附运行时，路径只读"),
                     ("biliup", "biliup CLI", "settings.biliup", "B 站账户登录、上传、下载"),
                 ];
                 for (key, label, dialog_key, purpose) in tool_keys {
                     let info = app.snapshot.tools.get(key).cloned().unwrap_or_default();
-                    let draft_path = match key {
-                        "ffmpeg" => &mut app.settings.draft.ffmpeg_path,
-                        "ffprobe" => &mut app.settings.draft.ffprobe_path,
-                        "danmaku" => &mut app.settings.draft.danmaku_factory_path,
-                        "mesio" => &mut app.settings.draft.mesio_path,
-                        "bililive_engine" => &mut app.settings.draft.bililive_engine_dir,
-                        _ => &mut app.settings.draft.biliup_path,
-                    };
+                    let embedded = key == "bililive_engine";
                     widgets::card(ui, |ui| {
                         ui.row().w_fill().gap(8).items_center().children(|ui| {
                             ui.text(label).font_medium();
@@ -451,16 +383,31 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                             ui.spacer();
                             ui.text(purpose).text_sm().muted();
                         });
-                        if key == "bililive_engine" {
-                            widgets::path_picker(
-                                ui,
-                                draft_path,
-                                "留空自动查找，或填写引擎目录（含 BililiveFlvEngine.dll）",
-                                dialog_key,
-                                FileDialog::open_folder().title(format!("选择 {label} 目录")),
-                                "选择引擎目录",
-                            );
+                        if embedded {
+                            // The embedded engine directory is resolved by
+                            // packaging/dev tooling (or the CI/dev env override),
+                            // not edited here: show the actual resolution
+                            // read-only instead of a file-replacement picker.
+                            if info.available {
+                                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                                    ui.text(format!("布局：{}", info.version.trim_end_matches(" 布局"))).text_sm().muted();
+                                    ui.text(format!("当前使用：{}", info.path)).text_sm().mono().muted().w_fill().truncate();
+                                });
+                                if !info.detail.is_empty() {
+                                    widgets::hint(ui, format!("来源：{}（由应用打包或开发/CI 环境解析，不在此处替换文件）", info.detail));
+                                }
+                            } else {
+                                widgets::inline_error(ui, &format!("{}：{}", label, info.detail));
+                            }
+                            widgets::hint(ui, "内嵌引擎随应用分发，或由开发/CI 环境变量 BILILIVELOOM_NATIVE_ENGINE_DIR 指定；这里只显示解析结果。");
                         } else {
+                            let draft_path = match key {
+                                "ffmpeg" => &mut app.settings.draft.ffmpeg_path,
+                                "ffprobe" => &mut app.settings.draft.ffprobe_path,
+                                "danmaku" => &mut app.settings.draft.danmaku_factory_path,
+                                "mesio" => &mut app.settings.draft.mesio_path,
+                                _ => &mut app.settings.draft.biliup_path,
+                            };
                             widgets::path_picker(
                                 ui,
                                 draft_path,
@@ -469,11 +416,11 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                                 FileDialog::open_file().title(format!("选择 {label}")).filter("可执行文件", &["exe"]),
                                 "选择可执行文件",
                             );
-                        }
-                        if !info.available {
-                            widgets::inline_error(ui, &format!("{}：{}", label, info.detail));
-                        } else if !info.path.is_empty() {
-                            ui.text(format!("当前使用：{}", info.path)).text_sm().mono().muted().w_fill().truncate();
+                            if !info.available {
+                                widgets::inline_error(ui, &format!("{}：{}", label, info.detail));
+                            } else if !info.path.is_empty() {
+                                ui.text(format!("当前使用：{}", info.path)).text_sm().mono().muted().w_fill().truncate();
+                            }
                         }
                     });
                 }
@@ -599,6 +546,64 @@ fn display_host(url: &str) -> String {
         }
         None => String::new(),
     }
+}
+
+/// Global live-recording account picker (B站 subtab of 直播录制). The same
+/// selector is per-room in the room config sheet; this value is what rooms
+/// without an override inherit.
+fn recorder_account_field(app: &mut DesktopApp, ui: &mut Ui<'_>) {
+    // Normalize like the backend does so a whitespace-padded saved value
+    // matches its option.
+    let padded = app.settings.draft.recorder_danmaku_account_id.clone();
+    let trimmed = padded.trim().to_string();
+    if trimmed != padded {
+        app.settings.draft.recorder_danmaku_account_id = trimmed;
+    }
+    let mut account_options: Vec<(String, String)> =
+        vec![(String::new(), "匿名（默认）".to_string())];
+    for account in app
+        .snapshot
+        .accounts
+        .accounts
+        .iter()
+        .filter(|account| bililiveloom_core::danmaku_capture_account_eligible(account))
+    {
+        let uid = account.uid.map(|uid| format!(" · UID {uid}")).unwrap_or_default();
+        account_options.push((account.id.clone(), format!("{}{}", account.display_name(), uid)));
+    }
+    let selected_account_id = app.settings.draft.recorder_danmaku_account_id.trim().to_string();
+    let selected_unusable = !selected_account_id.is_empty()
+        && !account_options.iter().any(|(id, _)| id == &selected_account_id);
+    if selected_unusable {
+        // Keep the explicit selection visible even after the account was
+        // deleted/expired; never auto-switch.
+        let label = app
+            .snapshot
+            .accounts
+            .accounts
+            .iter()
+            .find(|account| account.id == selected_account_id)
+            .map(|account| format!("{}（当前不可用）", account.display_name()))
+            .unwrap_or_else(|| "已删除的账户".to_string());
+        account_options.push((selected_account_id.clone(), label));
+    }
+    let d = &mut app.settings.draft;
+    ui.column().w_fill().gap(8).children(|ui| {
+        recorder_field(ui, "直播录制账户", |ui| {
+            ui.select(&mut d.recorder_danmaku_account_id, &account_options).w(300);
+        });
+        if !d.recorder_danmaku {
+            widgets::hint(ui, "全局“启用弹幕采集”当前关闭：此账户选择仅对在房间配置中单独开启“聊天（随录像保存弹幕）”的直播间生效。");
+        }
+        if selected_unusable {
+            widgets::hint(ui, "当前选择的直播录制账户已不可用或已删除：下一次直播会话将改用匿名采集并标记为“已降级为匿名”，不会自动切换到其他账户；请重新选择或刷新账户。");
+        }
+        widgets::hint(ui, "直播录制账户是录制器使用的 B 站账号，仅用于采集弹幕。选择“匿名（默认）”时不读取任何登录 Cookie。选择某个账户即明确同意：仅用该 biliup 命名账户的只读登录 Cookie 请求弹幕 token；Cookie 只在直播会话开始时读入内存，不写入录制数据、设置、日志或快照，会话结束即释放。");
+        widgets::hint(ui, "账户与上传账户（biliup 的默认账户 / “biliup_account”）完全无关，不会读取或修改上传账户。所选账户未知、不可用、已删除或登录失效时，下一次直播会话直接以匿名采集启动并标记“已降级为匿名”，不会回退到其他账户；会话中修改或删除账户从下一次直播会话起生效，当前会话仍使用开始时读入的凭据直到结束。可在房间配置中按房间覆盖（继承/匿名/指定账户）。");
+        if account_options.len() == 1 {
+            widgets::hint(ui, "还没有可用的 biliup 账户：请先到“账户”页面登录并刷新，再回到这里选择；现在保持匿名采集即可。");
+        }
+    });
 }
 
 fn channel_summary(channel: &NotificationChannel) -> String {

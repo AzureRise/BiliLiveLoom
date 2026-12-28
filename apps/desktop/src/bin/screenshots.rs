@@ -8,6 +8,8 @@
 mod app;
 #[path = "../async_rt.rs"]
 mod async_rt;
+#[path = "../covers.rs"]
+mod covers;
 #[path = "../forms.rs"]
 mod forms;
 #[path = "../pages/mod.rs"]
@@ -28,7 +30,7 @@ use forms::*;
 use bililiveloom_core::recording::{
     self, AttemptConfigSnapshot, AttemptEndCause, AttemptState, AttemptTrigger, EngineKind,
     LiveEndReason, LiveSession, LiveSessionState, MediaFileKind, MediaFileOwner, MediaFileState,
-    MonitorMode, RecordingAttempt, RecordingStore, Room,
+    RecordingAttempt, RecordingStore, Room,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -59,6 +61,9 @@ fn run() -> Result<(), String> {
     unsafe { std::env::set_var("BLT_DATA_DIR", &data_dir); }
     unsafe { std::env::set_var("BLT_NO_AUTO_RECORDER", "1"); }
     let mut app = DesktopApp::new_with_startup(false)?;
+    // Deterministic local cover thumbnails for the room-card wall; the card
+    // code sees a matching memory-cache entry and never touches the network.
+    seed_synthetic_covers(&mut app);
     let (light, dark) = theme::themes();
 
     // Warm up the CPUI context (layout cache, fonts) before patching display state.
@@ -228,29 +233,19 @@ fn run() -> Result<(), String> {
         app.live.auto_record = previous_auto_record;
 
         app.live.room_config_id = Some(5440);
-        app.live.room_config_mode = MonitorMode::Auto;
-        app.live.room_config_initial_mode = MonitorMode::Auto;
+        app.live.room_overrides = bililiveloom_core::recording::RoomOverrides {
+            save_cover: Some(true),
+            danmaku_gift: Some(false),
+            danmaku_raw: Some(true),
+            danmaku_account: Some(bililiveloom_core::recording::DanmakuAccountSelection::Anonymous),
+            ..Default::default()
+        };
         app.sheet_room_open = true;
-        capture(&mut app, dark, &out_dir.join("34-live-room-config-dark.png"))?;
+        capture_sized(&mut app, dark, &out_dir.join("34-live-room-config-dark.png"), 1440.0, 1500.0)?;
         app.live.room_config_id = None;
+        app.live.room_overrides = Default::default();
         app.sheet_room_open = false;
         app.live.room_config_error = None;
-
-        app.live.tab = LiveTab::Monitor;
-        app.page = Page::Live;
-        let mut light_snap = display_snapshot(&base, AppearancePref::Light, &records, &outputs, &recorder_base, &webhook_base, &tools_base);
-        light_snap.settings.appearance = AppearancePref::Light;
-        app.snapshot = light_snap;
-        app.applied_appearance = AppearancePref::Light;
-        app.settings.draft.appearance = AppearancePref::Light;
-        // Keep the deterministic synthetic room fixture (Auto+skip, Off while
-        // recording, Manual) instead of letting the first frame refresh from the
-        // real backend and hide the mode-monitor states. The backend revision
-        // advances while earlier screenshots are captured (supervisor ticks), so
-        // resync to its *current* revision.
-        app.last_rev = app.backend.revision();
-        app.async_rt.last_live_sync = Instant::now();
-        capture(&mut app, light, &out_dir.join("07-live-monitor-light.png"))?;
 
         let mut dark_snap = display_snapshot(&base, AppearancePref::Dark, &records, &outputs, &recorder_base, &webhook_base, &tools_base);
         dark_snap.settings.appearance = AppearancePref::Dark;
@@ -705,32 +700,33 @@ fn synthetic_recorder(base: &RecorderCached) -> RecorderCached {
         RecorderRoom {
             id: "01KFR7A2".into(), room_id: 5440, short_id: 5440, uid: 123456, group_id: None,
             name: "阿岚的测试频道".into(), title: "晚安，明天见".into(),
+            cover: fixture_cover_url(5440),
             parent_area_name: Some("生活".into()), area_name: Some("电台".into()),
             is_streaming: false, is_recording: false, auto_record: true,
-            monitor_mode: MonitorMode::Auto, skip_current_live: false,
         },
         RecorderRoom {
             id: "01KFR7A3".into(), room_id: 223344, short_id: 0, uid: 778899, group_id: None,
             name: "星野记录员".into(), title: "周五夜谈 · 读评论".into(),
+            cover: fixture_cover_url(223344),
             parent_area_name: Some("虚拟主播".into()), area_name: Some("杂谈".into()),
             is_streaming: true, is_recording: true, auto_record: true,
-            monitor_mode: MonitorMode::Auto, skip_current_live: false,
         },
-        // Auto + skip: this live is skipped until it ends / manual start.
+        // Auto-record off: the room is still polled and can be started manually.
         RecorderRoom {
             id: "01KFR7A4".into(), room_id: 334455, short_id: 0, uid: 334455, group_id: None,
-            name: "已跳过本场的频道".into(), title: "今天先不录这一场".into(),
+            name: "手动录制的频道".into(), title: "想录的时候再手动开始".into(),
+            cover: fixture_cover_url(334455),
             parent_area_name: Some("游戏".into()), area_name: Some("单机".into()),
-            is_streaming: true, is_recording: false, auto_record: true,
-            monitor_mode: MonitorMode::Auto, skip_current_live: true,
+            is_streaming: true, is_recording: false, auto_record: false,
         },
-        // Off while recording: the active attempt keeps running; no polling.
+        // Recording started manually with auto-record off: shows 录制中 but no
+        // 自动录制 badge.
         RecorderRoom {
             id: "01KFR7A5".into(), room_id: 445566, short_id: 0, uid: 445566, group_id: None,
-            name: "后台收尾的频道".into(), title: "停止监控后当前录像仍在继续".into(),
+            name: "手动开始的频道".into(), title: "手动开始后正在录制".into(),
+            cover: fixture_cover_url(445566),
             parent_area_name: Some("生活".into()), area_name: Some("户外".into()),
-            is_streaming: false, is_recording: true, auto_record: false,
-            monitor_mode: MonitorMode::Off, skip_current_live: false,
+            is_streaming: true, is_recording: true, auto_record: false,
         },
     ];
     if base.rooms.iter().any(|r| r.room_id == 5440) {
@@ -745,13 +741,51 @@ fn synthetic_recorder(base: &RecorderCached) -> RecorderCached {
 
 fn synthetic_rooms() -> Vec<(u32, LiveRoomInfo)> {
     vec![
-        (5440, LiveRoomInfo { room_id: 5440, short_id: 5440, uid: 123456, uname: "阿岚的测试频道".into(), title: "晚安，明天见".into(), area: "生活 · 电台".into(), live_status: 0, online: 0, cover: String::new(), live_started_at: None }),
-        (223344, LiveRoomInfo { room_id: 223344, short_id: 0, uid: 778899, uname: "星野记录员".into(), title: "周五夜谈 · 读评论，以及一些没来得及回答的问题".into(), area: "虚拟主播 · 杂谈".into(), live_status: 1, online: 18420, cover: String::new(), live_started_at: Some(Utc::now() - ChronoDuration::minutes(75)) }),
-        (334455, LiveRoomInfo { room_id: 334455, short_id: 0, uid: 334455, uname: "已跳过本场的频道".into(), title: "今天先不录这一场".into(), area: "游戏 · 单机".into(), live_status: 1, online: 2310, cover: String::new(), live_started_at: Some(Utc::now() - ChronoDuration::minutes(28)) }),
-        // Stale cached live for an Off room: the UI must show 未监控 / 未开播-like
-        // state rather than rendering this cached live status.
-        (445566, LiveRoomInfo { room_id: 445566, short_id: 0, uid: 445566, uname: "后台收尾的频道".into(), title: "停止监控后当前录像仍在继续".into(), area: "生活 · 户外".into(), live_status: 1, online: 980, cover: String::new(), live_started_at: Some(Utc::now() - ChronoDuration::minutes(140)) }),
+        (5440, LiveRoomInfo { room_id: 5440, short_id: 5440, uid: 123456, uname: "阿岚的测试频道".into(), title: "晚安，明天见".into(), area: "生活 · 电台".into(), live_status: 0, online: 0, cover: fixture_cover_url(5440), live_started_at: None }),
+        (223344, LiveRoomInfo { room_id: 223344, short_id: 0, uid: 778899, uname: "星野记录员".into(), title: "周五夜谈 · 读评论，以及一些没来得及回答的问题".into(), area: "虚拟主播 · 杂谈".into(), live_status: 1, online: 18420, cover: fixture_cover_url(223344), live_started_at: Some(Utc::now() - ChronoDuration::minutes(75)) }),
+        (334455, LiveRoomInfo { room_id: 334455, short_id: 0, uid: 334455, uname: "手动录制的频道".into(), title: "想录的时候再手动开始".into(), area: "游戏 · 单机".into(), live_status: 1, online: 2310, cover: fixture_cover_url(334455), live_started_at: Some(Utc::now() - ChronoDuration::minutes(28)) }),
+        (445566, LiveRoomInfo { room_id: 445566, short_id: 0, uid: 445566, uname: "手动开始的频道".into(), title: "手动开始后正在录制".into(), area: "生活 · 户外".into(), live_status: 1, online: 980, cover: fixture_cover_url(445566), live_started_at: Some(Utc::now() - ChronoDuration::minutes(140)) }),
     ]
+}
+
+fn fixture_cover_url(room_id: u32) -> String {
+    format!("https://cover.invalid/{room_id}.png")
+}
+
+/// Preload deterministic generated cover thumbnails for the synthetic rooms
+/// so the room-card wall never performs network I/O during screenshots.
+fn seed_synthetic_covers(app: &mut DesktopApp) {
+    for room_id in [5440u32, 223344, 334455, 445566] {
+        let url = fixture_cover_url(room_id);
+        app.live.set_cover(room_id, url, Some(synthetic_cover(room_id)));
+    }
+}
+
+/// A small deterministic gradient cover (480×216, the same aspect the real
+/// thumbnail cache produces).
+fn synthetic_cover(room_id: u32) -> cpui::Bitmap {
+    let (from, to) = match room_id {
+        5440 => ([24, 40, 84], [64, 110, 230]),
+        223344 => ([84, 28, 44], [240, 122, 89]),
+        334455 => ([16, 70, 78], [60, 170, 140]),
+        _ => ([58, 36, 92], [190, 100, 190]),
+    };
+    let (w, h) = (480u32, 216u32);
+    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            // Diagonal progress plus a soft horizontal band for visual depth.
+            let mut t = (x as f32 / w as f32) * 0.65 + (y as f32 / h as f32) * 0.35;
+            let band = ((x as f32 / w as f32 - 0.62).abs() * 7.0).min(1.0);
+            t = (t * 0.85 + (1.0 - band) * 0.22).clamp(0.0, 1.0);
+            for channel in 0..3 {
+                let value = from[channel] as f32 + (to[channel] as f32 - from[channel] as f32) * t;
+                rgba.push(value.clamp(0.0, 255.0) as u8);
+            }
+            rgba.push(255);
+        }
+    }
+    cpui::Bitmap::from_rgba(w, h, rgba).expect("cover fixture dimensions match RGBA data")
 }
 
 fn item_relative(room: &str, name: &str) -> String {

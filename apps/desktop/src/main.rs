@@ -2,6 +2,7 @@
 
 mod app;
 mod async_rt;
+mod covers;
 mod forms;
 mod pages;
 mod theme;

@@ -128,7 +128,7 @@ fn account_card(
                     !danmaku_account_id.trim().is_empty()
                         && danmaku_account_id.trim() == account.id;
                 if danmaku_selected {
-                    widgets::badge(ui, "弹幕采集账户", Tone::Accent);
+                    widgets::badge(ui, "直播录制账户", Tone::Accent);
                 }
                 ui.text(account.display_name()).font_semibold().truncate();
                 ui.text(format!(

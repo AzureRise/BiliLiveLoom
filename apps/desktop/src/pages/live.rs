@@ -7,16 +7,14 @@ use crate::widgets;
 use bililiveloom_core::models::*;
 use bililiveloom_core::recording::{
     history, AttemptState, DanmakuAccountSelection, EngineKind, LiveSession, MediaFileKind,
-    MediaFileState, MonitorMode, RecordingStore,
+    MediaFileState, RecordingStore,
 };
 use cpui::{IconName, Style, Ui};
 
 enum LiveAct {
     None,
     RefreshAll,
-    SetMode(u32, MonitorMode),
-    SkipLive(u32),
-    ClearSkip(u32),
+    SetAutoRecord(u32, bool),
     StartRoom(u32),
     StopRoom(u32),
     CutRoom(u32),
@@ -68,8 +66,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
         match app.live.tab {
             LiveTab::Rooms => rooms_tab(ui, app, &recorder, &infos, &recording_store, &mut act),
             LiveTab::History => history_tab(ui, &recording_store, &sessions, selected_session, &mut act),
-            LiveTab::Attempts => attempts_tab(ui, app, &mut act),
-            LiveTab::Monitor => monitor_tab(ui, &recorder, &infos, &mut act),
+            LiveTab::Attempts => attempts_tab(ui, app),
         }
     });
 
@@ -82,27 +79,15 @@ fn apply_live_action(app: &mut DesktopApp, act: LiveAct) {
     match act {
         LiveAct::None => {}
         LiveAct::RefreshAll => app.refresh_live(),
-        LiveAct::SetMode(room_id, mode) => {
-            let key = format!("live.room.mode.{room_id}");
-            let done = match mode {
-                MonitorMode::Auto => "已开启自动监控",
-                MonitorMode::Manual => "已切换为手动监控",
-                MonitorMode::Off => "已停止监控，当前录像会继续录到结束",
+        LiveAct::SetAutoRecord(room_id, auto_record) => {
+            let key = format!("live.room.auto.{room_id}");
+            let done = if auto_record {
+                "已开启自动录制：开播时会自动开始录制"
+            } else {
+                "已关闭自动录制：仍会检查开播，可手动开始录制"
             };
             app.async_rt.spawn(app.backend.clone(), key, false, Some(done), move |b| {
-                b.set_room_monitor_mode(room_id, mode).map(|_| Payload::None)
-            });
-        }
-        LiveAct::SkipLive(room_id) => {
-            let key = format!("live.room.skip.{room_id}");
-            app.async_rt.spawn(app.backend.clone(), key, false, Some("已跳过本场自动录制；手动开始或重新开播后恢复"), move |b| {
-                b.skip_current_live(room_id).map(|_| Payload::None)
-            });
-        }
-        LiveAct::ClearSkip(room_id) => {
-            let key = format!("live.room.skip.{room_id}");
-            app.async_rt.spawn(app.backend.clone(), key, false, Some("已恢复本场自动录制"), move |b| {
-                b.clear_skip_current_live(room_id).map(|_| Payload::None)
+                b.set_room_auto_record(room_id, auto_record).map(|_| Payload::None)
             });
         }
         LiveAct::StartRoom(room_id) => {
@@ -146,9 +131,6 @@ fn apply_live_action(app: &mut DesktopApp, act: LiveAct) {
         }
         LiveAct::ConfigRoom(room_id) => {
             app.live.room_overrides = app.backend.room_overrides(room_id).unwrap_or_default();
-            let mode = snapshot_room_mode(app, room_id).unwrap_or_default();
-            app.live.room_config_mode = mode;
-            app.live.room_config_initial_mode = mode;
             app.live.room_config_error = if app.backend.room_overrides(room_id).is_some() {
                 None
             } else {
@@ -162,25 +144,6 @@ fn apply_live_action(app: &mut DesktopApp, act: LiveAct) {
 
 fn room_info<'a>(infos: &'a [(u32, LiveRoomInfo)], room_id: u32) -> Option<&'a LiveRoomInfo> {
     infos.iter().find(|(id, _)| *id == room_id).map(|(_, info)| info)
-}
-
-/// Authoritative monitor mode for a room, read from the same snapshot the
-/// cards render (`recorder.rooms`), with the recording store as fallback.
-fn snapshot_room_mode(app: &DesktopApp, room_id: u32) -> Option<MonitorMode> {
-    app.snapshot
-        .recorder
-        .rooms
-        .iter()
-        .find(|room| room.room_id == room_id)
-        .map(|room| room.monitor_mode)
-        .or_else(|| {
-            app.snapshot
-                .recording
-                .rooms
-                .iter()
-                .find(|room| room.room_id == room_id)
-                .map(|room| room.effective_monitor_mode())
-        })
 }
 
 /// Passive danmaku state for one room card: transport health plus the
@@ -236,9 +199,6 @@ fn rooms_tab(
             if ui.button("录制尝试").icon(IconName::Play).ghost().small().clicked() {
                 *act = LiveAct::SwitchTab(LiveTab::Attempts);
             }
-            if ui.button("监控室").icon(IconName::Monitor).ghost().small().clicked() {
-                *act = LiveAct::SwitchTab(LiveTab::Monitor);
-            }
             let refresh_busy = app.async_rt.is_pending("live.sync");
             if ui.button(if refresh_busy { "刷新中…" } else { "刷新" }).icon(IconName::Refresh).outline().small().disabled(refresh_busy || !recorder.running).clicked() {
                 *act = LiveAct::RefreshAll;
@@ -252,10 +212,7 @@ fn rooms_tab(
     let mut rooms = recorder.rooms.clone();
     rooms.retain(|room| {
         let info = room_info(infos, room.room_id);
-        // Off rooms are not polled and must never render a stale cached live
-        // state; the projection also reports is_streaming=false for them.
-        let live_now = room.monitor_mode != MonitorMode::Off
-            && (room.is_streaming || info.is_some_and(|i| i.live_status == 1));
+        let live_now = room.is_streaming || info.is_some_and(|i| i.live_status == 1);
         let name = if !room.name.trim().is_empty() {
             room.name.clone()
         } else if let Some(i) = info {
@@ -315,7 +272,7 @@ fn rooms_tab(
                 ui,
                 IconName::Video,
                 if recorder.rooms.is_empty() { "还没有订阅直播间" } else { "没有符合条件的直播间" },
-                "在上方输入 B 站直播间号添加，或调整筛选条件。“自动监控”会在开播时自动录制；“手动监控”仍会检查开播并可手动开始；“停止监控”后不再检查开播（当前录像会继续录到结束）。",
+                "在上方输入 B 站直播间号添加，或调整筛选条件。开启“自动录制”的直播间会在开播时自动开始录制；关闭后仍会检查开播状态，可在房间卡片上手动开始录制。",
                 None,
             );
         });
@@ -325,8 +282,7 @@ fn rooms_tab(
     ui.grid(210.0).w_fill().gap(12).children(|ui| {
         for room in &rooms {
             let info = room_info(infos, room.room_id);
-            let live_now = room.monitor_mode != MonitorMode::Off
-                && (room.is_streaming || info.is_some_and(|i| i.live_status == 1));
+            let live_now = room.is_streaming || info.is_some_and(|i| i.live_status == 1);
             let name = if !room.name.trim().is_empty() {
                 room.name.clone()
             } else if let Some(i) = info {
@@ -352,6 +308,12 @@ fn rooms_tab(
                 .map(|(_, state, auth, label, reason)| {
                     (*state, *auth, label.clone(), reason.clone())
                 });
+            let cover_url = info
+                .map(|i| i.cover.clone())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| room.cover.clone());
+            app.ensure_room_cover(room.room_id, &cover_url);
+            let cover_bitmap = app.live.cover_bitmap(room.room_id, &cover_url).cloned();
             let cover_bg = if room.is_recording {
                 theme::live_bg(&t)
             } else if live_now {
@@ -371,79 +333,89 @@ fn rooms_tab(
             )
             .children(|ui| {
                 ui.container(
-                    Style::column()
+                    Style::stack()
                         .w_fill()
                         .h(96.0)
-                        .p(8)
-                        .gap(4)
                         .bg(cover_bg)
-                        .rounded(t.radius),
+                        .rounded(t.radius)
+                        .overflow_hidden(),
                 )
                 .children(|ui| {
-                    ui.row().w_fill().items_center().gap(6).children(|ui| {
-                        if room.is_recording {
-                            widgets::badge(ui, "录制中", widgets::Tone::Live);
-                        } else if live_now {
-                            widgets::badge(ui, "直播中", widgets::Tone::Accent);
-                        } else {
-                            widgets::badge(ui, "未开播", widgets::Tone::Neutral);
-                        }
-                        match room.monitor_mode {
-                            MonitorMode::Auto => widgets::badge(ui, "自动", widgets::Tone::Success),
-                            MonitorMode::Manual => widgets::badge(ui, "手动监控", widgets::Tone::Neutral),
-                            MonitorMode::Off => widgets::badge(ui, "监控已停", widgets::Tone::Neutral),
-                        }
-                        if room.monitor_mode == MonitorMode::Auto && room.skip_current_live && live_now {
-                            widgets::badge(ui, "本场已跳过", widgets::Tone::Warning);
-                        }
-                        if let Some((state, auth, account_label, _)) = &danmaku_status {
-                            let (label, tone) = match state {
-                                bililiveloom_core::recording::DanmakuSessionState::Connecting => {
-                                    ("弹幕连接中", widgets::Tone::Accent)
-                                }
-                                bililiveloom_core::recording::DanmakuSessionState::Receiving => {
-                                    ("弹幕接收中", widgets::Tone::Live)
-                                }
-                                bililiveloom_core::recording::DanmakuSessionState::Reconnecting => {
-                                    ("弹幕重连中", widgets::Tone::Warning)
-                                }
-                                bililiveloom_core::recording::DanmakuSessionState::Stopped => {
-                                    ("弹幕已停止", widgets::Tone::Neutral)
-                                }
-                            };
-                            widgets::badge(ui, label, tone);
-                            match auth {
-                                bililiveloom_core::recording::DanmakuAuthMode::Anonymous => {}
-                                bililiveloom_core::recording::DanmakuAuthMode::Authenticated => {
-                                    let label = account_label
-                                        .clone()
-                                        .unwrap_or_else(|| "已选账户".into());
-                                    widgets::badge(
-                                        ui,
-                                        format!("弹幕账户「{label}」"),
-                                        widgets::Tone::Accent,
-                                    );
-                                }
-                                bililiveloom_core::recording::DanmakuAuthMode::Degraded => {
-                                    widgets::badge(
-                                        ui,
-                                        "弹幕已降级为匿名",
-                                        widgets::Tone::Warning,
-                                    );
+                    if let Some(bitmap) = &cover_bitmap {
+                        ui.image(bitmap)
+                            .size(cpui::Sizing::FILL, 96.0)
+                            .alt(format!("{name} 的直播间封面"));
+                    } else {
+                        // Loading, failed, or no cover URL: a flat placeholder
+                        // tinted by the room's current state.
+                        ui.container(Style::row().w_fill().h(96.0).bg(cover_bg))
+                            .children(|_| {});
+                    }
+                    // Scrim keeps badges and the title readable over any image.
+                    ui.container(Style::default().absolute().inset(0.0).bg(theme::cover_scrim(&t)))
+                        .children(|_| {});
+                    ui.container(
+                        Style::column().absolute().inset(0.0).p(8).gap(4),
+                    )
+                    .children(|ui| {
+                        ui.row().w_fill().items_center().gap(6).children(|ui| {
+                            if room.is_recording {
+                                widgets::badge(ui, "录制中", widgets::Tone::Live);
+                            } else if live_now {
+                                widgets::badge(ui, "直播中", widgets::Tone::Accent);
+                            } else {
+                                widgets::badge(ui, "未开播", widgets::Tone::Neutral);
+                            }
+                            if room.auto_record {
+                                widgets::badge(ui, "自动录制", widgets::Tone::Success);
+                            }
+                            if let Some((state, auth, account_label, _)) = &danmaku_status {
+                                let (label, tone) = match state {
+                                    bililiveloom_core::recording::DanmakuSessionState::Connecting => {
+                                        ("弹幕连接中", widgets::Tone::Accent)
+                                    }
+                                    bililiveloom_core::recording::DanmakuSessionState::Receiving => {
+                                        ("弹幕接收中", widgets::Tone::Live)
+                                    }
+                                    bililiveloom_core::recording::DanmakuSessionState::Reconnecting => {
+                                        ("弹幕重连中", widgets::Tone::Warning)
+                                    }
+                                    bililiveloom_core::recording::DanmakuSessionState::Stopped => {
+                                        ("弹幕已停止", widgets::Tone::Neutral)
+                                    }
+                                };
+                                widgets::badge(ui, label, tone);
+                                match auth {
+                                    bililiveloom_core::recording::DanmakuAuthMode::Anonymous => {}
+                                    bililiveloom_core::recording::DanmakuAuthMode::Authenticated => {
+                                        let label = account_label
+                                            .clone()
+                                            .unwrap_or_else(|| "已选账户".into());
+                                        widgets::badge(
+                                            ui,
+                                            format!("直播录制账户「{label}」"),
+                                            widgets::Tone::Accent,
+                                        );
+                                    }
+                                    bililiveloom_core::recording::DanmakuAuthMode::Degraded => {
+                                        widgets::badge(
+                                            ui,
+                                            "弹幕已降级为匿名",
+                                            widgets::Tone::Warning,
+                                        );
+                                    }
                                 }
                             }
-                        }
-                    });
-                    ui.spacer();
-                    ui.row().w_fill().items_end().gap(6).children(|ui| {
-                        ui.text(if title.is_empty() { format!("房间 {}", room.room_id) } else { title })
-                            .text_sm()
-                            .font_medium()
-                            .w_fill()
-                            .truncate();
-                        if ui.button("详情").ghost().small().clicked() {
-                            *act = LiveAct::SwitchTab(LiveTab::Monitor);
-                        }
+                        });
+                        ui.spacer();
+                        ui.row().w_fill().items_end().gap(6).children(|ui| {
+                            ui.text(if title.is_empty() { format!("房间 {}", room.room_id) } else { title })
+                                .text_sm()
+                                .font_semibold()
+                                .text_color(theme::cover_foreground())
+                                .w_fill()
+                                .truncate();
+                        });
                     });
                 });
                 if let Some((
@@ -476,20 +448,6 @@ fn rooms_tab(
                 });
                 ui.container(Style::row().w_fill().h(1.0).bg(t.border)).children(|_| {});
                 ui.row().w_fill().gap(4).items_center().children(|ui| {
-                    // "自动录制" switch = Auto <-> Manual. Off is only entered
-                    // through "停止监控"; from Off, turning the switch on
-                    // restores Auto. The switch never touches an active runtime.
-                    let mut auto = room.monitor_mode == MonitorMode::Auto;
-                    if ui
-                        .switch(&mut auto, "自动录制")
-                        .tooltip("开启自动监控；关闭后仍会检查开播状态，可手动录制")
-                        .changed()
-                    {
-                        *act = LiveAct::SetMode(
-                            room.room_id,
-                            if auto { MonitorMode::Auto } else { MonitorMode::Manual },
-                        );
-                    }
                     ui.spacer();
                     if room.is_recording {
                         if ui.button("停止").icon(IconName::Stop).outline().small().clicked() {
@@ -536,46 +494,21 @@ fn rooms_tab(
                             return Some(LiveAct::ConfigRoom(room.room_id));
                         }
                         ui.menu_separator();
-                        if room.monitor_mode == MonitorMode::Auto {
-                            if room.skip_current_live {
-                                if ui
-                                    .menu_item("恢复本场自动录制")
-                                    .description("清除本场跳过标记；重新开播后仍会按自动监控处理")
-                                    .clicked()
-                                {
-                                    return Some(LiveAct::ClearSkip(room.room_id));
-                                }
-                            } else if live_now && !room.is_recording
-                                && ui
-                                    .menu_item("本场跳过（下播后恢复）")
-                                    .description("仅跳过当前这一场直播；手动开始、重新开播或重新开启自动监控后恢复")
-                                    .clicked()
-                            {
-                                return Some(LiveAct::SkipLive(room.room_id));
-                            }
-                        }
-                        if room.monitor_mode != MonitorMode::Off {
+                        if room.auto_record {
                             if ui
-                                .menu_item("停止监控（不中断录像）")
-                                .description("不再检查开播并停止自动录制；当前录像会继续录到结束")
+                                .menu_item("关闭自动录制")
+                                .description("关闭后开播时不会自动开始录制；仍会检查开播状态，可手动开始")
                                 .clicked()
                             {
-                                return Some(LiveAct::SetMode(room.room_id, MonitorMode::Off));
+                                return Some(LiveAct::SetAutoRecord(room.room_id, false));
                             }
                         } else {
                             if ui
-                                .menu_item("恢复自动监控")
-                                .description("重新检查开播，并在开播时自动开始录制")
+                                .menu_item("开启自动录制")
+                                .description("开播时自动开始录制")
                                 .clicked()
                             {
-                                return Some(LiveAct::SetMode(room.room_id, MonitorMode::Auto));
-                            }
-                            if ui
-                                .menu_item("改为手动监控")
-                                .description("只检查开播状态，是否录制由你手动决定")
-                                .clicked()
-                            {
-                                return Some(LiveAct::SetMode(room.room_id, MonitorMode::Manual));
+                                return Some(LiveAct::SetAutoRecord(room.room_id, true));
                             }
                         }
                         if ui.menu_item("刷新直播间状态").clicked() {
@@ -728,7 +661,7 @@ fn session_state_tone(state: bililiveloom_core::recording::LiveSessionState) -> 
     }
 }
 
-fn attempts_tab(ui: &mut Ui<'_>, app: &mut DesktopApp, act: &mut LiveAct) {
+fn attempts_tab(ui: &mut Ui<'_>, app: &mut DesktopApp) {
     let store = &app.snapshot.recording;
     let total = store.attempts.len();
     let mut active: Vec<_> = store
@@ -894,81 +827,6 @@ fn find_subtitle_for(video: &str) -> Option<String> {
     None
 }
 
-fn monitor_tab(
-    ui: &mut Ui<'_>,
-    recorder: &RecorderCached,
-    infos: &[(u32, LiveRoomInfo)],
-    act: &mut LiveAct,
-) {
-    if recorder.rooms.is_empty() {
-        widgets::inset(ui, |ui| {
-            widgets::empty_block(ui, IconName::Monitor, "监控室还是空的", "先在直播录制页卡片区添加 B 站直播间，这里会用状态卡同屏展示开播、录制与监控方式（自动监控 / 手动监控 / 监控已停）。", None);
-        });
-        return;
-    }
-    ui.grid(300.0).w_fill().gap(12).children(|ui| {
-        for room in &recorder.rooms {
-            let info = room_info(infos, room.room_id);
-            let live_now = room.monitor_mode != MonitorMode::Off
-                && (room.is_streaming || info.is_some_and(|i| i.live_status == 1));
-            let name = if !room.name.trim().is_empty() { room.name.clone() } else if let Some(i) = info { i.uname.clone() } else { room.display_name() };
-            widgets::card(ui, |ui| {
-                ui.row().w_fill().gap(6).items_center().children(|ui| {
-                    let t = ui.theme();
-                    widgets::dot(ui, if room.is_recording { theme::live_color(&t) } else if live_now { theme::calm_color(&t) } else { t.muted_foreground }, 9.0);
-                    ui.text(name.clone()).font_semibold().w_fill().truncate();
-                    if room.is_recording {
-                        widgets::badge(ui, "录制中", widgets::Tone::Live);
-                    } else if room.monitor_mode == MonitorMode::Off {
-                        widgets::badge(ui, "未监控", widgets::Tone::Neutral);
-                    } else if live_now {
-                        widgets::badge(ui, "直播中", widgets::Tone::Accent);
-                    } else {
-                        widgets::badge(ui, "未开播", widgets::Tone::Neutral);
-                    }
-                });
-                ui.text(format!(
-                    "直播间 {} · {}{}",
-                    room.room_id,
-                    room.monitor_mode.label(),
-                    if room.monitor_mode == MonitorMode::Auto && room.skip_current_live {
-                        " · 本场已跳过"
-                    } else {
-                        ""
-                    }
-                )).text_sm().muted();
-                let title = info.map(|i| i.title.clone()).filter(|s| !s.is_empty()).unwrap_or_else(|| room.title.clone());
-                ui.text(if title.is_empty() { "尚未取得直播标题".into() } else { title }).w_fill();
-                if let Some(i) = info {
-                    let mut meta = Vec::new();
-                    if !i.area.is_empty() { meta.push(i.area.clone()); }
-                    // Popularity is live-status data from the last poll; an Off
-                    // room is no longer polled, so never render it as current.
-                    if room.monitor_mode != MonitorMode::Off && i.online > 0 {
-                        meta.push(format!("人气 {}", i.online));
-                    }
-                    if !meta.is_empty() {
-                        ui.text(meta.join(" · ")).text_sm().muted();
-                    }
-                } else {
-                }
-                ui.row().w_fill().gap(6).items_center().children(|ui| {
-                    if room.is_recording {
-                        if ui.button("停止录制").small().outline().clicked() {
-                            *act = LiveAct::StopRoom(room.room_id);
-                        }
-                    } else if ui.button("开始录制").small().outline().clicked() {
-                        *act = LiveAct::StartRoom(room.room_id);
-                    }
-                    if ui.button("刷新").small().ghost().clicked() {
-                        *act = LiveAct::RefreshRoom(room.room_id);
-                    }
-                });
-            });
-        }
-    });
-}
-
 fn room_config_sheet(app: &mut DesktopApp, ui: &mut Ui<'_>) {
     let Some(room_id) = app.live.room_config_id else {
         return;
@@ -988,13 +846,12 @@ fn room_config_sheet(app: &mut DesktopApp, ui: &mut Ui<'_>) {
         .find(|room| room.room_id == room_id)
         .map(|room| room.display_name())
         .unwrap_or_else(|| format!("直播间 {room_id}"));
-    let current_mode = snapshot_room_mode(app, room_id).unwrap_or(app.live.room_config_initial_mode);
     let previous_error = app.live.room_config_error.clone();
     let mut save = false;
     let mut cancel = false;
     ui.sheet("room.config")
         .title(format!("房间配置 · {room_name}"))
-        .description("监控方式（自动监控 / 手动监控 / 停止监控）是逐房间的独立设置，不属于下面的逐字段覆盖，也不受“全部恢复继承”影响。未覆盖的字段逐项继承全局设置；这里只影响这个直播间。内容与录制选项在下一个新的录制会话开始时冻结并沿用整场（回退、重试不重新读取）；弹幕采集开关与采集账户从下一次直播会话起生效；监控时段、标题关键词与检查间隔等调度设置仍即时生效。")
+        .description("未覆盖的字段逐项继承全局设置；这里只影响这个直播间。“自动录制”开关在房间卡片的“更多”菜单中单独设置。内容与录制选项在下一个新的录制会话开始时冻结并沿用整场（回退、重试不重新读取）；弹幕录制开关、内容覆盖与直播录制账户从下一次直播会话起生效；监控时段、标题关键词与检查间隔等调度设置仍即时生效。")
         .size(680.0)
         .children(|ui| {
             ui.scroll().fill().children(|ui| {
@@ -1009,44 +866,6 @@ fn room_config_sheet(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                     if let Some(err) = &previous_error {
                         widgets::inline_error(ui, err);
                     }
-                    // Monitor mode is per-room intent, not an override field.
-                    // The draft is local and initialized when the sheet opens;
-                    // saving it issues a separate set_room_monitor_mode call.
-                    ui.row().w_fill().items_center().gap(8).children(|ui| {
-                        ui.text("监控方式").text_sm().font_medium();
-                        widgets::badge(
-                            ui,
-                            format!("当前：{}", current_mode.label()),
-                            widgets::Tone::Neutral,
-                        );
-                    });
-                    let mode_choices = [
-                        (MonitorMode::Auto, "自动监控（开播自动录制）"),
-                        (MonitorMode::Manual, "手动监控（检查开播并通知，不自动录制）"),
-                        (
-                            MonitorMode::Off,
-                            "停止监控（不检查开播；当前录像会继续录到结束）",
-                        ),
-                    ];
-                    ui.select(&mut app.live.room_config_mode, &mode_choices).w_fill();
-                    match app.live.room_config_mode {
-                        MonitorMode::Auto => widgets::hint(
-                            ui,
-                            "自动监控：开播时自动开始录制。切换到自动监控会清除本场跳过标记，并重新检查开播状态；开播时会自动开始录制。",
-                        ),
-                        MonitorMode::Manual => widgets::hint(
-                            ui,
-                            "手动监控：仍会检查开播并通知，但不会自动录制；需要时请在房间卡片上手动开始。",
-                        ),
-                        MonitorMode::Off => widgets::hint(
-                            ui,
-                            "停止监控：不再检查开播并停止后续自动录制；不会中断当前录像，当前录像会继续录到结束。之后仍可手动开始录制。",
-                        ),
-                    }
-                    widgets::hint(
-                        ui,
-                        "监控方式只在保存时单独写入，修改后立即生效（不像内容配置那样等待下一个录制会话），也不需要开启“覆盖”。",
-                    );
                     ui.separator();
                     ui.row().w_fill().items_center().children(|ui| {
                         widgets::hint(ui, "开关“覆盖”后该字段才使用房间值；关闭后恢复继承。");
@@ -1063,13 +882,6 @@ fn room_config_sheet(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                         &RecorderEngine::ALL,
                     );
                     widgets::hint(ui, "引擎是每个房间的首选项：缺失、不支持该房间的输出格式/仅音频/直播源，或引擎在直播仍进行时失败，会自动回退一次到 FFmpeg。");
-                    override_text(
-                        ui,
-                        "录制目录",
-                        &mut draft.records_dir,
-                        base.as_ref().map(|c| c.records_dir.value.as_str()).unwrap_or(settings.records_dir.as_str()),
-                        "例如 D:\\录播",
-                    );
                     override_u32(
                         ui,
                         "录制画质 qn（80–30000）",
@@ -1188,16 +1000,9 @@ fn room_config_sheet(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                             16..=1_048_576,
                         );
                     }
-                    override_text(
-                        ui,
-                        "录制文件命名模板",
-                        &mut draft.name_rule,
-                        base.as_ref().map(|c| c.name_rule.value.as_str()).unwrap_or(settings.recorder_name_rule.as_str()),
-                        "{room} {title} {time}",
-                    );
                     override_bool(
                         ui,
-                        "保存直播封面",
+                        "保存直播间封面（继承/开/关）",
                         &mut draft.save_cover,
                         base.as_ref().map(|c| c.save_cover.value).unwrap_or(settings.recorder_save_cover),
                     );
@@ -1234,11 +1039,53 @@ fn room_config_sheet(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                     {
                         widgets::hint(ui, "仅录制音频只支持“自动（跟随源容器）”输出；当前组合会在保存或开始前被校验拒绝。");
                     }
+                    ui.separator();
+                    ui.text("弹幕录制").font_medium();
+                    widgets::hint(
+                        ui,
+                        "“聊天”是随录像保存弹幕的总开关；下面的内容开关决定哪些消息写入同名 XML。未覆盖时逐项继承全局“直播录制”设置。",
+                    );
                     override_bool(
                         ui,
-                        "随录像保存弹幕（XML）",
+                        "聊天（随录像保存弹幕）",
                         &mut draft.danmaku_enabled,
                         base.as_ref().map(|c| c.danmaku_enabled.value).unwrap_or(settings.recorder_danmaku),
+                    );
+                    override_bool(
+                        ui,
+                        "礼物",
+                        &mut draft.danmaku_gift,
+                        base.as_ref().map(|c| c.danmaku_gift.value).unwrap_or(settings.recorder_danmaku_gift),
+                    );
+                    override_bool(
+                        ui,
+                        "SuperChat",
+                        &mut draft.danmaku_superchat,
+                        base.as_ref().map(|c| c.danmaku_superchat.value).unwrap_or(settings.recorder_danmaku_superchat),
+                    );
+                    override_bool(
+                        ui,
+                        "舰长",
+                        &mut draft.danmaku_guard,
+                        base.as_ref().map(|c| c.danmaku_guard.value).unwrap_or(settings.recorder_danmaku_guard),
+                    );
+                    override_bool(
+                        ui,
+                        "房间变化",
+                        &mut draft.danmaku_room_change,
+                        base.as_ref().map(|c| c.danmaku_room_change.value).unwrap_or(settings.recorder_danmaku_room_change),
+                    );
+                    override_bool(
+                        ui,
+                        "服务器时间戳",
+                        &mut draft.danmaku_server_timestamp,
+                        base.as_ref().map(|c| c.danmaku_server_timestamp.value).unwrap_or(settings.recorder_danmaku_server_timestamp),
+                    );
+                    override_bool(
+                        ui,
+                        "raw 原始消息",
+                        &mut draft.danmaku_raw,
+                        base.as_ref().map(|c| c.danmaku_raw.value).unwrap_or(settings.recorder_danmaku_raw),
                     );
                     // Per-room danmaku capture account (tri-state): None inherits
                     // the global selector, Some(Anonymous) is explicit anonymous,
@@ -1298,7 +1145,7 @@ fn room_config_sheet(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                         }
                     }
                     ui.row().w_fill().items_center().gap(8).children(|ui| {
-                        ui.text("弹幕采集账户").text_sm().font_medium();
+                        ui.text("直播录制账户").text_sm().font_medium();
                         ui.spacer();
                         if draft.danmaku_account.is_some()
                             && ui.button("恢复继承全局").ghost().small().clicked()
@@ -1318,21 +1165,21 @@ fn room_config_sheet(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                     if selected_room_unusable {
                         widgets::hint(
                             ui,
-                            "当前选择的弹幕账户已不可用或已删除：该直播间下一次直播会话将改用匿名采集并标记为“已降级为匿名”（credential_unavailable），不会自动切换到全局账户或其他账户；请重新选择、改为匿名或恢复继承全局。",
+                            "当前选择的直播录制账户已不可用或已删除：该直播间下一次直播会话将改用匿名采集并标记为“已降级为匿名”（credential_unavailable），不会自动切换到全局账户或其他账户；请重新选择、改为匿名或恢复继承全局。",
                         );
                     } else if draft.danmaku_account.is_none() && global_account_unusable {
                         widgets::hint(
                             ui,
-                            "继承的全局弹幕账户当前不可用或已删除：该直播间下一次直播会话将改用匿名采集并标记为“已降级为匿名”（credential_unavailable），不会自动切换到其他账户；可到全局设置重新选择，或在此改为匿名/指定账户。",
+                            "继承的全局直播录制账户当前不可用或已删除：该直播间下一次直播会话将改用匿名采集并标记为“已降级为匿名”（credential_unavailable），不会自动切换到其他账户；可到全局设置重新选择，或在此改为匿名/指定账户。",
                         );
                     }
                     widgets::hint(
                         ui,
-                        "弹幕采集账户：继承全局时跟随全局录制设置中的弹幕采集账户（当前值见上方括号）；也可为本直播间明确选择“匿名”（不读取任何 Cookie）或某个可用账户。所选账户与上传账户（“biliup_account”/biliup 当前 active 账户）完全无关，不会读取或修改上传账户。选择账户即明确同意：仅用该 biliup 命名账户的登录 Cookie 请求弹幕 token；Cookie 只在直播会话开始时读入内存，不写入录制数据、设置、日志或快照，会话结束即释放。采集账户在直播会话开始时冻结：保存后从下一次直播会话起生效，当前会话仍使用开始时读入的凭据直到结束；会话中修改全局/房间选择、删除或过期账户都不会改变当前会话。所选账户未知、不可用、已删除、UID 不符或凭据文件不可读时，下一次直播会话直接以匿名启动并标记“已降级为匿名”，不会回退到全局账户或其他账户。",
+                        "直播录制账户：继承全局时跟随全局直播录制设置中的直播录制账户（当前值见上方括号）；也可为本直播间明确选择“匿名”（不读取任何 Cookie）或某个可用账户。所选账户与上传账户（“biliup_account”/biliup 当前 active 账户）完全无关，不会读取或修改上传账户。选择账户即明确同意：仅用该 biliup 命名账户的只读登录 Cookie 请求弹幕 token；Cookie 只在直播会话开始时读入内存，不写入录制数据、设置、日志或快照，会话结束即释放。账户在直播会话开始时冻结：保存后从下一次直播会话起生效，当前会话仍使用开始时读入的凭据直到结束；会话中修改全局/房间选择、删除或过期账户都不会改变当前会话。所选账户未知、不可用、已删除、UID 不符或凭据文件不可读时，下一次直播会话直接以匿名启动并标记“已降级为匿名”，不会回退到全局账户或其他账户。",
                     );
                     widgets::hint(
                         ui,
-                        "随录制会话采集弹幕：FFmpeg、mesio 与内嵌录播姬都支持；没有录制会话就不采集。一个直播会话只建立一条弹幕 WebSocket，分段、重试与引擎回退都不会新开连接；只有被接受的有效视频分段才生成同名 .xml，空分段/无媒体尾部不生成。保存后从下一次直播会话起生效；只有这里的启用/停用与弹幕采集账户是逐房间的，礼物/SuperChat/舰长/房间变化/服务器时间戳/raw 开关在全局录制设置中。",
+                        "弹幕随录制会话采集：FFmpeg、mesio 与内嵌录播姬都支持；没有录制会话就不采集。一个直播会话只建立一条弹幕 WebSocket，分段、重试与引擎回退都不会新开连接；只有被接受的有效视频分段才生成同名 .xml，空分段/无媒体尾部不生成。这里的启用/停用、内容开关覆盖与直播录制账户都逐房间生效，保存后从下一次直播会话起生效；全局默认在“设置 → 直播录制”。",
                     );
                     if selected_engine == RecorderEngine::Mesio {
                         widgets::hint(ui, "mesio 当前仅录制 FLV 视频，不支持仅音频；不满足时会尝试一次 FFmpeg 回退。");
@@ -1405,44 +1252,19 @@ fn room_config_sheet(app: &mut DesktopApp, ui: &mut Ui<'_>) {
     if cancel {
         app.live.room_config_id = None;
         app.live.room_config_error = None;
-        // Cancel discards the monitor-mode draft too.
-        app.live.room_config_mode = app.live.room_config_initial_mode;
         ui.close_dialog("room.config");
     }
     if save {
         let draft_overrides = app.live.room_overrides.clone();
-        let draft_mode = app.live.room_config_mode;
         let stored_overrides = app.backend.room_overrides(room_id);
         let overrides_changed =
             stored_overrides.as_ref().map_or(true, |stored| *stored != draft_overrides);
-        // Compare against the mode captured when the sheet opened (not the
-        // live snapshot): an unchanged Auto draft must never call
-        // set_room_monitor_mode, because Auto re-enables and clears the
-        // current-live skip marker.
-        let mode_changed = draft_mode != app.live.room_config_initial_mode;
         let mut saved_overrides = false;
-        let mut saved_mode = false;
         let mut save_error: Option<String> = None;
         if overrides_changed {
             match app.backend.set_room_overrides(room_id, draft_overrides) {
                 Ok(()) => saved_overrides = true,
                 Err(err) => save_error = Some(err),
-            }
-        }
-        // A failed overrides save must not silently drop the mode change:
-        // keep the sheet open with both drafts intact so the user can retry.
-        if save_error.is_none() && mode_changed {
-            match app.backend.set_room_monitor_mode(room_id, draft_mode) {
-                Ok(()) => saved_mode = true,
-                Err(err) => {
-                    save_error = Some(if saved_overrides {
-                        format!(
-                            "监控方式保存失败：{err}。其他房间配置已保存；请修正后重新保存监控方式。"
-                        )
-                    } else {
-                        format!("监控方式保存失败：{err}")
-                    });
-                }
             }
         }
         match save_error {
@@ -1451,28 +1273,14 @@ fn room_config_sheet(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                 app.async_rt.toast("保存房间配置失败", err, ToastTone::Danger);
             }
             None => {
-                let detail = match (saved_overrides, saved_mode, draft_mode) {
-                    (true, true, _) => "监控方式已更新；内容配置从下一个新的录制会话起生效；监控时段、标题关键词与检查间隔即时生效；弹幕采集开关与采集账户从下一次直播会话生效",
-                    (false, true, MonitorMode::Auto) => {
-                        "已切换为自动监控，并清除本场跳过标记；开播时将自动开始录制"
-                    }
-                    (false, true, MonitorMode::Manual) => {
-                        "已切换为手动监控；仍会检查开播并通知，但不会自动录制"
-                    }
-                    (false, true, MonitorMode::Off) => {
-                        "已停止监控；不再检查开播，当前录像会继续录到结束"
-                    }
-                    (true, false, _) => "内容配置从下一个新的录制会话起生效；监控时段、标题关键词与检查间隔即时生效；弹幕采集开关与采集账户从下一次直播会话生效",
-                    (false, false, _) => "没有需要保存的修改",
+                let detail = if saved_overrides {
+                    "内容与录制选项从下一个新的录制会话起生效；监控时段、标题关键词与检查间隔即时生效；弹幕录制开关、内容覆盖与直播录制账户从下一次直播会话生效"
+                } else {
+                    "没有需要保存的修改"
                 };
                 app.live.room_config_id = None;
                 app.live.room_config_error = None;
-                let title = if saved_mode && !saved_overrides {
-                    "监控方式已保存"
-                } else {
-                    "房间配置已保存"
-                };
-                app.async_rt.toast(title, detail, ToastTone::Success);
+                app.async_rt.toast("房间配置已保存", detail, ToastTone::Success);
                 ui.close_dialog("room.config");
             }
         }
@@ -1515,7 +1323,7 @@ fn room_add_sheet(app: &mut DesktopApp, ui: &mut Ui<'_>) {
     let mut cancel = false;
     ui.sheet("room.add")
         .title("添加 B 站直播间")
-        .description("添加后会在当前引擎的常驻录制池中登记；弹幕随录制会话自动采集（默认匿名，可在全局录制设置或房间录制配置中明确选择账户），没有录制会话就不采集。逐房间的引擎、画质、目录、“随录像保存弹幕”与弹幕采集账户等配置在房间卡片的“更多 → 房间录制配置”中。")
+        .description("添加后会在当前引擎的常驻录制池中登记；弹幕随录制会话自动采集（默认匿名，可在全局直播录制设置或房间录制配置中选择直播录制账户），没有录制会话就不采集。逐房间的引擎、画质、“随录像保存弹幕”与直播录制账户等配置在房间卡片的“更多 → 房间录制配置”中；“自动录制”也可在“更多”菜单中开关。")
         .size(520.0)
         .children(|ui| {
             ui.scroll().fill().children(|ui| {

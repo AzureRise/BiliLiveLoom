@@ -20,6 +20,17 @@ pub fn calm_color(theme: &Theme) -> Color {
     theme.accent
 }
 
+/// Dark translucent scrim drawn over room covers so badges and titles stay
+/// readable on any image; placeholder cards use the same layering.
+pub fn cover_scrim(theme: &Theme) -> Color {
+    Color::hex(0x0B111C).alpha(if theme.is_dark() { 0.46 } else { 0.5 })
+}
+
+/// Text drawn on top of the dark cover scrim; always light for contrast.
+pub fn cover_foreground() -> Color {
+    Color::hex(0xFFFFFF)
+}
+
 pub fn themes() -> (Theme, Theme) {
     let mut light = Theme::light()
         .with_base_color(BaseColor::Slate)

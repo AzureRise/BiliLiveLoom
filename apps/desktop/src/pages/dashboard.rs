@@ -3,7 +3,6 @@ use crate::pages;
 use crate::theme;
 use crate::widgets;
 use bililiveloom_core::models::*;
-use bililiveloom_core::recording::MonitorMode;
 use cpui::{Style, Ui};
 
 /// Seven local calendar days ending at `today` (oldest first), counting tasks
@@ -43,13 +42,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
     rooms.sort_by_key(|(r, info)| {
         (
             !r.is_recording,
-            !(r.monitor_mode != MonitorMode::Off
-                && (r.is_streaming || info.as_ref().is_some_and(|i| i.live_status == 1))),
-            match r.monitor_mode {
-                MonitorMode::Auto => 0u8,
-                MonitorMode::Manual => 1,
-                MonitorMode::Off => 2,
-            },
+            !(r.is_streaming || info.as_ref().is_some_and(|i| i.live_status == 1)),
             r.room_id,
         )
     });
@@ -101,8 +94,8 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                 for (room, info) in rooms.iter().take(6) {
                     ui.container(Style::row().w_fill().py(6).gap(10).items_center()).children(|ui| {
                         let t = ui.theme();
-                        let live_now = room.monitor_mode != MonitorMode::Off
-                            && (room.is_streaming || info.as_ref().is_some_and(|i| i.live_status == 1));
+                        let live_now = room.is_streaming
+                            || info.as_ref().is_some_and(|i| i.live_status == 1);
                         if room.is_recording {
                             widgets::dot(ui, theme::live_color(&t), 9.0);
                         } else if live_now {
@@ -127,22 +120,8 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                                 } else {
                                     widgets::badge(ui, "未开播", widgets::Tone::Neutral);
                                 }
-                                match room.monitor_mode {
-                                    MonitorMode::Auto => {
-                                        widgets::badge(ui, "自动", widgets::Tone::Success);
-                                    }
-                                    MonitorMode::Manual => {
-                                        widgets::badge(ui, "手动监控", widgets::Tone::Neutral);
-                                    }
-                                    MonitorMode::Off => {
-                                        widgets::badge(ui, "监控已停", widgets::Tone::Neutral);
-                                    }
-                                }
-                                if room.monitor_mode == MonitorMode::Auto
-                                    && room.skip_current_live
-                                    && live_now
-                                {
-                                    widgets::badge(ui, "本场已跳过", widgets::Tone::Warning);
+                                if room.auto_record {
+                                    widgets::badge(ui, "自动录制", widgets::Tone::Success);
                                 }
                             });
                             let title = info

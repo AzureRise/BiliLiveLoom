@@ -52,7 +52,7 @@ impl Page {
         match self {
             Page::Dashboard => "任务队列概览与直播间概览，一张桌面看清。",
             Page::Live => "用所选录制引擎自动录制 B 站直播间，录制完成的事件会自动汇入这里。",
-            Page::Create => "拖入视频与弹幕，设置压制、上传、弹幕样式与编码参数，启动后进入队列。",
+            Page::Create => "拖入视频和/或弹幕：视频 + 弹幕压制、仅视频转码、仅 XML 转 ASS，启动后进入队列。",
             Page::Tools => "媒体处理与工具：切片、转码、合并、修复、弹幕转换等，全部进入同一任务队列。",
             Page::Library => "浏览本地录播与素材，查看元数据，并直接送往压制作业。",
             Page::Publish => "B 站上传、视频下载、文件同步、视频订阅与 WebDAV。",
@@ -455,6 +455,16 @@ impl DesktopApp {
                     self.live.add_pending_request = None;
                 }
             }
+            (key, Payload::Cover { room_id, url, bitmap }) if key.starts_with("live.cover.") => {
+                if self
+                    .live
+                    .cover_requested
+                    .get(&room_id)
+                    .is_some_and(|requested| requested == &url)
+                {
+                    self.live.covers.insert(room_id, (url, bitmap));
+                }
+            }
             (key, Payload::Subscription(sub)) if key == "publish.sub.add" => {
                 self.publish.sub_url.clear();
                 let paused = self.snapshot.settings.execution.automation_paused
@@ -558,11 +568,6 @@ impl DesktopApp {
 
         if let Some(p) = one("create.video") {
             self.create.video = p.to_string_lossy().into_owned();
-            if self.create.subtitle.trim().is_empty() {
-                if let Some(sub) = find_sibling_subtitle(&p) {
-                    self.create.subtitle = sub.to_string_lossy().into_owned();
-                }
-            }
             self.create.sync_output(&self.backend);
         }
         let create_files = many("create.files");
@@ -669,7 +674,6 @@ impl DesktopApp {
         if let Some(p) = one("settings.ffprobe") { d.ffprobe_path = p.to_string_lossy().into_owned(); }
         if let Some(p) = one("settings.danmaku") { d.danmaku_factory_path = p.to_string_lossy().into_owned(); }
         if let Some(p) = one("settings.mesio") { d.mesio_path = p.to_string_lossy().into_owned(); }
-        if let Some(p) = one("settings.bililive_engine") { d.bililive_engine_dir = p.to_string_lossy().into_owned(); }
         if let Some(p) = one("settings.biliup") { d.biliup_path = p.to_string_lossy().into_owned(); }
         if let Some(p) = one("settings.output_dir") { d.output_dir = p.to_string_lossy().into_owned(); }
         if let Some(p) = one("settings.records_dir") { d.records_dir = p.to_string_lossy().into_owned(); }
@@ -748,11 +752,6 @@ impl DesktopApp {
                     let ext = extension_lower(&path.to_string_lossy());
                     if is_video_ext(&ext) && self.create.video.trim().is_empty() {
                         self.create.video = path.to_string_lossy().into_owned();
-                        if self.create.subtitle.trim().is_empty() {
-                            if let Some(sub) = find_sibling_subtitle(path) {
-                                self.create.subtitle = sub.to_string_lossy().into_owned();
-                            }
-                        }
                         picked += 1;
                     } else if is_subtitle_ext(&ext) && self.create.subtitle.trim().is_empty() {
                         self.create.subtitle = path.to_string_lossy().into_owned();
@@ -859,6 +858,45 @@ impl DesktopApp {
         self.async_rt.last_live_sync = Instant::now();
         self.async_rt.spawn(self.backend.clone(), "live.sync", false, Some("直播状态已刷新"), |b| {
             b.sync_live().map(|_| Payload::None)
+        });
+    }
+
+    /// Kick off an async cover fetch for a room card when the room's cover URL
+    /// changed and no cached bitmap exists for it. A missing waker (offscreen
+    /// screenshot warm-up frames) or an already-requested URL skips; the card
+    /// keeps its placeholder without blocking or retrying every frame.
+    pub fn ensure_room_cover(&mut self, room_id: u32, url: &str) {
+        let url = url.trim();
+        if url.is_empty() {
+            return;
+        }
+        if self.live.covers.get(&room_id).is_some_and(|(cached, _)| cached == url) {
+            return;
+        }
+        let key = format!("live.cover.{room_id}");
+        if self.async_rt.is_pending(&key) {
+            return;
+        }
+        if !self.async_rt.has_waker() {
+            return;
+        }
+        if self.live.cover_requested.get(&room_id).is_some_and(|requested| requested == url) {
+            // The previous request for this exact URL finished (possibly
+            // without a bitmap); wait until the room's cover URL changes.
+            return;
+        }
+        self.live.cover_requested.insert(room_id, url.to_string());
+        let cache = crate::covers::cache_dir(&self.snapshot.data_dir);
+        let ffmpeg = self
+            .snapshot
+            .tools
+            .get("ffmpeg")
+            .map(|tool| tool.path.clone())
+            .filter(|path| !path.trim().is_empty());
+        let url = url.to_string();
+        self.async_rt.spawn(self.backend.clone(), key, true, None, move |_b| {
+            let bitmap = crate::covers::fetch_cover(room_id, &url, &cache, ffmpeg.as_deref());
+            Ok(Payload::Cover { room_id, url, bitmap })
         });
     }
 
@@ -1195,16 +1233,6 @@ fn is_video_ext(ext: &str) -> bool {
 
 fn is_subtitle_ext(ext: &str) -> bool {
     matches!(ext, "xml" | "ass" | "ssa" | "srt")
-}
-
-fn find_sibling_subtitle(video: &Path) -> Option<PathBuf> {
-    for ext in ["xml", "ass", "ssa", "srt"] {
-        let candidate = video.with_extension(ext);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
 }
 
 impl App for DesktopApp {
@@ -1601,7 +1629,7 @@ impl DesktopApp {
                 let danmaku_selected =
                     self.snapshot.settings.recorder_danmaku_account_id.trim() == id;
                 let danmaku_warning = if danmaku_selected {
-                    " 注意：该账户正被选作“弹幕采集账户”。删除后，正在进行的直播会话仍使用会话开始时读入的凭据直到结束；下一次直播会话将改用匿名采集并显示“已降级为匿名”。选择会保留而不会自动切换到其他账户，请到设置中重新选择弹幕采集账户。"
+                    " 注意：该账户正被选作“直播录制账户”。删除后，正在进行的直播会话仍使用会话开始时读入的凭据直到结束；下一次直播会话将改用匿名采集并显示“已降级为匿名”。选择会保留而不会自动切换到其他账户，请到设置中重新选择直播录制账户。"
                 } else {
                     ""
                 };
@@ -1705,7 +1733,7 @@ impl DesktopApp {
             }
             let confirmed = ui
                 .alert_dialog("confirm.stop_room", format!("停止直播间 {room_id} 的录制？"))
-                .description("已写入的录制文件会保留。本次直播结束前不会再自动录制；自动监控的直播间在手动开始、重新开播或重新开启自动监控后恢复；手动监控/停止监控的直播间保持原监控模式（不会因为重新开播而自动恢复录制）。")
+                .description("已写入的录制文件会保留。停止录制同时会关闭该直播间的“自动录制”；之后仍可手动开始，或再次开启自动录制（开播时会自动开始录制）。")
                 .cancel("继续录制")
                 .confirm("停止录制")
                 .danger()
@@ -2002,6 +2030,19 @@ mod lifecycle_tests {
     }
 
     #[test]
+    fn removed_embedded_engine_directory_setting_is_ignored_and_not_written_back() {
+        // The embedded engine path is resolved by packaging/dev tooling, not
+        // stored in settings. Old settings.json rows still load cleanly.
+        let loaded: Settings = serde_json::from_str(
+            r#"{"bililive_engine_dir":"D:/old-engine","recorder_engine":"ffmpeg"}"#,
+        )
+        .expect("old settings load with defaults");
+        assert_eq!(loaded.recorder_engine, RecorderEngine::Ffmpeg);
+        let value = serde_json::to_value(&loaded).unwrap();
+        assert!(value.get("bililive_engine_dir").is_none());
+    }
+
+    #[test]
     fn recording_danmaku_settings_defaults_and_content_flags_round_trip() {
         // The global recording-settings form binds directly to
         // `app.settings.draft: Settings`; these are the fields its switches use.
@@ -2151,52 +2192,44 @@ mod lifecycle_tests {
         assert_eq!(effective.danmaku_account.source, ConfigSource::Room);
     }
     #[test]
-    fn monitor_mode_projection_round_trips_and_off_hides_cached_live_state() {
+    fn auto_record_projection_round_trips_and_rooms_stay_polled() {
         use bililiveloom_core::models::RecorderRoom;
-        use bililiveloom_core::recording::{project_recorder_room, MonitorMode, Room, SkipMarker};
+        use bililiveloom_core::recording::{project_recorder_room, Room};
 
-        // Legacy room rows keep the old auto_record meaning; new fields are
-        // additive and round-trip for the store/mirror and UI projection.
-        let legacy: Room =
-            serde_json::from_str(r#"{"room_id":5440,"auto_record":true}"#).unwrap();
-        assert_eq!(legacy.effective_monitor_mode(), MonitorMode::Auto);
-        let manual: Room =
-            serde_json::from_str(r#"{"room_id":5441,"auto_record":false}"#).unwrap();
-        assert_eq!(manual.effective_monitor_mode(), MonitorMode::Manual);
-        let mut off = legacy.clone();
-        off.monitor_mode = Some(MonitorMode::Off);
-        off.auto_record = false;
-        off.skip_live = Some(SkipMarker {
-            live_started_at: None,
-            skipped_at: chrono::Utc::now(),
-        });
+        // Old room rows carrying removed monitor/skip keys still load;
+        // auto_record is authoritative and removed keys are never written back.
+        let legacy: Room = serde_json::from_str(
+            r#"{"room_id":5440,"auto_record":true,"monitor_mode":"auto","skip_live":{"skipped_at":"2026-12-28T10:00:00Z"}}"#,
+        )
+        .unwrap();
+        assert!(legacy.auto_record);
+        let disabled: Room =
+            serde_json::from_str(r#"{"room_id":5441,"auto_record":false,"monitor_mode":"manual"}"#)
+                .unwrap();
+        assert!(!disabled.auto_record);
         let round: Room =
-            serde_json::from_str(&serde_json::to_string(&off).unwrap()).unwrap();
-        assert_eq!(round.effective_monitor_mode(), MonitorMode::Off);
-        assert!(!round.auto_record);
+            serde_json::from_str(&serde_json::to_string(&legacy).unwrap()).unwrap();
+        let value = serde_json::to_value(&round).unwrap();
+        assert!(value.get("monitor_mode").is_none());
+        assert!(value.get("skip_live").is_none());
 
-        // RecorderRoom gained monitor_mode + skip_current_live. An Off room
-        // never reports is_streaming even with a stale cached live status.
+        // Every room is polled: auto_record only controls the auto start, not
+        // whether live status is reported/shown.
         let mut room = RecorderRoom::default();
-        project_recorder_room(&mut room, MonitorMode::Off, false, 1);
-        assert_eq!(room.monitor_mode, MonitorMode::Off);
-        assert!(!room.auto_record && !room.is_streaming);
+        project_recorder_room(&mut room, false, 1);
+        assert!(!room.auto_record && room.is_streaming, "auto-record off still reports live");
+        project_recorder_room(&mut room, true, 1);
+        assert!(room.auto_record && room.is_streaming);
+        project_recorder_room(&mut room, true, 0);
+        assert!(room.auto_record && !room.is_streaming);
+
+        // The room card view carries the latest cover URL.
+        room.cover = "https://example.invalid/cover.jpg".into();
         let value = serde_json::to_value(&room).unwrap();
-        assert_eq!(value["monitorMode"], "off");
-        assert_eq!(value["skipCurrentLive"], false);
+        assert_eq!(value["autoRecord"], true);
+        assert_eq!(value["cover"], "https://example.invalid/cover.jpg");
 
-        project_recorder_room(&mut room, MonitorMode::Auto, true, 1);
-        assert_eq!(room.monitor_mode, MonitorMode::Auto);
-        assert!(room.auto_record && room.is_streaming && room.skip_current_live);
-        let value = serde_json::to_value(&room).unwrap();
-        assert_eq!(value["monitorMode"], "auto");
-        assert_eq!(value["skipCurrentLive"], true);
-
-        project_recorder_room(&mut room, MonitorMode::Manual, false, 1);
-        assert_eq!(room.monitor_mode, MonitorMode::Manual);
-        assert!(!room.auto_record && room.is_streaming);
-
-        // The add-room dialog switch only seeds the initial Auto/Manual mode.
+        // The add-room dialog switch seeds the authoritative auto-record flag.
         assert!(crate::forms::LiveForm::new().auto_record);
     }
 }
