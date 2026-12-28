@@ -1686,16 +1686,21 @@ scope of this offline environment.
   functions and the desktop manual danmaku UI — completed in §12 (on this
   branch manual `start_danmaku_capture` returned an explicit unavailable error
   and auto-start was disabled so no second socket/XML could open).
-* Desktop binding/session view and the new settings switches in the UI
-  (core model/settings/validation/tests only here).
+* Desktop binding/session view and the new settings switches in the UI —
+  completed in §12 (global enable/content switches, per-room override badge,
+  XML media beside the paired video in Attempts).
 * Authenticated danmaku account lease/token bridge (R8; anonymous only now).
-  Reviewer H1 (WS auth rejection delivered as a close before the auth reply
-  not triggering the one-time anonymous degradation) applies only to that
-  future credentialed path.
+  Reviewer H1 (a credentials-token socket that closes/EOFs/times out or fails
+  before any `AUTH_REPLY` not triggering the one-time anonymous degradation) is
+  fixed in the crate (commit `f5a35e6`); the account selection/lease bridge
+  remains future work (see `docs/plans/danmaku-account-bridge.md`).
 * Real-network E2E against a live Bilibili room and a DanmakuFactory
-  conversion run were not executed here (offline environment); coverage is
+  conversion run were not executed as part of this binding work; coverage is
   deterministic store/filesystem/fake-transport tests plus a real local
   embedded-engine recording producing `<base>_PART000.flv` + same-base `.xml`.
+  The crate-level real-room smoke (`tests/live_session_public_room.rs`) was run
+  separately on 2026-12-28 against room 47867: anonymous connection, 116
+  notifications, 9 accepted rows and a sealed same-base XML.
 * Automation/upload/subscription execution gates remain paused and untouched;
   `LoomEvent::Danmaku` is delivered to in-process subscribers only (no ledger,
   no rule execution).
@@ -1804,10 +1809,12 @@ untouched.
 ### 12.5 Still open
 
 * Logged-in danmaku account lease/token bridge (R8): anonymous only.
+  The crate's close-before-`AUTH_REPLY` degradation is fixed (`f5a35e6`).
 * Real-network backend E2E (real Bilibili room through the supervisor and
   backend store) and a DanmakuFactory conversion run: not executed here. The
-  crate-level opt-in real-room smoke (`tests/live_session_public_room.rs`)
-  remains the only live-network smoke.
-* History-tab unification (Danmaku sidecars and binding state in History).
+  crate-level opt-in real-room smoke (`tests/live_session_public_room.rs`,
+  passed against room 47867 on 2026-12-28) remains the only live-network smoke.
+* History tab shows recording-domain video rows only; Danmaku sidecars/binding
+  state are shown in Attempts but not yet in History.
 * `LoomEvent::Danmaku` still has no ledger/rules; upload/automation/subscription
   execution remains paused.

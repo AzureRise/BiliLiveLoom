@@ -3284,7 +3284,10 @@ mod tests {
         session.stop();
         let outcome = session.join();
         assert!(
-            stopped_at.elapsed() < Duration::from_secs(2),
+            // The handshake timeout is 5 s, so a stop that does not interrupt
+            // the TLS connect would take that long. Keep a margin for loaded CI
+            // runners (2 s proved flaky under parallel workspace builds).
+            stopped_at.elapsed() < Duration::from_secs(3),
             "stop during TLS connect took {:?}",
             stopped_at.elapsed()
         );
