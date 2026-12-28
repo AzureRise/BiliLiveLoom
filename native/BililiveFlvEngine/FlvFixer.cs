@@ -25,6 +25,15 @@ namespace BililiveFlvEngine
 
         public List<string> OutputPaths { get; set; } = new List<string>();
 
+        /// <summary>
+        /// One flag per <see cref="OutputPaths"/> entry, in the same order: true if the
+        /// repaired output contains at least one real media frame, false if it contains
+        /// only FLV headers / metadata / codec sequence headers / end tags, null if the
+        /// probe failed. Hosts should ignore or delete outputs flagged false (a repair of
+        /// metadata-only input still produces a metadata-only FLV).
+        /// </summary>
+        public List<bool?> OutputHasMedia { get; set; } = new List<bool?>();
+
         public long InputBytes { get; set; }
 
         public long OutputBytes { get; set; }
@@ -165,6 +174,13 @@ namespace BililiveFlvEngine
             }
 
             result.OutputPaths = targetProvider.Outputs.ToList();
+            result.OutputHasMedia = result.OutputPaths
+                .Select(path =>
+                {
+                    try { return (bool?)FlvFileProbe.HasMedia(path); }
+                    catch { return null; }
+                })
+                .ToList();
             result.InputBytes = new FileInfo(inputPath).Length;
             result.OutputBytes = result.OutputPaths.Where(File.Exists).Sum(p => new FileInfo(p).Length);
             result.CommentsTruncated = result.TotalCommentCount > result.Comments.Count;

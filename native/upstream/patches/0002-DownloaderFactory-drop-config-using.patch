@@ -1,10 +1,33 @@
 diff --git a/BililiveRecorder.Core/DownloaderFactory.cs b/BililiveRecorder.Core/DownloaderFactory.cs
-index 85c2ac9..90bbbc1 100644
+index 0d9ba7f..5fb7eaf 100644
 --- a/BililiveRecorder.Core/DownloaderFactory.cs
 +++ b/BililiveRecorder.Core/DownloaderFactory.cs
-@@ -1,5 +1,4 @@
+@@ -1,6 +1,6 @@
  using System;
 -using BililiveRecorder.Core.Config.V3;
  using Microsoft.Extensions.DependencyInjection;
++using Serilog;
  
  namespace BililiveRecorder.Core
+ {
+@@ -18,7 +18,19 @@ namespace BililiveRecorder.Core
+             var scope = this.serviceProvider.CreateScope();
+             var sp = scope.ServiceProvider;
+ 
+-            return ActivatorUtilities.CreateInstance<Downloader>(sp, scope, downloaderConfig);
++            // BiliLiveLoom patch: construct the downloader explicitly. ActivatorUtilities
++            // needs constructor reflection and is not trim/NativeAOT-safe for the
++            // downloader/rules. The scope is owned and disposed by the Downloader; the
++            // logger is the singleton registered by the host.
++            try
++            {
++                return new Downloader(scope, downloaderConfig, sp.GetRequiredService<ILogger>());
++            }
++            catch
++            {
++                scope.Dispose();
++                throw;
++            }
+         }
+     }
+ }

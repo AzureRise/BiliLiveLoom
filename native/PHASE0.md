@@ -1,7 +1,8 @@
 # Phase 0 — in-process FLV engine feasibility spike
 
-Date: 2026-12-28. Scope: prototype only, everything new lives under `native/`; no existing Rust/Tauri/desktop
-files, docs, or `reference/` were modified. No production Rust integration was implemented.
+Date: 2026-12-28. Scope: prototype only; the original spike added only `native/` and no Rust/Tauri/desktop
+files or docs outside it. Later rounds are in §15 and §16; the Rust host integration was done separately
+by the lead (it consumes the ABI documented here).
 
 ## 1. Verdict
 
@@ -18,6 +19,13 @@ runtime hosted in-process (hostfxr), not as a CLI.
   connect timeout, leak fixes, output-base validation, an empty-part flag policy, bounded repair comments,
   and tracked upstream patch files. Real part paths/sizes in events, graceful stop, time and size
   segmentation, manual cut, error callback and repair of clean/damaged/truncated FLV remain covered.
+* **Round 3 update (see §16):** the ABI stays **version 2** (the Rust host pins 2) with additive
+  event fields; the harness now passes **203/203 checks** and all **38/38** FLV outputs pass ffprobe +
+  full decode. The reachable reflection paths are removed or guarded and an ILCompiler probe (up to
+  the link step) reports **0 IL/AOT warnings**; the upstream patch set is 10 patches. NativeAOT is
+  **still not linked or run on this machine** (no MSVC) — the new Windows CI workflow is the pending
+  proof. A local bundled-runtime layout (`dist/engine/win-x64/hostfxr`, 212 files, 78.8 MiB) loads and
+  records with no installed .NET runtime, through the C host.
 * A plain native **C host** loads the same engine DLL through **hostfxr**, calls the native ABI, and both
   repairs and records in-process (C host exit 0). With ABI v2 it also verifies version=2, stop/cut are
   no-ops after completion with no further callbacks, release frees the handle, and a second release/stale
@@ -32,10 +40,11 @@ runtime hosted in-process (hostfxr), not as a CLI.
 * Both BililiveRecorder and BiliLiveLoom itself are GPL v3, so the license is compatible; GPL v3
   redistribution obligations apply to the combined work.
 
-**Recommendation for phase 1:** implement the Rust host around hostfxr + the framework-dependent engine
-(§5), keep the native ABI/facade, and install VS Build Tools C++ (or add a CI machine with it) to evaluate
-NativeAOT before promising a single-DLL deliverable. NativeAOT is the only proven-free-of-.NET-runtime
-route, but it is currently unverified and has reflection/trim work outstanding.
+**Recommendation for phase 1:** keep the native ABI/facade; the Rust host can use the bundled-runtime
+hostfxr layout today or the AOT shared library once the CI job proves it. Install VS Build Tools C++
+(or use the CI machine with it) to link and run NativeAOT before promising a single-DLL deliverable.
+NativeAOT is the single-DLL, runtime-free route; its reflection/trim work is now done and the
+ILCompiler warning probe is clean, but the first real link+run is still pending.
 
 > Upstream note: the `downloader` engine exists **only in the kira1928 fork** (`mod` branch, pinned commit
 > `952a7da9c1004482696062672c7f9c745cf7ebf4`). Official BililiveRecorder (`a27640a3…`) has no downloader.
@@ -591,6 +600,10 @@ Patched in the vendored snapshot (patches 0001, 0003, 0004):
 
 ### 15.5 NativeAOT without admin/MSVC — quick investigation (addresses §14.3/§14.4)
 
+> **Superseded in part by §16.1/§16.2 (round 3).** The reflection paths described below are now
+> removed or guarded and the ILCompiler warning probe is clean; the MSVC linker prerequisite is
+> unchanged, so NativeAOT is still unlinked here. The text below is the round-2 record.
+
 * The .NET 10 ILCompiler Windows targets (`Microsoft.NETCore.Native.Windows.targets` in
   `microsoft.dotnet.ilcompiler/10.0.16`) are still MSVC-specific: `CppLinker` is set to
   `$(_CppToolsDirectory)link.exe` from the output of `findvcvarsall.bat`; there is no `lld-link`/clang
@@ -630,6 +643,10 @@ Patched in the vendored snapshot (patches 0001, 0003, 0004):
 
 ### 15.7 Remaining gaps after round 2
 
+> **Round-3 status is in §16.6.** Item 1 and 3 are partly closed (reflection removal, event taxonomy,
+> CI); item 6 gained cookie/header/redirect/watchdog/TLS-rejection tests but successful trusted HTTPS,
+> proxy and the other items remain open as noted there.
+
 1. **NativeAOT remains unlinked here.** Still requires MSVC C++ Build Tools/Windows SDK on a build/CI
    machine; AOT reflection/trim work (`ActivatorUtilities`, `XmlFlvFile`, Newtonsoft JsonSubTypes in
    `ScriptTagBody.ToJson`) is not done. No AOT artifact size/memory.
@@ -652,3 +669,327 @@ Patched in the vendored snapshot (patches 0001, 0003, 0004):
    release, but not the reentrant or cross-thread cut paths (the managed ABI test harness does).
 7. **Outside `native/`:** `docs/THIRD_PARTY.md` still needs the StructLinq license audit/attribution, and
    the patch generator is a manual step (no CI job yet). GPL v3 obligations are unchanged.
+
+## 16. Round 3 — NativeAOT reflection removal, event taxonomy, CI and distributable layouts (2026-12-28)
+
+Third pass on `native/`, done while the Rust host was being landed. **The ABI stays version 2.** The
+Rust host (`crates/bililiveloom-core/src/native_engine.rs`) pins `ABI_VERSION = 2` and rejects any
+other value, so the new event data is additive optional JSON and the refined event semantics are
+documented in `blf_engine.h` without a version bump. (An interim version-3 bump was reverted once the
+host appeared; the C functions, handle semantics and event-type numbers never changed.)
+
+### 16.1 NativeAOT readiness — reachable reflection removed; ILCompiler warning-clean
+
+* `DownloaderFactory.CreateDownloader` now calls `new Downloader(scope, downloaderConfig,
+  sp.GetRequiredService<ILogger>())` (the scope is disposed if construction throws) instead of
+  `ActivatorUtilities.CreateInstance<Downloader>`. Patch 0002.
+* `Downloader.CreateAndStartNewRecordTask` resolves the record task's dependencies from the scope and
+  calls the `DownloaderRecordTask` constructor explicitly instead of
+  `ActivatorUtilities.CreateFactory(typeof(DownloaderRecordTask), ...)` (that factory took a
+  `System.Type`, which trimming cannot preserve). Patch 0003.
+* `IProcessingPipelineBuilderExtensions`: `AddDefaultRules`/`AddRemoveFillerDataRule`/
+  `AddAudioOnlyRule` now instantiate the built-in rules directly; `ProcessingPipelineSettings` is
+  still resolved from the pipeline's `IServiceProvider` (and a missing settings registration still
+  throws). `AddRule<T>()` (generic, reflection-based) remains for external callers and now annotates
+  `T` with `DynamicallyAccessedMemberTypes.PublicConstructors`; nothing in the engine calls it.
+  Patch 0008.
+* `ScriptTagBody` JSON conversion was the real reachable Newtonsoft path: `HandleNewScriptRule`
+  calls `data.ToJson()` to build diagnostics for duplicate `onMetaData`
+  (`HandleNewScriptRule.cs` line 103) and non-`onMetaData` script tags (line 130). `ToJson`/`Parse(string)`
+  are now implemented with `Utf8JsonWriter`/`JsonDocument` only (patch 0009), keeping the tagged
+  `{"Type":"<ScriptDataType>","Value":...}` shape, the AMF `Value` nesting and compact output;
+  nesting depth is capped at 64 (deeper values become `<max-depth>` in diagnostics, never an
+  exception/recursion). Direct round-trip/escaping/depth tests are in test 12. Newtonsoft.Json and
+  JsonSubTypes stay as package references and type/attribute metadata (`JObject` property type,
+  JSON attributes on AMF types) but no Newtonsoft serializer entry point is reachable any more.
+* `XmlFlvFile` (static `new XmlSerializer(typeof(XmlFlvFile))`) is annotated
+  `[RequiresUnreferencedCode]`/`[RequiresDynamicCode]` (patch 0010). XML export/import is not
+  reachable from the engine; the type and serializer are trimmed from the AOT graph.
+* Microsoft.Extensions.DependencyInjection 6.0.0 → **10.0.16** and Serilog 2.12.0 → **4.4.2** in
+  both csproj files (patch 0006). These cleared the remaining ILCompiler findings: IL3050 in DI's
+  open-generic/`IEnumerable` call-site paths and IL2070/IL2075 in Serilog's property finder. The only
+  Serilog destructuring call is `{@Comments}` at Debug level while the engine logger's minimum level
+  is Warning, so destructuring never executes; the upgraded Serilog also no longer produces IL
+  warnings.
+
+Evidence without MSVC — the final ILCompiler probe (`artifacts/aot-il-probe.log`):
+
+```powershell
+dotnet publish native\BililiveFlvEngine\BililiveFlvEngine.csproj -r win-x64 -c Release `
+  -p:PublishAot=true -p:NativeLib=Shared -p:IlcUseEnvironmentalTools=true `
+  -p:IlcGenerateStackTraceData=false -p:TrimmerSingleWarn=false -o native\artifacts\aot-il-probe
+```
+
+`IlcUseEnvironmentalTools=true` bypasses only Visual Studio discovery so ILCompiler/ILC can run;
+there is still no linker on this machine, so publish stops at the final link. The log contains
+`Generating native code` and **0 lines matching `warning IL####|warning AOT####`**. With
+`TrimmerSingleWarn=false` every analyzer/ILC warning would be listed individually (the first
+round-3 probe had 127 warning lines: XmlSerializer, `AddRule<T>`, Newtonsoft, DI and Serilog); all
+are gone. The IL2091 (`AddRule<T>`) finding disappeared with the annotation; no warning was
+suppressed with `NoWarn`/`UnconditionalSuppressMessage`.
+
+Residual **non-IL** warnings are unchanged upstream/build noise and were not suppressed: NU1510
+(System.IO.Pipelines/System.Memory are already in the framework), SYSLIB0051 (obsolete serialization
+constructors in `AmfException`/`FlvException`), CA2022 (`H264Nalu`), CS0067/CS0169 (unused
+`Downloader.RecordSessionStarted`/`streaming`).
+
+**This is still not a linked library.** NativeAOT has not been linked or executed on this machine
+(no MSVC, non-admin). The new CI job is where a real shared library gets linked and run for the
+first time; until that run is green, NativeAOT must not be claimed as working. Local sizes/memory
+for AOT do not exist.
+
+### 16.2 Event semantics for the Rust host (ABI 2, additive JSON fields)
+
+`EngineEvent` gained `severity` (present on every event: `info` | `warning` | `error`), `fatal`
+(Error events only) and `endReason` (final `stopped` event only). `FixResult` gained
+`outputHasMedia` (see 16.3). All are serialized by the existing source-generated
+`EngineJsonContext`; old hosts that ignore unknown fields keep working.
+
+| Situation | Events (beyond part/progress/session events) | Meaning |
+|---|---|---|
+| Normal stream EOF | `stopped`: `endReason=upstream-ended`, `severity=info`; no Error | clean completion |
+| Host `stop` (connecting or streaming) | `stopping`, then `stopped`: `endReason=user-stop`; **no Error** | intentional cancellation; cancellation exceptions and shutdown IOException/ObjectDisposedException from upstream logs are suppressed once stop was requested |
+| Connect timeout / unreachable URL / upstream exception | `Error(state=upstream-log, severity=error, fatal=true)`, then `stopped`: `endReason=error` | session failed (upstream logs Warning-with-exception or Error; `StartRecord` swallows it and returns) |
+| Idle watchdog | `Error(state=upstream-log, severity=warning, fatal=false)` with the "录制卡住" warning, then `stopped`: `endReason=watchdog` | upstream-initiated idle stop, not a host stop; the warning explains why |
+| Start rejected | `Error(state=engine-start-failed, severity=error, fatal=true)`; negative return | no handle/Completion and no `stopped` event exist |
+| Repair failure / success | failure: `Error(state=engine-repair-failed, severity=error, fatal=true)` + negative return. Success: `RepairFinished(severity=info, message=<FixResult JSON>)`, return = output count; never a StateChanged | |
+| `StartRecord` threw | `Error(state=recording-error, severity=error, fatal=true)`, then `stopped`: `endReason=error` | |
+
+`stopped` remains the final event, `wait == 0` still means the final `stopped` callback has returned
+and no callback is in flight, and release still suppresses all further callbacks
+(`closing=true`, `wait/release` contract unchanged). Host-requested cancellation is never an Error
+event; tests 5, 9 and the ABI EOF test assert this, and test 9 asserts the old bogus
+`upstream-log` Error on Stop-during-connect is gone.
+
+The Rust host was updated after the first round-3 report and reads `severity`/`fatal`/`endReason`
+(`EngineEvent::severity()`, `is_fatal_error()`, `end_reason()`) and `FixResult.outputHasMedia`.
+It now **requires the hardened event semantics**: an Error event without a `fatal` field fails
+closed (treated as fatal), so engine and Rust host ship as a pair; the earlier legacy fallback that
+could misclassify fatal upstream-log failures was removed. The integration test
+`stop_while_waiting_for_headers_is_not_a_fatal_error` asserts that an intentional stop emits no
+fatal error. The watchdog now has its own `endReason=watchdog`; a fatal failure takes precedence
+over a later cleanup stop; and recoverable file-close warnings carrying exceptions are not marked
+fatal. The watchdog property is structured (`LoomWatchdog`) rather than inferred from localized
+message text. See §16.4/§16.5 for the Rust-host CI gate and local 5/5 result.
+
+### 16.3 New tests (managed harness `Program.cs`, ABI harness `AbiTests.cs`)
+
+Managed (in-process) additions:
+
+* Tests 1/5/6/9/10: severity on every event, final `endReason` for EOF/user-stop/error, no Error
+  events on normal EOF or host stop (including Stop during connect: `stopping` + `user-stop`), fatal
+  Error for unreachable URL and for the 300 ms connect timeout.
+* Test 10b: a cleanup stop issued from inside the fatal-error callback still ends with
+  `stopped(endReason=error)` and the `stopping` state; the failure is not rewritten as user-stop.
+* Test 12: `ScriptTagBody` `ToJson → Parse → ToJson` round-trip (strings with quotes/backslashes,
+  numbers, booleans, Null, StrictArray, Object/EcmaArray, Date, Reference, LongString), tagged
+  shape, compact output, 100-level nesting truncated with `max-depth` without throwing, and
+  NaN/±Infinity serialized as strings instead of throwing.
+* Test 13: repair cancellation — a 33,904,013-byte input (FLV header + 4000 copies of tiny's tag
+  body); the test waits until `.fix_p001.flv` exists while the task is still running, cancels, gets
+  `OperationCanceledException`, and asserts zero leftover `cancel*.flv` parts. Final run: saw partial
+  output, still running, canceled, leftovers=0 (4 ms). An already-cancelled token throws with no
+  output created.
+* Test 14: repair of a header-only input yields 0 outputs and an empty, aligned `outputHasMedia`;
+  not reported unrepairable. `FixResult.outputHasMedia` is aligned with `outputPaths` and is
+  `true` for clean/damaged repairs with media.
+* Test 16: configured `Cookie`, `Referer` and `User-Agent` are observed by the test server; the
+  recording completes with a media part and no Error.
+* Test 17: a 302 from one origin to a second origin is followed (HttpClient auto-redirect) and the
+  target recording completes with a media part and no Error.
+* Test 18: idle watchdog — after a part opens and the stream goes silent with
+  `TimeoutWatchdogMs=1200`, the session ends on its own (3981 ms), emits the upstream warning as
+  `severity=warning`, `fatal=false`, and ends with `stopped(endReason=watchdog)`.
+* Test 19: HTTPS with the current user's **untrusted** `CN=localhost` dev certificate fails the
+  handshake, emits a fatal `upstream-log` Error whose exception contains
+  `AuthenticationException`, opens no part and ends with `endReason=error`. (Successful trusted
+  HTTPS is still untested; see 16.6.)
+
+ABI (through unmanaged function pointers, `[UnmanagedCallersOnly]` callback) additions:
+
+* Final `stopped` carries `endReason=upstream-ended`/`severity=info`; every event has severity;
+  normal EOF emits no Error; start-validation and repair failures carry `severity=error`,
+  `fatal=true`, and the right `state`.
+* Release while a host callback is blocked: release returns `BLF_BUSY` (measured 2001 ms while a
+  `PartOpened` callback was held); the recording completes once the callback returns; a later
+  release returns `BLF_OK`; no callbacks arrive after the rejected release.
+* Three concurrent sessions: three handles, three distinct `engineSessionId`s, each with its own
+  recording state, part events and exactly one final `stopped`; releasing one handle does not
+  disturb the others; no Error events.
+* Repair over the ABI: success returns the output count, emits `RepairFinished(severity=info)` with
+  bounded `FixResult` JSON containing `"outputHasMedia":[true]`, and emits no StateChanged; a missing
+  input returns negative and emits a fatal `engine-repair-failed` Error.
+
+### 16.4 Distributable layouts, scripts, C-host proof and CI
+
+`scripts/build-engine.ps1` (new) produces `native/dist/engine/<rid>/<mode>/` (`dist/` is
+gitignored):
+
+```text
+dist/engine/win-x64/aot/                  BililiveFlvEngine.dll, blf_engine.h, engine.json, licenses/
+dist/engine/win-x64/hostfxr/engine/       managed engine + deps + runtimeconfig + runtime/
+  runtime/host/fxr/<ver>/hostfxr.dll
+  runtime/shared/Microsoft.NETCore.App/<ver>/...
+  ../blf_engine.h, engine.json, licenses/
+```
+
+* `-Mode Auto` (default) checks for MSVC C++ tools via vswhere: builds AOT when present; otherwise
+  builds the bundled hostfxr layout. `-Mode Aot` / `-Mode HostFxr` force one. `-FailOnAotWarnings`
+  fails the build on any `warning IL####|warning AOT####`.
+* AOT publish is exactly `dotnet publish ... -r win-x64 -c Release -p:PublishAot=true
+  -p:NativeLib=Shared -p:IlcGenerateStackTraceData=false`. HostFxr mode publishes the
+  framework-dependent engine and copies the SDK's `host/fxr` and
+  `shared/Microsoft.NETCore.App` (10.0.16 here) under `engine/runtime`. The runtime is nested there
+  so the Rust host's `find_hostfxr` auto-discovers it when `BILILIVELOOM_NATIVE_ENGINE_DIR` is
+  `<layout>\engine` (its candidates include `engine_dir/runtime`); with an explicit runtime root,
+  `DOTNET_ROOT=<layout>\engine\runtime` and `DOTNET_MULTILEVEL_LOOKUP=0` also work.
+* `engine.json` records mode, ABI version, RID, configuration, UTC build time, SDK, source commit
+  (`git describe --always --dirty`), runtime/hostfxr versions, load instructions, Rust-host env
+  hint and a SHA-256/size list of every payload file. `licenses/` gets the GPL v3 texts, NOTICE,
+  SNAPSHOT, DEPENDENCIES (incl. StructLinq MIT) and BiliLiveLoom's LICENSE.
+* Local `-Mode Auto` result (no MSVC): hostfxr layout, 212 files, 82,598,999 bytes (~78.8 MiB),
+  ABI 2, runtime/hostfxr 10.0.16; console log `artifacts/build-engine-auto.console.log`. The manifest
+  reports `verifiedByThisScript=false` — the script builds, it does not claim a run.
+* Validated bundled layout with the C host: `run-phase0.ps1 -SkipHarness -SkipFfprobe -SkipPatches
+  -HostFxrEngineDir native/dist/engine/win-x64/hostfxr/engine -HostFxrRuntimeRoot
+  native/dist/engine/win-x64/hostfxr/engine/runtime` → exit 0, `blf_engine_version()=2 (header=2)`,
+  events opened=1/closed=1/sessionEnded=1, before/after 9/9, release=0, doubleRelease=-2,
+  staleStop=-2, `ABI lifecycle checks PASS`, peak working set 43.6 MiB
+  (`artifacts/hostfxr-run-bundle.log`). No user-installed runtime is used; only the copied runtime.
+* `scripts/verify-aot-host.ps1` (new) compiles `hostfxr-harness/hostfxr_host.c` with MSVC
+  (`/DBLF_AOT`, via vswhere + vcvars64) and runs it against the AOT DLL, requiring the same ABI
+  lifecycle PASS. On this machine it exits 1 with "NativeAOT library not found: ..." as expected.
+* `hostfxr-harness/hostfxr_host.c` now supports two compile-time modes: default hostfxr (JIT) and
+  `-DBLF_AOT` (`LoadLibraryW` + `GetProcAddress` of the same exports). It now also fails on an
+  ABI-version mismatch. Both modes compile with MinGW gcc locally; the hostfxr mode run passes.
+* `scripts/run-phase0.ps1` now auto-detects tools (private `.dev-toolchains` first, then PATH),
+  accepts `-Dotnet/-Ffprobe/-Ffmpeg/-Gcc`, `-SkipHarness`, `-RequireFfprobe`, `-UpstreamRepo`, and
+  `-HostFxrEngineDir/-HostFxrRuntimeRoot` to validate a built layout. C-host header discovery falls
+  back from SDK packs to the NuGet apphost package so CI (setup-dotnet) works.
+* `scripts/generate-upstream-patches.ps1` refuses to run unless the upstream HEAD equals
+  `-ExpectedCommit` (default the pinned `952a7da…`), and its MANIFEST no longer records the branch
+  name, so regeneration in a detached-HEAD CI checkout is byte-identical. Patches 0008/0009/0010 are
+  new; 0002/0003/0006 were extended. Current run: **10/10 patches apply cleanly**; two consecutive
+  regenerations produce identical SHA-256 sets.
+
+`.github/workflows/native.yml` (new) has three jobs on `windows-latest`:
+
+1. `engine-aot`: setup-dotnet 10.0.x; install FFmpeg via Chocolatey only if absent (the Windows
+   runner does not ship it; FFmpeg is an extra download in this job);
+   `build-engine.ps1 -Mode Aot -FailOnAotWarnings`; `run-phase0.ps1 -SkipHostFxr -SkipPatches
+   -RequireFfprobe`; `verify-aot-host.ps1`; upload `dist/engine/win-x64/aot` (DLL + header +
+   manifest + licenses); install Rust and run the Rust-host gate against the AOT layout; upload
+   logs. Requires the MSVC C++ workload that windows-latest has. There is no fallback and no
+   `continue-on-error`: if the AOT link fails on the runner, this job fails at the build step.
+2. `engine-hostfxr`: `build-engine.ps1 -Mode HostFxr`; validate the bundled layout via
+   `run-phase0.ps1 -SkipHarness -SkipFfprobe -SkipPatches -HostFxrEngineDir ... -HostFxrRuntimeRoot ...`
+   (gcc is on the runner); upload the 78.8 MiB bundle; install Rust and run the Rust-host gate
+   against the bundle.
+3. `upstream-patch-set`: fetch the pinned kira1928/BililiveRecorder commit, regenerate patches and
+   fail on `git diff` drift. This job needs network access to GitHub for the pinned fork; the layout
+   jobs use the runner's Rust toolchain/crates.io/NuGet (and Chocolatey FFmpeg in the AOT job), not
+   the fork checkout.
+
+**Rust-host gate (round-3 follow-up, `.github/workflows/native.yml`).** Both layout jobs now install
+`dtolnay/rust-toolchain@stable` and run `scripts/verify-rust-host.ps1` against their freshly built
+layout. The script sets `BILILIVELOOM_NATIVE_ENGINE_DIR` (and, for hostfxr,
+`BILILIVELOOM_NATIVE_RUNTIME_DIR=<layout>\engine\runtime`; for AOT it removes that variable), runs
+`cargo test -p bililiveloom-core --test native_engine_host -- --nocapture`, and fails unless every
+`#[test]` in `native_engine_host.rs` actually ran: it derives the expected count from `#[test]`,
+rejects the tests' `skipped: native engine artifacts not built` early-return marker, requires the
+`test result: ok. N passed; 0 failed; 0 ignored; ...` summary and N `test … ok` lines. A `-Cargo`
+override exists for toolchain tests. For AOT the script copies only `BililiveFlvEngine.dll` into
+`artifacts/rust-host-gate/aot-engine` (no `BililiveFlvEngine.runtimeconfig.json`), so the Rust
+auto-loader must take the NativeAOT path; for hostfxr the env dir is `<layout>\engine` and the
+runtime dir is `<layout>\engine\runtime`. The workflow now also triggers on
+`crates/bililiveloom-core/{src/native_engine.rs,tests/native_engine_host.rs,Cargo.toml}`,
+`Cargo.toml` and `Cargo.lock`, so Rust-host changes re-run this gate. Locally the gate was
+validated against the hostfxr bundle (5/5), with a missing AOT layout (fails clearly) and with a
+stub cargo that prints the skip marker plus a passing summary (the gate exits 1).
+
+CI has **not been executed from this machine** (no push). Both workflow files parse with PyYAML;
+the AOT link, `verify-aot-host.ps1`, artifact upload and the AOT leg of the Rust-host gate are
+therefore the first real proof to be produced by the first CI run. Rust host wiring without code
+changes: set `BILILIVELOOM_NATIVE_ENGINE_DIR=<repo>\native\dist\engine\win-x64\aot` (AOT) or
+`...\hostfxr\engine` (bundle; runtime auto-discovered).
+
+### 16.5 Final verification for round 3
+
+`powershell -NoProfile -ExecutionPolicy Bypass -File native/scripts/run-phase0.ps1` (from repo
+root), final successful run:
+
+* managed + ABI harness: **203 PASS / 0 FAIL**, exit 0 (round 2: 122). Log
+  `artifacts/harness-run.log`; peak working set 83.3 MiB, managed heap 5.9 MiB at the end (more
+  scenarios than round 2; not a long-run test).
+* ffprobe + full ffmpeg decode: **38/38 FLV outputs OK** (round 2: 30), log
+  `artifacts/ffprobe-validation.log`.
+* hostfxr C host (SDK runtime): exit 0; `blf_engine_version()=2 (header=2)`; repair returned 1;
+  events 1/1/1; before/after 9/9; release=0, doubleRelease=-2, staleStop=-2; recorded part exists;
+  ABI lifecycle PASS; peak working set 43.7 MiB (`artifacts/hostfxr-run-sdk.log`).
+* upstream patch set: **10/10** generated and apply-verified (`Verified 10 patch(es)`), MANIFEST
+  rewritten; second run identical hashes.
+* ILCompiler probe: 0 IL/AOT warnings; stops at the link step (`link` not found) — see 16.1.
+* bundled hostfxr layout: built (`-Mode Auto`, no MSVC) and run via the C host with only the copied
+  runtime; ABI lifecycle PASS, 43.6 MiB — see 16.4.
+* Rust in-process host (`crates/bililiveloom-core/tests/native_engine_host.rs`) through
+  `scripts/verify-rust-host.ps1 -Mode HostFxr`: **5/5 passed, 0 failed, 0 ignored** against the
+  bundled hostfxr layout (`cargo test -p bililiveloom-core --test native_engine_host -- --nocapture`,
+  0.26 s). Log `artifacts/rust-host-hostfxr.log`; no skip guard fired. The AOT leg of the gate was
+  not run locally (no AOT DLL); it is wired into the `engine-aot` CI job.
+
+Environment note: Windows PowerShell on this machine intermittently crashed inside AMSI scanning
+(`System.AccessViolationException` in `AmsiUtils.AmsiScanBuffer`, exit `0xC0000005`) when a script
+was launched; retrying the same command succeeded. One `run-phase0.ps1` invocation aborted this way
+before building anything; the counts above are from the immediate successful retry. No engine or
+test failure was involved.
+
+New files: `scripts/build-engine.ps1`, `scripts/verify-aot-host.ps1`, `scripts/verify-rust-host.ps1`,
+`upstream/DEPENDENCIES.md`, `upstream/patches/0008-Flv-AOT-safe-pipeline-rules.patch`,
+`0009-Flv-AOT-safe-script-json.patch`, `0010-Flv-guard-XmlSerializer.patch`,
+`.github/workflows/native.yml`. Updated: `Engine.cs`, `EngineNative.cs`, `FlvFixer.cs`,
+`blf_engine.h`, both harness files, `hostfxr_host.c`, `run-phase0.ps1`,
+`generate-upstream-patches.ps1`, both csproj files, the vendored Flv/Downloader files,
+`upstream/NOTICE.md`, `SNAPSHOT.md`, `patches/*` + `MANIFEST.md`, `native/.gitignore`.
+No commit was made (lead commits); no Rust or other repository docs were touched.
+
+### 16.6 Remaining blockers and gaps after round 3
+
+1. **NativeAOT is still unlinked/unrun on this machine.** No MSVC, non-admin. The IL warnings are
+   clean and the CI job now exists, but the first real link + `verify-aot-host.ps1` run (and the
+   AOT leg of the Rust-host gate) must happen on GitHub Actions (or a build machine with MSVC). If
+   the link fails there, the `engine-aot` job fails at the build step (no fallback). Do not ship
+   AOT until that run is green. AOT artifact size/memory remain unmeasured.
+2. **TLS success / proxies.** The untrusted-certificate rejection path is tested; a successful
+   trusted-HTTPS recording is not. The user's `CN=localhost` dev certificate exists but is not in
+   a Root store, and trusting it would modify the machine's trust store (not done). The
+   `Proxy`/`UseSystemProxy` paths are untested. The redirect test is HTTP. Raw DNS-lookup
+   interruption timing is still unmeasured.
+3. **Rust host gate.** The Rust host now reads `severity`/`fatal`/`endReason`/`outputHasMedia`
+   (ABI 2) and its 5 integration tests pass locally against the bundled hostfxr layout (5/5).
+   CI runs the same gate against both layouts and fails on skip guards; the AOT leg cannot run
+   locally (no linked AOT DLL) and is pending the first CI run. The host still needs one of the
+   new layout env vars in CI, or its existing `bin/Release/net10.0` + `artifacts/runtime-bundle`
+   setup has to be kept in sync.
+4. **CI not run here.** The workflow's AOT job depends on the runner's MSVC workload, on
+   Chocolatey FFmpeg and (like the hostfxr job) on installing Rust/crates.io dependencies for the
+   Rust-host gate; the `upstream-patch-set` job depends on fetching the pinned fork commit from
+   GitHub (network beyond NuGet). If an external dependency is undesirable, the AOT job can drop
+   the FFmpeg install by running without ffprobe validation, and the patch job can be removed; the
+   AOT build itself only needs NuGet restore + the runner's MSVC/.NET, while the Rust gate needs
+   the Rust toolchain and crate downloads (the existing `ci.yml` Rust job already needs those).
+5. **Native repair** stays synchronous, exposes no cancellation, executes its callback on the
+   caller's thread and emits no StateChanged; managed `FixAsync` cancellation cleanup is tested.
+   `outputHasMedia` is inside the `RepairFinished` JSON; output with `hasMedia=false` (metadata-only
+   repair, not produced by the header-only case, which yields 0 outputs) must be ignored by hosts.
+6. **Empty parts** are still flagged (`hasMedia=false`), not suppressed/deleted; part naming is
+   still `<base>_PARTnnn<ext>` with `FileMode.Create` (host must pass a unique absolute base;
+   collision check is best-effort, helper `CreateOutputBasePath`/GUID base recommended).
+7. **XML schema support** remains out of scope: `XmlFlvFile` compiles behind its annotations but is
+   unreachable and trimmed. Newtonsoft.Json/JsonSubTypes packages remain in the output (attributes
+   /`JObject` typing); they could be pruned in a later pass.
+8. **Repo-wide docs:** `docs/THIRD_PARTY.md` still needs the StructLinq attribution (outside
+   `native/`). It is now recorded in `native/upstream/NOTICE.md` +
+   `native/upstream/DEPENDENCIES.md` and copied into each layout's `licenses/`.
+9. Everything from §15.7 not explicitly closed above still applies: native callback
+   throwing/unwinding is forbidden and untested, raw DNS timing, long-run memory/disk behavior,
+   non-Windows platforms, and Rust production integration outside the scope of `native/`.

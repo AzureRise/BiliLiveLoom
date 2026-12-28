@@ -1,5 +1,5 @@
 diff --git a/BililiveRecorder.Core/Event/RecordEventArgsBase.cs b/BililiveRecorder.Core/Event/RecordEventArgsBase.cs
-index 55ccb3f..7d43c4e 100644
+index 36d5c2c..d30db38 100644
 --- a/BililiveRecorder.Core/Event/RecordEventArgsBase.cs
 +++ b/BililiveRecorder.Core/Event/RecordEventArgsBase.cs
 @@ -4,17 +4,11 @@ namespace BililiveRecorder.Core.Event
@@ -25,7 +25,7 @@ index 55ccb3f..7d43c4e 100644
  
          public int RoomId { get; protected set; }
 diff --git a/BililiveRecorder.Core/Event/RecordFileClosedEventArgs.cs b/BililiveRecorder.Core/Event/RecordFileClosedEventArgs.cs
-index e6d4167..57f72fc 100644
+index 59023c9..5000d9b 100644
 --- a/BililiveRecorder.Core/Event/RecordFileClosedEventArgs.cs
 +++ b/BililiveRecorder.Core/Event/RecordFileClosedEventArgs.cs
 @@ -1,5 +1,4 @@
@@ -44,7 +44,7 @@ index e6d4167..57f72fc 100644
          public Guid SessionId { get; set; }
  
 diff --git a/BililiveRecorder.Core/Event/RecordFileOpeningEventArgs.cs b/BililiveRecorder.Core/Event/RecordFileOpeningEventArgs.cs
-index 257df72..4478ac1 100644
+index a9543b4..d29b683 100644
 --- a/BililiveRecorder.Core/Event/RecordFileOpeningEventArgs.cs
 +++ b/BililiveRecorder.Core/Event/RecordFileOpeningEventArgs.cs
 @@ -1,5 +1,4 @@
@@ -63,7 +63,7 @@ index 257df72..4478ac1 100644
          public Guid SessionId { get; set; }
  
 diff --git a/BililiveRecorder.Core/Event/RecordSessionEndedEventArgs.cs b/BililiveRecorder.Core/Event/RecordSessionEndedEventArgs.cs
-index d44e824..5073f45 100644
+index 5203204..bbb0837 100644
 --- a/BililiveRecorder.Core/Event/RecordSessionEndedEventArgs.cs
 +++ b/BililiveRecorder.Core/Event/RecordSessionEndedEventArgs.cs
 @@ -1,5 +1,4 @@
@@ -82,7 +82,7 @@ index d44e824..5073f45 100644
          public Guid SessionId { get; set; }
      }
 diff --git a/BililiveRecorder.Core/Event/RecordSessionStartedEventArgs.cs b/BililiveRecorder.Core/Event/RecordSessionStartedEventArgs.cs
-index 9a3ec67..c0b4553 100644
+index 919a007..9b76af9 100644
 --- a/BililiveRecorder.Core/Event/RecordSessionStartedEventArgs.cs
 +++ b/BililiveRecorder.Core/Event/RecordSessionStartedEventArgs.cs
 @@ -1,5 +1,4 @@

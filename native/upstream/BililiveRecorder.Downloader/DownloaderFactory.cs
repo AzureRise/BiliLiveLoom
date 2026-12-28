@@ -1,5 +1,6 @@
 using System;
 using Microsoft.Extensions.DependencyInjection;
+using Serilog;
 
 namespace BililiveRecorder.Core
 {
@@ -17,7 +18,19 @@ namespace BililiveRecorder.Core
             var scope = this.serviceProvider.CreateScope();
             var sp = scope.ServiceProvider;
 
-            return ActivatorUtilities.CreateInstance<Downloader>(sp, scope, downloaderConfig);
+            // BiliLiveLoom patch: construct the downloader explicitly. ActivatorUtilities
+            // needs constructor reflection and is not trim/NativeAOT-safe for the
+            // downloader/rules. The scope is owned and disposed by the Downloader; the
+            // logger is the singleton registered by the host.
+            try
+            {
+                return new Downloader(scope, downloaderConfig, sp.GetRequiredService<ILogger>());
+            }
+            catch
+            {
+                scope.Dispose();
+                throw;
+            }
         }
     }
 }

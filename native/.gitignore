@@ -5,3 +5,6 @@ hostfxr-harness/*.exe
 
 # Phase-0 run logs and generated FLV outputs (see PHASE0.md for captured results)
 /artifacts/
+
+# Built engine layouts (scripts/build-engine.ps1 -> dist/engine/<rid>/<mode>)
+/dist/

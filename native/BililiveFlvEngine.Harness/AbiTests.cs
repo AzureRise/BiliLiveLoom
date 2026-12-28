@@ -22,10 +22,13 @@ internal static class AbiTests
     private static long reentrantHandle;
     private static int reentrantArmed;
     private static int reentrantResult = int.MinValue;
+    private static readonly ManualResetEventSlim BlockingCallbackEntered = new(false);
+    private static readonly ManualResetEventSlim BlockingCallbackRelease = new(false);
+    private static int blockingPartOpened;
 
     private sealed record AbiEvent(int Type, string Json);
 
-    public static async Task RunAsync(Action<bool, string> check, string workDir, byte[] tinyBytes, byte[] sampleBytes)
+    public static async Task RunAsync(Action<bool, string> check, string workDir, string tinyPath, byte[] tinyBytes, byte[] sampleBytes)
     {
         check(Native.Version() == 2, $"ABI: version is 2 (got {Native.Version()})");
 
@@ -48,6 +51,11 @@ internal static class AbiTests
             check(EventCount() == countAtCompletion, "ABI: no callbacks after completion (stop/cut are no-ops)");
 
             var events = Snapshot();
+            var stoppedEvent = events.LastOrDefault(e => e.Type == 1 && Str(e, "state") == "stopped");
+            check(stoppedEvent != null && Str(stoppedEvent, "endReason") == "upstream-ended" && Str(stoppedEvent, "severity") == "info",
+                "ABI: final stopped event carries endReason=upstream-ended and severity=info");
+            check(events.All(e => Str(e, "severity") != null), "ABI: every event carries severity");
+            check(!events.Any(e => e.Type == 4), "ABI: normal stream EOF emits no Error events");
             var opened = events.Where(e => e.Type == 2).ToList();
             var closed = events.Where(e => e.Type == 3).ToList();
             check(opened.Count == 1 && closed.Count == 1, $"ABI: one PartOpened and one PartClosed (got {opened.Count}/{closed.Count})");
@@ -230,12 +238,133 @@ internal static class AbiTests
             check(EventCount() == countAfterRelease, "ABI: no callbacks after external release (reentrant scenario)");
         }
 
+        // --- release while a host callback is blocked on another thread ---
+        {
+            Reset();
+            var dir = Path.Combine(workDir, "abi-release-inflight");
+            Directory.CreateDirectory(dir);
+            await using var server = new FlvTestServer();
+            check(Start(server.Url, Path.Combine(dir, "stream.flv"), out var h) == 0, "ABI: start (release-while-callback-in-flight scenario)");
+
+            BlockingCallbackEntered.Reset();
+            BlockingCallbackRelease.Reset();
+            Volatile.Write(ref blockingPartOpened, 1);
+            await PushAllAsync(server, tinyBytes);
+            server.Complete();
+            var entered = BlockingCallbackEntered.Wait(TimeSpan.FromSeconds(15));
+            check(entered, "ABI: a PartOpened callback is executing and blocked");
+            try
+            {
+                var releaseWatch = Stopwatch.StartNew();
+                var rcWhileBlocked = Native.Release(h);
+                releaseWatch.Stop();
+                check(rcWhileBlocked == Busy, $"ABI: release while a callback is in flight returns BLF_BUSY (got {rcWhileBlocked}, {releaseWatch.ElapsedMilliseconds} ms)");
+                var countWhileBlocked = EventCount();
+
+                BlockingCallbackRelease.Set();
+                check(Native.Wait(h, 10000) == 0, "ABI: recording completes after the blocked callback returns");
+                check(ReleaseUntilDone(h, 5000) == Ok, "ABI: release succeeds once the in-flight callback has returned");
+                await Task.Delay(150);
+                check(EventCount() == countWhileBlocked, "ABI: no callbacks after the rejected release (closing suppresses further events)");
+                check(Native.Stop(h) == InvalidHandle, "ABI: handle is invalid after the final release");
+            }
+            finally
+            {
+                // Never leave the engine callback thread blocked if a check failed.
+                BlockingCallbackRelease.Set();
+            }
+        }
+
+        // --- three concurrent sessions are independent ---
+        {
+            Reset();
+            var dir = Path.Combine(workDir, "abi-concurrent");
+            Directory.CreateDirectory(dir);
+            var servers = new List<FlvTestServer>();
+            var handles = new List<ulong>();
+            try
+            {
+                for (var i = 0; i < 3; i++)
+                {
+                    servers.Add(new FlvTestServer());
+                    var rc = Start(servers[i].Url, Path.Combine(dir, $"stream{i}.flv"), out var handle);
+                    check(rc == 0 && handle != 0, $"ABI: concurrent session {i} starts with its own handle");
+                    handles.Add(handle);
+                }
+
+                var pushers = servers.Select(async server =>
+                {
+                    for (var offset = 0; offset < sampleBytes.Length; offset += 32 * 1024)
+                    {
+                        server.Enqueue(sampleBytes.AsSpan(offset, Math.Min(32 * 1024, sampleBytes.Length - offset)).ToArray());
+                        await Task.Delay(5);
+                    }
+                    server.Complete();
+                }).ToArray();
+                await Task.WhenAll(pushers);
+
+                var allCompleted = handles.All(h => Native.Wait(h, 30000) == 0);
+                check(allCompleted, "ABI: all three concurrent sessions complete");
+
+                var events = Snapshot();
+                var opened = events.Where(e => e.Type == 2).ToList();
+                var engineIds = opened.Select(e => Str(e, "engineSessionId")).Distinct().ToList();
+                check(engineIds.Count == 3, $"ABI: concurrent sessions emit events under three distinct engineSessionIds (got {engineIds.Count})");
+                var allSeparated = engineIds.All(id =>
+                    events.Any(e => e.Type == 2 && Str(e, "engineSessionId") == id)
+                    && events.Any(e => e.Type == 3 && Str(e, "engineSessionId") == id)
+                    && events.Count(e => e.Type == 1 && Str(e, "engineSessionId") == id && Str(e, "state") == "stopped") == 1);
+                check(allSeparated, "ABI: each concurrent session has its own part events and exactly one final stopped event");
+                check(events.Count(e => e.Type == 1 && Str(e, "state") == "recording") == 3,
+                    "ABI: each concurrent session emitted its own recording state");
+
+                var first = handles[0];
+                handles.RemoveAt(0);
+                check(ReleaseUntilDone(first, 3000) == Ok, "ABI: first concurrent handle releases independently");
+                check(handles.All(h => Native.Wait(h, 1000) == 0), "ABI: releasing one session does not disturb the others");
+                foreach (var handle in handles)
+                    check(ReleaseUntilDone(handle, 3000) == Ok, "ABI: remaining concurrent handle releases");
+                check(Snapshot().All(e => e.Type != 4), "ABI: concurrent sessions emit no Error events");
+            }
+            finally
+            {
+                foreach (var server in servers)
+                    await server.DisposeAsync();
+            }
+        }
+
+        // --- synchronous repair: return value, RepairFinished JSON, failure taxonomy ---
+        {
+            Reset();
+            var dir = Path.Combine(workDir, "abi-repair");
+            Directory.CreateDirectory(dir);
+            var inputArg = Path.Combine(workDir, "does-not-exist.bin");
+            var outputBase = Path.Combine(dir, "missing");
+            check(Native.Repair(inputArg, outputBase) < 0, "ABI: repair of a missing input returns a negative status");
+            var failed = Snapshot().FirstOrDefault(e => e.Type == 4);
+            check(failed != null && Str(failed, "state") == "engine-repair-failed" && Str(failed, "severity") == "error" && Bool(failed, "fatal") == true,
+                "ABI: repair failure emits a fatal Error event (engine-repair-failed, severity=error, fatal=true)");
+
+            Reset();
+            check(Native.Repair(tinyPath, Path.Combine(dir, "tiny")) == 1, "ABI: repair returns the number of output parts");
+            var events = Snapshot();
+            check(!events.Any(e => e.Type == 1), "ABI: repair emits no StateChanged events");
+            var finished = events.LastOrDefault(e => e.Type == 7);
+            check(finished != null && Str(finished, "severity") == "info", "ABI: repair emits RepairFinished with severity=info");
+            var message = finished == null ? null : Str(finished, "message");
+            check(message != null && message.Contains("\"outputHasMedia\":[true]", StringComparison.Ordinal),
+                "ABI: RepairFinished message carries FixResult JSON with outputHasMedia aligned to outputPaths");
+        }
+
         // --- start validation: relative base rejected, Error event delivered, no handle ---
         {
             Reset();
             var rc = Start("http://127.0.0.1:1/live.flv", "relative.flv", out var h);
             check(rc == InvalidArgument && h == 0, "ABI: relative output base is rejected with BLF_ERR_INVALID_ARGUMENT and handle 0");
-            check(Snapshot().Any(e => e.Type == 4), "ABI: start validation failure emits an Error event");
+            var error = Snapshot().FirstOrDefault(e => e.Type == 4);
+            check(error != null, "ABI: start validation failure emits an Error event");
+            check(error != null && Str(error, "state") == "engine-start-failed" && Str(error, "severity") == "error" && Bool(error, "fatal") == true,
+                "ABI: start validation error is fatal (engine-start-failed, severity=error, fatal=true)");
         }
 
         Console.WriteLine("  ABI lifecycle tests complete");
@@ -251,6 +380,7 @@ internal static class AbiTests
         private static delegate* unmanaged[Cdecl]<ulong, int, int> waitFn;
         private static delegate* unmanaged[Cdecl]<ulong, int> releaseFn;
         private static delegate* unmanaged[Cdecl]<ulong, int> releaseFromCallback;
+        private static delegate* unmanaged[Cdecl]<byte*, byte*, IntPtr, IntPtr, int> repairFn;
 
         static Native()
         {
@@ -261,6 +391,7 @@ internal static class AbiTests
             waitFn = &EngineNative.blf_engine_wait;
             releaseFn = &EngineNative.blf_engine_release;
             releaseFromCallback = &EngineNative.blf_engine_release;
+            repairFn = &EngineNative.blf_engine_repair;
         }
 
         internal static int Version() => versionFn();
@@ -290,6 +421,17 @@ internal static class AbiTests
 
         internal static int Release(ulong handle) => releaseFn(handle);
 
+        internal static int Repair(string inputPath, string outputBase)
+        {
+            var inputBytes = Encoding.UTF8.GetBytes(inputPath + "\0");
+            var outputBytes = Encoding.UTF8.GetBytes(outputBase + "\0");
+            fixed (byte* inputPointer = inputBytes)
+            fixed (byte* outputPointer = outputBytes)
+            {
+                return repairFn(inputPointer, outputPointer, CallbackPointer(), IntPtr.Zero);
+            }
+        }
+
         private static IntPtr CallbackPointer()
         {
             delegate* unmanaged[Cdecl]<int, byte*, int, IntPtr, void> callback = &OnEvent;
@@ -303,6 +445,12 @@ internal static class AbiTests
             lock (AbiTests.EventGate)
             {
                 AbiTests.AllEvents.Add(new AbiEvent(type, text));
+            }
+
+            if (type == 2 && Volatile.Read(ref AbiTests.blockingPartOpened) != 0 && Interlocked.Exchange(ref AbiTests.blockingPartOpened, 0) != 0)
+            {
+                AbiTests.BlockingCallbackEntered.Set();
+                AbiTests.BlockingCallbackRelease.Wait(TimeSpan.FromSeconds(30));
             }
 
             if (type == 2 && Volatile.Read(ref AbiTests.reentrantArmed) != 0 && Interlocked.Exchange(ref AbiTests.reentrantArmed, 0) != 0)

@@ -495,7 +495,10 @@ namespace BililiveRecorder.Core.Recording
             if ((!this.timeoutTriggered) && (this.durationSinceNoDataReceived.TotalMilliseconds > this.downloader.DownloaderConfig.TimingWatchdogTimeout))
             {
                 this.timeoutTriggered = true;
-                this.logger.Warning("检测到录制卡住，可能是网络或硬盘原因，将会主动断开连接");
+                // BiliLiveLoom patch: tag the idle-watchdog diagnostic so the facade can
+                // report a distinct end reason without matching localized message text.
+                this.logger.ForContext("LoomWatchdog", true)
+                    .Warning("检测到录制卡住，可能是网络或硬盘原因，将会主动断开连接");
                 this.cts.Cancel();
             }
         }

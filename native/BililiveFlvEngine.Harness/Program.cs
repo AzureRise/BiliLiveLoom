@@ -3,10 +3,15 @@
 //
 // Usage: BililiveFlvEngine.Harness.exe [fixturesDir] [workDir]
 using System.Diagnostics;
+using System.Globalization;
 using System.Net;
+using System.Net.Security;
 using System.Net.Sockets;
+using System.Security.Authentication;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Threading.Channels;
+using BililiveRecorder.Flv.Amf;
 using BililiveFlvEngine;
 
 var fixturesDir = args.Length > 0 ? Path.GetFullPath(args[0]) : Path.Combine(AppContext.BaseDirectory, "fixtures");
@@ -89,6 +94,11 @@ Console.WriteLine("\n=== 1. record tiny.flv ===");
     Check(events.Count(e => e.Type == EngineEventType.PartClosed && e.HasMedia == true) == 1, "PartClosed.HasMedia is true for a part with media");
     Check(states.Contains("starting") && states.Contains("recording") && states.Contains("stopped"),
         $"state events contain starting/recording/stopped (got {string.Join(",", states)})");
+    var stoppedEvent = events.LastOrDefault(e => e.Type == EngineEventType.StateChanged);
+    Check(stoppedEvent != null && stoppedEvent.State == "stopped" && stoppedEvent.EndReason == "upstream-ended" && stoppedEvent.Severity == "info",
+        "stream EOF ends with stopped(endReason=upstream-ended, severity=info)");
+    Check(events.All(e => e.Severity != null), "every event carries a severity");
+    Check(!events.Any(e => e.Type == EngineEventType.Error), "normal stream EOF emits no Error events");
     var openedIndex = events.FindIndex(e => e.Type == EngineEventType.PartOpened);
     var closedIndex = events.FindIndex(e => e.Type == EngineEventType.PartClosed);
     Check(openedIndex >= 0 && closedIndex > openedIndex, "PartOpened precedes PartClosed");
@@ -239,6 +249,10 @@ Console.WriteLine("\n=== 5. graceful stop ===");
     var closed = events.Where(e => e.Type == EngineEventType.PartClosed).ToList();
     Check(events.Count(e => e.Type == EngineEventType.SessionEnded) == 1, "SessionEnded raised once on stop");
     Check(opened.Count == 1 && closed.Count == 1, $"open part was closed on stop (opened {opened.Count}, closed {closed.Count})");
+    var stoppedEvent = events.LastOrDefault(e => e.Type == EngineEventType.StateChanged);
+    Check(stoppedEvent != null && stoppedEvent.State == "stopped" && stoppedEvent.EndReason == "user-stop",
+        "host Stop ends with stopped(endReason=user-stop)");
+    Check(!events.Any(e => e.Type == EngineEventType.Error), "host-requested Stop emits no Error events");
     if (closed.Count == 1 && File.Exists(closed[0].Path))
     {
         var diskLength = new FileInfo(closed[0].Path!).Length;
@@ -272,7 +286,13 @@ Console.WriteLine("\n=== 6. error path (unreachable URL) ===");
     var completed = await recording.WaitAsync(TimeSpan.FromSeconds(15));
     Check(completed, "failed start completes without hanging");
     var events = probe.Snapshot();
-    Check(events.Any(e => e.Type == EngineEventType.Error), "Error event raised for failed start");
+    var errors = events.Where(e => e.Type == EngineEventType.Error).ToList();
+    Check(errors.Any(e => e.Type == EngineEventType.Error), "Error event raised for failed start");
+    Check(errors.Any(e => e.State == "upstream-log" && e.Severity == "error" && e.Fatal == true),
+        "unreachable URL is reported as a fatal upstream Error (severity=error, fatal=true)");
+    var stoppedEvent = events.LastOrDefault(e => e.Type == EngineEventType.StateChanged);
+    Check(stoppedEvent != null && stoppedEvent.State == "stopped" && stoppedEvent.EndReason == "error",
+        "failed start ends with stopped(endReason=error)");
     Check(!events.Any(e => e.Type == EngineEventType.PartOpened), "no part opened for failed start");
     await recording.DisposeAsync();
 }
@@ -290,6 +310,8 @@ Console.WriteLine("\n=== 7. FLV repair ===");
     Check(good.OutputPaths.All(File.Exists), "repair outputs exist");
     Check(good.OutputPaths.Count > 0 && HasFlvMagic(good.OutputPaths[0]), "repaired output has FLV magic");
     Check(good.OutputBytes > 0, $"repaired output non-empty ({good.OutputBytes} bytes)");
+    Check(good.OutputHasMedia.Count == good.OutputPaths.Count && good.OutputHasMedia.All(m => m == true),
+        $"clean repair output is flagged as containing media ({string.Join(",", good.OutputHasMedia)})");
     Console.WriteLine($"  clean: outputs={good.OutputPaths.Count}, comments={good.ActionRequiredComments}, bytes={good.InputBytes}->{good.OutputBytes}");
 
     // Deliberately damaged: valid FLV header followed by the tag body twice,
@@ -302,6 +324,9 @@ Console.WriteLine("\n=== 7. FLV repair ===");
     Check(damaged.OutputPaths.Count >= 1 && damaged.OutputPaths.All(File.Exists), "damaged input repaired to FLV output(s)");
     Check(damaged.OutputPaths.Count > 0 && HasFlvMagic(damaged.OutputPaths[0]), "damaged repair output has FLV magic");
     Check(damaged.ActionRequiredComments > 0, $"damage detected by fixing pipeline ({damaged.ActionRequiredComments} action-required comments)");
+    Check(damaged.OutputHasMedia.Count == damaged.OutputPaths.Count && damaged.OutputHasMedia.Any(m => m == true)
+        && damaged.OutputHasMedia.All(m => m != null),
+        "damaged repair outputs have hasMedia flags aligned with outputPaths");
     Console.WriteLine($"  damaged: outputs={damaged.OutputPaths.Count}, actionRequired={damaged.ActionRequiredComments}, unrepairable={damaged.UnrepairableComments}, jumps={damaged.TimestampJumpComments}, repeat={damaged.RepeatingDataComments}, bytes={damaged.InputBytes}->{damaged.OutputBytes}");
     foreach (var c in damaged.Comments.Take(5))
         Console.WriteLine($"    comment: {c}");
@@ -380,7 +405,13 @@ Console.WriteLine("\n=== 9. stop during connect/response headers ===");
     sw.Stop();
     Check(completed, $"Stop while awaiting headers completes promptly ({sw.ElapsedMilliseconds} ms)");
     Check(sw.ElapsedMilliseconds < 2000, "Stop during connect did not wait for the 10 s connect timeout");
-    Check(!probe.Snapshot().Any(e => e.Type == EngineEventType.PartOpened), "no part opened for an aborted connect");
+    var events = probe.Snapshot();
+    Check(!events.Any(e => e.Type == EngineEventType.PartOpened), "no part opened for an aborted connect");
+    Check(!events.Any(e => e.Type == EngineEventType.Error), "Stop during connect emits no Error event (cancellation is not an error)");
+    Check(events.Any(e => e.Type == EngineEventType.StateChanged && e.State == "stopping"), "Stop during connect emitted the stopping state");
+    var stoppedEvent = events.LastOrDefault(e => e.Type == EngineEventType.StateChanged);
+    Check(stoppedEvent != null && stoppedEvent.State == "stopped" && stoppedEvent.EndReason == "user-stop",
+        "Stop during connect ends with stopped(endReason=user-stop)");
     await recording.DisposeAsync();
 }
 
@@ -407,6 +438,51 @@ Console.WriteLine("\n=== 10. configurable connect timeout ===");
     Check(completed, $"connect timeout=300 ms ends the session ({sw.ElapsedMilliseconds} ms)");
     Check(sw.ElapsedMilliseconds < 4000, "session ended far before the default 10 s timeout");
     Check(!probe.Snapshot().Any(e => e.Type == EngineEventType.PartOpened), "no part opened for a timed-out connect");
+    var events = probe.Snapshot();
+    var errors = events.Where(e => e.Type == EngineEventType.Error).ToList();
+    Check(errors.Any(e => e.State == "upstream-log" && e.Severity == "error" && e.Fatal == true),
+        "connect timeout is a fatal upstream Error (severity=error, fatal=true)");
+    var stoppedEvent = events.LastOrDefault(e => e.Type == EngineEventType.StateChanged);
+    Check(stoppedEvent != null && stoppedEvent.State == "stopped" && stoppedEvent.EndReason == "error",
+        "connect timeout ends with stopped(endReason=error)");
+    await recording.DisposeAsync();
+}
+
+// ---------------------------------------------------------------------------
+// 10b. A supervisor cleanup stop after a fatal error must not rewrite the
+//      session outcome as an intentional user stop.
+// ---------------------------------------------------------------------------
+Console.WriteLine("\n=== 10b. stop after fatal error keeps endReason=error ===");
+{
+    var outDir = Path.Combine(workDir, "fatal-then-stop");
+    Directory.CreateDirectory(outDir);
+    var probe = new Probe();
+    var holder = new RecordingHolder();
+    await using var server = new FlvTestServer(hangBeforeHeaders: true);
+    var recording = FlvRecording.Start(new RecordingOptions
+    {
+        Url = server.Url,
+        OutputBasePath = Path.Combine(outDir, "stream.flv"),
+        ConnectTimeoutMs = 500,
+    }, e =>
+    {
+        probe.OnEvent(e);
+        if (e.Type == EngineEventType.Error && e.Fatal == true)
+            Volatile.Read(ref holder.Recording)?.Stop();
+    });
+    Volatile.Write(ref holder.Recording, recording);
+    var connected = await Task.WhenAny(server.Connected.Task, Task.Delay(5000)) == server.Connected.Task;
+    Check(connected, "fatal-then-stop: server accepted the connection");
+    var completed = await recording.WaitAsync(TimeSpan.FromSeconds(5));
+    Check(completed, "fatal-then-stop: session completed after cleanup stop");
+    var events = probe.Snapshot();
+    Check(events.Any(e => e.Type == EngineEventType.Error && e.Fatal == true),
+        "fatal-then-stop: fatal Error was delivered");
+    Check(events.Any(e => e.Type == EngineEventType.StateChanged && e.State == "stopping"),
+        "fatal-then-stop: cleanup stop emitted stopping");
+    var stoppedEvent = events.LastOrDefault(e => e.Type == EngineEventType.StateChanged);
+    Check(stoppedEvent != null && stoppedEvent.State == "stopped" && stoppedEvent.EndReason == "error",
+        "fatal-then-stop: fatal error wins over the later host stop");
     await recording.DisposeAsync();
 }
 
@@ -471,10 +547,298 @@ Console.WriteLine("\n=== 11b. stop from inside the final stopped callback ===");
 }
 
 // ---------------------------------------------------------------------------
-// 12. Native ABI lifecycle tests (native-export harness through function pointers).
+// 12. ScriptTagBody JSON conversion (AOT-safe replacement for Newtonsoft.Json).
 // ---------------------------------------------------------------------------
-Console.WriteLine("\n=== 12. native ABI lifecycle ===");
-await AbiTests.RunAsync(Check, workDir, tinyBytes, sampleBytes);
+Console.WriteLine("\n=== 12. ScriptTagBody JSON (AOT-safe) ===");
+{
+    var body = new ScriptTagBody(new List<IScriptDataValue>
+    {
+        (ScriptDataString)"onMetaData",
+        new ScriptDataEcmaArray
+        {
+            ["duration"] = (ScriptDataNumber)3.5,
+            ["title"] = (ScriptDataString)"round \"trip\" \\ ok",
+            ["ok"] = (ScriptDataBoolean)true,
+            ["nil"] = new ScriptDataNull(),
+            ["arr"] = new ScriptDataStrictArray { (ScriptDataNumber)1, (ScriptDataNumber)2 },
+            ["when"] = new ScriptDataDate(DateTimeOffset.Parse("2026-12-28T10:11:12+08:00", CultureInfo.InvariantCulture)),
+            ["ref"] = (ScriptDataReference)7,
+            ["long"] = (ScriptDataLongString)new string('x', 8),
+        },
+    });
+    var json = body.ToJson();
+    var reparsed = ScriptTagBody.Parse(json);
+    Check(reparsed.ToJson() == json, "ScriptTagBody ToJson -> Parse -> ToJson round-trips");
+    Check(json.StartsWith("[{\"Type\":\"String\",\"Value\":\"onMetaData\"}", StringComparison.Ordinal)
+        && json.Contains("\"Type\":\"EcmaArray\"", StringComparison.Ordinal)
+        && json.Contains("\"Type\":\"StrictArray\"", StringComparison.Ordinal)
+        && json.Contains("\"Type\":\"Null\"", StringComparison.Ordinal),
+        "ScriptTagBody JSON keeps the tagged {\"Type\",\"Value\"} shape");
+    Check(!json.Contains('\n'), "ScriptTagBody JSON is compact");
+
+    IScriptDataValue deep = (ScriptDataNumber)1;
+    for (var i = 0; i < 100; i++)
+        deep = new ScriptDataObject { ["next"] = deep };
+    var deepJson = new ScriptTagBody(new List<IScriptDataValue> { deep }).ToJson();
+    // Utf8JsonWriter escapes '<'/'>' by default, so look for the marker text only.
+    Check(deepJson.Contains("max-depth", StringComparison.Ordinal),
+        "deeply nested script data is truncated in diagnostics instead of recursing without bound");
+    var nonFiniteJson = new ScriptTagBody(new List<IScriptDataValue>
+    {
+        (ScriptDataNumber)double.NaN,
+        (ScriptDataNumber)double.PositiveInfinity,
+        (ScriptDataNumber)double.NegativeInfinity,
+    }).ToJson();
+    Check(nonFiniteJson.Contains("\"NaN\"", StringComparison.Ordinal)
+        && nonFiniteJson.Contains("\"Infinity\"", StringComparison.Ordinal)
+        && nonFiniteJson.Contains("\"-Infinity\"", StringComparison.Ordinal),
+        "non-finite script numbers serialize as strings instead of throwing");
+    Console.WriteLine($"  json bytes: {Encoding.UTF8.GetByteCount(json)}, deep bytes: {Encoding.UTF8.GetByteCount(deepJson)}");
+}
+
+// ---------------------------------------------------------------------------
+// 13. Repair cancellation: a mid-run cancel must remove the partial .fix_pNNN.flv
+//     outputs. The test waits for the first output file to appear, then cancels.
+// ---------------------------------------------------------------------------
+Console.WriteLine("\n=== 13. repair cancellation cleanup ===");
+{
+    var cancelDir = Path.Combine(workDir, "repair-cancel");
+    Directory.CreateDirectory(cancelDir);
+    foreach (var stale in Directory.GetFiles(cancelDir, "cancel*.flv"))
+        File.Delete(stale);
+
+    // Header once + the tiny fixture's tag body many times: a valid-enough, big input
+    // (tens of MB) whose repair takes long enough to cancel deterministically.
+    var header = tinyBytes.AsSpan(0, 13).ToArray();
+    var tagBody = tinyBytes.AsSpan(13).ToArray();
+    var bigInput = Path.Combine(cancelDir, "cancel_input.bin");
+    const int copies = 4000;
+    using (var stream = File.Create(bigInput))
+    {
+        stream.Write(header);
+        for (var i = 0; i < copies; i++)
+            stream.Write(tagBody);
+    }
+
+    var outputBase = Path.Combine(cancelDir, "cancel");
+    var firstOutput = Path.ChangeExtension(outputBase, "fix_p001.flv");
+    using var cts = new CancellationTokenSource();
+    var watch = Stopwatch.StartNew();
+    var repairTask = FlvFixer.FixAsync(bigInput, outputBase, cancellationToken: cts.Token);
+    while (!repairTask.IsCompleted && !File.Exists(firstOutput) && watch.ElapsedMilliseconds < 30000)
+        await Task.Delay(1);
+    var sawPartial = File.Exists(firstOutput);
+    var stillRunning = !repairTask.IsCompleted;
+    cts.Cancel();
+    var canceled = false;
+    try { await repairTask; }
+    catch (OperationCanceledException) { canceled = true; }
+    watch.Stop();
+    var leftovers = Directory.GetFiles(cancelDir, "cancel*.flv");
+    Console.WriteLine($"  cancel: input={new FileInfo(bigInput).Length} bytes, sawPartial={sawPartial}, stillRunning={stillRunning}, canceled={canceled}, leftovers={leftovers.Length}, {watch.ElapsedMilliseconds} ms");
+    Check(sawPartial, "repair created an output file before cancellation");
+    Check(stillRunning, "repair was still running when cancellation was requested");
+    Check(canceled, "repair reports cancellation as OperationCanceledException");
+    Check(leftovers.Length == 0, $"cancelled repair removed its partial outputs (found {leftovers.Length})");
+
+    using var preCancelled = new CancellationTokenSource();
+    preCancelled.Cancel();
+    var alreadyCanceled = false;
+    try { await FlvFixer.FixAsync(tinyPath, Path.Combine(cancelDir, "pre"), cancellationToken: preCancelled.Token); }
+    catch (OperationCanceledException) { alreadyCanceled = true; }
+    Check(alreadyCanceled && Directory.GetFiles(cancelDir, "pre*").Length == 0,
+        "already-cancelled repair throws before creating any output");
+}
+
+// ---------------------------------------------------------------------------
+// 14. Repair outputs without media / zero-output handling. Kept outside workDir
+//     (which ffprobe validation scans) and removed again.
+// ---------------------------------------------------------------------------
+Console.WriteLine("\n=== 14. repair output media flags / zero-output handling ===");
+{
+    var noMediaDir = Path.Combine(Path.GetTempPath(), "bililive-repair-nomedia-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(noMediaDir);
+    try
+    {
+        var headerOnly = Path.Combine(noMediaDir, "header_only.bin");
+        File.WriteAllBytes(headerOnly, tinyBytes.AsSpan(0, 13).ToArray());
+        var result = await FlvFixer.FixAsync(headerOnly, Path.Combine(noMediaDir, "header_only"));
+        Check(result.OutputPaths.Count == 0, $"repair of a header-only input yields no output parts (got {result.OutputPaths.Count})");
+        Check(result.OutputHasMedia.Count == result.OutputPaths.Count,
+            "outputHasMedia is aligned with outputPaths for a zero-output repair");
+        Check(!result.Unrepairable, "a header-only input is not reported as unrepairable");
+        Console.WriteLine($"  header-only: outputs={result.OutputPaths.Count}, outputBytes={result.OutputBytes}");
+    }
+    finally
+    {
+        try { Directory.Delete(noMediaDir, true); } catch { }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 15. Native ABI lifecycle tests (native-export harness through function pointers).
+// ---------------------------------------------------------------------------
+Console.WriteLine("\n=== 15. native ABI lifecycle ===");
+await AbiTests.RunAsync(Check, workDir, tinyPath, tinyBytes, sampleBytes);
+
+// ---------------------------------------------------------------------------
+// 16. Request options: cookie + custom headers reach the origin server.
+// ---------------------------------------------------------------------------
+Console.WriteLine("\n=== 16. cookie and custom request headers ===");
+{
+    var outDir = Path.Combine(workDir, "request-options");
+    Directory.CreateDirectory(outDir);
+    var probe = new Probe();
+    await using var server = new FlvTestServer();
+    var recording = FlvRecording.Start(new RecordingOptions
+    {
+        Url = server.Url,
+        OutputBasePath = Path.Combine(outDir, "stream.flv"),
+        Cookie = "SESSDATA=engine-cookie; bili_jct=csrf-token",
+        Headers = new List<string> { "Referer: https://live.bilibili.com/123", "User-Agent: BiliLiveLoomEngineTest/1.0" },
+    }, probe.OnEvent);
+
+    var request = await Task.WhenAny(server.FirstRequest.Task, Task.Delay(5000)) == server.FirstRequest.Task
+        ? await server.FirstRequest.Task
+        : string.Empty;
+    Check(request.Contains("Cookie: SESSDATA=engine-cookie; bili_jct=csrf-token", StringComparison.OrdinalIgnoreCase),
+        "configured Cookie header reaches the server");
+    Check(request.Contains("Referer: https://live.bilibili.com/123", StringComparison.OrdinalIgnoreCase),
+        "configured custom Referer header reaches the server");
+    Check(request.Contains("User-Agent: BiliLiveLoomEngineTest/1.0", StringComparison.OrdinalIgnoreCase),
+        "configured custom User-Agent header reaches the server");
+
+    await PushAllAsync(server, tinyBytes);
+    server.Complete();
+    Check(await recording.WaitAsync(TimeSpan.FromSeconds(20)), "recording with cookie/custom headers completes");
+    var events = probe.Snapshot();
+    Check(!events.Any(e => e.Type == EngineEventType.Error), "cookie/custom headers produce no Error events");
+    Check(events.Any(e => e.Type == EngineEventType.PartClosed && e.HasMedia == true), "cookie/custom-header recording produced a media part");
+    await recording.DisposeAsync();
+}
+
+// ---------------------------------------------------------------------------
+// 17. HTTP redirect: a 302 from one origin to another is followed and recorded.
+// ---------------------------------------------------------------------------
+Console.WriteLine("\n=== 17. HTTP redirect ===");
+{
+    var outDir = Path.Combine(workDir, "redirect");
+    Directory.CreateDirectory(outDir);
+    var probe = new Probe();
+    await using var target = new FlvTestServer();
+    await using var redirector = new FlvTestServer(redirectTo: target.Url);
+    var recording = FlvRecording.Start(new RecordingOptions
+    {
+        Url = redirector.Url,
+        OutputBasePath = Path.Combine(outDir, "stream.flv"),
+    }, probe.OnEvent);
+
+    var redirectRequest = await Task.WhenAny(redirector.FirstRequest.Task, Task.Delay(5000)) == redirector.FirstRequest.Task;
+    Check(redirectRequest, "redirect origin received the initial request");
+    var targetReached = await Task.WhenAny(target.FirstRequest.Task, Task.Delay(10000)) == target.FirstRequest.Task;
+    Check(targetReached, "engine followed the 302 to the target origin");
+    await PushAllAsync(target, tinyBytes);
+    target.Complete();
+    Check(await recording.WaitAsync(TimeSpan.FromSeconds(20)), "recording completes after a redirect");
+    var events = probe.Snapshot();
+    Check(events.Any(e => e.Type == EngineEventType.PartClosed && e.HasMedia == true), "redirected recording produced a media part");
+    Check(!events.Any(e => e.Type == EngineEventType.Error), "redirect produces no Error events");
+    await recording.DisposeAsync();
+}
+
+// ---------------------------------------------------------------------------
+// 18. Idle watchdog: no data for longer than TimeoutWatchdogMs ends the session
+//     with an upstream warning (not a host stop, not a fatal exception).
+// ---------------------------------------------------------------------------
+Console.WriteLine("\n=== 18. idle watchdog ===");
+{
+    var outDir = Path.Combine(workDir, "watchdog");
+    Directory.CreateDirectory(outDir);
+    var probe = new Probe();
+    await using var server = new FlvTestServer();
+    var recording = FlvRecording.Start(new RecordingOptions
+    {
+        Url = server.Url,
+        OutputBasePath = Path.Combine(outDir, "stream.flv"),
+        TimeoutWatchdogMs = 1200,
+    }, probe.OnEvent);
+
+    var pushed = sampleBytes.Length / 4; // enough for the first part (~2 s keyframe group)
+    for (var offset = 0; offset < pushed; offset += 16 * 1024)
+        server.Enqueue(sampleBytes.AsSpan(offset, Math.Min(16 * 1024, pushed - offset)).ToArray());
+    var firstOpen = await probe.WaitForAsync(e => e.Type == EngineEventType.PartOpened, TimeSpan.FromSeconds(10));
+    Check(firstOpen != null, "watchdog: part opened before the stream idles");
+
+    var idleWatch = Stopwatch.StartNew();
+    var completed = await recording.WaitAsync(TimeSpan.FromSeconds(15));
+    idleWatch.Stop();
+    Check(completed, $"watchdog: idle session ends on its own ({idleWatch.ElapsedMilliseconds} ms)");
+    var events = probe.Snapshot();
+    var watchdogWarning = events.FirstOrDefault(e => e.Type == EngineEventType.Error && e.Severity == "warning" && e.Fatal == false
+        && e.State == "upstream-log" && e.Message != null && e.Message.Contains("录制卡住", StringComparison.Ordinal));
+    Check(watchdogWarning != null, "watchdog: upstream warning is delivered as a non-fatal Error event (severity=warning, fatal=false)");
+    var stoppedEvent = events.LastOrDefault(e => e.Type == EngineEventType.StateChanged);
+    Console.WriteLine($"  watchdog: endReason={stoppedEvent?.EndReason}; errors=[{string.Join(" | ", events.Where(e => e.Type == EngineEventType.Error).Select(e => $"{e.Severity}/fatal={e.Fatal}: {e.Message}"))}]");
+    Check(stoppedEvent != null && stoppedEvent.State == "stopped", "watchdog: session ends with the stopped event");
+    Check(stoppedEvent != null && stoppedEvent.EndReason == "watchdog", "watchdog: endReason is watchdog");
+    await recording.DisposeAsync();
+}
+
+// ---------------------------------------------------------------------------
+// 19. HTTPS with an untrusted certificate must fail TLS validation as a fatal
+//     Error. A successful trusted-HTTPS recording needs a trusted localhost cert;
+//     this machine's dev cert is not in the Root store, so only rejection is
+//     exercised here (see PHASE0.md gaps).
+// ---------------------------------------------------------------------------
+Console.WriteLine("\n=== 19. HTTPS certificate rejection ===");
+{
+    X509Certificate2? devCert = null;
+    using (var store = new X509Store(StoreName.My, StoreLocation.CurrentUser))
+    {
+        store.Open(OpenFlags.ReadOnly);
+        devCert = store.Certificates.Find(X509FindType.FindBySubjectDistinguishedName, "CN=localhost", false)
+            .Cast<X509Certificate2>()
+            .FirstOrDefault(c => c.HasPrivateKey && c.NotAfter > DateTime.Now.AddMinutes(1));
+    }
+    // Only run the rejection test when the certificate is actually untrusted; a machine
+    // that has trusted its dev cert would complete the handshake and this minimal TLS
+    // endpoint does not serve FLV (trusted-HTTPS success is a documented gap).
+    var certTrusted = false;
+    if (devCert != null)
+    {
+        using var chain = new X509Chain();
+        chain.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
+        chain.ChainPolicy.DisableCertificateDownloads = true;
+        certTrusted = chain.Build(devCert);
+    }
+    if (devCert == null || certTrusted)
+    {
+        Console.WriteLine("  SKIP: no untrusted current-user localhost certificate with private key; HTTPS rejection not exercised");
+    }
+    else
+    {
+        var outDir = Path.Combine(workDir, "https-untrusted");
+        Directory.CreateDirectory(outDir);
+        var probe = new Probe();
+        await using var tls = new TlsTestServer(devCert);
+        var recording = FlvRecording.Start(new RecordingOptions
+        {
+            Url = tls.Url,
+            OutputBasePath = Path.Combine(outDir, "stream.flv"),
+        }, probe.OnEvent);
+        var completed = await recording.WaitAsync(TimeSpan.FromSeconds(15));
+        Check(completed, "HTTPS: untrusted certificate fails the connection promptly");
+        var events = probe.Snapshot();
+        Check(events.Any(e => e.Type == EngineEventType.Error && e.Severity == "error" && e.Fatal == true
+            && e.Exception != null && e.Exception.Contains("AuthenticationException", StringComparison.Ordinal)),
+            "HTTPS: certificate validation failure is a fatal Error carrying the authentication exception");
+        Check(!events.Any(e => e.Type == EngineEventType.PartOpened), "HTTPS: no part opened when certificate validation fails");
+        var stoppedEvent = events.LastOrDefault(e => e.Type == EngineEventType.StateChanged);
+        Check(stoppedEvent != null && stoppedEvent.EndReason == "error", "HTTPS: certificate failure ends with endReason=error");
+        Console.WriteLine($"  https: handshake rejected as expected; endReason={stoppedEvent?.EndReason}");
+        await recording.DisposeAsync();
+    }
+}
 
 Console.WriteLine();
 {
@@ -522,6 +886,11 @@ static async Task PushAllAsync(FlvTestServer server, byte[] data, int chunkSize 
         if (delayMs > 0)
             await Task.Delay(delayMs);
     }
+}
+
+sealed class RecordingHolder
+{
+    public FlvRecording? Recording;
 }
 
 sealed class Probe
@@ -593,10 +962,12 @@ sealed class FlvTestServer : IAsyncDisposable
     private readonly CancellationTokenSource cts = new();
     private readonly Task acceptLoop;
     private readonly bool hangBeforeHeaders;
+    private readonly string? redirectTo;
 
-    public FlvTestServer(bool hangBeforeHeaders = false)
+    public FlvTestServer(bool hangBeforeHeaders = false, string? redirectTo = null)
     {
         this.hangBeforeHeaders = hangBeforeHeaders;
+        this.redirectTo = redirectTo;
         this.listener = new TcpListener(IPAddress.Loopback, 0);
         this.listener.Start();
         this.Port = ((IPEndPoint)this.listener.LocalEndpoint).Port;
@@ -609,6 +980,9 @@ sealed class FlvTestServer : IAsyncDisposable
 
     /// <summary>Completes when a client has sent its request headers.</summary>
     public TaskCompletionSource Connected { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    /// <summary>The raw request head (request line + headers) of the first connection.</summary>
+    public TaskCompletionSource<string> FirstRequest { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     public void Enqueue(byte[] chunk) => this.channel.Writer.TryWrite(chunk);
 
@@ -644,7 +1018,20 @@ sealed class FlvTestServer : IAsyncDisposable
                     if (n == 0) return;
                     request.Append(Encoding.ASCII.GetString(buffer, 0, n));
                 }
+                this.FirstRequest.TrySetResult(request.ToString());
                 this.Connected.TrySetResult();
+
+                if (this.redirectTo != null)
+                {
+                    var redirect = Encoding.ASCII.GetBytes(
+                        "HTTP/1.1 302 Found\r\n" +
+                        "Location: " + this.redirectTo + "\r\n" +
+                        "Content-Length: 0\r\n" +
+                        "Connection: close\r\n\r\n");
+                    await stream.WriteAsync(redirect, this.cts.Token).ConfigureAwait(false);
+                    await stream.FlushAsync(this.cts.Token).ConfigureAwait(false);
+                    return;
+                }
 
                 if (this.hangBeforeHeaders)
                 {
@@ -679,6 +1066,69 @@ sealed class FlvTestServer : IAsyncDisposable
     {
         this.cts.Cancel();
         this.channel.Writer.TryComplete();
+        this.listener.Stop();
+        try { await this.acceptLoop.ConfigureAwait(false); } catch { /* shutting down */ }
+    }
+}
+
+/// <summary>
+/// Minimal TLS endpoint used only for the "untrusted certificate" test. It presents
+/// the supplied certificate on a loopback port; the engine's HttpClient is expected to
+/// reject it during the handshake, so no FLV payload is ever served.
+/// </summary>
+sealed class TlsTestServer : IAsyncDisposable
+{
+    private readonly TcpListener listener;
+    private readonly X509Certificate2 certificate;
+    private readonly CancellationTokenSource cts = new();
+    private readonly Task acceptLoop;
+
+    public TlsTestServer(X509Certificate2 certificate)
+    {
+        this.certificate = certificate;
+        this.listener = new TcpListener(IPAddress.Loopback, 0);
+        this.listener.Start();
+        this.Port = ((IPEndPoint)this.listener.LocalEndpoint).Port;
+        this.acceptLoop = Task.Run(this.AcceptLoopAsync);
+    }
+
+    public int Port { get; }
+
+    public string Url => $"https://localhost:{this.Port}/live.flv";
+
+    private async Task AcceptLoopAsync()
+    {
+        try
+        {
+            while (!this.cts.IsCancellationRequested)
+            {
+                var client = await this.listener.AcceptTcpClientAsync(this.cts.Token).ConfigureAwait(false);
+                _ = Task.Run(async () =>
+                {
+                    using (client)
+                    {
+                        try
+                        {
+                            using var ssl = new SslStream(client.GetStream(), leaveInnerStreamOpen: false);
+                            await ssl.AuthenticateAsServerAsync(this.certificate, clientCertificateRequired: false, checkCertificateRevocation: false).ConfigureAwait(false);
+                            // Only reached if the client unexpectedly trusts the certificate.
+                        }
+                        catch (AuthenticationException) { }
+                        catch (IOException) { }
+                        catch (OperationCanceledException) { }
+                        catch (ObjectDisposedException) { }
+                    }
+                });
+            }
+        }
+        catch (OperationCanceledException) { }
+        catch (ObjectDisposedException) { }
+        catch (SocketException) { }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        this.cts.Cancel();
         this.listener.Stop();
         try { await this.acceptLoop.ConfigureAwait(false); } catch { /* shutting down */ }
     }

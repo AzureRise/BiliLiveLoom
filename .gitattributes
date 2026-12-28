@@ -11,6 +11,11 @@
 *.bat text eol=crlf
 *.cmd text eol=crlf
 
+# Tracked upstream patch sets are unified diffs. An empty source line in a
+# hunk is represented by a single-space context line, so whitespace checks
+# would always flag these generated files.
+native/upstream/patches/*.patch -whitespace
+
 *.png binary
 *.jpg binary
 *.jpeg binary

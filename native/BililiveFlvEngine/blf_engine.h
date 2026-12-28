@@ -5,6 +5,15 @@
  * convention. Callbacks are invoked as C functions and must not throw/unwind
  * native or C++ exceptions across the boundary.
  *
+ * Recent refinements remain ABI 2: the C functions, handle semantics and event
+ * types are unchanged. Three optional EngineEvent JSON fields (severity, fatal,
+ * endReason) were added and the event taxonomy below was defined; hosts that
+ * ignore unknown JSON fields need no changes. Engines with these refinements no
+ * longer report a host-requested stop/cancel as an Error event. Hosts that use
+ * severity/fatal/endReason for supervision must be paired with an engine built
+ * from the same revision; the ABI number alone does not identify this event
+ * semantic revision.
+ *
  * Lifetime and threading contract
  * -------------------------------
  * Handles
@@ -29,11 +38,42 @@
  *     copied by the callee and only need to be valid for the duration of the call.
  *   - The final event is StateChanged "stopped" (unless release was requested
  *     first). No event is delivered after it and none is delivered once the
- *     recording completes: when blf_engine_wait returns 0 (or start's Completion
- *     has ended) there are no future or in-flight callbacks for that handle.
+ *     recording completes: when blf_engine_wait returns 0 there are no future or
+ *     in-flight callbacks for that handle. The final event carries endReason:
+ *     "error" (fatal upstream failure; takes precedence over a later cleanup
+ *     stop), "user-stop" (host requested stop/release), "watchdog" (idle
+ *     watchdog fired) or "upstream-ended" (normal EOF/upstream-initiated stop).
  *   - Progress events are only emitted after the "recording" state event.
  *   - Callbacks for repair (blf_engine_repair) are synchronous on the caller's
- *     thread and are not interleaved with a handle's callbacks.
+ *     thread. Repair is independent of recording handles and may run while
+ *     another session's callbacks execute.
+ *
+ * Event taxonomy (EngineEvent JSON fields)
+ * ----------------------------------------
+ *   Every event has severity: "info" | "warning" | "error".
+ *     info    StateChanged, PartOpened, PartClosed, Progress, SessionEnded,
+ *             RepairFinished, and the final StateChanged "stopped".
+ *     warning An Error event for a non-fatal upstream diagnostic (fatal=false).
+ *             It does not by itself mark the session as failed, but may
+ *             accompany an upstream-initiated stop (e.g. the idle watchdog).
+ *     error   An Error event for a failed call or a session-ending upstream
+ *             failure (fatal=true). Error events also carry fatal (boolean):
+ *               engine-start-failed   start rejected; no handle was created, so
+ *                                     there is no "stopped" event for it.
+ *               engine-repair-failed  repair threw; the return value is negative.
+ *               recording-error       StartRecord threw; session ends with
+ *                                     endReason "error".
+ *               upstream-log          a terminal upstream start/read failure
+ *                                     (fatal=true, session ends with endReason
+ *                                     "error"); plain warnings and recoverable
+ *                                     file-close cleanup exceptions are
+ *                                     fatal=false / severity "warning".
+ *   Host-requested stop/cancel is never an Error event. Upstream cancellation
+ *   exceptions caused by stop/release are suppressed; the host sees "stopping"
+ *   and the final "stopped" with endReason "user-stop". Successful completion
+ *   has endReason "upstream-ended" (inspect earlier warning events if anything
+ *   went wrong upstream). A watchdog-triggered cancel has endReason "watchdog".
+ *   A fatal failure keeps endReason "error" even if a supervisor later stops.
  *
  * Stop / cut / wait
  *   - blf_engine_stop and blf_engine_cut do not wait for the session to finish
@@ -41,8 +81,9 @@
  *     the "stopping" state event synchronously, so it may wait for a callback
  *     already executing on another thread to return; callbacks must be short and
  *     non-blocking. cut only sets a split flag. After completion both are no-ops
- *     returning BLF_OK. Cancellation covers DNS/TCP/TLS connect, response
- *     headers and streaming reads.
+ *     returning BLF_OK. The cancellation token is passed through DNS/TCP/TLS
+ *     connect, response-header and streaming reads; timing of raw OS DNS
+ *     resolution remains platform-dependent.
  *   - blf_engine_wait blocks up to timeout_ms. timeout_ms < 0 waits indefinitely.
  *     Returns BLF_OK (0) when completed, BLF_BUSY (1) on timeout, or a negative
  *     error (invalid handle/internal). Waiting never frees the handle.
@@ -99,19 +140,23 @@ enum blf_event_type {
     BLF_EVENT_STATE_CHANGED = 1,     /* state: starting | recording | stopping | stopped | ... */
     BLF_EVENT_PART_OPENED = 2,       /* path (actual full path), relativePath, sessionId */
     BLF_EVENT_PART_CLOSED = 3,       /* path, fileSize, durationSeconds, hasMedia */
-    BLF_EVENT_ERROR = 4,             /* state, message, exception (recoverable warnings included) */
+    BLF_EVENT_ERROR = 4,             /* state, message, exception, severity, fatal; see taxonomy */
     BLF_EVENT_PROGRESS = 5,          /* currentFileSize, fileTimestampMs, ... */
     BLF_EVENT_SESSION_ENDED = 6,
-    BLF_EVENT_REPAIR_FINISHED = 7    /* message = bounded FixResult JSON */
+    BLF_EVENT_REPAIR_FINISHED = 7    /* message = bounded FixResult JSON (incl. outputHasMedia) */
 };
 
 /* Event JSON uses camelCase EngineEvent fields:
  *   type, engineSessionId, sessionId, state, path, relativePath, fileSize,
  *   durationSeconds, fileOpenTime, fileCloseTime, hasMedia, currentFileSize,
  *   totalOutputBytes, totalInputBytes, fileTimestampMs, sessionTimestampMs,
- *   outputVideoFrames, outputAudioFrames, message, exception.
+ *   outputVideoFrames, outputAudioFrames, message, exception, severity, fatal,
+ *   endReason.
  * Null fields are omitted. Times are ISO-8601 strings; sizes in bytes; durations
  * in seconds; timestamps in milliseconds.
+ * The schema is extensible: hosts must ignore unknown fields. This revision adds
+ * severity/fatal (all Error events) and endReason (final "stopped" event)
+ * without changing the ABI version.
  *
  * options_json is an optional JSON object using camelCase RecordingOptions keys:
  *   url, outputBasePath, cookie, headers (string[]), maxDurationMinutes,
@@ -125,10 +170,12 @@ enum blf_event_type {
  * Empty-part policy: PartClosed.hasMedia == false flags a part with no media frames.
  * The file stays on disk; the engine neither suppresses the event nor deletes it.
  *
- * Error taxonomy: errors are delivered as BLF_EVENT_ERROR with a "state" string
- * ("engine-start-failed", "engine-repair-failed", "recording-error",
- * "upstream-log", ...). Some upstream warnings are recoverable and still arrive
- * as error events; hosts should key off state/message, not assume fatal.
+ * Error taxonomy: BLF_EVENT_ERROR carries "state" ("engine-start-failed",
+ * "engine-repair-failed", "recording-error", "upstream-log"), "severity"
+ * ("warning" | "error") and "fatal" (bool). Only fatal=true is a failed call or
+ * a session-ending failure; non-fatal events are upstream diagnostics. Hosts
+ * should key off event type + severity/fatal/state, never off the presence of an
+ * Error event alone. See the taxonomy at the top of this header.
  */
 
 typedef uint64_t blf_handle;
@@ -144,7 +191,9 @@ int blf_engine_version(void);
  * callback may be NULL (events are then dropped). On success returns BLF_OK and
  * writes a non-zero handle; on failure *out_handle is 0 and a negative status is
  * returned (an Error event is also delivered when a callback was supplied).
- * "starting" may be delivered before this function returns.
+ * "starting" may be delivered before this function returns. When start fails, an
+ * Error event (severity "error", fatal true) is delivered before the negative
+ * status is returned and no handle/Completion exists.
  */
 int blf_engine_start(const char* url,
                      const char* output_base,
@@ -175,8 +224,11 @@ int blf_engine_release(blf_handle handle);
  * Synchronous FLV repair: reads input_path and writes <output_base>.fix_pNNN.flv.
  * Returns the number of output parts (>= 0) or a negative blf_status. callback
  * may be NULL; BLF_EVENT_REPAIR_FINISHED carries a bounded FixResult JSON in
- * EngineEvent.message (comments capped by the engine). Cancellation is not
- * exposed in this synchronous ABI; no handle/lifetime state is involved.
+ * EngineEvent.message (comments capped by the engine, outputHasMedia aligned with
+ * outputPaths). A return of 0 means the input yielded no output file. On a
+ * failure an Error event (severity "error", fatal true) precedes the negative
+ * return. Cancellation is not exposed in this synchronous ABI; no handle/lifetime
+ * state is involved. Repair never emits StateChanged events.
  */
 int blf_engine_repair(const char* input_path,
                       const char* output_base,

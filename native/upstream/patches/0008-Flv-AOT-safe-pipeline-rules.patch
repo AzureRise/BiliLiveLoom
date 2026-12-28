@@ -1,0 +1,77 @@
+diff --git a/BililiveRecorder.Flv/Pipeline/IProcessingPipelineBuilderExtensions.cs b/BililiveRecorder.Flv/Pipeline/IProcessingPipelineBuilderExtensions.cs
+index 6dc0a7d..417a42f 100644
+--- a/BililiveRecorder.Flv/Pipeline/IProcessingPipelineBuilderExtensions.cs
++++ b/BililiveRecorder.Flv/Pipeline/IProcessingPipelineBuilderExtensions.cs
+@@ -1,4 +1,5 @@
+ using System;
++using System.Diagnostics.CodeAnalysis;
+ using BililiveRecorder.Flv.Pipeline.Rules;
+ using Microsoft.Extensions.DependencyInjection;
+ 
+@@ -12,7 +13,10 @@ namespace BililiveRecorder.Flv.Pipeline
+             return builder;
+         }
+ 
+-        public static IProcessingPipelineBuilder AddRule<T>(this IProcessingPipelineBuilder builder) where T : IProcessingRule =>
++        // BiliLiveLoom patch: T is annotated so the reflection-based fallback below is
++        // trim/AOT-annotated for external callers. The built-in rule helpers further down
++        // no longer use this method (they construct the rules explicitly).
++        public static IProcessingPipelineBuilder AddRule<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] T>(this IProcessingPipelineBuilder builder) where T : IProcessingRule =>
+             builder.AddRule((next, services) => ActivatorUtilities.GetServiceOrCreateInstance<T>(services) switch
+             {
+                 ISimpleProcessingRule simple => context => simple.Run(context, () => next(context)),
+@@ -30,17 +34,31 @@ namespace BililiveRecorder.Flv.Pipeline
+ 
+         public static IProcessingPipelineBuilder AddDefaultRules(this IProcessingPipelineBuilder builder) =>
+             builder
+-            .AddRule<HandleEndTagRule>()
+-            .AddRule<HandleDelayedAudioHeaderRule>()
+-            // .AddRule<UpdateTimestampOffsetRule>()
+-            .AddRule<UpdateTimestampJumpRule>()
+-            .AddRule<HandleNewScriptRule>()
+-            .AddRule<HandleNewHeaderRule>()
+-            .AddRule<RemoveDuplicatedChunkRule>()
++            // BiliLiveLoom patch: instantiate the built-in rules explicitly. The previous
++            // ActivatorUtilities.GetServiceOrCreateInstance<T> path is reflection-based and
++            // is no longer used here, so trimming/NativeAOT does not need to keep rule
++            // constructors or a dynamic DI activation path for the default pipeline.
++            // HandleNewHeaderRule/HandleNewScriptRule still take ProcessingPipelineSettings,
++            // resolved from the pipeline's service provider exactly like before. Rules
++            // registered separately in DI are no longer picked up by this helper.
++            .AddRule(new HandleEndTagRule())
++            .AddRule(new HandleDelayedAudioHeaderRule())
++            .AddRule(new UpdateTimestampJumpRule())
++            .AddRule((next, services) =>
++            {
++                var rule = new HandleNewScriptRule(RequireSettings(services));
++                return context => rule.Run(context, () => next(context));
++            })
++            .AddRule((next, services) =>
++            {
++                var rule = new HandleNewHeaderRule(RequireSettings(services));
++                return context => rule.Run(context, () => next(context));
++            })
++            .AddRule(new RemoveDuplicatedChunkRule())
+             ;
+ 
+         public static IProcessingPipelineBuilder AddRemoveFillerDataRule(this IProcessingPipelineBuilder builder) =>
+-            builder.AddRule<RemoveFillerDataRule>();
++            builder.AddRule(new RemoveFillerDataRule());
+ 
+         /// <summary>
+         /// 添加只录音频规则（根据条件）
+@@ -50,8 +68,13 @@ namespace BililiveRecorder.Flv.Pipeline
+         public static IProcessingPipelineBuilder AddAudioOnlyRule(this IProcessingPipelineBuilder builder, bool audioOnly)
+         {
+             if (audioOnly)
+-                return builder.AddRule<AudioOnlyRule>();
++                return builder.AddRule(new AudioOnlyRule());
+             return builder;
+         }
++
++        // Same failure the ActivatorUtilities path produced when no settings were registered.
++        private static ProcessingPipelineSettings RequireSettings(IServiceProvider services) =>
++            services.GetService<ProcessingPipelineSettings>()
++            ?? throw new InvalidOperationException("Unable to resolve service for type 'BililiveRecorder.Flv.Pipeline.ProcessingPipelineSettings' while attempting to activate a pipeline rule.");
+     }
+ }

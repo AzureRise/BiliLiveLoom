@@ -1,5 +1,5 @@
 diff --git a/BililiveRecorder.Core/IDownloader.cs b/BililiveRecorder.Core/IDownloader.cs
-index e836e13..1f02fba 100644
+index 3003e98..02a65e0 100644
 --- a/BililiveRecorder.Core/IDownloader.cs
 +++ b/BililiveRecorder.Core/IDownloader.cs
 @@ -36,7 +36,9 @@ namespace BililiveRecorder.Core

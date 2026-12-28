@@ -96,6 +96,31 @@ namespace BililiveFlvEngine
         public string? Message { get; set; }
 
         public string? Exception { get; set; }
+
+        /// <summary>
+        /// Event severity. Every event carries one: "info" (state/part/session/progress
+        /// events, the final "stopped" event, RepairFinished), "warning" (a non-fatal
+        /// upstream diagnostic delivered as an Error event) or "error" (the start/repair
+        /// call failed, or the recording session ended because of this upstream failure).
+        /// </summary>
+        public string? Severity { get; set; }
+
+        /// <summary>
+        /// Error events only. true: the operation (start/repair) failed or the recording
+        /// session is ending because of this condition. false: the event is a non-fatal
+        /// upstream diagnostic (it may accompany an upstream-initiated stop such as the idle
+        /// watchdog). A host-requested stop/cancel never produces an Error event.
+        /// </summary>
+        public bool? Fatal { get; set; }
+
+        /// <summary>
+        /// Final StateChanged "stopped" event only. Why the session ended:
+        /// "error" (a fatal upstream failure; wins over a later cleanup stop),
+        /// "user-stop" (the host called stop or release), "watchdog" (the idle
+        /// watchdog fired), or "upstream-ended" (normal EOF / upstream stop).
+        /// For "upstream-ended", earlier warning events may explain why upstream stopped.
+        /// </summary>
+        public string? EndReason { get; set; }
     }
 
     public sealed class RecordingOptions
@@ -155,6 +180,11 @@ namespace BililiveFlvEngine
     ///  * "stopped" is always the last event; no callback is invoked after it and
     ///    no callback is invoked once Completion.IsCompleted.
     ///  * Progress is only emitted after the "recording" state has been emitted.
+    ///  * Every event has a Severity ("info" | "warning" | "error"). Error events also
+    ///    carry Fatal (false for non-fatal upstream diagnostics such as the idle watchdog).
+    ///    Host-requested stop/cancel is never reported as an Error event.
+    ///  * The final "stopped" event carries EndReason: "error" | "user-stop" |
+    ///    "watchdog" | "upstream-ended".
     /// </summary>
     public sealed class FlvRecording
     {
@@ -166,6 +196,9 @@ namespace BililiveFlvEngine
         private int recordingStateRaised;
         private int stopRequested;
         private int eventsClosed;
+        private int fatalFailureSeen;
+        /// <summary>Set when the downloader's idle watchdog fired.</summary>
+        private int watchdogSeen;
 
         private FlvRecording(Action<EngineEvent>? onEvent)
         {
@@ -313,13 +346,21 @@ namespace BililiveFlvEngine
             }
             catch (Exception ex)
             {
-                this.Emit(new EngineEvent
+                // A cancellation caused by the host's own stop request is expected shutdown
+                // (the upstream connect/read loop surfaces it as an exception here).
+                if (Volatile.Read(ref this.stopRequested) == 0 || ex is not OperationCanceledException)
                 {
-                    Type = EngineEventType.Error,
-                    State = "recording-error",
-                    Message = "StartRecord failed",
-                    Exception = ex.ToString(),
-                });
+                    Interlocked.Exchange(ref this.fatalFailureSeen, 1);
+                    this.Emit(new EngineEvent
+                    {
+                        Type = EngineEventType.Error,
+                        State = "recording-error",
+                        Severity = "error",
+                        Fatal = true,
+                        Message = "StartRecord failed",
+                        Exception = ex.ToString(),
+                    });
+                }
             }
             finally
             {
@@ -333,7 +374,23 @@ namespace BililiveFlvEngine
                     if (Volatile.Read(ref this.eventsClosed) == 0)
                     {
                         Interlocked.Exchange(ref this.eventsClosed, 1);
-                        this.InvokeCore(new EngineEvent { Type = EngineEventType.StateChanged, State = "stopped" });
+                        // A fatal failure takes precedence over a subsequent host
+                        // stop/release: cleanup must not rewrite a failed session as
+                        // an intentional user stop.
+                        var endReason = Volatile.Read(ref this.fatalFailureSeen) != 0
+                            ? "error"
+                            : Volatile.Read(ref this.stopRequested) != 0
+                                ? "user-stop"
+                                : Volatile.Read(ref this.watchdogSeen) != 0
+                                    ? "watchdog"
+                                    : "upstream-ended";
+                        this.InvokeCore(new EngineEvent
+                        {
+                            Type = EngineEventType.StateChanged,
+                            State = "stopped",
+                            Severity = "info",
+                            EndReason = endReason,
+                        });
                     }
                 }
                 try { dl.Dispose(); } catch { /* best effort */ }
@@ -467,6 +524,7 @@ namespace BililiveFlvEngine
         private void InvokeCore(EngineEvent e)
         {
             e.EngineSessionId = this.engineSessionId;
+            e.Severity ??= "info";
             try
             {
                 this.onEvent?.Invoke(e);
@@ -489,10 +547,46 @@ namespace BililiveFlvEngine
             {
                 if (logEvent.Level < LogEventLevel.Warning)
                     return;
+
+                // Stop/release legitimately makes the HTTP connect/read throw
+                // OperationCanceledException, and disposing the stream can surface
+                // IOException/ObjectDisposedException. Those are shutdown artefacts of a
+                // host-requested stop, not errors: suppress them (host stop is reported by
+                // "stopping" and the final "stopped" event with endReason "user-stop").
+                if (Volatile.Read(ref this.owner.stopRequested) != 0 &&
+                    logEvent.Exception is OperationCanceledException or System.IO.IOException or ObjectDisposedException)
+                {
+                    return;
+                }
+
+                if (logEvent.Properties.TryGetValue("LoomWatchdog", out var watchdog)
+                    && watchdog is ScalarValue { Value: true })
+                {
+                    Interlocked.Exchange(ref this.owner.watchdogSeen, 1);
+                }
+
+                // Upstream reports start/read failures as Warning-with-exception or at
+                // Error level, and those paths end the session (StartRecord swallows the
+                // exception and returns). Plain warnings without an exception are
+                // recoverable diagnostics. Map that to severity/fatal so a host can tell
+                // "session failed" from "upstream grumbled".
+                // Upstream file-close warnings carry exceptions but are
+                // recoverable (recording continues). Only terminal upstream
+                // paths should mark the session failed.
+                var template = logEvent.MessageTemplate.Text;
+                var cleanupWarning = template.Contains("关闭", StringComparison.Ordinal)
+                    && template.Contains("错误", StringComparison.Ordinal);
+                var fatal = logEvent.Level >= LogEventLevel.Error
+                    || (logEvent.Exception is not null && !cleanupWarning);
+                if (fatal)
+                    Interlocked.Exchange(ref this.owner.fatalFailureSeen, 1);
+
                 this.owner.Emit(new EngineEvent
                 {
                     Type = EngineEventType.Error,
                     State = "upstream-log",
+                    Severity = fatal ? "error" : "warning",
+                    Fatal = fatal,
                     Message = logEvent.RenderMessage(),
                     Exception = logEvent.Exception?.ToString(),
                 });

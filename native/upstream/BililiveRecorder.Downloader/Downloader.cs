@@ -6,6 +6,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using BililiveRecorder.Core.Event;
 using BililiveRecorder.Core.Recording;
+using BililiveRecorder.Flv.Pipeline;
 using Microsoft.Extensions.DependencyInjection;
 using Newtonsoft.Json.Linq;
 using Polly;
@@ -186,9 +187,17 @@ namespace BililiveRecorder.Core
                 if (this.recordTask != null)
                     return;
 
-                //var task = this.recordTaskFactory.CreateRecordTask(null);
-                ObjectFactory factory = ActivatorUtilities.CreateFactory(typeof(DownloaderRecordTask), new[] { typeof(IDownloader) });
-                var task = (IRecordTask)factory(this.serviceProvider, new[] { this });
+                // BiliLiveLoom patch: explicit construction instead of
+                // ActivatorUtilities.CreateFactory(typeof(DownloaderRecordTask), ...).
+                // That reflection factory is not trim/NativeAOT-safe; all dependencies
+                // are registered in the downloader's scope, so resolve them directly.
+                var task = (IRecordTask)new DownloaderRecordTask(
+                    this,
+                    this.serviceProvider.GetRequiredService<ILogger>(),
+                    this.serviceProvider.GetRequiredService<IProcessingPipelineBuilder>(),
+                    this.serviceProvider.GetRequiredService<IFlvTagReaderFactory>(),
+                    this.serviceProvider.GetRequiredService<ITagGroupReaderFactory>(),
+                    this.serviceProvider.GetRequiredService<IFlvProcessingContextWriterFactory>());
                 this.recordTask = task;
 
                 // 订阅事件

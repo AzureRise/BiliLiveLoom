@@ -1,0 +1,204 @@
+name: Native FLV engine
+
+# Windows CI for native/ + the Rust in-process host:
+#   * NativeAOT shared-library build + C-host proof + managed harness + ffprobe validation
+#   * bundled hostfxr runtime fallback + C-host proof
+#   * the Rust host test (crates/bililiveloom-core/tests/native_engine_host.rs) against
+#     BOTH layouts as a mandatory gate (fails on skipped tests)
+#   * a pinned-upstream patch-set drift check
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'native/**'
+      - '.github/workflows/native.yml'
+      - 'crates/bililiveloom-core/src/native_engine.rs'
+      - 'crates/bililiveloom-core/tests/native_engine_host.rs'
+      - 'crates/bililiveloom-core/Cargo.toml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'native/**'
+      - '.github/workflows/native.yml'
+      - 'crates/bililiveloom-core/src/native_engine.rs'
+      - 'crates/bililiveloom-core/tests/native_engine_host.rs'
+      - 'crates/bililiveloom-core/Cargo.toml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  engine-aot:
+    name: NativeAOT engine (win-x64)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      # The Windows runner image does not ship FFmpeg, so install it when absent
+      # (the only extra CI download besides NuGet restore). ffprobe validation is
+      # required in this job.
+      - name: Ensure ffprobe/ffmpeg
+        shell: pwsh
+        run: |
+          if (-not (Get-Command ffprobe -ErrorAction SilentlyContinue) -or -not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
+            choco install ffmpeg -y --no-progress
+            'C:\ProgramData\chocolatey\bin' | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding ascii
+            $env:PATH = "C:\ProgramData\chocolatey\bin;$env:PATH"
+          }
+          ffprobe -version | Select-Object -First 1
+          ffmpeg -version | Select-Object -First 1
+
+      # Requires the MSVC C++ tools + Windows SDK that NativeAOT itself needs; the
+      # windows-latest image provides them. -FailOnAotWarnings makes any IL/AOT
+      # warning (production ILC or build-time analyzers) fail the job. There is NO
+      # fallback and no continue-on-error here: if NativeAOT cannot link on the runner,
+      # this step (and the workflow) fails explicitly. The separate hostfxr job never
+      # masks an AOT gap.
+      - name: Build NativeAOT shared library (dist layout)
+        shell: pwsh
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File ./native/scripts/build-engine.ps1 -Mode Aot -FailOnAotWarnings
+
+      - name: Managed harness (recording, repair, ABI v2) + ffprobe validation
+        shell: pwsh
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File ./native/scripts/run-phase0.ps1 -SkipHostFxr -SkipPatches -RequireFfprobe
+
+      # Loads the freshly linked BililiveFlvEngine.dll with LoadLibrary/GetProcAddress
+      # (hostfxr_host.c built with -DBLF_AOT) and runs the same lifecycle self-test
+      # as the hostfxr proof: repair, start, callbacks, wait, release, stale handles.
+      - name: Run the NativeAOT library through the C host
+        shell: pwsh
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File ./native/scripts/verify-aot-host.ps1
+
+      - name: Upload NativeAOT engine + header + manifest
+        uses: actions/upload-artifact@v4
+        with:
+          name: bililive-flv-engine-win-x64-aot
+          path: native/dist/engine/win-x64/aot
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      # Mandatory gate for the Rust in-process host. verify-rust-host.ps1 copies ONLY
+      # BililiveFlvEngine.dll to an isolated directory (no .runtimeconfig.json) so
+      # native_engine::load() takes the NativeAOT path; it runs cargo test with
+      # --nocapture and fails if any test prints the "skipped: native engine artifacts
+      # not built" guard or the passed/ignored count differs from the #[test] count.
+      - name: Rust host gate (NativeAOT layout, no skip allowed)
+        shell: pwsh
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File ./native/scripts/verify-rust-host.ps1 -Mode Aot -LayoutDir native/dist/engine/win-x64/aot
+
+      - name: Upload NativeAOT verification logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-aot-logs
+          path: |
+            native/artifacts/harness-run.log
+            native/artifacts/ffprobe-validation.log
+            native/artifacts/aot-host-run.log
+            native/artifacts/aot-host-build.log
+            native/artifacts/engine-build-aot.log
+            native/artifacts/rust-host-aot.log
+          if-no-files-found: warn
+          retention-days: 14
+
+  engine-hostfxr:
+    name: Bundled hostfxr fallback layout (win-x64)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      # engine + app-local runtime (host/fxr + shared/Microsoft.NETCore.App) from
+      # the SDK; the runtime is nested under engine/runtime so the Rust host can
+      # discover it from BILILIVELOOM_NATIVE_ENGINE_DIR alone.
+      - name: Build bundled hostfxr layout
+        shell: pwsh
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File ./native/scripts/build-engine.ps1 -Mode HostFxr
+
+      # Compiles the C host with gcc (present on windows-latest) and runs it with
+      # DOTNET_ROOT pointing at the bundled runtime only. No .NET SDK runtime is
+      # used to load the engine.
+      - name: Validate bundled runtime layout through the C host
+        shell: pwsh
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File ./native/scripts/run-phase0.ps1 -SkipHarness -SkipFfprobe -SkipPatches -HostFxrEngineDir native/dist/engine/win-x64/hostfxr/engine -HostFxrRuntimeRoot native/dist/engine/win-x64/hostfxr/engine/runtime
+
+      - name: Upload bundled hostfxr engine layout
+        uses: actions/upload-artifact@v4
+        with:
+          name: bililive-flv-engine-win-x64-hostfxr
+          path: native/dist/engine/win-x64/hostfxr
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      # Mandatory gate for the Rust in-process host against the bundled runtime:
+      # BILILIVELOOM_NATIVE_ENGINE_DIR=<layout>\engine and
+      # BILILIVELOOM_NATIVE_RUNTIME_DIR=<layout>\engine\runtime are set by the script.
+      # It fails if any test takes the skip path or the pass count differs from the
+      # #[test] count in native_engine_host.rs.
+      - name: Rust host gate (bundled hostfxr layout, no skip allowed)
+        shell: pwsh
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File ./native/scripts/verify-rust-host.ps1 -Mode HostFxr -LayoutDir native/dist/engine/win-x64/hostfxr
+
+      - name: Upload hostfxr verification log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-hostfxr-logs
+          path: |
+            native/artifacts/hostfxr-run.log
+            native/artifacts/rust-host-hostfxr.log
+          if-no-files-found: warn
+          retention-days: 14
+
+  upstream-patch-set:
+    name: Pinned upstream patch set is current
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      # This job needs the pinned fork commit (952a7da9c1004482696062672c7f9c745cf7ebf4
+      # on mod) from GitHub; the layout jobs do not need the fork checkout (they use the
+      # runner's Rust toolchain and crates.io only for the Rust-host gate).
+      - name: Fetch pinned BililiveRecorder fork commit
+        shell: pwsh
+        run: |
+          $upstream = Join-Path $env:GITHUB_WORKSPACE 'reference\kira-BililiveRecorder'
+          New-Item -ItemType Directory -Force -Path (Split-Path $upstream -Parent) | Out-Null
+          git clone --quiet --filter=blob:none --no-checkout https://github.com/kira1928/BililiveRecorder.git $upstream
+          git -C $upstream fetch --quiet --depth 1 origin 952a7da9c1004482696062672c7f9c745cf7ebf4
+          git -C $upstream checkout --quiet FETCH_HEAD
+          git -C $upstream rev-parse HEAD
+
+      - name: Regenerate patches and fail on drift
+        shell: pwsh
+        run: |
+          $upstream = Join-Path $env:GITHUB_WORKSPACE 'reference\kira-BililiveRecorder'
+          pwsh -NoProfile -ExecutionPolicy Bypass -File ./native/scripts/generate-upstream-patches.ps1 -UpstreamRepo $upstream
+          if ($LASTEXITCODE -ne 0) { throw 'patch generator failed' }
+          git diff --exit-code -- native/upstream/patches
+          if ($LASTEXITCODE -ne 0) { throw 'native/upstream/patches is stale: run generate-upstream-patches.ps1 locally and commit the result' }

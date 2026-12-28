@@ -1,6 +1,10 @@
-// Phase-0/2 hostfxr proof: a plain native C host (no .NET apphost) loads
-// BililiveFlvEngine.dll into its own process via hostfxr and calls the same
-// [UnmanagedCallersOnly] exports that a NativeAOT shared library would expose.
+// Phase-0/2/3 proof host: a plain native C host (no .NET apphost). In its default
+// mode it loads the managed BililiveFlvEngine.dll into its own process via hostfxr
+// and calls the [UnmanagedCallersOnly] exports. Built with -DBLF_AOT it instead
+// LoadLibrary()s the NativeAOT shared library and GetProcAddress()es the very same
+// exports (see scripts/verify-aot-host.ps1). Both modes run the same ABI v2
+// lifecycle self-test below, so CI can prove that a linked AOT artifact actually
+// runs the recording/repair paths.
 //
 // It exercises the ABI v2 lifecycle:
 //   1. blf_engine_repair on the fixture (synchronous repair, RepairFinished event).
@@ -16,6 +20,11 @@
 // Run:
 //   hostfxr_host.exe <hostfxr.dll dir> <engine output dir> <fixture.flv> <outputBase>
 //
+// NativeAOT variant (MSVC; see scripts/verify-aot-host.ps1):
+//   cl /nologo /O2 /DBLF_AOT /I"<native>\BililiveFlvEngine" hostfxr_host.c ^
+//       /Fe:aot_host.exe psapi.lib ws2_32.lib
+//   aot_host.exe <BililiveFlvEngine.dll> <fixture.flv> <outputBase>
+//
 // outputBase is a path prefix: repair writes <outputBase>.fix_pNNN.flv and the
 // recording self-test writes <outputBase>_record_PART000.flv.
 //
@@ -29,9 +38,19 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <psapi.h>
+#ifdef BLF_AOT
+#include "blf_engine.h"
+#else
 #include "hostfxr.h"
 #include "coreclr_delegates.h"
 #include "blf_engine.h"
+#endif
+
+#ifdef BLF_AOT
+#define HOST_NAME "aot_host"
+#else
+#define HOST_NAME "hostfxr_host"
+#endif
 
 typedef int(__cdecl* blf_version_fn)(void);
 typedef int(__cdecl* blf_start_fn)(const char*, const char*, const char*, blf_event_callback, void*, blf_handle*);
@@ -58,12 +77,6 @@ static void on_event(int event_type, const char* json, int json_len, void* user_
     fflush(stdout);
 }
 
-static void hostfxr_error_writer(const char_t* message)
-{
-    fwprintf(stderr, L"[hostfxr] %ls\n", message);
-    fflush(stderr);
-}
-
 static void die(const char* step, int rc)
 {
     fprintf(stderr, "FAILED: %s (rc=%d / 0x%08lX)\n", step, rc, (unsigned long)(unsigned int)rc);
@@ -81,10 +94,18 @@ static char* utf8_from_wide(const wchar_t* value)
     return out;
 }
 
+#ifndef BLF_AOT
+static void hostfxr_error_writer(const char_t* message)
+{
+    fwprintf(stderr, L"[hostfxr] %ls\n", message);
+    fflush(stderr);
+}
+
 static void* get_export(load_assembly_and_get_function_pointer_fn load_assembly, const wchar_t* assembly_path, const wchar_t* managed_method)
 {
     // hostfxr resolves [UnmanagedCallersOnly] methods by their *managed* method
     // name (which is why the engine's managed methods are named blf_engine_*).
+    // NativeAOT exports, in contrast, are resolved by GetProcAddress(EntryPoint).
     void* fn = NULL;
     int rc = load_assembly(assembly_path, L"BililiveFlvEngine.EngineNative, BililiveFlvEngine", managed_method, UNMANAGEDCALLERSONLY_METHOD, NULL, &fn);
     if (rc != 0 || fn == NULL)
@@ -94,6 +115,7 @@ static void* get_export(load_assembly_and_get_function_pointer_fn load_assembly,
     }
     return fn;
 }
+#endif
 
 // One-shot HTTP/1.1 FLV server used by the recording self-test. The fixture is
 // small, so a single send loop without partial-write handling is sufficient.
@@ -141,6 +163,17 @@ static DWORD WINAPI serve_once(LPVOID parameter)
 
 int wmain(int argc, wchar_t** argv)
 {
+    blf_version_fn version = NULL;
+    blf_repair_fn repair = NULL;
+    blf_start_fn start_recording = NULL;
+    blf_stop_fn stop_recording = NULL;
+    blf_cut_fn cut_recording = NULL;
+    blf_wait_fn wait_recording = NULL;
+    blf_release_fn release_recording = NULL;
+    const wchar_t* fixture_path = NULL;
+    const wchar_t* output_base_arg = NULL;
+
+#ifndef BLF_AOT
     if (argc < 5)
     {
         wprintf(L"usage: hostfxr_host <hostfxrDir> <engineDir> <fixture.flv> <outputBase>\n");
@@ -184,32 +217,69 @@ int wmain(int argc, wchar_t** argv)
     if (rc != 0 || load_assembly == NULL)
         die("hostfxr_get_runtime_delegate", rc);
 
-    blf_version_fn version = (blf_version_fn)get_export(load_assembly, assembly_path, L"blf_engine_version");
-    int abi = version();
-    printf("hostfxr_host: engine loaded in-process; blf_engine_version() = %d (header=%d)\n", abi, BLF_ABI_VERSION);
+    version = (blf_version_fn)get_export(load_assembly, assembly_path, L"blf_engine_version");
+    repair = (blf_repair_fn)get_export(load_assembly, assembly_path, L"blf_engine_repair");
+    start_recording = (blf_start_fn)get_export(load_assembly, assembly_path, L"blf_engine_start");
+    stop_recording = (blf_stop_fn)get_export(load_assembly, assembly_path, L"blf_engine_stop");
+    cut_recording = (blf_cut_fn)get_export(load_assembly, assembly_path, L"blf_engine_cut");
+    wait_recording = (blf_wait_fn)get_export(load_assembly, assembly_path, L"blf_engine_wait");
+    release_recording = (blf_release_fn)get_export(load_assembly, assembly_path, L"blf_engine_release");
+    fixture_path = argv[3];
+    output_base_arg = argv[4];
+    printf(HOST_NAME ": runtime=hostfxr engineDir=%ls\n", argv[2]);
+#else
+    if (argc < 4)
+    {
+        wprintf(L"usage: aot_host <BililiveFlvEngine.dll> <fixture.flv> <outputBase>\n");
+        return 2;
+    }
 
-    blf_repair_fn repair = (blf_repair_fn)get_export(load_assembly, assembly_path, L"blf_engine_repair");
-    char* input = utf8_from_wide(argv[3]);
-    char* output = utf8_from_wide(argv[4]);
+    HMODULE engine_module = LoadLibraryW(argv[1]);
+    if (engine_module == NULL)
+    {
+        fprintf(stderr, "FAILED: LoadLibraryW(%ls) error=%lu\n", argv[1], (unsigned long)GetLastError());
+        return 1;
+    }
+
+    version = (blf_version_fn)GetProcAddress(engine_module, "blf_engine_version");
+    repair = (blf_repair_fn)GetProcAddress(engine_module, "blf_engine_repair");
+    start_recording = (blf_start_fn)GetProcAddress(engine_module, "blf_engine_start");
+    stop_recording = (blf_stop_fn)GetProcAddress(engine_module, "blf_engine_stop");
+    cut_recording = (blf_cut_fn)GetProcAddress(engine_module, "blf_engine_cut");
+    wait_recording = (blf_wait_fn)GetProcAddress(engine_module, "blf_engine_wait");
+    release_recording = (blf_release_fn)GetProcAddress(engine_module, "blf_engine_release");
+    if (version == NULL || repair == NULL || start_recording == NULL || stop_recording == NULL
+        || cut_recording == NULL || wait_recording == NULL || release_recording == NULL)
+    {
+        fprintf(stderr, "FAILED: one or more blf_engine_* exports are missing from %ls\n", argv[1]);
+        FreeLibrary(engine_module);
+        return 1;
+    }
+    fixture_path = argv[2];
+    output_base_arg = argv[3];
+    printf(HOST_NAME ": runtime=NativeAOT library=%ls\n", argv[1]);
+#endif
+
+    int abi = version();
+    printf(HOST_NAME ": engine loaded in-process; blf_engine_version() = %d (header=%d)\n", abi, BLF_ABI_VERSION);
+    if (abi != BLF_ABI_VERSION)
+        fprintf(stderr, "FAILED: ABI version mismatch (library=%d, header=%d)\n", abi, BLF_ABI_VERSION);
+
+    char* input = utf8_from_wide(fixture_path);
+    char* output = utf8_from_wide(output_base_arg);
     if (input == NULL || output == NULL)
     {
         fprintf(stderr, "FAILED: path conversion\n");
         return 1;
     }
 
-    printf("hostfxr_host: calling blf_engine_repair(%s, %s)\n", input, output);
+    printf(HOST_NAME ": calling blf_engine_repair(%s, %s)\n", input, output);
     int outputs = repair(input, output, on_event, NULL);
-    printf("hostfxr_host: blf_engine_repair returned %d output part(s)\n", outputs);
+    printf(HOST_NAME ": blf_engine_repair returned %d output part(s)\n", outputs);
     free(input);
     free(output);
 
     // --- recording through the native ABI: start -> events -> wait -> release ---
-    blf_start_fn start_recording = (blf_start_fn)get_export(load_assembly, assembly_path, L"blf_engine_start");
-    blf_stop_fn stop_recording = (blf_stop_fn)get_export(load_assembly, assembly_path, L"blf_engine_stop");
-    blf_cut_fn cut_recording = (blf_cut_fn)get_export(load_assembly, assembly_path, L"blf_engine_cut");
-    blf_wait_fn wait_recording = (blf_wait_fn)get_export(load_assembly, assembly_path, L"blf_engine_wait");
-    blf_release_fn release_recording = (blf_release_fn)get_export(load_assembly, assembly_path, L"blf_engine_release");
-
     WSADATA winsock;
     if (WSAStartup(MAKEWORD(2, 2), &winsock) != 0)
     {
@@ -233,22 +303,22 @@ int wmain(int argc, wchar_t** argv)
 
     serve_args server_args;
     server_args.listener = listener;
-    server_args.fixture_path = argv[3];
+    server_args.fixture_path = fixture_path;
     HANDLE server_thread = CreateThread(NULL, 0, serve_once, &server_args, 0, NULL);
 
     wchar_t record_base_wide[MAX_PATH * 2];
-    swprintf(record_base_wide, MAX_PATH * 2, L"%ls_record.flv", argv[4]);
+    swprintf(record_base_wide, MAX_PATH * 2, L"%ls_record.flv", output_base_arg);
     char* record_base = utf8_from_wide(record_base_wide);
     char url[128];
     snprintf(url, sizeof(url), "http://127.0.0.1:%d/live.flv", port);
 
     blf_handle recording_handle = 0;
-    printf("hostfxr_host: blf_engine_start(%s, %s)\n", url, record_base);
+    printf(HOST_NAME ": blf_engine_start(%s, %s)\n", url, record_base);
     int start_rc = start_recording(url, record_base, NULL, on_event, NULL, &recording_handle);
-    printf("hostfxr_host: blf_engine_start returned %d, handle=%llu\n", start_rc, (unsigned long long)recording_handle);
+    printf(HOST_NAME ": blf_engine_start returned %d, handle=%llu\n", start_rc, (unsigned long long)recording_handle);
 
     int wait_rc = recording_handle != 0 ? wait_recording(recording_handle, 20000) : -1;
-    printf("hostfxr_host: blf_engine_wait returned %d (0=completed, 1=timeout)\n", wait_rc);
+    printf(HOST_NAME ": blf_engine_wait returned %d (0=completed, 1=timeout)\n", wait_rc);
 
     // After completion: stop/cut must be no-ops and must not emit callbacks.
     LONG events_at_completion = g_event_count;
@@ -281,25 +351,29 @@ int wmain(int argc, wchar_t** argv)
     free(record_base);
 
     wchar_t recorded_part[MAX_PATH * 2];
-    swprintf(recorded_part, MAX_PATH * 2, L"%ls_record_PART000.flv", argv[4]);
+    swprintf(recorded_part, MAX_PATH * 2, L"%ls_record_PART000.flv", output_base_arg);
     DWORD attributes = GetFileAttributesW(recorded_part);
     int files_ok = outputs >= 1 && attributes != INVALID_FILE_ATTRIBUTES;
-    int lifecycle_ok = start_rc == BLF_OK && wait_rc == BLF_OK && stop_rc == BLF_OK && cut_rc == BLF_OK
+    int lifecycle_ok = abi == BLF_ABI_VERSION && start_rc == BLF_OK && wait_rc == BLF_OK && stop_rc == BLF_OK && cut_rc == BLF_OK
         && events_at_completion == events_after_noop && release_rc == BLF_OK
         && double_release_rc == BLF_ERR_INVALID_HANDLE && stale_stop_rc == BLF_ERR_INVALID_HANDLE;
 
-    printf("hostfxr_host: events opened=%ld closed=%ld sessionEnded=%ld; after completion stop=%d cut=%d, eventsBefore=%ld eventsAfter=%ld\n",
+    printf(HOST_NAME ": events opened=%ld closed=%ld sessionEnded=%ld; after completion stop=%d cut=%d, eventsBefore=%ld eventsAfter=%ld\n",
         (long)g_part_opened, (long)g_part_closed, (long)g_session_ended, stop_rc, cut_rc, (long)events_at_completion, (long)events_after_noop);
-    printf("hostfxr_host: release=%d doubleRelease=%d staleStop=%d recordedPart=%ls exists=%d\n",
+    printf(HOST_NAME ": release=%d doubleRelease=%d staleStop=%d recordedPart=%ls exists=%d\n",
         release_rc, double_release_rc, stale_stop_rc, recorded_part, attributes != INVALID_FILE_ATTRIBUTES);
-    printf("hostfxr_host: ABI lifecycle checks %s\n", lifecycle_ok ? "PASS" : "FAIL");
+    printf(HOST_NAME ": ABI lifecycle checks %s\n", lifecycle_ok ? "PASS" : "FAIL");
 
     PROCESS_MEMORY_COUNTERS memory_counters;
     ZeroMemory(&memory_counters, sizeof(memory_counters));
     memory_counters.cb = sizeof(memory_counters);
     if (GetProcessMemoryInfo(GetCurrentProcess(), &memory_counters, sizeof(memory_counters)))
-        printf("hostfxr_host: process peakWorkingSet=%.1f MiB\n", (double)memory_counters.PeakWorkingSetSize / (1024.0 * 1024.0));
+        printf(HOST_NAME ": process peakWorkingSet=%.1f MiB\n", (double)memory_counters.PeakWorkingSetSize / (1024.0 * 1024.0));
 
+#ifdef BLF_AOT
+    FreeLibrary(engine_module);
+#else
     close_host(context);
+#endif
     return (files_ok && lifecycle_ok) ? 0 : 1;
 }

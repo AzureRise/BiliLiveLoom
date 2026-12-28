@@ -10,9 +10,12 @@
 #   ... -UpstreamRepo <path-to-kira-BililiveRecorder-checkout>
 #
 # Requires the read-only reference clone at reference/kira-BililiveRecorder (or -UpstreamRepo).
+# The checkout must be at the pinned commit; pass -ExpectedCommit only when intentionally
+# moving the snapshot (and update SNAPSHOT.md, Directory.Build.props docs and PHASE0.md).
 [CmdletBinding()]
 param(
-    [string]$UpstreamRepo = ''
+    [string]$UpstreamRepo = '',
+    [string]$ExpectedCommit = '952a7da9c1004482696062672c7f9c745cf7ebf4'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -25,6 +28,13 @@ if ([string]::IsNullOrWhiteSpace($UpstreamRepo)) {
 if (-not (Test-Path (Join-Path $UpstreamRepo 'BililiveRecorder.Core'))) {
     throw "Upstream checkout not found: $UpstreamRepo"
 }
+$actualCommit = (& git -C $UpstreamRepo rev-parse HEAD 2>$null | Out-String).Trim()
+if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($actualCommit)) {
+    throw "Not a git checkout (cannot read HEAD): $UpstreamRepo"
+}
+if ($actualCommit -ne $ExpectedCommit) {
+    throw "Upstream checkout HEAD is $actualCommit but this patch set is pinned to $ExpectedCommit. Check out the pinned commit, or pass -ExpectedCommit when intentionally moving the snapshot."
+}
 
 $entries = @(
     [pscustomobject]@{
@@ -36,17 +46,17 @@ $entries = @(
     },
     [pscustomobject]@{
         Patch = '0002-DownloaderFactory-drop-config-using.patch'
-        Round = '1'
+        Round = '1+3'
         Upstream = @('BililiveRecorder.Core\DownloaderFactory.cs')
         Vendored = @('BililiveRecorder.Downloader\DownloaderFactory.cs')
-        Summary = 'Remove the unused BililiveRecorder.Core.Config.V3 using from the downloader-only extraction.'
+        Summary = 'Remove the unused BililiveRecorder.Core.Config.V3 using; construct Downloader explicitly instead of ActivatorUtilities.CreateInstance (trim/NativeAOT-safe).'
     },
     [pscustomobject]@{
         Patch = '0003-Downloader-logger-eventargs-dispose.patch'
-        Round = '1+2'
+        Round = '1+2+3'
         Upstream = @('BililiveRecorder.Core\Downloader.cs')
         Vendored = @('BililiveRecorder.Downloader\Downloader.cs')
-        Summary = 'ForContext<Downloader> instead of Room; parameterless RecordSessionEndedEventArgs; Dispose requests stop of an in-flight record task.'
+        Summary = 'ForContext<Downloader> instead of Room; parameterless RecordSessionEndedEventArgs; Dispose requests stop of an in-flight record task; construct DownloaderRecordTask explicitly (resolve DI dependencies, no ActivatorUtilities.CreateFactory).'
     },
     [pscustomobject]@{
         Patch = '0004-DownloaderRecordTask-lifecycle-cancel-events.patch'
@@ -76,10 +86,10 @@ $entries = @(
     },
     [pscustomobject]@{
         Patch = '0006-Flv-csproj-retarget-net10.patch'
-        Round = '1'
+        Round = '1+3'
         Upstream = @('BililiveRecorder.Flv\BililiveRecorder.Flv.csproj')
         Vendored = @('BililiveRecorder.Flv\BililiveRecorder.Flv.csproj')
-        Summary = 'Retarget the vendored Flv project from netstandard2.0 to net10.0 so NativeAOT does not fail with NETSDK1207.'
+        Summary = 'Retarget the vendored Flv project from netstandard2.0 to net10.0 so NativeAOT does not fail with NETSDK1207; bump Microsoft.Extensions.DependencyInjection to 10.0.16 and Serilog to 4.4.2 (AOT-annotated releases; clear ILCompiler warnings).'
     },
     [pscustomobject]@{
         Patch = '0007-Flv-add-VersionStub.patch'
@@ -87,6 +97,27 @@ $entries = @(
         Upstream = @('BililiveRecorder.Flv\VersionStub.cs')
         Vendored = @('BililiveRecorder.Flv\VersionStub.cs')
         Summary = 'New file replacing GitVersion.MsBuild-generated GitVersionInformation (only FullSemVer is used by FlvTagFileWriter).'
+    },
+    [pscustomobject]@{
+        Patch = '0008-Flv-AOT-safe-pipeline-rules.patch'
+        Round = '3'
+        Upstream = @('BililiveRecorder.Flv\Pipeline\IProcessingPipelineBuilderExtensions.cs')
+        Vendored = @('BililiveRecorder.Flv\Pipeline\IProcessingPipelineBuilderExtensions.cs')
+        Summary = 'Construct the built-in pipeline rules explicitly instead of ActivatorUtilities.GetServiceOrCreateInstance (trim/NativeAOT-safe); ProcessingPipelineSettings is still resolved from DI; annotate AddRule<T> constructors for external callers.'
+    },
+    [pscustomobject]@{
+        Patch = '0009-Flv-AOT-safe-script-json.patch'
+        Round = '3'
+        Upstream = @('BililiveRecorder.Flv\Amf\ScriptTagBody.cs')
+        Vendored = @('BililiveRecorder.Flv\Amf\ScriptTagBody.cs')
+        Summary = 'Replace the Newtonsoft.Json/JsonSubtypes reflection JSON conversion with a System.Text.Json reader/writer (used by duplicate-onMetaData and non-onMetaData diagnostics); tagged shape kept, nesting capped at 64.'
+    },
+    [pscustomobject]@{
+        Patch = '0010-Flv-guard-XmlSerializer.patch'
+        Round = '3'
+        Upstream = @('BililiveRecorder.Flv\Xml\XmlFlvFile.cs')
+        Vendored = @('BililiveRecorder.Flv\Xml\XmlFlvFile.cs')
+        Summary = 'Annotate XmlFlvFile with RequiresUnreferencedCode/RequiresDynamicCode; XML export/import is not reachable from the engine and is trimmed from NativeAOT builds.'
     }
 )
 
@@ -108,6 +139,24 @@ $tmp = Join-Path $native 'artifacts\patchgen'
 if (Test-Path $tmp) { Remove-Item -Recurse -Force $tmp }
 New-Item -ItemType Directory -Force -Path $tmp | Out-Null
 
+# The pinned reference checkout may be CRLF (core.autocrlf=true on Windows),
+# while this repository stores vendored source as LF (.gitattributes eol=lf) and
+# upstream's repository content is LF. Diffing a CRLF baseline against an LF
+# overlay marks every line as changed; normalize both sides to LF in the temp
+# repository so the generated patch set is checkout-independent. Byte-level
+# CR removal preserves BOMs and all other content.
+function Convert-ToLf([string]$Path) {
+    $bytes = [IO.File]::ReadAllBytes($Path)
+    $converted = New-Object System.Collections.Generic.List[byte]
+    for ($i = 0; $i -lt $bytes.Length; $i++) {
+        if ($bytes[$i] -eq 13) {
+            continue
+        }
+        $converted.Add($bytes[$i])
+    }
+    [IO.File]::WriteAllBytes($Path, $converted.ToArray())
+}
+
 try {
     & git -C $tmp init -q
     & git -C $tmp config core.autocrlf false
@@ -122,6 +171,7 @@ try {
                 $dst = Join-Path $tmp $entry.Upstream[$i]
                 New-Item -ItemType Directory -Force -Path (Split-Path $dst) | Out-Null
                 Copy-Item $upstreamFile $dst -Force
+                Convert-ToLf $dst
             }
         }
     }
@@ -135,6 +185,7 @@ try {
             $dst = Join-Path $tmp $entry.Upstream[$i]
             New-Item -ItemType Directory -Force -Path (Split-Path $dst) | Out-Null
             Copy-Item $src $dst -Force
+            Convert-ToLf $dst
         }
     }
     & git -C $tmp add -A
@@ -172,8 +223,6 @@ try {
     # 5. Regenerate MANIFEST.md.
     $upstreamCommit = ''
     try { $upstreamCommit = (& git -C $UpstreamRepo rev-parse HEAD 2>$null | Out-String).Trim() } catch { }
-    $branch = ''
-    try { $branch = (& git -C $UpstreamRepo branch --show-current 2>$null | Out-String).Trim() } catch { }
 
     $manifest = New-Object System.Text.StringBuilder
     [void]$manifest.AppendLine('# Upstream patch set')
@@ -181,9 +230,12 @@ try {
     [void]$manifest.AppendLine('Generated by `native/scripts/generate-upstream-patches.ps1`; do not edit by hand.')
     [void]$manifest.AppendLine('')
     [void]$manifest.AppendLine('- Upstream: https://github.com/kira1928/BililiveRecorder (`mod` branch)')
-    [void]$manifest.AppendLine("- Base commit used to generate these patches: ``$upstreamCommit``" + $(if ($branch) { " (branch ``$branch``)" } else { '' }))
+    # Deliberately no branch name here: detached-HEAD checkouts (CI) would otherwise
+    # regenerate a different manifest than a local branch checkout.
+    [void]$manifest.AppendLine("- Base commit used to generate these patches: ``$upstreamCommit``")
     [void]$manifest.AppendLine('- License: GNU GPL v3 (see `../LICENSE-BililiveRecorder` and `../NOTICE.md`)')
     [void]$manifest.AppendLine('- Apply with `git apply -p1 <patch>` from a clean checkout of the base commit, in numeric order. The generator runs `git apply --check` and then `git apply` for every patch against the pinned baseline; this is verified at generation time.')
+    [void]$manifest.AppendLine("- The generator refuses to run unless the upstream checkout HEAD equals the pinned commit (``$ExpectedCommit``).")
     [void]$manifest.AppendLine('')
     [void]$manifest.AppendLine('| Patch | Round | Upstream path(s) | Purpose |')
     [void]$manifest.AppendLine('|---|---|---|---|')
@@ -204,8 +256,9 @@ try {
     [void]$manifest.AppendLine('')
     [void]$manifest.AppendLine('1. Pick a new upstream commit, copy the Flv tree and the 24 downloader Core files again, then re-apply/carry the patches above (or rebase them on the new upstream).')
     [void]$manifest.AppendLine('2. Update the engine dependencies if upstream changed them (see `../../PHASE0.md`).')
-    [void]$manifest.AppendLine('3. Re-run this generator (it updates the manifest and verifies that all patches still apply to the pinned checkout).')
+    [void]$manifest.AppendLine('3. Re-run this generator (it updates the manifest, verifies that all patches still apply to the pinned checkout, and refuses to run unless HEAD equals the pinned commit).')
     [void]$manifest.AppendLine('4. Run `../scripts/run-phase0.ps1` (from `native/`) and require all harness/ffprobe/C-host checks to pass.')
+    [void]$manifest.AppendLine('5. Run `../scripts/build-engine.ps1` (Auto/Aot/HostFxr); where MSVC is available also run `../scripts/verify-aot-host.ps1`. CI (`.github/workflows/native.yml`) runs the AOT build, harness, ffprobe validation, AOT host self-test and a regeneration-diff check of this patch set.')
     [void]$manifest.AppendLine('')
     [System.IO.File]::WriteAllText((Join-Path $patchesDir 'MANIFEST.md'), $manifest.ToString(), (New-Object System.Text.UTF8Encoding($false)))
     Write-Host "WROTE upstream/patches/MANIFEST.md"

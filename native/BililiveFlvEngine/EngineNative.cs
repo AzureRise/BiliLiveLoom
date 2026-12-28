@@ -1,4 +1,4 @@
-﻿// Native C ABI (version 2). Callable from a hostfxr-hosted .NET runtime (JIT)
+// Native C ABI (version 2). Callable from a hostfxr-hosted .NET runtime (JIT)
 // and, when a native linker is available, from a NativeAOT shared library built
 // from this same project. The public contract is in blf_engine.h.
 //
@@ -160,6 +160,8 @@ namespace BililiveFlvEngine
                 Type = EngineEventType.Error,
                 State = state,
                 Message = message,
+                Severity = "error",
+                Fatal = true,
             });
         }
 
@@ -167,6 +169,7 @@ namespace BililiveFlvEngine
         {
             if (callback == IntPtr.Zero)
                 return;
+            evt.Severity ??= "info";
             try
             {
                 var bytes = JsonSerializer.SerializeToUtf8Bytes(evt, EngineJsonContext.Default.EngineEvent);

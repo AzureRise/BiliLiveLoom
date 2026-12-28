@@ -1,5 +1,5 @@
 diff --git a/BililiveRecorder.Core/Recording/DownloaderRecordTask.cs b/BililiveRecorder.Core/Recording/DownloaderRecordTask.cs
-index 6280fb4..8dd7878 100644
+index b0e94d0..47f4e7d 100644
 --- a/BililiveRecorder.Core/Recording/DownloaderRecordTask.cs
 +++ b/BililiveRecorder.Core/Recording/DownloaderRecordTask.cs
 @@ -56,6 +56,8 @@ namespace BililiveRecorder.Core.Recording
@@ -185,7 +185,19 @@ index 6280fb4..8dd7878 100644
  
                  this.logger.Information("录制结束");
              }
-@@ -492,7 +536,18 @@ namespace BililiveRecorder.Core.Recording
+@@ -451,7 +495,10 @@ namespace BililiveRecorder.Core.Recording
+             if ((!this.timeoutTriggered) && (this.durationSinceNoDataReceived.TotalMilliseconds > this.downloader.DownloaderConfig.TimingWatchdogTimeout))
+             {
+                 this.timeoutTriggered = true;
+-                this.logger.Warning("检测到录制卡住，可能是网络或硬盘原因，将会主动断开连接");
++                // BiliLiveLoom patch: tag the idle-watchdog diagnostic so the facade can
++                // report a distinct end reason without matching localized message text.
++                this.logger.ForContext("LoomWatchdog", true)
++                    .Warning("检测到录制卡住，可能是网络或硬盘原因，将会主动断开连接");
+                 this.cts.Cancel();
+             }
+         }
+@@ -492,7 +539,18 @@ namespace BililiveRecorder.Core.Recording
                  this.task.logger.Information("创建录制文件 '{Path}'", fullPath);
  
                  var stream = new FileStream(fullPath, FileMode.Create, FileAccess.ReadWrite, FileShare.Read | FileShare.Delete);

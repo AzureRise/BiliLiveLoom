@@ -1,23 +1,32 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Text;
+using System.Text.Json;
 using System.Xml;
 using System.Xml.Schema;
 using System.Xml.Serialization;
 using BililiveRecorder.Flv.Parser;
-using Newtonsoft.Json;
 
 namespace BililiveRecorder.Flv.Amf
 {
     public class ScriptTagBody : IXmlSerializable
     {
-        private static readonly JsonSerializerSettings jsonSerializerSettings = new JsonSerializerSettings
-        {
-            DateParseHandling = DateParseHandling.DateTimeOffset,
-            DateFormatHandling = DateFormatHandling.IsoDateFormat,
-            DateTimeZoneHandling = DateTimeZoneHandling.RoundtripKind,
-        };
+        // BiliLiveLoom patch: the JSON entry points previously used Newtonsoft.Json +
+        // JsonSubtypes, which are reflection-based and produce AOT/trim warnings. They are
+        // on real recording paths: HandleNewScriptRule calls ToJson() to build diagnostic
+        // messages for duplicate onMetaData and non-onMetaData script tags. This file now
+        // converts script data with System.Text.Json's low-level reader/writer only
+        // (no serializer reflection, no source-generated metadata needed).
+        //
+        // JSON shape (unchanged): an array of {"Type":"<ScriptDataType>","Value":...}
+        // objects. Value is omitted for Null/Undefined and is itself an array of tagged
+        // objects (StrictArray) or an object whose property values are tagged objects
+        // (Object/EcmaArray). Depth is capped at 64; deeper values are replaced by the
+        // string "<max-depth>" in the diagnostic output instead of recursing forever.
+        private const int MaxJsonDepth = 64;
 
         public ScriptTagBody()
         {
@@ -31,11 +40,181 @@ namespace BililiveRecorder.Flv.Amf
 
         public List<IScriptDataValue> Values { get; set; }
 
-        public static ScriptTagBody Parse(string json) =>
-            new ScriptTagBody(JsonConvert.DeserializeObject<List<IScriptDataValue>>(json, jsonSerializerSettings)
-                ?? throw new Exception("JsonConvert.DeserializeObject returned null"));
+        public static ScriptTagBody Parse(string json)
+        {
+            using var document = JsonDocument.Parse(json);
+            return new ScriptTagBody(ReadJsonValues(document.RootElement, 0));
+        }
 
-        public string ToJson() => JsonConvert.SerializeObject(this.Values, jsonSerializerSettings);
+        public string ToJson()
+        {
+            var buffer = new ArrayBufferWriter<byte>();
+            using (var writer = new Utf8JsonWriter(buffer))
+            {
+                writer.WriteStartArray();
+                foreach (var value in this.Values)
+                    WriteJsonValue(writer, value, 0);
+                writer.WriteEndArray();
+            }
+
+            return Encoding.UTF8.GetString(buffer.WrittenSpan);
+        }
+
+        private static List<IScriptDataValue> ReadJsonValues(JsonElement element, int depth)
+        {
+            if (element.ValueKind != JsonValueKind.Array)
+                throw new FormatException("ScriptTagBody JSON must be an array of tagged script values.");
+
+            var values = new List<IScriptDataValue>();
+            foreach (var item in element.EnumerateArray())
+                values.Add(ReadJsonValue(item, depth));
+            return values;
+        }
+
+        private static IScriptDataValue ReadJsonValue(JsonElement element, int depth)
+        {
+            if (depth > MaxJsonDepth)
+                throw new FormatException("ScriptTagBody JSON nesting is too deep.");
+            if (element.ValueKind != JsonValueKind.Object
+                || !element.TryGetProperty("Type", out var typeElement)
+                || typeElement.ValueKind != JsonValueKind.String
+                || !Enum.TryParse<ScriptDataType>(typeElement.GetString(), ignoreCase: false, out var type))
+            {
+                throw new FormatException("ScriptTagBody JSON value must be an object with a string Type.");
+            }
+
+            var hasValue = element.TryGetProperty("Value", out var value);
+            switch (type)
+            {
+                case ScriptDataType.Number:
+                    return new ScriptDataNumber { Value = RequireValue(value, hasValue, type).GetDouble() };
+                case ScriptDataType.Boolean:
+                    return new ScriptDataBoolean { Value = RequireValue(value, hasValue, type).GetBoolean() };
+                case ScriptDataType.String:
+                    return new ScriptDataString { Value = RequireValue(value, hasValue, type).GetString() ?? string.Empty };
+                case ScriptDataType.LongString:
+                    return new ScriptDataLongString { Value = RequireValue(value, hasValue, type).GetString() ?? string.Empty };
+                case ScriptDataType.Object:
+                    return new ScriptDataObject { Value = ReadJsonMap(RequireValue(value, hasValue, type), depth + 1) };
+                case ScriptDataType.EcmaArray:
+                    return new ScriptDataEcmaArray { Value = ReadJsonMap(RequireValue(value, hasValue, type), depth + 1) };
+                case ScriptDataType.StrictArray:
+                    return new ScriptDataStrictArray { Value = ReadJsonValues(RequireValue(value, hasValue, type), depth + 1) };
+                case ScriptDataType.Null:
+                    return new ScriptDataNull();
+                case ScriptDataType.Undefined:
+                    return new ScriptDataUndefined();
+                case ScriptDataType.Reference:
+                    return new ScriptDataReference { Value = RequireValue(value, hasValue, type).GetUInt16() };
+                case ScriptDataType.Date:
+                    return new ScriptDataDate(DateTimeOffset.Parse(
+                        RequireValue(value, hasValue, type).GetString() ?? string.Empty,
+                        CultureInfo.InvariantCulture,
+                        DateTimeStyles.RoundtripKind));
+                default:
+                    throw new FormatException($"Unsupported ScriptDataType '{type}'.");
+            }
+        }
+
+        private static Dictionary<string, IScriptDataValue> ReadJsonMap(JsonElement element, int depth)
+        {
+            if (element.ValueKind != JsonValueKind.Object)
+                throw new FormatException("ScriptTagBody JSON Object/EcmaArray value must be an object.");
+
+            var map = new Dictionary<string, IScriptDataValue>();
+            foreach (var property in element.EnumerateObject())
+                map[property.Name] = ReadJsonValue(property.Value, depth);
+            return map;
+        }
+
+        private static JsonElement RequireValue(JsonElement value, bool hasValue, ScriptDataType type) =>
+            hasValue ? value : throw new FormatException($"ScriptDataValue '{type}' is missing Value.");
+
+        private static void WriteJsonValue(Utf8JsonWriter writer, IScriptDataValue? value, int depth)
+        {
+            if (value is null || depth > MaxJsonDepth)
+            {
+                writer.WriteStringValue(value is null ? "<null>" : "<max-depth>");
+                return;
+            }
+
+            writer.WriteStartObject();
+            writer.WriteString("Type", value.Type.ToString());
+            switch (value)
+            {
+                case ScriptDataNumber number:
+                    // JSON numbers cannot represent NaN/Infinity. The previous
+                    // Newtonsoft conversion wrote them as strings; keep that
+                    // diagnostic fallback so damaged metadata cannot throw.
+                    if (double.IsFinite(number.Value))
+                        writer.WriteNumber("Value", number.Value);
+                    else
+                        writer.WriteString("Value", number.Value.ToString(CultureInfo.InvariantCulture));
+                    break;
+                case ScriptDataBoolean boolean:
+                    writer.WriteBoolean("Value", boolean.Value);
+                    break;
+                case ScriptDataString str:
+                    writer.WriteString("Value", str.Value);
+                    break;
+                case ScriptDataLongString longString:
+                    writer.WriteString("Value", longString.Value);
+                    break;
+                case ScriptDataObject obj:
+                    writer.WritePropertyName("Value");
+                    if (obj.Value is null)
+                        writer.WriteNullValue();
+                    else
+                        WriteJsonMap(writer, obj.Value, depth + 1);
+                    break;
+                case ScriptDataEcmaArray ecma:
+                    writer.WritePropertyName("Value");
+                    if (ecma.Value is null)
+                        writer.WriteNullValue();
+                    else
+                        WriteJsonMap(writer, ecma.Value, depth + 1);
+                    break;
+                case ScriptDataStrictArray array:
+                    writer.WritePropertyName("Value");
+                    if (array.Value is null)
+                    {
+                        writer.WriteNullValue();
+                    }
+                    else
+                    {
+                        writer.WriteStartArray();
+                        foreach (var item in array.Value)
+                            WriteJsonValue(writer, item, depth + 1);
+                        writer.WriteEndArray();
+                    }
+                    break;
+                case ScriptDataNull:
+                case ScriptDataUndefined:
+                    break;
+                case ScriptDataReference reference:
+                    writer.WriteNumber("Value", reference.Value);
+                    break;
+                case ScriptDataDate date:
+                    writer.WriteString("Value", date.Value.ToString("o", CultureInfo.InvariantCulture));
+                    break;
+                default:
+                    // Unknown implementation: keep the diagnostic valid JSON instead of failing.
+                    writer.WriteString("Value", value.ToString());
+                    break;
+            }
+            writer.WriteEndObject();
+        }
+
+        private static void WriteJsonMap(Utf8JsonWriter writer, Dictionary<string, IScriptDataValue> map, int depth)
+        {
+            writer.WriteStartObject();
+            foreach (var item in map)
+            {
+                writer.WritePropertyName(item.Key);
+                WriteJsonValue(writer, item.Value, depth);
+            }
+            writer.WriteEndObject();
+        }
 
         public static ScriptTagBody Parse(byte[] bytes)
         {
@@ -170,12 +349,17 @@ namespace BililiveRecorder.Flv.Amf
         }
 
         XmlSchema IXmlSerializable.GetSchema() => null!;
+
+        // Used only by XmlFlvFile, which is itself annotated as unreferenced/dynamic-code
+        // dependent and is not part of the engine. These methods now call the AOT-safe
+        // JSON implementation above, so they need no annotations of their own.
         void IXmlSerializable.ReadXml(XmlReader reader)
         {
             var str = reader.ReadElementContentAsString();
             var obj = Parse(str);
             this.Values = obj.Values;
         }
+
         void IXmlSerializable.WriteXml(XmlWriter writer) => writer.WriteString(this.ToJson());
     }
 }

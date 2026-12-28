@@ -1,0 +1,21 @@
+diff --git a/BililiveRecorder.Flv/Xml/XmlFlvFile.cs b/BililiveRecorder.Flv/Xml/XmlFlvFile.cs
+index 6ffe349..011deb5 100644
+--- a/BililiveRecorder.Flv/Xml/XmlFlvFile.cs
++++ b/BililiveRecorder.Flv/Xml/XmlFlvFile.cs
+@@ -1,9 +1,16 @@
+ using System;
+ using System.Collections.Generic;
++using System.Diagnostics.CodeAnalysis;
+ using System.Xml.Serialization;
+ 
+ namespace BililiveRecorder.Flv.Xml
+ {
++    // BiliLiveLoom patch: XmlSerializer needs unreferenced-code/dynamic-code support and
++    // is NOT used by the embedded engine (the engine ABI has no XML export/import path).
++    // Class-level annotations move IL2026/IL3050 to would-be callers; the engine has none,
++    // so this type and its serializer are trimmed from NativeAOT builds.
++    [RequiresUnreferencedCode("XmlFlvFile uses XmlSerializer, which relies on unreferenced code and is not used by the embedded engine.")]
++    [RequiresDynamicCode("XmlFlvFile uses XmlSerializer, which relies on dynamic code generation and is not used by the embedded engine.")]
+     [XmlRoot("BililiveRecorderFlv")]
+     public class XmlFlvFile
+     {
