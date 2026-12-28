@@ -19,7 +19,7 @@
 ## 安全模型要点
 
 - 应用是单用户本地桌面程序，监听地址仅 `127.0.0.1`，不提供公网服务。
-- WebHook 接收器（`/webhook/bililiverecorder`、`/webhook/blrec`、`/webhook/custom`、`/webhook/ddtv`、`/webhook/oneliverec`）接受本地 JSON；`custom`/`blrec`/`ddtv`/`oneliverec` 引用录制目录之外的绝对路径默认被拒绝。请仅在信任本机来源时开启 `webhook_allow_external_files`。DDTV/oneLiveRec 入口只读取负载并做本地文件存在性探测（跳过 UNC 路径），不会在入站线程访问网络或调用 ffprobe。
+- WebHook 接收器（`/webhook/bililiverecorder`、`/webhook/blrec`、`/webhook/custom`、`/webhook/ddtv`、`/webhook/oneliverec`）接受本地 JSON；`custom`/`blrec`/`ddtv`/`oneliverec` 引用录制目录之外的绝对路径默认被拒绝。请仅在信任本机来源时开启 `webhook_allow_external_files`。DDTV/oneLiveRec 入口只读取负载；为近似开始时间，仅对盘符开头的本地绝对路径（如 `C:\...`）做一次文件存在性/创建时间探测，UNC（`\\server`、`//server`）、根相对（`/server`、`\server`）、混合（`/\server\share`）、`C:relative` 以及 verbatim/设备命名空间一律不探测，不会在入站线程访问网络共享或调用 ffprobe。已映射的网络驱动器或指向共享的联接点仍属于本机配置风险。
 - B 站登录、上传由 biliup CLI 管理；本应用不保存 B 站 Cookie。通知渠道凭据、WebDAV 密码保存在本机数据目录（`%APPDATA%\BiliLiveLoom`），不会发送到本应用以外的位置，但设置备份会包含它们——请妥善保管，不要上传到公开仓库/Issue。
 - 自动化规则可以对事件中的文件执行转码、压制、同步、投稿等操作；不要将 WebHook 端口暴露到公网或转发不可信事件。
 - 系统截图中的账号名、房间、路径都属于演示/用户数据，发布前请自行清理。

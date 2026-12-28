@@ -346,7 +346,20 @@ fn publish_temp(temp: &Path, dest: &Path, overwrite: bool) -> Result<String, Str
     if dest.exists() && !overwrite {
         return Err(format!("输出文件在任务执行期间出现：{}，未覆盖它。", dest.display()));
     }
-    replace_file(temp, dest).map_err(|e| format!("发布输出失败 {}：{e}", dest.display()))?;
+    if overwrite {
+        replace_file(temp, dest).map_err(|e| format!("发布输出失败 {}：{e}", dest.display()))?;
+    } else {
+        // A plain check above is racy: two runs targeting the same new name can
+        // both see it absent and the second would replace the first. Publish
+        // without clobbering so the loser fails instead of destroying output.
+        crate::fsutil::move_file_new(temp, dest).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists || dest.exists() {
+                format!("输出文件在任务执行期间出现：{}，未覆盖它。", dest.display())
+            } else {
+                format!("发布输出失败 {}：{e}", dest.display())
+            }
+        })?;
+    }
     Ok(output_text(dest))
 }
 
@@ -1068,15 +1081,23 @@ fn verify_repair_flv(path: &Path) -> Result<u64, String> {
         if data_end + 4 > size {
             return Err(format!("修复输出的 FLV 标签数据被截断：{}", path.display()));
         }
+        let mut consumed = data_start;
         if tag_type == 8 || tag_type == 9 {
             let mut payload = [0u8; 5];
             let wanted = data_size.min(payload.len() as u64) as usize;
             file.read_exact(&mut payload[..wanted]).map_err(|_| truncated())?;
+            consumed = data_start + wanted as u64;
             if plausible_repair_media_tag(tag_type, data_size, &payload[..wanted]) {
                 has_media = true;
             }
         }
-        file.seek(SeekFrom::Start(data_end)).map_err(|_| truncated())?;
+        // Skip the rest of the payload without discarding the read buffer; on
+        // long recordings the per-tag seek would otherwise re-fill it every
+        // time and roughly double validation I/O.
+        let remaining = data_end.saturating_sub(consumed);
+        if remaining > 0 {
+            file.seek_relative(remaining as i64).map_err(|_| truncated())?;
+        }
         let mut previous_size = [0u8; 4];
         file.read_exact(&mut previous_size).map_err(|_| truncated())?;
         let expected_previous_size = 11 + data_size;
@@ -1109,6 +1130,13 @@ fn plausible_repair_media_tag(tag_type: u8, data_size: u64, payload: &[u8]) -> b
         8 => {
             // SoundFormat (4 bits) | SoundRate (2 bits) | SoundSize | SoundType
             let format = first >> 4;
+            if format == 9 {
+                // Enhanced FLV audio carries a FourCC after the tag header.
+                return data_size >= 5
+                    && payload
+                        .get(1..5)
+                        .is_some_and(|fourcc| fourcc.iter().all(|byte| byte.is_ascii_graphic()));
+            }
             if !matches!(format, 0..=8 | 10 | 11 | 14) {
                 return false;
             }
@@ -1123,9 +1151,24 @@ fn plausible_repair_media_tag(tag_type: u8, data_size: u64, payload: &[u8]) -> b
             // FrameType (4 bits) | CodecID (4 bits). In Enhanced FLV the low
             // nibble is the packet type, where 0 is a sequence start carrying
             // a FourCC and classic AVC/HEVC tags use codes 7/12.
-            let frame_type = first >> 4;
+            // Bit 7 marks Enhanced FLV: bits 6-4 are the frame type (3 bits)
+            // and bits 3-0 the packet type. Reading `first >> 4` would always
+            // reject 0x90/0x91/0xA3 (HEVC/AV1) as an invalid frame type.
+            let enhanced = first & 0x80 != 0;
+            let frame_type = if enhanced { (first >> 4) & 0x07 } else { first >> 4 };
             if !(1..=5).contains(&frame_type) {
                 return false;
+            }
+            if enhanced {
+                let packet_type = first & 0x0F;
+                return match packet_type {
+                    // SequenceStart, CodedFrames, CodedFramesX and
+                    // MPEG2TSSequenceStart carry a FourCC after the header.
+                    0 | 1 | 3 | 5 => data_size >= 5,
+                    // SequenceEnd / Metadata are structurally valid tags.
+                    2 | 4 => true,
+                    _ => false,
+                };
             }
             let codec = first & 0x0F;
             if !matches!(codec, 0..=7 | 12) {
@@ -1324,7 +1367,13 @@ fn run_repair(
         ));
     }
     for path in &outputs {
+        if cancel.is_cancelled() {
+            return Err(cancelled());
+        }
         verify_repair_flv(path).map_err(ExecError::Failed)?;
+    }
+    if cancel.is_cancelled() {
+        return Err(cancelled());
     }
     inner.progress_task(id, 0.98, "发布修复结果");
     let published = publish_repair_outputs(&outputs, dest, spec.overwrite).map_err(ExecError::Failed)?;
@@ -1901,6 +1950,52 @@ mod tests {
             let size = verify_repair_flv(&path).unwrap_or_else(|err| panic!("{name} was rejected: {err}"));
             assert_eq!(size, fs::metadata(&path).unwrap().len(), "{name}");
         }
+    }
+
+    #[test]
+    fn verify_repair_flv_accepts_enhanced_flv_video_and_audio() {
+        let dir = temp_repair_dir("repair-enhanced");
+        // Enhanced-FLV video-only tags: bit 7 marks the Enhanced layout, the
+        // low nibble is the packet type. These are the bytes FFmpeg emits for
+        // HEVC (`hvc1`) and AV1 (`av01`); the old frame-type extraction rejected
+        // all of them, so a repaired video-only Enhanced FLV was discarded.
+        let hevc_sequence: &[u8] = &[0x90, b'h', b'v', b'c', b'1', 0x01, 0x01, 0x60];
+        let av1_sequence: &[u8] = &[0x90, b'a', b'v', b'0', b'1', 0x81, 0x00, 0x0C];
+        let hevc_coded: &[u8] = &[0x91, b'h', b'v', b'c', b'1', 0x00, 0x00, 0x00, 0x00, 0x01];
+        let enhanced_metadata: &[u8] = &[0xD4, 0x00, 0x00, 0x00, 0x00, 0x00];
+        for (name, tag) in [
+            ("hevc-sequence", hevc_sequence),
+            ("av1-sequence", av1_sequence),
+            ("hevc-coded", hevc_coded),
+            ("enhanced-metadata", enhanced_metadata),
+        ] {
+            let bytes = flv_bytes(0x01, &[(9, tag)]);
+            assert_eq!(
+                verify_flv_bytes(&dir, &format!("{name}.flv"), &bytes).unwrap(),
+                bytes.len() as u64,
+                "{name} should count as video media"
+            );
+        }
+        // Enhanced audio: SoundFormat 9 with a FourCC. Legacy format 10 (AAC)
+        // remains supported; garbage after a 9 nibble does not count.
+        let enhanced_audio: &[u8] = &[0x9F, b'O', b'p', b'u', b's', 0x01];
+        let audio_bytes = flv_bytes(0x04, &[(8, enhanced_audio)]);
+        assert_eq!(
+            verify_flv_bytes(&dir, "enhanced-audio.flv", &audio_bytes).unwrap(),
+            audio_bytes.len() as u64
+        );
+        assert!(verify_flv_bytes(&dir, "bad-enhanced-audio.flv", &flv_bytes(0x04, &[(8, &[0x90, 0x00, 0x01])])).is_err());
+        // Real Enhanced-FLV fixtures (HEVC/AV1 + AAC) also pass; they are an
+        // experiment artifact, so tolerate a checkout without them.
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../experiments/phase0-media/fixtures");
+        for name in ["hevc_aac_4s.flv", "av1_aac_4s.flv"] {
+            let path = fixtures.join(name);
+            if path.is_file() {
+                let size = verify_repair_flv(&path).unwrap_or_else(|err| panic!("{name} was rejected: {err}"));
+                assert_eq!(size, fs::metadata(&path).unwrap().len(), "{name}");
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

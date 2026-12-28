@@ -445,7 +445,21 @@ fn unix_to_utc(raw: i64) -> Option<DateTime<Utc>> {
 fn file_creation_time(path: &Path) -> Option<DateTime<Utc>> {
     let text = path.to_string_lossy();
     let trimmed = text.trim_start();
-    if trimmed.starts_with("\\\\") || trimmed.starts_with("//") {
+    // Only probe local drive-letter absolute paths. UNC paths (`\\server`,
+    // `//server`), root-relative paths (`/server`, `\server`) and the mixed
+    // `/\server\share` form all resolve to an SMB share on Windows. The WebHook
+    // listener is reachable from any local process (and potentially a browser
+    // on the local network), and ingestion runs on its single thread, so an
+    // untrusted payload must never make it open a network share (NTLM leak /
+    // stalling all providers). Verbatim and device namespaces are rejected for
+    // the same reason. Mapped drives and junctions remain a local-machine
+    // configuration concern and are documented as such.
+    let bytes = trimmed.as_bytes();
+    let drive_absolute = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/');
+    if !drive_absolute {
         return None;
     }
     let metadata = std::fs::metadata(path).ok()?;
@@ -886,6 +900,39 @@ mod provider_tests {
         assert_eq!(first.id, second.id, "redelivering identical blrec JSON must be idempotent");
         let changed = json!({"type":"VideoFileCompletedEvent","date":"2026-12-26T04:00:00Z","data":{"room_id":5441,"path":"a.flv"}});
         assert_ne!(normalize_blrec_webhook(changed, &rec).unwrap().id, first.id);
+    }
+
+    #[test]
+    fn file_creation_time_probe_only_accepts_local_drive_paths() {
+        // None of these may reach `fs::metadata`: on Windows they resolve to an
+        // SMB share (or a verbatim/device namespace) and would block the single
+        // WebHook thread / leak NTLM to the host named in an untrusted payload.
+        for raw in [
+            r"\\server\share\x.flv",
+            r"/\server\share\x.flv",
+            r"\/server/share/x.flv",
+            r"//server/share/x.flv",
+            r"/server/x.flv",
+            r"\rooted\x.flv",
+            r"\\?\C:\x.flv",
+            r"C:relative.flv",
+            
+        ] {
+            assert!(
+                super::file_creation_time(Path::new(raw)).is_none(),
+                "{raw} must not be probed"
+            );
+        }
+        // A local drive-letter path is the only accepted shape. Creation time
+        // support depends on platform/filesystem, so only assert the call is
+        // harmless.
+        let local = std::env::temp_dir().join(format!(
+            "blt-webhook-creation-{}.tmp",
+            std::process::id()
+        ));
+        std::fs::write(&local, b"x").unwrap();
+        let _ = super::file_creation_time(&local);
+        let _ = std::fs::remove_file(&local);
     }
 }
 
