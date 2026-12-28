@@ -1,0 +1,146 @@
+name: Upstream watch
+
+# Weekly (and on-demand) notice when a pinned upstream dependency has moved:
+#   * kira1928/BililiveRecorder `mod` head vs the commit pinned in
+#     native/scripts/generate-upstream-patches.ps1
+#   * the newest stable mesio release vs tools.lock.json
+# This workflow never changes the pins. It opens/maintains one tracking issue
+# and closes it again when the pins catch up. The update procedure lives in
+# native/upstream/SNAPSHOT.md; `native.yml` still verifies the pinned patch set.
+
+on:
+  schedule:
+    - cron: '17 3 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  check-upstream:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compare pins with upstream
+        id: check
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Set-Out([string]$Name, [string]$Value) {
+            "$Name=$Value" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          }
+
+          # BililiveRecorder fork pin from the patch generator.
+          $generator = Get-Content -LiteralPath 'native/scripts/generate-upstream-patches.ps1' -Raw
+          if ($generator -notmatch "ExpectedCommit\s*=\s*'([0-9a-f]{40})'") {
+            throw 'Could not read the pinned BililiveRecorder commit from generate-upstream-patches.ps1'
+          }
+          $bililivePinned = $Matches[1]
+          $line = & git ls-remote https://github.com/kira1928/BililiveRecorder.git refs/heads/mod
+          if ($LASTEXITCODE -ne 0 -or -not $line) { throw 'Could not read the upstream BililiveRecorder mod branch head' }
+          $bililiveLatest = (($line | Select-Object -First 1) -split '\s+')[0].Trim()
+
+          # mesio pin from tools.lock.json.
+          $lock = Get-Content -LiteralPath 'tools.lock.json' -Raw -Encoding UTF8 | ConvertFrom-Json
+          $mesioPinned = [string]$lock.mesio.version
+          $headers = @{
+            'User-Agent' = 'BiliLiveLoom-upstream-watch'
+            'Accept' = 'application/vnd.github+json'
+          }
+          if ($env:GH_TOKEN) { $headers['Authorization'] = "Bearer $($env:GH_TOKEN)" }
+          $releases = Invoke-RestMethod -Headers $headers -Uri 'https://api.github.com/repos/hua0512/rust-srec/releases?per_page=50'
+          $stable = @($releases | Where-Object {
+            $_.prerelease -eq $false -and ([string]$_.tag_name) -match '^mesio-v(\d+(\.\d+)*)$'
+          } | ForEach-Object {
+            [pscustomobject]@{
+              Version = [version]([string]$_.tag_name -replace '^mesio-v', '')
+              Tag = [string]$_.tag_name
+            }
+          } | Sort-Object Version -Descending)
+          if ($stable.Count -eq 0) { throw 'No stable mesio-v* release found in hua0512/rust-srec' }
+          $mesioLatest = ([string]$stable[0].Tag -replace '^mesio-v', '')
+
+          $bililiveBehind = $bililivePinned -ne $bililiveLatest
+          $mesioBehind = $true
+          try { $mesioBehind = ([version]$mesioLatest) -gt ([version]$mesioPinned) } catch { $mesioBehind = $mesioPinned -ne $mesioLatest }
+          $any = $bililiveBehind -or $mesioBehind
+
+          Set-Out 'bililive_pinned' $bililivePinned
+          Set-Out 'bililive_latest' $bililiveLatest
+          Set-Out 'bililive_behind' $(if ($bililiveBehind) { 'true' } else { 'false' })
+          Set-Out 'mesio_pinned' $mesioPinned
+          Set-Out 'mesio_latest' $mesioLatest
+          Set-Out 'mesio_behind' $(if ($mesioBehind) { 'true' } else { 'false' })
+          Set-Out 'any' $(if ($any) { 'true' } else { 'false' })
+
+          $lines = @(
+            '### Upstream pin status',
+            '',
+            '| dependency | pinned | latest upstream | status |',
+            '|---|---|---|---|',
+            "| kira1928/BililiveRecorder (``mod``) | ``$bililivePinned`` | ``$bililiveLatest`` | $(if ($bililiveBehind) { 'update available' } else { 'current' }) |",
+            "| mesio | $mesioPinned | $mesioLatest | $(if ($mesioBehind) { 'update available' } else { 'current' }) |",
+            '',
+            'Update procedure: `native/upstream/SNAPSHOT.md` (vendored fork) and `tools.lock.json` (mesio version, URL, file, SHA256 together). The pins are never changed automatically.'
+          )
+          $lines -join "`n" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          Write-Host ($lines -join "`n")
+
+      - name: Open or update the tracking issue
+        if: steps.check.outputs.any == 'true'
+        uses: actions/github-script@v7
+        env:
+          BILILIVE_PINNED: ${{ steps.check.outputs.bililive_pinned }}
+          BILILIVE_LATEST: ${{ steps.check.outputs.bililive_latest }}
+          MESIO_PINNED: ${{ steps.check.outputs.mesio_pinned }}
+          MESIO_LATEST: ${{ steps.check.outputs.mesio_latest }}
+        with:
+          script: |
+            const title = '[upstream-watch] Upstream updates available';
+            const { owner, repo } = context.repo;
+            const body = [
+              'The scheduled upstream check found newer upstream revisions than the pins in this repository. Nothing was changed automatically.',
+              '',
+              '| dependency | pinned | latest upstream |',
+              '|---|---|---|',
+              `| kira1928/BililiveRecorder (\`mod\`) | \`${process.env.BILILIVE_PINNED}\` | \`${process.env.BILILIVE_LATEST}\` |`,
+              `| mesio | ${process.env.MESIO_PINNED} | ${process.env.MESIO_LATEST} |`,
+              '',
+              '- Vendored engine update procedure: `native/upstream/SNAPSHOT.md` (move the pin, re-vendor, re-apply/regenerate patches, run the NativeAOT/hostfxr harnesses).',
+              '- mesio: update `version`, `url`, `file` and `sha256` in `tools.lock.json` together.',
+              '',
+              'This issue is maintained by `.github/workflows/upstream-watch.yml`; it is closed automatically once the pins catch up.'
+            ].join('\n');
+            const issues = await github.rest.issues.listForRepo({ owner, repo, state: 'open', per_page: 100 });
+            const existing = issues.data.find(issue => !issue.pull_request && issue.title === title);
+            if (existing) {
+              await github.rest.issues.update({ owner, repo, issue_number: existing.number, body });
+              core.info(`Updated tracking issue #${existing.number}`);
+            } else {
+              const created = await github.rest.issues.create({ owner, repo, title, body });
+              core.info(`Created tracking issue #${created.data.number}`);
+            }
+
+      - name: Close the tracking issue when pins are current
+        if: steps.check.outputs.any != 'true'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const title = '[upstream-watch] Upstream updates available';
+            const { owner, repo } = context.repo;
+            const issues = await github.rest.issues.listForRepo({ owner, repo, state: 'open', per_page: 100 });
+            for (const issue of issues.data) {
+              if (!issue.pull_request && issue.title === title) {
+                await github.rest.issues.createComment({
+                  owner, repo, issue_number: issue.number,
+                  body: 'All pinned upstream dependencies are current again; closing.'
+                });
+                await github.rest.issues.update({ owner, repo, issue_number: issue.number, state: 'closed' });
+                core.info(`Closed tracking issue #${issue.number}`);
+              }
+            }

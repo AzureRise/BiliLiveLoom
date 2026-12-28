@@ -122,6 +122,11 @@ fork commit, re-runs the generator and fails on `git diff` drift under `native/u
 The same workflow builds the NativeAOT library on `windows-latest`, runs the managed harness +
 ffprobe validation + a C-host AOT proof, and builds/validates the bundled hostfxr layout.
 
+Upstream movement is detected by `.github/workflows/upstream-watch.yml` (weekly schedule and
+manual dispatch). It compares this pinned commit with the fork's `mod` head and the newest stable
+mesio release with `tools.lock.json`, then opens or updates one tracking issue. It never changes
+the pins or the vendored sources; when the pins catch up, it closes the issue again.
+
 License note: BililiveRecorder (both fork and official) is GPL v3; BiliLiveLoom's own `LICENSE` is
 also GPL v3. Redistribution of BiliLiveLoom with this engine therefore needs to satisfy GPL v3 for
 the combined work (source availability, notices, etc.). This is a project-level compliance matter,
