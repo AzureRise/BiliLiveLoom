@@ -2093,3 +2093,36 @@ types (`legacy_document_arrays_default_when_absent_but_strict_types_still_reject
   could collide across providers for the same rule); multiple `Open` bindings
   per DanmakuSession remain unrepresentable by validation; per-part
   persistence is not batched.
+
+An independent read-only follow-up review (2026-12-28, after `ca001d3` /
+`33905cf`) found no High issues and four confirmed Medium ones, recorded here
+for the next hardening pass (not fixed yet):
+
+* `tick` snapshots the whole room cache and writes the whole snapshot back
+  after polling (`backend.rs` around 4721/4764). A room switched Off → Auto
+  clears the cache at publication (around 7563–7571); a concurrent tick can
+  restore the pre-switch `live_status == 1` entry, so a later failed poll with
+  the new generation could auto-start from a stale observation. Fix direction:
+  update only actually polled rooms under the cache lock, or reject cache
+  entries older than the current generation.
+* A pending-finish retry cannot recreate a missing H4 binding after
+  `stop_session` removed the runtime (`backend.rs` around 7183/7201/7269–7359,
+  `danmaku_binding.rs` around 1267). If the store transiently fails while
+  Phase 2 creates the binding for an accepted closed video, the runtime is
+  removed before the row persists and later retries skip `open_binding_for_video`
+  and fail H4 forever with a healthy store. Fix direction: let finish
+  create/backfill a durable (possibly Failed) binding for a closed non-empty
+  video without a runtime.
+* `stop_room_recording` writes the skip marker after the blocking stop only
+  when the mode still matches the pre-stop value (`backend.rs` around
+  7748/7773–7779). Re-enabling Auto (which clears the marker/barrier) or
+  switching Off → Auto during the wait can still be followed by the old marker,
+  suppressing auto-record for the current live. Fix direction: capture the
+  monitor generation before the wait and write only if it is unchanged (check
+  under the transition lock).
+* `RecordingStore::open_repairing` runs `recover_danmaku_bindings` before
+  validation (`recording/store.rs` around 745–750). That recovery may rename,
+  promote, quarantine or delete temp XML files, so a store that is ultimately
+  rejected can still mutate those files. Fix direction: repair and in-memory
+  recovery first, validate, then run filesystem-mutating XML recovery (or
+  whitelist exactly the violations a repair may trigger).
