@@ -943,6 +943,20 @@ fn synthetic_recording(records: &Path) -> RecordingStore {
         violations.is_empty(),
         "screenshot recording fixture must be valid: {violations:?}"
     );
+    // The History view marks a row "盘上未找到" when its path is not a file.
+    // These are synthetic rows with synthetic gigabyte sizes, so materialize
+    // empty placeholders under the throwaway screenshot data directory to show
+    // the normal closed/writing state instead of a missing-file warning.
+    for media in store
+        .media_files
+        .iter()
+        .filter(|media| media.kind == MediaFileKind::Video)
+    {
+        if let Some(parent) = Path::new(&media.path).parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = fs::write(&media.path, b"");
+    }
     store
 }
 
