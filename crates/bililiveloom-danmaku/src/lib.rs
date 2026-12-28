@@ -8,7 +8,7 @@
 
 //! Independent Bilibili live danmaku transport, parser and XML data layer.
 //!
-//! The crate has two layers:
+//! The crate has three layers:
 //!
 //! 1. **Legacy standalone recorder** ([`Recorder`]) — connects to a public
 //!    Bilibili live room's danmaku WebSocket, records text chat (`DANMU_MSG`)
@@ -25,6 +25,18 @@
 //!    root flags and row extensions. [`UniqueUidTracker`] and [`KindCounts`]
 //!    provide bounded UID/kind statistics. These APIs are additive and are not
 //!    yet wired into [`Recorder`] or the future segment-bound live session.
+//! 3. **Deterministic segment coordinator/writer** — [`DanmakuSegmentCoordinator`]
+//!    is the session actor state machine: it owns per-segment streaming temp XML
+//!    writers, the bounded pre-open FIFO, actor-side dedup (business-id
+//!    suppression within an epoch plus a bounded fingerprint replay guard across
+//!    reconnects), internal event sequencing, stats, and deterministic terminal
+//!    [`SegmentXmlRecord`]s (`Sealed`/`Failed`, distinct from video
+//!    `FileClosed`). [`SessionCaptureOptions`] freezes the one options value for
+//!    a session; [`recover_temp_xml`]/[`salvage_temp_xml_bytes`] handle crash
+//!    leftovers. It performs no network I/O, reads no clock (all ticks are
+//!    caller supplied) and is not yet wired to the backend store or transport
+//!    actor. See the crate README for the full lifecycle, temp-retention and
+//!    accounting contracts.
 //!
 //! # Standalone recorder lifecycle
 //!
@@ -151,7 +163,9 @@ mod md5;
 mod message;
 pub mod protocol;
 mod recorder;
+mod recovery;
 mod row;
+mod segment;
 mod stats;
 mod token;
 mod ws;
@@ -172,8 +186,19 @@ pub use protocol::{DecodeLimits, Packet, ProtocolError};
 pub use recorder::{
     DisconnectReason, Error, Recorder, RecorderEvent, RecorderOutcome, StopReason,
 };
+pub use recovery::{
+    RecoveryError, SalvagedXml, TempRecoveryOutcome, recover_temp_xml, salvage_temp_xml_bytes,
+};
 pub use row::{
     RowSkip, XmlFlags, XmlHeader, XmlRow, XmlRowKind, render_document,
+};
+pub use segment::{
+    CoordinatorError, DEFAULT_BUFFER_MAX_BYTES, DEFAULT_BUFFER_MAX_ROWS,
+    DEFAULT_DEDUP_MAX_ENTRIES, DEFAULT_FLUSH_INTERVAL_MS, DEFAULT_FLUSH_ROW_LIMIT,
+    DEFAULT_REPLAY_WINDOW_MS, DEFAULT_SYNC_INTERVAL_MS, DanmakuSegmentCoordinator,
+    EventDisposition, EventReport, SegmentOpen, SegmentOpened, SegmentXmlFailure,
+    SegmentXmlRecord, SegmentXmlState, SessionCaptureOptions, SessionStats, SessionSummary,
+    TEMP_XML_DIR_NAME, temp_xml_path_for, xml_path_for_video,
 };
 pub use stats::{
     DEFAULT_MAX_UNIQUE_UIDS_PER_KIND, KindCounts, UniqueUidCounts, UniqueUidTracker,

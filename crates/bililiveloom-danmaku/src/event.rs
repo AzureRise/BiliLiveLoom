@@ -397,7 +397,7 @@ impl DanmakuEvent {
     /// * SuperChat: `data.id`.
     ///
     /// Chat, room changes and non-recordable kinds have none. The returned
-    /// string is bounded; ids longer than [`MAX_BUSINESS_ID_CHARS`] are hashed.
+/// string is bounded; ids longer than `MAX_BUSINESS_ID_CHARS` are hashed.
     pub fn business_id(&self) -> Option<String> {
         let (prefix, id) = match &self.kind {
             DanmakuEventKind::Gift { id: Some(id), .. } if !id.is_empty() => ("gift:tid", id),
@@ -564,7 +564,7 @@ pub enum NotificationOutcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedNotification {
     /// Base command (the part before `:`), bounded and lossy-truncated to
-    /// [`MAX_COMMAND_CHARS`] for diagnostics. Empty when `cmd` was unusable.
+/// `MAX_COMMAND_CHARS` for diagnostics. Empty when `cmd` was unusable.
     pub command: String,
     /// Classification and normalized payload.
     pub outcome: NotificationOutcome,
