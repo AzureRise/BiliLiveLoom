@@ -552,6 +552,12 @@ pub fn validate_settings(settings: &Settings) -> Result<(), String> {
     if settings.recorder_quality_retry > 10 {
         return Err("流匹配重试次数需在 0–10 之间".into());
     }
+    if !(1..=1440).contains(&settings.recorder_segment_minutes) {
+        return Err("录制分段的时长阈值需在 1–1440 分钟之间".into());
+    }
+    if !(16..=1_048_576).contains(&settings.recorder_segment_size_mb) {
+        return Err("录制分段的大小阈值需在 16–1048576 MiB 之间".into());
+    }
     if !matches!(settings.recorder_record_mode.as_str(), "standard" | "raw") {
         return Err("录播姬 v2 记录模式只支持 standard 或 raw".into());
     }

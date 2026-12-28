@@ -141,6 +141,63 @@ impl RecorderStreamFormat {
     }
 }
 
+/// User-selectable recording container. `Auto` follows the source stream's
+/// native container. Only FFmpeg can remux to an explicit target container;
+/// other engines advertise this through engine capabilities.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RecorderOutputFormat {
+    #[default]
+    Auto,
+    Flv,
+    Ts,
+    Mkv,
+    Mp4,
+}
+
+impl RecorderOutputFormat {
+    pub const ALL: [(RecorderOutputFormat, &'static str); 5] = [
+        (RecorderOutputFormat::Auto, "自动（跟随源容器）"),
+        (RecorderOutputFormat::Flv, "FLV"),
+        (RecorderOutputFormat::Ts, "TS"),
+        (RecorderOutputFormat::Mkv, "MKV"),
+        (RecorderOutputFormat::Mp4, "MP4"),
+    ];
+    pub fn label(self) -> &'static str {
+        Self::ALL.iter().find(|(value, _)| *value == self).map(|(_, label)| *label).unwrap_or("自动")
+    }
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Auto => "flv",
+            Self::Flv => "flv",
+            Self::Ts => "ts",
+            Self::Mkv => "mkv",
+            Self::Mp4 => "mp4",
+        }
+    }
+}
+
+/// Recording rotation policy. Thresholds are applied at keyframe boundaries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RecorderSegmentMode {
+    #[default]
+    Off,
+    Time,
+    Size,
+}
+
+impl RecorderSegmentMode {
+    pub const ALL: [(RecorderSegmentMode, &'static str); 3] = [
+        (RecorderSegmentMode::Off, "关闭分段"),
+        (RecorderSegmentMode::Time, "按时间分段"),
+        (RecorderSegmentMode::Size, "按文件大小分段"),
+    ];
+    pub fn label(self) -> &'static str {
+        Self::ALL.iter().find(|(value, _)| *value == self).map(|(_, label)| *label).unwrap_or("关闭分段")
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum RecorderStreamCodec {
@@ -179,6 +236,8 @@ pub fn default_recorder_name_rule() -> String {
 fn default_recorder_max_concurrent() -> u32 { 3 }
 fn default_recorder_wait_ms() -> u64 { 500 }
 fn default_recorder_record_mode() -> String { "standard".into() }
+fn default_segment_minutes() -> u32 { 90 }
+fn default_segment_size_mb() -> u64 { 2048 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -215,6 +274,18 @@ pub struct Settings {
     /// Stream codec preference for the FFmpeg engine.
     #[serde(default)]
     pub recorder_stream_codec: RecorderStreamCodec,
+    /// Target container for engines that can remux; Auto follows the source.
+    #[serde(default)]
+    pub recorder_output_format: RecorderOutputFormat,
+    /// Automatic segment rotation mode; Off keeps one file per attempt.
+    #[serde(default)]
+    pub recorder_segment_mode: RecorderSegmentMode,
+    /// Segment duration threshold in minutes (valid 1–1440).
+    #[serde(default = "default_segment_minutes")]
+    pub recorder_segment_minutes: u32,
+    /// Segment size threshold in MiB (valid 16–1048576).
+    #[serde(default = "default_segment_size_mb")]
+    pub recorder_segment_size_mb: u64,
     /// Naming rule for FFmpeg engine recordings (placeholders like {owner},
     /// {title}, {year}...). `/` separates subdirectories.
     #[serde(default = "default_recorder_name_rule")]
@@ -477,6 +548,10 @@ impl Default for Settings {
             recorder_quality: default_recorder_quality(),
             recorder_stream_format: RecorderStreamFormat::Auto,
             recorder_stream_codec: RecorderStreamCodec::Auto,
+            recorder_output_format: RecorderOutputFormat::Auto,
+            recorder_segment_mode: RecorderSegmentMode::Off,
+            recorder_segment_minutes: default_segment_minutes(),
+            recorder_segment_size_mb: default_segment_size_mb(),
             recorder_name_rule: default_recorder_name_rule(),
             recorder_max_concurrent: default_recorder_max_concurrent(),
             recorder_wait_ms: default_recorder_wait_ms(),

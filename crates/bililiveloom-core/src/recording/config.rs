@@ -19,7 +19,9 @@
 use serde::{Deserialize, Serialize};
 
 use super::model::Room;
-use crate::models::{RecorderStreamCodec, RecorderStreamFormat, Settings};
+use crate::models::{
+    RecorderOutputFormat, RecorderSegmentMode, RecorderStreamCodec, RecorderStreamFormat, Settings,
+};
 
 /// Which configuration layer supplied a resolved value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -111,6 +113,18 @@ pub struct RoomOverrides {
     /// Stream codec preference. Maps to `Settings::recorder_stream_codec`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stream_codec: Option<RecorderStreamCodec>,
+    /// Target output container. Maps to `Settings::recorder_output_format`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_format: Option<RecorderOutputFormat>,
+    /// Segment rotation mode. Maps to `Settings::recorder_segment_mode`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub segment_mode: Option<RecorderSegmentMode>,
+    /// Segment duration threshold in minutes. Maps to `Settings::recorder_segment_minutes`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub segment_minutes: Option<u32>,
+    /// Segment size threshold in MiB. Maps to `Settings::recorder_segment_size_mb`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub segment_size_mb: Option<u64>,
     /// File name template. Maps to `Settings::recorder_name_rule`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name_rule: Option<String>,
@@ -170,6 +184,10 @@ pub struct EffectiveConfig {
     pub quality: Resolved<u32>,
     pub stream_format: Resolved<RecorderStreamFormat>,
     pub stream_codec: Resolved<RecorderStreamCodec>,
+    pub output_format: Resolved<RecorderOutputFormat>,
+    pub segment_mode: Resolved<RecorderSegmentMode>,
+    pub segment_minutes: Resolved<u32>,
+    pub segment_size_mb: Resolved<u64>,
     pub name_rule: Resolved<String>,
     pub save_cover: Resolved<bool>,
     pub quality_retry: Resolved<u32>,
@@ -249,6 +267,26 @@ impl EffectiveConfig {
                 settings.recorder_stream_codec,
                 None,
                 overrides.stream_codec,
+            ),
+            output_format: pick(
+                settings.recorder_output_format,
+                None,
+                overrides.output_format,
+            ),
+            segment_mode: pick(
+                settings.recorder_segment_mode,
+                None,
+                overrides.segment_mode,
+            ),
+            segment_minutes: pick(
+                settings.recorder_segment_minutes,
+                None,
+                overrides.segment_minutes,
+            ),
+            segment_size_mb: pick(
+                settings.recorder_segment_size_mb,
+                None,
+                overrides.segment_size_mb,
             ),
             name_rule: pick(
                 settings.recorder_name_rule.clone(),
@@ -346,6 +384,18 @@ impl EffectiveConfig {
             errors.push(ConfigError::new(
                 "quality_retry",
                 "流匹配重试次数需在 0–10 之间",
+            ));
+        }
+        if !(1..=1440).contains(&self.segment_minutes.value) {
+            errors.push(ConfigError::new(
+                "segment_minutes",
+                "录制分段的时长阈值需在 1–1440 分钟之间",
+            ));
+        }
+        if !(16..=1_048_576).contains(&self.segment_size_mb.value) {
+            errors.push(ConfigError::new(
+                "segment_size_mb",
+                "录制分段的大小阈值需在 16–1048576 MiB 之间",
             ));
         }
         if !(5..=3600).contains(&self.monitor_interval_secs.value) {
@@ -491,6 +541,7 @@ mod tests {
             handle_time_start: None,
             handle_time_end: None,
             monitor_interval_secs: Some(45),
+            ..RoomOverrides::default()
         };
 
         let effective = EffectiveConfig::resolve(&settings, &overrides).unwrap();
@@ -826,6 +877,36 @@ mod tests {
         effective.wait_ms.value = 10_001;
         let errors = effective.validate().unwrap_err();
         assert!(fields(&errors).contains(&"wait_ms"));
+    }
+
+    #[test]
+    fn output_format_and_segment_fields_resolve_per_field() {
+        let mut settings = sample_settings();
+        settings.recorder_output_format = RecorderOutputFormat::Mkv;
+        settings.recorder_segment_mode = RecorderSegmentMode::Time;
+        settings.recorder_segment_minutes = 120;
+        settings.recorder_segment_size_mb = 4096;
+        let overrides = RoomOverrides {
+            output_format: Some(RecorderOutputFormat::Mp4),
+            segment_mode: Some(RecorderSegmentMode::Size),
+            segment_minutes: None,
+            segment_size_mb: Some(1024),
+            ..RoomOverrides::default()
+        };
+        let effective = EffectiveConfig::resolve(&settings, &overrides).unwrap();
+        assert_eq!(effective.output_format, Resolved::new(RecorderOutputFormat::Mp4, ConfigSource::Room));
+        assert_eq!(effective.segment_mode, Resolved::new(RecorderSegmentMode::Size, ConfigSource::Room));
+        assert_eq!(effective.segment_minutes, Resolved::new(120, ConfigSource::Global));
+        assert_eq!(effective.segment_size_mb, Resolved::new(1024, ConfigSource::Room));
+
+        let invalid = RoomOverrides {
+            segment_minutes: Some(0),
+            segment_size_mb: Some(15),
+            ..RoomOverrides::default()
+        };
+        let errors = EffectiveConfig::resolve(&settings, &invalid).unwrap_err();
+        assert!(fields(&errors).contains(&"segment_minutes"));
+        assert!(fields(&errors).contains(&"segment_size_mb"));
     }
 
     #[test]
