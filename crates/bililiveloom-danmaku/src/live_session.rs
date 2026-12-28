@@ -99,6 +99,22 @@
 //!   the attempt falls back to the anonymous token flow when
 //!   `anonymous_fallback` is enabled, and the auth mode becomes
 //!   [`LiveAuthMode::Degraded`] from then on.
+//! * **Per-attempt credential re-lease:** an optional
+//!   [`LiveCredentialRefresher`] (see
+//!   [`LiveSessionConfig::with_credential_refresher`]) is called at the start
+//!   of every attempt while the session is still authenticated and uses
+//!   configured account credentials. Fresh credentials for the **same
+//!   account uid** replace the cookie for that attempt's token fetch and auth
+//!   body; credentials for another uid are rejected (the account is never
+//!   switched mid-session). If the refresher returns `None` (or credentials
+//!   for another uid) the session degrades like a token failure: with
+//!   `anonymous_fallback` it switches to [`LiveAuthMode::Degraded`] and fetches
+//!   an anonymous token for this attempt; without it the attempt fails under
+//!   the retry policy. The refresher is never called when a caller token is
+//!   configured, when no credentials were configured, or after degradation.
+//!   The reason for the first degrade is exposed as
+//!   [`LiveSessionStatus::auth_degrade_reason`] /
+//!   [`LiveSessionOutcome::auth_degrade_reason`] and is sticky.
 //! * **WebSocket auth-failure degradation:** if an attempt used an account
 //!   token fetched from `credentials` and Bilibili rejects it — a non-zero
 //!   `AUTH_REPLY` code, or the attempt ends after the auth packet was sent but
@@ -115,7 +131,9 @@
 //! * The `buvid` is chosen once per session (the credentials' buvid3 when
 //!   credentials are used, otherwise a caller-supplied value, otherwise one
 //!   locally generated value) and reused on every attempt and auth body. It is
-//!   never regenerated per reconnect.
+//!   never regenerated per reconnect, and a refreshed credential's `buvid3` is
+//!   not adopted mid-session (the token request uses the refreshed cookie, the
+//!   WebSocket auth body keeps the session `buvid`).
 //! * The cookie is placed only on the `getDanmuInfo` request; the WebSocket
 //!   upgrade request carries no Cookie header. Tokens and cookies are not
 //!   included in status/outcome errors and are redacted from `Debug`.
@@ -223,6 +241,67 @@ pub enum LiveAuthMode {
     Degraded,
 }
 
+/// Why a credentials-backed session degraded to the anonymous flow.
+///
+/// Fixed, non-secret categories; no cookie, token or account data is ever part
+/// of the value or its `Debug`. The first reason recorded in a session is kept
+/// for the whole session ([`LiveAuthMode::Degraded`] is never left).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveAuthDegradeReason {
+    /// Account credentials could not be re-leased for a connection attempt: the
+    /// [`LiveCredentialRefresher`] returned `None` (or panicked) or returned
+    /// credentials for a uid other than the session's original lease.
+    CredentialUnavailable,
+    /// Authenticated token acquisition (`nav`/`getDanmuInfo`) failed.
+    TokenFetchFailed,
+    /// Bilibili rejected the account token: a non-zero `AUTH_REPLY` code, or the
+    /// attempt ended after the auth packet was sent but before any `AUTH_REPLY`
+    /// arrived (the server commonly closes the socket on rejection).
+    AuthRejected,
+}
+
+/// Host-supplied hook that re-resolves account credentials for one connection
+/// attempt of a live session.
+///
+/// The transport calls the closure at the start of every attempt while the
+/// session is still [`LiveAuthMode::Authenticated`], a caller-supplied token is
+/// not configured and [`LiveSessionConfig::credentials`] is `Some`. It is never
+/// called otherwise (in particular never after degradation). The closure runs
+/// synchronously on the transport worker and should be quick: no UI work, no
+/// persistence and at most a bounded local read. Returning `None` (or panicking)
+/// marks the credentials unavailable and fails closed: with anonymous fallback
+/// the session degrades to anonymous, without it the attempt fails.
+///
+/// `Debug` prints `<callback>`; credential material is never formatted.
+#[derive(Clone)]
+pub struct LiveCredentialRefresher {
+    refresh: Arc<dyn Fn() -> Option<DanmakuCredentials> + Send + Sync>,
+}
+
+impl LiveCredentialRefresher {
+    /// Wrap a refresh closure.
+    pub fn new<F>(refresh: F) -> Self
+    where
+        F: Fn() -> Option<DanmakuCredentials> + Send + Sync + 'static,
+    {
+        Self {
+            refresh: Arc::new(refresh),
+        }
+    }
+
+    fn refresh(&self) -> Option<DanmakuCredentials> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (self.refresh)()))
+            .ok()
+            .flatten()
+    }
+}
+
+impl fmt::Debug for LiveCredentialRefresher {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("<callback>")
+    }
+}
+
 /// Why an attempt or a connected socket ended. Messages never include tokens,
 /// cookies or credential values.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -325,6 +404,9 @@ pub struct LiveSessionStatus {
     /// Effective authentication mode of the session. Changes to `Degraded` on
     /// a fallback and stays there.
     pub auth_mode: LiveAuthMode,
+    /// Why the session first degraded to anonymous; `None` while it has not
+    /// degraded. Sticky for the session; fixed non-secret category.
+    pub auth_degrade_reason: Option<LiveAuthDegradeReason>,
     /// Endpoint (raw `wss://` URL) of the current/last attempt, when one was
     /// chosen. `None` while a token is being fetched or before the first
     /// endpoint choice.
@@ -345,6 +427,8 @@ pub struct LiveSessionOutcome {
     pub stop_reason: LiveStopReason,
     /// Final authentication mode (may be `Degraded`).
     pub auth_mode: LiveAuthMode,
+    /// Why the session first degraded to anonymous; `None` if it never did.
+    pub auth_degrade_reason: Option<LiveAuthDegradeReason>,
     /// Final cumulative counters.
     pub stats: LiveSessionStats,
     /// Last error for `RetriesExhausted`/`Fatal`; `None` for a requested stop.
@@ -429,6 +513,11 @@ pub struct LiveSessionConfig {
     /// a credentials-fetched token falls back to anonymous once. Set to `false`
     /// to surface the failure under the retry policy instead.
     pub anonymous_fallback: bool,
+    /// Optional per-attempt credential refresher. Called at the start of every
+    /// attempt while the session is authenticated, uses `credentials` and has
+    /// no caller-supplied token. Without a refresher the configured
+    /// `credentials` are reused on every attempt.
+    pub credential_refresher: Option<LiveCredentialRefresher>,
     nav_url: String,
     danmu_info_url: String,
 }
@@ -446,6 +535,7 @@ impl LiveSessionConfig {
             identity: DanmakuIdentity::default(),
             credentials: None,
             anonymous_fallback: true,
+            credential_refresher: None,
             nav_url: NAV_URL.to_string(),
             danmu_info_url: DANMU_INFO_URL.to_string(),
         }
@@ -490,6 +580,18 @@ impl LiveSessionConfig {
     /// Enable or disable the one-time anonymous fallback. Defaults to enabled.
     pub fn with_anonymous_fallback(mut self, enabled: bool) -> Self {
         self.anonymous_fallback = enabled;
+        self
+    }
+
+    /// Supply a hook that re-leases account credentials at the start of every
+    /// connection attempt. It is only called while the session is still
+    /// authenticated, has configured `credentials` and no caller-supplied
+    /// token. Fresh credentials must be for the same uid as `credentials`;
+    /// otherwise the credentials are treated as unavailable and the session
+    /// degrades (or fails with `anonymous_fallback` disabled). The session's
+    /// buvid stays the one chosen at start.
+    pub fn with_credential_refresher(mut self, refresher: LiveCredentialRefresher) -> Self {
+        self.credential_refresher = Some(refresher);
         self
     }
 
@@ -675,12 +777,14 @@ impl DanmakuLiveSession {
         status.state = LiveSessionState::Stopped;
         status.last_error = Some(error.clone());
         let auth_mode = status.auth_mode;
+        let auth_degrade_reason = status.auth_degrade_reason;
         let stats = status.stats;
         drop(status);
         LiveSessionOutcome {
             room_id: self.room_id,
             stop_reason: LiveStopReason::Fatal,
             auth_mode,
+            auth_degrade_reason,
             stats,
             last_error: Some(error),
         }
@@ -818,6 +922,7 @@ impl LiveShared {
                 room_id,
                 state: LiveSessionState::Connecting,
                 auth_mode,
+                auth_degrade_reason: None,
                 endpoint: None,
                 last_error: None,
                 stats: LiveSessionStats::default(),
@@ -951,6 +1056,7 @@ struct LiveWorker {
     retention: RawRetention,
     session_buvid: String,
     auth_mode: LiveAuthMode,
+    auth_degrade_reason: Option<LiveAuthDegradeReason>,
     host_cursor: usize,
     had_failure: bool,
     attempts: u32,
@@ -983,6 +1089,7 @@ impl LiveWorker {
             retention,
             session_buvid,
             auth_mode,
+            auth_degrade_reason: None,
             host_cursor: 0,
             had_failure: false,
             attempts: 0,
@@ -1084,11 +1191,10 @@ impl LiveWorker {
                 && self.config.anonymous_fallback
                 && self.auth_mode == LiveAuthMode::Authenticated
             {
-                self.auth_mode = LiveAuthMode::Degraded;
+                self.degrade_auth(LiveAuthDegradeReason::AuthRejected);
                 self.had_failure = true;
                 let status_reason = reason.clone();
                 self.shared.update(|status| {
-                    status.auth_mode = LiveAuthMode::Degraded;
                     status.state = LiveSessionState::Reconnecting;
                     status.last_error = Some(status_reason);
                 });
@@ -1103,12 +1209,14 @@ impl LiveWorker {
 
     fn finish(mut self) -> LiveSessionOutcome {
         let auth_mode = self.auth_mode;
+        let auth_degrade_reason = self.auth_degrade_reason;
         let stop_reason = self.stop_reason;
         let final_error = self.final_error.take();
         let stats = {
             let mut status = self.shared.lock_status();
             status.state = LiveSessionState::Stopped;
             status.auth_mode = auth_mode;
+            status.auth_degrade_reason = auth_degrade_reason;
             status.last_error = final_error.clone();
             status.stats
         };
@@ -1116,6 +1224,7 @@ impl LiveWorker {
             room_id: self.config.capture.room_id,
             stop_reason,
             auth_mode,
+            auth_degrade_reason,
             stats,
             last_error: final_error,
         }
@@ -1145,9 +1254,19 @@ impl LiveWorker {
         }
     }
 
-    fn set_auth_mode(&mut self, mode: LiveAuthMode) {
-        self.auth_mode = mode;
-        self.shared.update(|status| status.auth_mode = mode);
+    /// Enter the sticky degraded mode. The first recorded reason wins; later
+    /// degrades cannot replace it (and the session never returns to
+    /// authenticated).
+    fn degrade_auth(&mut self, reason: LiveAuthDegradeReason) {
+        self.auth_mode = LiveAuthMode::Degraded;
+        if self.auth_degrade_reason.is_none() {
+            self.auth_degrade_reason = Some(reason);
+        }
+        let recorded = self.auth_degrade_reason;
+        self.shared.update(|status| {
+            status.auth_mode = LiveAuthMode::Degraded;
+            status.auth_degrade_reason = recorded;
+        });
     }
 
     /// Obtain the token/identity for one attempt. With a caller-supplied token
@@ -1170,15 +1289,39 @@ impl LiveWorker {
         }
 
         let mut used_credentials = false;
-        let credentials = if self.auth_mode == LiveAuthMode::Authenticated {
-            self.config.credentials.as_ref()
-        } else {
-            None
-        };
+        // Per-attempt re-lease. Only a still-authenticated session with
+        // configured credentials and no caller token (handled above) consults
+        // the refresher; without one the configured copy is reused.
+        let mut credentials: Option<DanmakuCredentials> = None;
+        if self.auth_mode == LiveAuthMode::Authenticated {
+            match (
+                self.config.credentials.as_ref(),
+                self.config.credential_refresher.as_ref(),
+            ) {
+                (Some(initial), Some(refresher)) => match refresher.refresh() {
+                    // Fail closed: a fresh lease must belong to the same
+                    // account uid as the session's original lease.
+                    Some(fresh) if fresh.uid() == initial.uid() => {
+                        credentials = Some(fresh);
+                    }
+                    _ => {
+                        if !self.config.anonymous_fallback {
+                            return Err(LiveDisconnectReason::Token(
+                                "account credential refresh unavailable for this attempt"
+                                    .to_owned(),
+                            ));
+                        }
+                        self.degrade_auth(LiveAuthDegradeReason::CredentialUnavailable);
+                    }
+                },
+                (Some(initial), None) => credentials = Some(initial.clone()),
+                (None, _) => {}
+            }
+        }
         if let Some(credentials) = credentials {
             match self
                 .token_source
-                .authenticated_danmu_token(room_id, credentials)
+                .authenticated_danmu_token(room_id, &credentials)
             {
                 Ok(token) => {
                     identity.uid = credentials.uid();
@@ -1189,7 +1332,7 @@ impl LiveWorker {
                 Err(error) if self.config.anonymous_fallback => {
                     // Degrade for the rest of this session: later attempts go
                     // straight to the anonymous token flow.
-                    self.set_auth_mode(LiveAuthMode::Degraded);
+                    self.degrade_auth(LiveAuthDegradeReason::TokenFetchFailed);
                     match self.token_source.anonymous_danmu_token(room_id) {
                         Ok(token) => {
                             identity.token = token.token().to_owned();
@@ -2768,6 +2911,639 @@ mod tests {
         assert!(!cookie.contains("refresh_token"), "{cookie}");
     }
 
+    /// Build account credentials with distinctive sentinel secrets for the
+    /// re-lease tests. None of these values may reach Debug output or errors.
+    fn lease_credentials(sessdata: &str, uid: u64, buvid3: &str) -> DanmakuCredentials {
+        DanmakuCredentials::from_cookie(format!(
+            "SESSDATA={sessdata}; DedeUserID={uid}; buvid3={buvid3}"
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn credential_refresher_debug_never_formats_its_callback() {
+        const SECRET: &str = "FIXTURE_REFRESHER_CAPTURED_SESSDATA_SECRET";
+        let captured = lease_credentials(SECRET, 12345, "FIXTURE-REFRESHER-BUVID3-infoc");
+        let refresher = LiveCredentialRefresher::new(move || Some(captured.clone()));
+        let rendered = format!("{refresher:?}");
+        assert_eq!(rendered, "<callback>");
+        assert!(!rendered.contains(SECRET), "{rendered}");
+    }
+
+    #[test]
+    fn refresher_supplies_a_fresh_cookie_for_the_next_attempt_and_refetches_the_token() {
+        const OLD_SESSDATA: &str = "FIXTURE_OLD_SESSDATA_SECRET";
+        const NEW_SESSDATA: &str = "FIXTURE_NEW_SESSDATA_SECRET";
+        let old_credentials =
+            lease_credentials(OLD_SESSDATA, 12345, "FIXTURE-OLD-BUVID3-infoc");
+        let new_credentials =
+            lease_credentials(NEW_SESSDATA, 12345, "FIXTURE-NEW-BUVID3-infoc");
+        let (address_a, server_a) = spawn_live_ws_server(1, |_, connection| {
+            let auth = connection.expect_auth();
+            assert_eq!(auth["uid"], 12345);
+            assert_eq!(auth["key"], "account-token-old");
+            assert_eq!(auth["buvid"], "FIXTURE-OLD-BUVID3-infoc");
+            connection.send_auth_reply(0);
+            connection.send_notification(&chat_json("lease one", 1, 1_767_000_000_000));
+            // Pong barrier, then a graceful close so the row is delivered
+            // before the reconnect.
+            connection.send_ping(b"one");
+            connection.wait_for_pong(b"one");
+            connection.send_close(1000);
+        });
+        let (address_b, server_b) = spawn_live_ws_server(1, |_, connection| {
+            let auth = connection.expect_auth();
+            assert_eq!(auth["uid"], 12345);
+            assert_eq!(auth["key"], "account-token-new");
+            // The session-stable buvid is not replaced by the refreshed buvid3.
+            assert_eq!(auth["buvid"], "FIXTURE-OLD-BUVID3-infoc");
+            connection.send_auth_reply(0);
+            connection.send_notification(&chat_json("lease two", 2, 1_767_000_001_000));
+            connection.wait_until_client_closes();
+        });
+        let http = spawn_http_server(move |request| {
+            if request.path.starts_with("/nav") {
+                NAV_JSON.to_string()
+            } else {
+                let cookie = request.header("Cookie").unwrap_or("");
+                if cookie.contains(OLD_SESSDATA) && !cookie.contains(NEW_SESSDATA) {
+                    test_token_body("account-token-old", address_a)
+                } else if cookie.contains(NEW_SESSDATA) {
+                    test_token_body("account-token-new", address_b)
+                } else {
+                    panic!("getDanmuInfo without one of the leased cookies: {cookie:?}")
+                }
+            }
+        });
+        let leases = Arc::new(AtomicU32::new(0));
+        let refresher_leases = Arc::clone(&leases);
+        let refresher_old = old_credentials.clone();
+        let refresher_new = new_credentials.clone();
+        let refresher = LiveCredentialRefresher::new(move || {
+            let call = refresher_leases.fetch_add(1, Ordering::SeqCst);
+            Some(if call == 0 {
+                refresher_old.clone()
+            } else {
+                refresher_new.clone()
+            })
+        });
+        let config = LiveSessionConfig::new(test_capture_options(false))
+            .with_retry(test_retry(Some(2)))
+            .with_timeouts(test_timeouts())
+            .with_endpoints(["wss://127.0.0.1:1/sub"])
+            .with_credentials(old_credentials)
+            .with_credential_refresher(refresher)
+            .with_api_urls(http.nav_url(), http.danmu_info_url());
+        let config_debug = format!("{config:?}");
+        assert!(config_debug.contains("<callback>"), "{config_debug}");
+        for secret in [
+            OLD_SESSDATA,
+            NEW_SESSDATA,
+            "FIXTURE-OLD-BUVID3-infoc",
+            "FIXTURE-NEW-BUVID3-infoc",
+            "account-token-old",
+            "account-token-new",
+        ] {
+            assert!(
+                !config_debug.contains(secret),
+                "LiveSessionConfig Debug leaked {secret}: {config_debug}"
+            );
+        }
+        let (session, receiver) =
+            DanmakuLiveSession::start_with_channel_inner(config, test_client_config())
+                .expect("live session starts");
+        let first = recv_event(&receiver, Duration::from_secs(15));
+        let second = recv_event(&receiver, Duration::from_secs(15));
+        assert_eq!(first.text(), Some("lease one"));
+        assert_eq!(second.text(), Some("lease two"));
+        assert_eq!(first.transport_epoch, 1);
+        assert_eq!(second.transport_epoch, 2);
+        wait_until(
+            || {
+                let status = session.status();
+                status.state == LiveSessionState::Connected
+                    && status.stats.successful_connections == 2
+            },
+            Duration::from_secs(15),
+            "the re-leased connection is authenticated",
+        );
+        let status = session.status();
+        assert_eq!(status.auth_mode, LiveAuthMode::Authenticated);
+        assert_eq!(status.auth_degrade_reason, None);
+        assert_eq!(status.stats.attempts, 2);
+        assert_eq!(status.stats.reconnects, 1);
+        let status_debug = format!("{status:?}");
+        for secret in [
+            OLD_SESSDATA,
+            NEW_SESSDATA,
+            "FIXTURE-OLD-BUVID3-infoc",
+            "FIXTURE-NEW-BUVID3-infoc",
+            "account-token-old",
+            "account-token-new",
+        ] {
+            assert!(
+                !status_debug.contains(secret),
+                "live status Debug leaked {secret}: {status_debug}"
+            );
+        }
+        session.stop();
+        let outcome = session.join();
+        server_a.join().expect("mock server A thread");
+        server_b.join().expect("mock server B thread");
+        assert_eq!(outcome.stop_reason, LiveStopReason::Requested);
+        assert_eq!(outcome.auth_mode, LiveAuthMode::Authenticated);
+        assert_eq!(outcome.auth_degrade_reason, None);
+        assert_eq!(outcome.stats.attempts, 2, "one re-lease per connection attempt");
+        let outcome_debug = format!("{outcome:?}");
+        for secret in [
+            OLD_SESSDATA,
+            NEW_SESSDATA,
+            "account-token-old",
+            "account-token-new",
+        ] {
+            assert!(
+                !outcome_debug.contains(secret),
+                "outcome Debug leaked {secret}: {outcome_debug}"
+            );
+        }
+        assert_eq!(leases.load(Ordering::SeqCst), 2);
+        let requests = http.requests();
+        let danmu: Vec<_> = requests
+            .iter()
+            .filter(|request| request.path.starts_with("/danmu"))
+            .collect();
+        assert_eq!(danmu.len(), 2, "every attempt fetches a fresh token");
+        let first_cookie = danmu[0].header("Cookie").expect("first attempt cookie");
+        assert!(
+            first_cookie.contains(&format!("SESSDATA={OLD_SESSDATA}")),
+            "{first_cookie}"
+        );
+        let second_cookie = danmu[1].header("Cookie").expect("second attempt cookie");
+        assert!(
+            second_cookie.contains(&format!("SESSDATA={NEW_SESSDATA}")),
+            "the reconnect must use the refreshed cookie: {second_cookie}"
+        );
+        assert!(
+            !second_cookie.contains(OLD_SESSDATA),
+            "the old SESSDATA must not be reused after the refresh: {second_cookie}"
+        );
+        assert!(second_cookie.contains("DedeUserID=12345"), "{second_cookie}");
+    }
+
+    #[test]
+    fn unavailable_refresher_degrades_without_consuming_a_retry_and_still_delivers_rows() {
+        const OLD_SESSDATA: &str = "FIXTURE_UNAVAILABLE_OLD_SESSDATA_SECRET";
+        let credentials = lease_credentials(OLD_SESSDATA, 12345, "FIXTURE-BUVID3-infoc");
+        let (address, server) = spawn_live_ws_server(1, |_, connection| {
+            let auth = connection.expect_auth();
+            assert_eq!(auth["uid"], 0, "an unavailable lease must never authenticate the account");
+            assert_eq!(auth["key"], "anonymous-token-value");
+            assert_eq!(auth["buvid"], "FIXTURE-BUVID3-infoc", "the session buvid is stable");
+            connection.send_auth_reply(0);
+            connection.send_notification(&chat_json("anonymous row", 7, 1_767_000_000_000));
+            connection.wait_until_client_closes();
+        });
+        let http = spawn_http_server(move |request| {
+            if request.path.starts_with("/nav") {
+                NAV_JSON.to_string()
+            } else if request.header("Cookie").is_some() {
+                test_token_body("stale-account-token", address)
+            } else {
+                test_token_body("anonymous-token-value", address)
+            }
+        });
+        let calls = Arc::new(AtomicU32::new(0));
+        let refresher_calls = Arc::clone(&calls);
+        let refresher = LiveCredentialRefresher::new(move || {
+            refresher_calls.fetch_add(1, Ordering::SeqCst);
+            None
+        });
+        // max_retries = 0: the degradation retry must not need budget.
+        let config = LiveSessionConfig::new(test_capture_options(false))
+            .with_retry(test_retry(Some(0)))
+            .with_timeouts(test_timeouts())
+            .with_endpoints(["wss://127.0.0.1:1/sub"])
+            .with_credentials(credentials)
+            .with_credential_refresher(refresher)
+            .with_api_urls(http.nav_url(), http.danmu_info_url());
+        let (session, receiver) =
+            DanmakuLiveSession::start_with_channel_inner(config, test_client_config())
+                .expect("live session starts");
+        let event = recv_event(&receiver, Duration::from_secs(15));
+        assert_eq!(event.text(), Some("anonymous row"));
+        wait_until(
+            || {
+                let status = session.status();
+                status.state == LiveSessionState::Connected && status.stats.events_delivered == 1
+            },
+            Duration::from_secs(15),
+            "the anonymous fallback row is delivered without a retry budget",
+        );
+        let status = session.status();
+        assert_eq!(status.auth_mode, LiveAuthMode::Degraded);
+        assert_eq!(
+            status.auth_degrade_reason,
+            Some(LiveAuthDegradeReason::CredentialUnavailable)
+        );
+        assert_eq!(status.stats.attempts, 1);
+        assert_eq!(status.stats.successful_connections, 1);
+        assert!(status.last_error.is_none());
+        session.stop();
+        let outcome = session.join();
+        server.join().expect("mock live server thread");
+        assert_eq!(outcome.stop_reason, LiveStopReason::Requested);
+        assert_eq!(outcome.auth_mode, LiveAuthMode::Degraded);
+        assert_eq!(
+            outcome.auth_degrade_reason,
+            Some(LiveAuthDegradeReason::CredentialUnavailable)
+        );
+        assert_eq!(outcome.stats.attempts, 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "the refresher is called once per attempt");
+        let requests = http.requests();
+        let danmu: Vec<_> = requests
+            .iter()
+            .filter(|request| request.path.starts_with("/danmu"))
+            .collect();
+        assert_eq!(danmu.len(), 1, "the stale credentials must not fetch a token");
+        assert!(
+            danmu[0].header("Cookie").is_none(),
+            "an unavailable lease must not send the old cookie"
+        );
+    }
+
+    #[test]
+    fn refresher_for_another_uid_is_unavailable_and_never_switches_accounts() {
+        const ORIGINAL: &str = "FIXTURE_ORIGINAL_UID_SESSDATA_SECRET";
+        const OTHER: &str = "FIXTURE_OTHER_UID_SESSDATA_SECRET";
+        let credentials = lease_credentials(ORIGINAL, 12345, "FIXTURE-BUVID3-infoc");
+        let (address, server) = spawn_live_ws_server(1, |_, connection| {
+            let auth = connection.expect_auth();
+            assert_eq!(auth["uid"], 0, "a different uid must never be used mid-session");
+            assert_eq!(auth["key"], "anonymous-token-value");
+            connection.send_auth_reply(0);
+            connection.send_notification(&chat_json(
+                "still the same session",
+                7,
+                1_767_000_000_000,
+            ));
+            connection.wait_until_client_closes();
+        });
+        let http = spawn_http_server(move |request| {
+            if request.path.starts_with("/nav") {
+                NAV_JSON.to_string()
+            } else if request.header("Cookie").is_some() {
+                test_token_body("other-account-token", address)
+            } else {
+                test_token_body("anonymous-token-value", address)
+            }
+        });
+        let calls = Arc::new(AtomicU32::new(0));
+        let refresher_calls = Arc::clone(&calls);
+        let other = lease_credentials(OTHER, 67890, "FIXTURE-OTHER-BUVID3-infoc");
+        let refresher = LiveCredentialRefresher::new(move || {
+            refresher_calls.fetch_add(1, Ordering::SeqCst);
+            Some(other.clone())
+        });
+        let config = LiveSessionConfig::new(test_capture_options(false))
+            .with_retry(test_retry(Some(0)))
+            .with_timeouts(test_timeouts())
+            .with_endpoints(["wss://127.0.0.1:1/sub"])
+            .with_credentials(credentials)
+            .with_credential_refresher(refresher)
+            .with_api_urls(http.nav_url(), http.danmu_info_url());
+        let (session, receiver) =
+            DanmakuLiveSession::start_with_channel_inner(config, test_client_config())
+                .expect("live session starts");
+        let event = recv_event(&receiver, Duration::from_secs(15));
+        assert_eq!(event.text(), Some("still the same session"));
+        wait_until(
+            || {
+                let status = session.status();
+                status.state == LiveSessionState::Connected && status.stats.events_delivered == 1
+            },
+            Duration::from_secs(15),
+            "the rejected account switch still yields anonymous rows",
+        );
+        let status = session.status();
+        assert_eq!(status.auth_mode, LiveAuthMode::Degraded);
+        assert_eq!(
+            status.auth_degrade_reason,
+            Some(LiveAuthDegradeReason::CredentialUnavailable)
+        );
+        session.stop();
+        let outcome = session.join();
+        server.join().expect("mock live server thread");
+        assert_eq!(outcome.stop_reason, LiveStopReason::Requested);
+        assert_eq!(outcome.auth_mode, LiveAuthMode::Degraded);
+        assert_eq!(
+            outcome.auth_degrade_reason,
+            Some(LiveAuthDegradeReason::CredentialUnavailable)
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        for request in http.requests() {
+            assert!(
+                !request.head.contains(OTHER),
+                "the other account's cookie must never be sent: {}",
+                request.head
+            );
+            assert!(
+                !request.head.contains("DedeUserID=67890"),
+                "the other account's uid must never be sent: {}",
+                request.head
+            );
+        }
+    }
+
+    #[test]
+    fn refresher_is_not_called_for_a_caller_token_or_without_credentials() {
+        let calls = Arc::new(AtomicU32::new(0));
+        let refresher_calls = Arc::clone(&calls);
+        let refresher = LiveCredentialRefresher::new(move || {
+            refresher_calls.fetch_add(1, Ordering::SeqCst);
+            None
+        });
+
+        // A caller-supplied token wins over both credentials and the refresher.
+        let (address, server) = spawn_live_ws_server(1, |_, connection| {
+            let auth = connection.expect_auth();
+            assert_eq!(auth["uid"], 12345);
+            assert_eq!(auth["key"], TEST_TOKEN);
+            connection.send_auth_reply(0);
+            connection.send_notification(&chat_json("caller token", 7, 1_767_000_000_000));
+            connection.wait_until_client_closes();
+        });
+        let endpoint = ws_endpoint(address);
+        let config = LiveSessionConfig::new(test_capture_options(false))
+            .with_retry(test_retry(Some(0)))
+            .with_timeouts(test_timeouts())
+            .with_endpoints([endpoint])
+            .with_identity(DanmakuIdentity::authenticated(12345, TEST_TOKEN))
+            .with_credentials(lease_credentials(
+                "FIXTURE_CALLER_TOKEN_IGNORED_SESSDATA",
+                12345,
+                "FIXTURE-CALLER-IGNORED-BUVID3-infoc",
+            ))
+            .with_credential_refresher(refresher.clone());
+        let (session, receiver) =
+            DanmakuLiveSession::start_with_channel_inner(config, test_client_config())
+                .expect("live session starts");
+        let event = recv_event(&receiver, Duration::from_secs(15));
+        assert_eq!(event.text(), Some("caller token"));
+        wait_until(
+            || session.status().state == LiveSessionState::Connected,
+            Duration::from_secs(15),
+            "caller-token connection",
+        );
+        session.stop();
+        let outcome = session.join();
+        server.join().expect("mock live server thread");
+        assert_eq!(outcome.auth_mode, LiveAuthMode::Authenticated);
+        assert_eq!(outcome.auth_degrade_reason, None);
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "caller token must skip the refresher");
+
+        // Anonymous session with a refresher but no configured credentials.
+        let (address, server) = spawn_live_ws_server(1, |_, connection| {
+            let auth = connection.expect_auth();
+            assert_eq!(auth["uid"], 0);
+            assert_eq!(auth["key"], TEST_TOKEN);
+            connection.send_auth_reply(0);
+            connection.send_notification(&chat_json(
+                "anonymous without credentials",
+                7,
+                1_767_000_000_000,
+            ));
+            connection.wait_until_client_closes();
+        });
+        let http = spawn_http_server(move |request| {
+            if request.path.starts_with("/nav") {
+                NAV_JSON.to_string()
+            } else {
+                test_token_body(TEST_TOKEN, address)
+            }
+        });
+        let config = LiveSessionConfig::new(test_capture_options(false))
+            .with_retry(test_retry(Some(0)))
+            .with_timeouts(test_timeouts())
+            .with_endpoints(["wss://127.0.0.1:1/sub"])
+            .with_credential_refresher(refresher)
+            .with_api_urls(http.nav_url(), http.danmu_info_url());
+        let (session, receiver) =
+            DanmakuLiveSession::start_with_channel_inner(config, test_client_config())
+                .expect("live session starts");
+        let event = recv_event(&receiver, Duration::from_secs(15));
+        assert_eq!(event.text(), Some("anonymous without credentials"));
+        wait_until(
+            || session.status().state == LiveSessionState::Connected,
+            Duration::from_secs(15),
+            "anonymous connection without credentials",
+        );
+        session.stop();
+        let outcome = session.join();
+        server.join().expect("mock live server thread");
+        assert_eq!(outcome.auth_mode, LiveAuthMode::Anonymous);
+        assert_eq!(outcome.auth_degrade_reason, None);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "no credentials means nothing to re-lease"
+        );
+        assert!(
+            http.requests()
+                .iter()
+                .all(|request| request.header("Cookie").is_none()),
+            "anonymous requests never carry a Cookie"
+        );
+    }
+
+    #[test]
+    fn token_fetch_failure_records_its_reason_and_never_calls_the_refresher_after_degrading() {
+        const OLD_SESSDATA: &str = "FIXTURE_TOKEN_FAIL_OLD_SESSDATA_SECRET";
+        let credentials = lease_credentials(OLD_SESSDATA, 12345, "FIXTURE-BUVID3-infoc");
+        let (address, server) = spawn_live_ws_server(2, |index, connection| {
+            let auth = connection.expect_auth();
+            assert_eq!(auth["uid"], 0);
+            assert_eq!(
+                auth["key"],
+                if index == 0 {
+                    "anonymous-token-one"
+                } else {
+                    "anonymous-token-two"
+                }
+            );
+            connection.send_auth_reply(0);
+            connection.send_notification(&chat_json(
+                if index == 0 {
+                    "after token failure"
+                } else {
+                    "degraded reconnect"
+                },
+                7 + index as u64,
+                1_767_000_000_000,
+            ));
+            if index == 0 {
+                // Pong barrier then a graceful close so the row is processed
+                // before the reconnect attempt.
+                connection.send_ping(b"one");
+                connection.wait_for_pong(b"one");
+                connection.send_close(1000);
+            } else {
+                connection.wait_until_client_closes();
+            }
+        });
+        let mut anonymous_calls = 0u32;
+        let http = spawn_http_server(move |request| {
+            if request.path.starts_with("/nav") {
+                NAV_JSON.to_string()
+            } else if request.header("Cookie").is_some() {
+                r#"{"code":-352,"message":"risk control","data":null}"#.to_string()
+            } else {
+                let token = if anonymous_calls == 0 {
+                    "anonymous-token-one"
+                } else {
+                    "anonymous-token-two"
+                };
+                anonymous_calls = anonymous_calls.saturating_add(1);
+                test_token_body(token, address)
+            }
+        });
+        let calls = Arc::new(AtomicU32::new(0));
+        let refresher_calls = Arc::clone(&calls);
+        let fresh = credentials.clone();
+        let refresher = LiveCredentialRefresher::new(move || {
+            refresher_calls.fetch_add(1, Ordering::SeqCst);
+            Some(fresh.clone())
+        });
+        let config = LiveSessionConfig::new(test_capture_options(false))
+            .with_retry(test_retry(Some(2)))
+            .with_timeouts(test_timeouts())
+            .with_endpoints(["wss://127.0.0.1:1/sub"])
+            .with_credentials(credentials)
+            .with_credential_refresher(refresher)
+            .with_api_urls(http.nav_url(), http.danmu_info_url());
+        let (session, receiver) =
+            DanmakuLiveSession::start_with_channel_inner(config, test_client_config())
+                .expect("live session starts");
+        let first = recv_event(&receiver, Duration::from_secs(15));
+        let second = recv_event(&receiver, Duration::from_secs(15));
+        assert_eq!(first.text(), Some("after token failure"));
+        assert_eq!(second.text(), Some("degraded reconnect"));
+        wait_until(
+            || {
+                let status = session.status();
+                status.state == LiveSessionState::Connected
+                    && status.stats.successful_connections == 2
+                    && status.stats.events_delivered == 2
+            },
+            Duration::from_secs(15),
+            "the degraded session reconnects anonymously",
+        );
+        let status = session.status();
+        assert_eq!(status.auth_mode, LiveAuthMode::Degraded);
+        assert_eq!(
+            status.auth_degrade_reason,
+            Some(LiveAuthDegradeReason::TokenFetchFailed)
+        );
+        assert_eq!(status.stats.attempts, 2);
+        assert_eq!(status.stats.successful_connections, 2);
+        session.stop();
+        let outcome = session.join();
+        server.join().expect("mock live server thread");
+        assert_eq!(outcome.stop_reason, LiveStopReason::Requested);
+        assert_eq!(outcome.auth_mode, LiveAuthMode::Degraded);
+        assert_eq!(
+            outcome.auth_degrade_reason,
+            Some(LiveAuthDegradeReason::TokenFetchFailed)
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "the refresher must not run again after the session degraded"
+        );
+        let requests = http.requests();
+        let danmu: Vec<_> = requests
+            .iter()
+            .filter(|request| request.path.starts_with("/danmu"))
+            .collect();
+        assert_eq!(danmu.len(), 3);
+        assert!(danmu[0].header("Cookie").is_some());
+        assert!(
+            danmu[1].header("Cookie").is_none(),
+            "after degradation the token request is anonymous"
+        );
+        assert!(
+            danmu[2].header("Cookie").is_none(),
+            "a reconnect after degradation must not re-lease credentials"
+        );
+    }
+
+    #[test]
+    fn unavailable_refresher_with_fallback_disabled_fails_closed_without_leaking_secrets() {
+        const ORIGINAL: &str = "FIXTURE_FALLBACK_OFF_OLD_SESSDATA_SECRET";
+        const OTHER: &str = "FIXTURE_FALLBACK_OFF_OTHER_SESSDATA_SECRET";
+        let credentials = lease_credentials(ORIGINAL, 12345, "FIXTURE-OLD-BUVID3-infoc");
+        let calls = Arc::new(AtomicU32::new(0));
+        let refresher_calls = Arc::clone(&calls);
+        let other = lease_credentials(OTHER, 67890, "FIXTURE-OTHER-BUVID3-infoc");
+        let refresher = LiveCredentialRefresher::new(move || {
+            refresher_calls.fetch_add(1, Ordering::SeqCst);
+            Some(other.clone())
+        });
+        let http = spawn_http_server(|_| {
+            r#"{"code":-500,"message":"unexpected token request","data":null}"#.to_string()
+        });
+        let config = LiveSessionConfig::new(test_capture_options(false))
+            .with_retry(test_retry(Some(1)))
+            .with_timeouts(test_timeouts())
+            .with_endpoints(["wss://127.0.0.1:1/sub"])
+            .with_credentials(credentials)
+            .with_credential_refresher(refresher)
+            .with_anonymous_fallback(false)
+            .with_api_urls(http.nav_url(), http.danmu_info_url());
+        let session = DanmakuLiveSession::start_inner(config, |_| {}, test_client_config())
+            .expect("live session starts");
+        wait_until(
+            || {
+                let status = session.status();
+                status.state == LiveSessionState::Stopped && status.stats.attempts == 2
+            },
+            Duration::from_secs(10),
+            "both attempts fail closed without fallback",
+        );
+        let outcome = session.join();
+        assert_eq!(outcome.stop_reason, LiveStopReason::RetriesExhausted);
+        assert_eq!(
+            outcome.auth_mode,
+            LiveAuthMode::Authenticated,
+            "without fallback there is no degradation"
+        );
+        assert_eq!(outcome.auth_degrade_reason, None);
+        assert_eq!(outcome.stats.attempts, 2);
+        assert_eq!(outcome.stats.successful_connections, 0);
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "each attempt re-leases");
+        match &outcome.last_error {
+            Some(LiveDisconnectReason::Token(message)) => {
+                assert_eq!(message, "account credential refresh unavailable for this attempt");
+            }
+            other => panic!("expected a token error, got {other:?}"),
+        }
+        let rendered = format!("{outcome:?}");
+        for secret in [
+            ORIGINAL,
+            OTHER,
+            "FIXTURE-OLD-BUVID3-infoc",
+            "FIXTURE-OTHER-BUVID3-infoc",
+        ] {
+            assert!(
+                !rendered.contains(secret),
+                "outcome Debug leaked {secret}: {rendered}"
+            );
+        }
+        assert!(
+            http.requests().is_empty(),
+            "unavailable credentials must never reach the token API"
+        );
+    }
+
     #[test]
     fn rejected_account_token_degrades_once_to_anonymous() {
         let credentials = DanmakuCredentials::from_cookie(
@@ -2828,6 +3604,10 @@ mod tests {
         );
         let status = session.status();
         assert_eq!(status.auth_mode, LiveAuthMode::Degraded);
+        assert_eq!(
+            status.auth_degrade_reason,
+            Some(LiveAuthDegradeReason::AuthRejected)
+        );
         assert_eq!(status.stats.attempts, 2);
         assert_eq!(status.stats.successful_connections, 1);
         assert_eq!(status.stats.reconnects, 0);
@@ -2838,6 +3618,10 @@ mod tests {
         let outcome = session.join();
         assert_eq!(outcome.stop_reason, LiveStopReason::Requested);
         assert_eq!(outcome.auth_mode, LiveAuthMode::Degraded);
+        assert_eq!(
+            outcome.auth_degrade_reason,
+            Some(LiveAuthDegradeReason::AuthRejected)
+        );
         assert!(outcome.last_error.is_none());
         server.join().expect("mock live server thread");
 

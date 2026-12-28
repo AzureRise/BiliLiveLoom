@@ -169,8 +169,13 @@
 //! close/EOF/timeout/malformed reply after the auth packet was sent but before
 //! any `AUTH_REPLY` for a credentials-fetched token, reported as
 //! [`LiveAuthMode::Degraded`] (a close after a successful reply reconnects
-//! normally). A caller-supplied token is used unchanged and the caller owns its
-//! refresh. Calling [`DanmakuLiveSession::stop`] is non-blocking and interrupts
+//! normally). A host-provided [`LiveCredentialRefresher`]
+//! (`with_credential_refresher`) may re-lease account credentials at the start
+//! of every attempt while the session is still authenticated; credentials for a
+//! different uid are rejected and a missing lease degrades or fails closed. The
+//! first degrade reason is exposed as [`LiveAuthDegradeReason`] on the status
+//! and outcome. A caller-supplied token is used unchanged and the caller owns
+//! its refresh. Calling [`DanmakuLiveSession::stop`] is non-blocking and interrupts
 //! socket read/backoff promptly; an in-progress TCP connect or token HTTP
 //! request waits for its configured timeout, and an OS DNS lookup is not
 //! cancellable, so `join`/`Drop` can wait for those bounds. See the crate README
@@ -207,11 +212,15 @@
 //!   never persisted and redacted from `Debug`. If token acquisition fails and
 //!   `anonymous_fallback` is enabled (the default), the attempt falls back to
 //!   the anonymous token flow and [`LiveAuthMode::Degraded`] is reported.
+//! * an optional [`LiveCredentialRefresher`] (`with_credential_refresher`) that
+//!   re-leases the account cookie at the start of each attempt. The host keeps
+//!   ownership of where credentials come from; the crate only enforces that a
+//!   refreshed lease stays on the session's original uid and degrades (or
+//!   fails) when it is unavailable.
 //!
 //! Tokens are included only in auth requests and are redacted from `Debug`
-//! output. The token/account lease itself (refresh, revocation, choosing the
-//! account) remains the host's responsibility; the core backend currently
-//! uses anonymous access only.
+//! output. Choosing and loading the account lease, and deciding when a refresh
+//! is available, remain the host's responsibility.
 //!
 //! # Example
 //!
@@ -271,9 +280,9 @@ mod xml;
 
 pub use auth::{DanmakuCredentials, generate_buvid3};
 pub use live_session::{
-    DanmakuLiveSession, LiveAuthMode, LiveDisconnectReason, LiveSessionConfig, LiveSessionError,
-    LiveSessionOutcome, LiveSessionState, LiveSessionStats, LiveSessionStatus, LiveStopReason,
-    host_tick_ms,
+    DanmakuLiveSession, LiveAuthDegradeReason, LiveAuthMode, LiveCredentialRefresher,
+    LiveDisconnectReason, LiveSessionConfig, LiveSessionError, LiveSessionOutcome,
+    LiveSessionState, LiveSessionStats, LiveSessionStatus, LiveStopReason, host_tick_ms,
 };
 pub use actor::DanmakuSegmentActor;
 pub use config::{
