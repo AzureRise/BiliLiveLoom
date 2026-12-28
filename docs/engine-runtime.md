@@ -169,7 +169,11 @@ Phase-0 measurements are in `experiments/phase0-media/REPORT.md`:
   tag at EOF. It classifies keyframes from FLV container bits only (no NALU
   parsing), replays the latest video/audio config prefix (plus Enhanced colour
   metadata) in every part, and writes a fixed 1024-byte `onMetaData`
-  placeholder patched at close.
+  placeholder patched at close. The reserve is validated against the encoder's
+  worst case (both codec ids present), and the placeholder is built before the
+  part file is created so a metadata failure leaves no partial part. Enhanced
+  frame type 4 is treated as inter, not a split anchor (FFmpeg does not emit it
+  for these streams; an unknown frame type never opens an undecodable part).
 * mesio's `-d` is keyframe-granular; `-m` is not a hard size cap. Its emitted
   names must be predictable by enumerating the configured template, not by
   parsing localized logs.
@@ -218,35 +222,76 @@ Phase-0 measurements are in `experiments/phase0-media/REPORT.md`:
   streams). It is keyframe-granular and therefore not a hard per-file cap; a
   non-final part is at least the threshold and can overshoot by one GOP plus
   the rotating keyframe tag. For TS/MKV/MP4 the threshold is measured on the
-  hidden intermediate FLV (`<dir>/.loom-split/<session>/<base>_partNNN.flv`);
-  the published container size differs (TS usually ~15% larger, MP4/MKV
-  slightly smaller). Final names are `<base>_partNNN.<ext>` for FFmpeg/mesio
-  and `<base>_PARTnnn.flv` for the embedded engine. Non-FLV parts are remuxed
-  with `-map 0:v? -map 0:a? -c copy` (MP4 gets `-movflags +faststart`) to a
-  hidden temp file and published no-clobber; the intermediate is removed after
-  success or failure. AV1 → MPEG-TS stays rejected before spawn. Manual cut is
-  not available for FFmpeg/mesio Size.
+  hidden intermediate FLV under the effective records root
+  (`<records root>/.loom-split/<session>/<base>_partNNN.flv`), not under the
+  name-rule output parent: the default `{owner}/{year}-...` rule would
+  otherwise hide the session in `<records root>/<owner>/.loom-split/` where a
+  root-level cleanup scan cannot see it. The published container size differs
+  (TS usually ~15% larger, MP4/MKV slightly smaller). Final names are
+  `<base>_partNNN.<ext>` for FFmpeg/mesio and `<base>_PARTnnn.flv` for the
+  embedded engine. Non-FLV parts are remuxed with
+  `-map 0:v? -map 0:a? -c copy` (MP4 gets `-movflags +faststart`) to a hidden
+  temp inside the private session directory, then published no-clobber; the
+  intermediate is removed after success or failure and the session directory
+  (including any temp left by a killed remux) is removed when the worker
+  drains. AV1 → MPEG-TS stays rejected before spawn. Manual cut is not
+  available for FFmpeg/mesio Size.
 * Size supervisor integration: each part opens a video `MediaFile` row at its
-  first media tag (with `segment_index`, real open wall time and a callback
-  anchor for the same-base danmaku XML binding), emits
-  `recording.output.opened`, and closes the row/binding only on the final
-  outcome (after the per-part remux for non-FLV). A failed remux marks that
-  part's row Failed, closes its binding as NoMedia (no XML file remains), adds
-  an attempt warning and keeps recording the remaining parts. Empty/zero-media
-  streams produce no rows, events or XML. Reap treats a Size runtime as
-  finished only when the child exited and the splitter pipeline finished; the
-  supervisor finish path waits for that drain. Stop/cancel kill or `q` the
-  child, wait a bounded time for the final part (which may remux), and fall
-  back to `stop_incomplete` with rows left to recovery on timeout.
+  first media tag with `segment_index` and a callback-grade anchor. The
+  splitter reports the wall time of the part's relative PTS 0 (callback time
+  minus the output timestamp of the first announced media tag): for the first
+  video part that is earlier than the keyframe callback by any pre-rolled
+  audio, and the same time is stored as the row `opened_at` and used for the
+  same-base XML anchor. Row duration and the closed event use the splitter's
+  media duration (`Closed.duration_ms`), not wall-clock open/close; wall time
+  is only the fallback where no media timeline exists. A closed part's final
+  path is re-stat'ed on every observation: the actual length is used for
+  events/`PartSummary`, and a gone/empty/non-file final marks the row Missing
+  (even if it was already Closed), invalidates a Sealed binding and its XML
+  row in the same store transaction (the XML file is retained for manual
+  recovery) and reports the loss once without creating a new close event.
+  The row/binding otherwise closes only on the final outcome (after per-part
+  remux for non-FLV). A failed remux marks that part's row Failed, closes its
+  binding as NoMedia (no XML file remains), adds an attempt warning and keeps
+  recording the remaining parts. Empty/zero-media streams produce no rows,
+  events or XML. Reap treats a Size runtime as finished only when the child
+  exited and the splitter pipeline finished; the supervisor finish path waits
+  for that drain.
+* Size stop/cancel/shutdown: the child is killed or asked to quit, then the
+  splitter is given a bounded synchronous drain (15 s for stop, 10 s for a
+  cancelled start, shared 3 s + drain for shutdown). If the pipeline is still
+  running at the deadline, the attempt, LiveSession and all its open rows are
+  deliberately left non-terminal and the pipeline is handed to a background
+  completion thread that owns it until the snapshot finishes (final remux
+  included), then runs the normal final registration and attempt finish.
+  Completion waits at most 390 s (the current remux plus the bounded queue
+  of 3 × 120 s `REMUX_TIMEOUT` and margin); beyond that the non-terminal rows
+  are left for startup recovery and the pipeline is detached. No path closes
+  or fails rows from incomplete files on a drain timeout. While a deferred
+  pipeline owns its session, the session-bound danmaku runtime is kept alive
+  (stopped by the completion finish path) so the final part's XML can still
+  seal; a real process exit leaves those sessions/runtimes to startup
+  recovery instead of failing the bindings early.
 * Size recovery: FLV targets write final part files directly, so an open part
   at crash time is a valid partial FLV that recovers as a Closed/partial row
   (placeholder metadata duration may be 0). Non-FLV targets have no final file
   for an open or queued part at crash time: that row recovers as Missing; crash
   salvage of a leftover intermediate is not implemented. On supervisor start
-  (only while no runtime/reservation is active, at most once per process)
-  leftover `.loom-split/<session>/` intermediate trees under the global and
-  every room's effective records directory are deleted; final FLV/TS/MKV/MP4
-  parts are never touched.
+  (only while no supervisor runtime, start reservation, stopping/shutdown
+  window or registered splitter pipeline — including one detached for
+  background completion — is unfinished) the records tree is scanned
+  (bounded depth/entries, symlinks/junctions not followed, never descending
+  into a hidden tree) for `.loom-split` directories. This finds both the
+  current root-level `<records root>/.loom-split/<session>/` sessions and
+  legacy `<output parent>/.loom-split/<session>/` trees under name-rule
+  subdirectories such as the default `<records root>/<owner>/`. Only
+  UUID-named session directories are deleted (intermediates and remux temps
+  inside them); files and non-session directories are never touched, so a
+  user name rule containing a literal `.loom-split` component keeps its
+  finals. The once-per-process flag is set only after an actual pass: a call
+  skipped by any guard (for example the first supervisor start while a manual
+  Size recording is active) does not consume it, and a later start retries.
+  Final FLV/TS/MKV/MP4 parts are never touched.
 * Size capability routing: embedded Size is native; FFmpeg and mesio Size are
   native through the host splitter; an embedded-preferred room that falls back
   to FFmpeg keeps Size (no degraded-segmentation warning); mesio requests that

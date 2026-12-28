@@ -12,6 +12,17 @@ both true. Implemented in `flv_split.rs` (pure splitter), `split_recording.rs`
 and the desktop Size hints. See the Round 1 commit and `docs/engine-runtime.md`
 §5 for the exact contract and recovery behavior.
 
+Post-review corrections (the original design text below is kept as history):
+intermediates and remux temps now live directly under
+`<records root>/.loom-split/<session>/` (startup cleanup also walks
+name-rule/owner subdirectories for legacy sessions and only removes UUID
+session directories); part `opened_at`/XML anchors use the splitter's media
+start (including pre-roll); row/event durations use the splitter media
+duration; closed finals are re-stat'ed and a lost final marks the row Missing;
+and a stop/cancel/shutdown drain timeout no longer finalizes the attempt or
+its open rows — a background completion path owns the pipeline until it
+finishes. `docs/engine-runtime.md` §5 is authoritative for these details.
+
 The original design text follows. Size rotation used to work only for the
 embedded BililiveRecorder engine; explicit FFmpeg/mesio Size requests failed
 before start and an embedded Size attempt that fell back to FFmpeg degraded to
