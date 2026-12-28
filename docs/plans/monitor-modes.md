@@ -1,7 +1,9 @@
 # Per-room monitor modes and attempt configuration snapshots — design
 
-Status (2026-12-28): design task `task-13`; **Phase 1 + Phase 2 implemented**
-in commit `9ba8e77` on `feat/monitor-modes` (merged on main). Evidence below is
+Status (2026-12-29): design task `task-13`; **Phase 1 + Phase 2 implemented**
+in commit `9ba8e77` on `feat/monitor-modes` (merged on main); **Phase 3
+hardening items shipped** on `feat/monitor-phase3` (see the Implementation
+record below). Evidence below is
 from main around `4eed736` (session-bound danmaku merged, legacy LiveStore
 removal and legacy danmaku removal in progress); line numbers may have shifted
 after those merges. Remaining gaps are listed at the end under "Implementation
@@ -191,8 +193,12 @@ record_retry_immediately, only_audio, custom_host, danmaku_enabled`.
   再自动录制；手动开始、重新开播或重新开启自动监控后恢复。" Buttons 继续录制 /
   停止录制; remove-dialog unchanged.
 * Monitor tab: 自动监控 / 手动监控 / 监控已停, suffix `· 本场已跳过`; Off rooms show
-  未监控; buttons unchanged. Room config sheet has **no mode field** (decision 3);
-  only update session-scoped snapshot hints. Dashboard may show mode label.
+  未监控; buttons unchanged. Room config sheet has a **监控方式** block
+  (Phase 3): it shows the room's authoritative mode, edits a local draft, and
+  saves through a separate `set_room_monitor_mode` call only when the draft
+  differs from the mode captured at open time (never via `RoomOverrides`).
+  The override fields keep their session-scoped snapshot hints. Dashboard may
+  show mode label.
 * Attempts tab: show config snapshot summary from `attempt.config` (e.g.
   `配置快照：FFmpeg · MKV · 按时间 120 分钟 · 画质 10000 · 仅音频否 · 弹幕否 ·
   保存到 <dir>`; fallback shows inherited snapshot; old attempts show
@@ -260,9 +266,11 @@ record_retry_immediately, only_audio, custom_host, danmaku_enabled`.
    fallback gating (decision 8) + rewrite tests; attempts-tab snapshot line;
    README/settings/room hints.
 3. **Phase 3 (hardening):** merge barrier/skip cleanup if `ffmpeg-rooms.json` is
-   removed by unified storage; optional "监控方式" block in the room config
-   sheet via a separate `set_room_monitor_mode` call (not overrides); optional
-   `Settings.default_room_monitor_mode` at add time; diagnostics/screenshots.
+   removed by unified storage; "监控方式" block in the room config sheet via a
+   separate `set_room_monitor_mode` call (not overrides) — **shipped**;
+   `Settings.default_room_monitor_mode` at add time — **deliberately not
+   added** (decision 3); diagnostics/screenshots — **shipped** (dedicated
+   HTTPS→HTTP fresh-snapshot test, regenerated screenshots).
 
 ## Implementation record (commit `9ba8e77`)
 
@@ -284,8 +292,27 @@ tick/Off/Manual/skip/in-flight cancellation/restart/retry/snapshot immutability
 tests, desktop form/projection tests. Full workspace was green on the branch
 (core 411, desktop 9+9) before the later size/auth merges.
 
-Still open: HTTPS→HTTP fresh-snapshot path has no dedicated backend test;
-history tab still shows video rows only; mode selection is not in the room
-config sheet by design; no global default mode; per-room mode is not available
-via the overrides JSON (explicit Backend API only). Screenshot files in
-`docs/screenshots` must be regenerated after merge for the new UI.
+Phase 3 hardening on `feat/monitor-phase3`: the room config sheet now has a
+**监控方式** three-way block (自动监控 / 手动监控 / 停止监控) showing the
+authoritative mode from the recorder snapshot (store fallback) and saving a
+local draft through the separate `set_room_monitor_mode(room_id, mode)` call
+only when it differs from the mode captured when the sheet opened. Overrides
+are saved only when changed; a failed overrides save keeps the sheet open with
+both drafts, and a failed mode save after a successful overrides save keeps
+the sheet open with an error that says the other configuration was saved.
+Cancel discards. The add-room switch still chooses the initial Auto/Manual
+mode (no global default change). Dedicated backend test
+`https_http_retry_snapshots_fresh_settings_and_keeps_parent_snapshot` drives
+the tick's HTTPS→HTTP retry start with a TLS-failure log seam: the retry
+attempt's `config` has the new `save_cover`/format/segment/quality/records_dir
+while the parent attempt keeps its frozen snapshot, and a room switched to
+Manual at retry time gets no retry attempt. Screenshot fixtures include the
+config-sheet mode draft, and the screenshots in `docs/screenshots` were
+regenerated after Phase 2a.
+
+Deliberate non-goals / still open: no `Settings::default_room_monitor_mode`
+and no global default mode (decision 3 — a global default change must not
+silently re-enable recording; the add-room switch only seeds the initial
+Auto/Manual mode); per-room mode is not part of the `RoomOverrides` JSON and
+is available only through the explicit Backend API and UI; the history tab
+still shows video rows only.
