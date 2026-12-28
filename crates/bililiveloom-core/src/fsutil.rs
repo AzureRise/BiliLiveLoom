@@ -115,6 +115,18 @@ pub fn write_json<T: Serialize + ?Sized>(path: &Path, value: &T) -> io::Result<(
     write_atomic(path, &text)
 }
 
+/// Keep a timestamped copy of a file that could not be parsed beside the
+/// original, so user data is never silently destroyed. Returns the backup path
+/// when the copy succeeded. The original file is left untouched.
+pub fn backup_corrupt_file(path: &Path) -> Option<PathBuf> {
+    let backup = path.with_extension(format!(
+        "{}corrupt-{}",
+        path.extension().and_then(|e| e.to_str()).map(|e| format!("{e}.")).unwrap_or_default(),
+        chrono::Utc::now().format("%Y%m%d-%H%M%S")
+    ));
+    fs::copy(path, &backup).ok().map(|_| backup)
+}
+
 /// Load JSON. Missing or corrupt files yield `default`; a corrupt file is kept
 /// beside the original with a timestamp so user data is never silently destroyed.
 pub fn read_json_or_default<T: DeserializeOwned + Default>(path: &Path) -> T {
@@ -124,12 +136,7 @@ pub fn read_json_or_default<T: DeserializeOwned + Default>(path: &Path) -> T {
     match serde_json::from_str(&text) {
         Ok(value) => value,
         Err(_) => {
-            let backup = path.with_extension(format!(
-                "{}corrupt-{}",
-                path.extension().and_then(|e| e.to_str()).map(|e| format!("{e}.")).unwrap_or_default(),
-                chrono::Utc::now().format("%Y%m%d-%H%M%S")
-            ));
-            let _ = fs::copy(path, backup);
+            let _ = backup_corrupt_file(path);
             T::default()
         }
     }

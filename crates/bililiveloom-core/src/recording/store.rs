@@ -294,6 +294,11 @@ pub struct RecordingStore {
     pub schema_version: u32,
     /// One-time gate for importing the active engine's legacy room file.
     pub legacy_rooms_imported: bool,
+    /// One-time gate for the removed legacy `live.json` history import. Set
+    /// only by [`super::legacy_live::import_legacy_live`] (or when `live.json`
+    /// is absent) in the same store write as the imported rows. Older store
+    /// files omit it and deserialize as `false`.
+    pub legacy_live_imported: bool,
     pub rooms: Vec<Room>,
     pub sessions: Vec<LiveSession>,
     pub attempts: Vec<RecordingAttempt>,
@@ -315,6 +320,7 @@ impl Default for RecordingStore {
         Self {
             schema_version: SCHEMA_VERSION,
             legacy_rooms_imported: false,
+            legacy_live_imported: false,
             rooms: Vec::new(),
             sessions: Vec::new(),
             attempts: Vec::new(),
@@ -427,6 +433,11 @@ impl RecordingStore {
         if let Some(marker) = object.get("legacy_rooms_imported") {
             if !marker.is_boolean() {
                 return Err(invalid_store(path, "legacy_rooms_imported 必须是布尔值"));
+            }
+        }
+        if let Some(marker) = object.get("legacy_live_imported") {
+            if !marker.is_boolean() {
+                return Err(invalid_store(path, "legacy_live_imported 必须是布尔值"));
             }
         }
 

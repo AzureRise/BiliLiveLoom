@@ -32,6 +32,7 @@ pub mod tasks;
 pub mod tools;
 pub mod webhook;
 pub mod webhook_events;
+pub mod webhook_ledger;
 pub mod webdav;
 
 pub use backend::{Backend, default_data_dir, validate_settings};

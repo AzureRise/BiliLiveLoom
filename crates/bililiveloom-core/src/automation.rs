@@ -2,9 +2,8 @@
 
 use crate::fsutil::unique_path;
 use crate::models::{
-    AudioCodec, AutomationRule, BurnSpec, DanmakuOptions, EncodeOptions, Encoder, LiveStore,
-    RuleAction, Settings, SyncSpec, TaskSpec, TranscodeSpec, UploadSpec, WebhookEvent,
-    extension_lower,
+    AudioCodec, AutomationRule, BurnSpec, DanmakuOptions, EncodeOptions, Encoder, RuleAction,
+    Settings, SyncSpec, TaskSpec, TranscodeSpec, UploadSpec, WebhookEvent, extension_lower,
 };
 use serde_json::Value;
 use std::path::Component;
@@ -360,132 +359,6 @@ impl RuleAction {
     }
 }
 
-/// Rebuild session/file history from an accepted event. Pure with respect to
-/// disk; mutates only the supplied store.
-pub fn apply_event_to_live_store(store: &mut LiveStore, event: &WebhookEvent, records_dir: &Path) {
-    use crate::models::{LiveSession, RecordedFile};
-    let room_id = event.room_id.unwrap_or(0);
-    if room_id == 0 && event.event_type != "FileClosed" {
-        return;
-    }
-    if event.event_type == "StreamEnded" {
-        for session in store
-            .sessions
-            .iter_mut()
-            .filter(|s| s.room_id == room_id && s.active)
-        {
-            session.active = false;
-            session.ended_at = event.occurred_at.or(Some(event.received_at));
-            session.updated_at = event.received_at;
-            for file in &mut session.files {
-                if file.status == "recording" {
-                    file.status = "closed".into();
-                    file.closed_at.get_or_insert(event.received_at);
-                }
-            }
-        }
-        return;
-    }
-    let session_key = event
-        .session_id
-        .clone()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| format!("room-{room_id}-{}", session_day(event)));
-    let now = event.received_at;
-    let existing_index = store.sessions.iter().position(|s| s.id == session_key);
-    let idx = match existing_index {
-        Some(i) => i,
-        None => {
-            // A new session for the same room closes any stale active session.
-            for s in store.sessions.iter_mut().filter(|s| s.room_id == room_id && s.active) {
-                s.active = false;
-                s.ended_at.get_or_insert(event.occurred_at.unwrap_or(now));
-                s.updated_at = now;
-            }
-            store.sessions.push(LiveSession {
-                id: session_key.clone(),
-                room_id,
-                room_name: if event.room_name.trim().is_empty() { format!("直播间 {room_id}") } else { event.room_name.clone() },
-                title: event.title.clone(),
-                started_at: event.occurred_at.or(Some(now)),
-                ended_at: None,
-                files: Vec::new(),
-                active: true,
-                updated_at: now,
-            });
-            store.sessions.len() - 1
-        }
-    };
-    let session = &mut store.sessions[idx];
-    if !event.room_name.trim().is_empty() {
-        session.room_name = event.room_name.clone();
-    }
-    if !event.title.trim().is_empty() {
-        session.title = event.title.clone();
-    }
-    session.updated_at = now;
-    match event.event_type.as_str() {
-        "SessionStarted" | "StreamStarted" => {
-            session.active = true;
-            session.started_at = session.started_at.or(event.occurred_at).or(Some(now));
-            session.ended_at = None;
-        }
-        "SessionEnded" => {
-            session.active = false;
-            session.ended_at = event.occurred_at.or(Some(now));
-            for f in &mut session.files {
-                if f.status == "recording" {
-                    f.status = "closed".into();
-                    f.closed_at.get_or_insert(now);
-                }
-            }
-        }
-        "FileOpening" | "FileClosed" | "recording.failed" | "recording.stalled" => {
-            if let Some(relative) = event.relative_path.clone() {
-                let full = event_file_path(event, records_dir)
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| relative.clone());
-                let status = match event.event_type.as_str() {
-                    "FileClosed" => "closed",
-                    "recording.failed" => "failed",
-                    _ => "recording",
-                };
-                if let Some(file) = session.files.iter_mut().find(|f| f.relative_path == relative) {
-                    file.status = status.into();
-                    if let Some(size) = event.file_size {
-                        file.size_bytes = size;
-                    }
-                    if let Some(duration) = event.duration_seconds {
-                        file.duration_seconds = Some(duration);
-                    }
-                    if event.event_type == "FileClosed" || event.event_type == "recording.failed" {
-                        file.closed_at = event.occurred_at.or(Some(now));
-                    }
-                } else {
-                    session.files.push(RecordedFile {
-                        relative_path: relative,
-                        full_path: full.clone(),
-                        size_bytes: event.file_size.unwrap_or(0),
-                        duration_seconds: event.duration_seconds,
-                        opened_at: if event.event_type == "FileOpening" { event.occurred_at.or(Some(now)) } else { None },
-                        closed_at: if matches!(event.event_type.as_str(), "FileClosed" | "recording.failed") { event.occurred_at.or(Some(now)) } else { None },
-                        status: status.into(),
-                    });
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
-fn session_day(event: &WebhookEvent) -> String {
-    event
-        .occurred_at
-        .unwrap_or(event.received_at)
-        .format("%Y%m%d")
-        .to_string()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -640,32 +513,6 @@ mod tests {
         assert_eq!(spec.title, "晚安电台");
         assert_eq!(spec.tid, 171);
         let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn events_aggregate_into_session_with_files_and_final_state() {
-        let rec = Path::new("C:/rec");
-        let mut store = LiveStore::default();
-        let mut opening = event("5440/recording.mp4");
-        opening.event_type = "FileOpening".into();
-        opening.raw_type = "recording.output.opened".into();
-        apply_event_to_live_store(&mut store, &opening, rec);
-        assert_eq!(store.sessions.len(), 1);
-        assert_eq!(store.sessions[0].files.len(), 1);
-        assert_eq!(store.sessions[0].files[0].status, "recording");
-        let mut closed = opening.clone();
-        closed.event_type = "FileClosed".into();
-        apply_event_to_live_store(&mut store, &closed, rec);
-        assert_eq!(store.sessions[0].files.len(), 1);
-        assert_eq!(store.sessions[0].files[0].status, "closed");
-        assert_eq!(store.sessions[0].files[0].size_bytes, 1234);
-        let mut ended = event("");
-        ended.event_type = "StreamEnded".into();
-        ended.relative_path = None;
-        ended.session_id = None;
-        apply_event_to_live_store(&mut store, &ended, rec);
-        assert!(!store.sessions[0].active);
-        assert!(store.sessions[0].ended_at.is_some());
     }
 
     #[test]

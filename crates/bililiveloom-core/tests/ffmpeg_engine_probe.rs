@@ -70,7 +70,16 @@ fn probe_ffmpeg_engine_real_recording() {
     }
     for f in &files { println!("FILE {} size={:?}", f.display(), std::fs::metadata(f).map(|m| m.len())); }
     let snap = backend.snapshot();
-    println!("events={:?} sessions={:?}", snap.live.events.iter().map(|e| (e.event_type.clone(), e.room_id, e.relative_path.clone(), e.file_size)).collect::<Vec<_>>(), snap.live.sessions.len());
+    println!(
+        "recording sessions={} attempts={} media={:?}",
+        snap.recording.sessions.len(),
+        snap.recording.attempts.len(),
+        snap.recording
+            .media_files
+            .iter()
+            .map(|media| (media.id.clone(), media.state, media.size_bytes, media.relative_path.clone()))
+            .collect::<Vec<_>>()
+    );
     if let Some(ffprobe) = std::env::var("BLT_FFPROBE").ok().filter(|s| !s.is_empty()) {
         for f in &files { println!("PROBE {:?}", bililiveloom_core::media::probe_media(Path::new(&ffprobe), f).map(|i| (i.duration_seconds, i.width, i.height, i.video_codec, i.audio_codec))); }
     }

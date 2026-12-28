@@ -5,7 +5,9 @@ use crate::pages;
 use crate::theme;
 use crate::widgets;
 use bililiveloom_core::models::*;
-use bililiveloom_core::recording::{AttemptState, EngineKind, MediaFileState};
+use bililiveloom_core::recording::{
+    history, AttemptState, EngineKind, LiveSession, MediaFileState, RecordingStore,
+};
 use cpui::{IconName, Style, Ui};
 
 enum LiveAct {
@@ -35,11 +37,10 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
     }
     let recorder = app.snapshot.recorder.clone();
     let infos = app.snapshot.room_cache.clone();
-    let sessions = {
-        let mut s = app.snapshot.live.sessions.clone();
-        s.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-        s
-    };
+    // History is projected from the recording domain store only; the removed
+    // legacy live.json aggregation is not consulted.
+    let recording_store = app.snapshot.recording.clone();
+    let sessions = history::history_sessions(&recording_store);
     if app.live.selected_session.is_none()
         || !sessions.iter().any(|s| Some(&s.id) == app.live.selected_session.as_ref())
     {
@@ -48,7 +49,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
     let selected_session = sessions
         .iter()
         .find(|s| Some(&s.id) == app.live.selected_session.as_ref())
-        .cloned();
+        .copied();
     let mut act = LiveAct::None;
 
     pages::page_scroll(ui, |ui| {
@@ -64,8 +65,8 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
         });
 
         match app.live.tab {
-            LiveTab::Rooms => rooms_tab(ui, app, &recorder, &infos, &sessions, &mut act),
-            LiveTab::History => history_tab(ui, &sessions, selected_session.as_ref(), &mut act),
+            LiveTab::Rooms => rooms_tab(ui, app, &recorder, &infos, &recording_store, &mut act),
+            LiveTab::History => history_tab(ui, &recording_store, &sessions, selected_session, &mut act),
             LiveTab::Attempts => attempts_tab(ui, app, &mut act),
             LiveTab::Monitor => monitor_tab(ui, &recorder, &infos, &mut act),
         }
@@ -149,7 +150,7 @@ fn rooms_tab(
     app: &mut DesktopApp,
     recorder: &RecorderCached,
     infos: &[(u32, LiveRoomInfo)],
-    sessions: &[LiveSession],
+    store: &RecordingStore,
     act: &mut LiveAct,
 ) {
     let t = ui.theme();
@@ -268,10 +269,7 @@ fn rooms_tab(
                 .filter(|s| !s.is_empty())
                 .or_else(|| room.parent_area_name.clone().filter(|s| !s.is_empty()))
                 .unwrap_or_default();
-            let last_record = sessions
-                .iter()
-                .filter(|s| s.room_id == room.room_id)
-                .max_by_key(|s| s.updated_at)
+            let last_record = history::latest_session_for_room(store, room.room_id)
                 .map(|s| format!("上次录制：{}", widgets::ago(s.updated_at)))
                 .unwrap_or_else(|| "上次录制：暂无".into());
             let danmaku_active = danmaku_active_rooms.contains(&room.room_id);
@@ -447,7 +445,8 @@ fn rooms_tab(
 
 fn history_tab(
     ui: &mut Ui<'_>,
-    sessions: &[LiveSession],
+    store: &RecordingStore,
+    sessions: &[&LiveSession],
     selected: Option<&LiveSession>,
     act: &mut LiveAct,
 ) {
@@ -457,7 +456,7 @@ fn history_tab(
                 ui,
                 IconName::History,
                 "还没有直播记录",
-                "录制开始、打开输出文件、文件完成与直播结束时，WebHook 事件会按场次聚合到这里。也可以先在“自动化 → WebHook 事件”查看收到的原始事件。",
+                "这里显示录制存储中的场次与视频文件：本机 FFmpeg、mesio 与内嵌录播姬的录制，以及外部录播姬通过 WebHook 上报的记录。DDTV / oneLiveRec 等其他 WebHook 事件只用于幂等去重与自动化，不会出现在这里；升级前旧版 live.json 的场次会一次性导入。",
                 None,
             );
         });
@@ -469,18 +468,19 @@ fn history_tab(
             for session in sessions.iter().take(80) {
                 let is_selected = selected.is_some_and(|s| s.id == session.id);
                 let title = if session.title.trim().is_empty() { "（无标题）" } else { session.title.as_str() };
+                let totals = history::session_totals(store, session);
                 widgets::action_card(ui, is_selected, |ui| {
                     ui.row().w_fill().gap(6).items_center().children(|ui| {
                         ui.text(if session.room_name.trim().is_empty() { format!("直播间 {}", session.room_id) } else { session.room_name.clone() }).font_medium().w_fill().truncate();
-                        if session.active {
-                            widgets::badge(ui, "进行中", widgets::Tone::Live);
+                        if session.state != bililiveloom_core::recording::LiveSessionState::Ended {
+                            widgets::badge(ui, history::session_state_label(session.state), session_state_tone(session.state));
                         }
                         if ui.button(if is_selected { "当前" } else { "查看" }).small().ghost().clicked() {
                             *act = LiveAct::OpenSession(session.id.clone());
                         }
                     });
                     ui.text(title).text_sm().muted().truncate();
-                    ui.text(format!("{} 个文件 · {} · {}", session.files.len(), human_size(session.total_bytes()), widgets::ago(session.updated_at))).text_sm().muted();
+                    ui.text(format!("{} 个文件 · {} · {}", totals.videos, human_size(totals.bytes), widgets::ago(session.updated_at))).text_sm().muted();
                 });
             }
         });
@@ -490,63 +490,71 @@ fn history_tab(
                 widgets::hint(ui, "选择左侧一个场次查看文件。");
                 return;
             };
+            let totals = history::session_totals(store, session);
+            let attempts = history::session_attempt_count(store, session);
             widgets::card(ui, |ui| {
                 ui.row().w_fill().items_start().gap(10).children(|ui| {
                     ui.column().w_fill().gap(4).children(|ui| {
                         ui.heading(if session.title.trim().is_empty() { "（无标题直播）" } else { session.title.as_str() });
                         ui.text(format!("{} · 直播间 {}", session.room_name, session.room_id)).text_sm().muted();
                     });
-                    if session.active {
-                        widgets::badge(ui, "进行中", widgets::Tone::Live);
-                    } else {
-                        widgets::badge(ui, "已结束", widgets::Tone::Neutral);
-                    }
+                    widgets::badge(ui, history::session_state_label(session.state), session_state_tone(session.state));
                 });
                 ui.row().w_fill().gap(20).children(|ui| {
-                    widgets::stat_cell(ui, "文件", session.files.len(), "", None);
+                    widgets::stat_cell(ui, "文件", totals.videos, "", None);
                     widgets::stat_divider(ui);
-                    widgets::stat_cell(ui, "体积", human_size(session.total_bytes()), "", None);
+                    widgets::stat_cell(ui, "体积", human_size(totals.bytes), "", None);
                     widgets::stat_divider(ui);
-                    widgets::stat_cell(ui, "媒体时长", human_duration(session.total_duration()), "", None);
+                    widgets::stat_cell(ui, "媒体时长", human_duration(totals.duration_seconds), "", None);
                     widgets::stat_divider(ui);
-                    widgets::stat_cell(ui, "开始", session.started_at.map(widgets::short_time).unwrap_or_else(|| "—".into()), "", None);
+                    widgets::stat_cell(ui, "开始", widgets::short_time(session.started_at), "", None);
                 });
+                if attempts > 1 {
+                    widgets::hint(ui, format!("这个场次包含 {attempts} 次录制尝试，下面按时间列出所有尝试产生的视频文件。"));
+                }
             });
-            for file in &session.files {
-                let ext = extension_lower(&file.full_path);
+            let videos = history::session_video_media(store, session);
+            if videos.is_empty() {
+                widgets::hint(ui, "这个场次没有视频文件记录。");
+            }
+            for file in videos {
+                let ext = extension_lower(&file.path);
                 let is_video = bililiveloom_core::media::VIDEO_EXTENSIONS.contains(&ext.as_str());
-                let exists = std::path::Path::new(&file.full_path).is_file();
+                let exists = std::path::Path::new(&file.path).is_file();
                 widgets::card(ui, |ui| {
                     ui.row().w_fill().gap(10).items_start().children(|ui| {
                         ui.column().w_fill().gap(3).children(|ui| {
                             ui.row().gap(8).items_center().children(|ui| {
-                                ui.text(file.relative_path.clone()).font_medium().truncate();
-                                match file.status.as_str() {
-                                    "recording" => widgets::badge(ui, "写入中", widgets::Tone::Live),
-                                    "failed" => widgets::badge(ui, "写入失败", widgets::Tone::Danger),
-                                    _ => widgets::badge(ui, "已关闭", widgets::Tone::Success),
-                                }
-                                if !exists {
+                                ui.text(if file.relative_path.trim().is_empty() { file.path.clone() } else { file.relative_path.clone() }).font_medium().truncate();
+                                let tone = match file.state {
+                                    MediaFileState::Closed => widgets::Tone::Success,
+                                    MediaFileState::Failed => widgets::Tone::Danger,
+                                    MediaFileState::Missing => widgets::Tone::Warning,
+                                    MediaFileState::Opening | MediaFileState::Writing => widgets::Tone::Live,
+                                    MediaFileState::Finalizing => widgets::Tone::Warning,
+                                };
+                                widgets::badge(ui, history::media_state_label(file.state), tone);
+                                if file.state != MediaFileState::Missing && !exists {
                                     widgets::badge(ui, "盘上未找到", widgets::Tone::Warning);
                                 }
                             });
-                            ui.text(file.full_path.clone()).text_sm().mono().muted().truncate();
+                            ui.text(file.path.clone()).text_sm().mono().muted().truncate();
                             ui.text(format!("{} · {}", human_size(file.size_bytes), file.duration_seconds.map(human_duration).unwrap_or_else(|| "时长未知".into()))).text_sm().muted();
                         });
                         ui.flow().gap(6).children(|ui| {
                             if ui.button("打开位置").icon(IconName::FolderOpen).outline().small().disabled(!exists).clicked() {
-                                *act = LiveAct::OpenPath(file.full_path.clone());
+                                *act = LiveAct::OpenPath(file.path.clone());
                             }
                             if is_video && exists {
                                 if ui.button("压制成片").icon(IconName::Film).primary().small().clicked() {
-                                    let sub = find_subtitle_for(&file.full_path);
-                                    *act = LiveAct::CreateFrom { video: file.full_path.clone(), subtitle: sub };
+                                    let sub = find_subtitle_for(&file.path);
+                                    *act = LiveAct::CreateFrom { video: file.path.clone(), subtitle: sub };
                                 }
                                 if ui.button("转码").icon(IconName::Refresh).outline().small().clicked() {
-                                    *act = LiveAct::ToolFrom(ToolsTab::Transcode, file.full_path.clone());
+                                    *act = LiveAct::ToolFrom(ToolsTab::Transcode, file.path.clone());
                                 }
                                 if ui.button("上传").icon(IconName::Upload).outline().small().clicked() {
-                                    *act = LiveAct::UploadFrom(file.full_path.clone());
+                                    *act = LiveAct::UploadFrom(file.path.clone());
                                 }
                             }
                         });
@@ -555,6 +563,14 @@ fn history_tab(
             }
         });
     });
+}
+
+fn session_state_tone(state: bililiveloom_core::recording::LiveSessionState) -> widgets::Tone {
+    match state {
+        bililiveloom_core::recording::LiveSessionState::Live => widgets::Tone::Live,
+        bililiveloom_core::recording::LiveSessionState::Ending => widgets::Tone::Warning,
+        bililiveloom_core::recording::LiveSessionState::Ended => widgets::Tone::Neutral,
+    }
 }
 
 fn attempts_tab(ui: &mut Ui<'_>, app: &mut DesktopApp, act: &mut LiveAct) {

@@ -1,0 +1,312 @@
+{
+  "sessions": [
+    {
+      "id": "ended-session",
+      "room_id": 5440,
+      "room_name": "阿岚的测试频道",
+      "title": "已结束的直播",
+      "started_at": "2026-12-20T12:00:00Z",
+      "ended_at": "2026-12-20T14:00:00Z",
+      "active": false,
+      "updated_at": "2026-12-20T14:00:00Z",
+      "files": [
+        {
+          "relative_path": "5440\\ended_1.flv",
+          "full_path": "C:\\rec\\5440\\ended_1.flv",
+          "size_bytes": 1000,
+          "duration_seconds": 60.5,
+          "opened_at": "2026-12-20T12:00:00Z",
+          "closed_at": "2026-12-20T13:00:00Z",
+          "status": "closed"
+        },
+        {
+          "relative_path": "5440\\ended_2.flv",
+          "full_path": "C:\\rec\\5440\\ended_2.flv",
+          "size_bytes": 2000,
+          "duration_seconds": 59.5,
+          "opened_at": "2026-12-20T13:00:00Z",
+          "closed_at": "2026-12-20T14:00:00Z",
+          "status": "closed"
+        }
+      ]
+    },
+    {
+      "id": "active-session",
+      "room_id": 6000,
+      "room_name": "正在直播的主播",
+      "title": "旧版本认为仍在进行的直播",
+      "started_at": "2026-12-26T10:00:00Z",
+      "ended_at": null,
+      "active": true,
+      "updated_at": "2026-12-26T12:00:00Z",
+      "files": [
+        {
+          "relative_path": "6000\\open.flv",
+          "full_path": "C:\\rec\\6000\\open.flv",
+          "size_bytes": 4096,
+          "duration_seconds": null,
+          "opened_at": "2026-12-26T11:00:00Z",
+          "closed_at": null,
+          "status": "recording"
+        },
+        {
+          "relative_path": "6000\\zero.flv",
+          "full_path": "C:\\rec\\6000\\zero.flv",
+          "size_bytes": 0,
+          "duration_seconds": null,
+          "opened_at": "2026-12-26T11:10:00Z",
+          "closed_at": "2026-12-26T11:20:00Z",
+          "status": "closed"
+        },
+        {
+          "relative_path": "6000\\good.flv",
+          "full_path": "C:\\rec\\6000\\good.flv",
+          "size_bytes": 777,
+          "duration_seconds": 12.0,
+          "opened_at": "2026-12-26T11:30:00Z",
+          "closed_at": "2026-12-26T11:50:00Z",
+          "status": "closed"
+        }
+      ]
+    },
+    {
+      "id": "ddtv-5440-20261226",
+      "room_id": 5441,
+      "room_name": "",
+      "title": "",
+      "started_at": "2026-12-26T12:00:00Z",
+      "ended_at": null,
+      "active": true,
+      "updated_at": "2026-12-26T12:10:00Z",
+      "files": [
+        {
+          "relative_path": "D:\\DDTV\\录播\\5440\\2026-12-26_12-00-00_original_fix.mp4",
+          "full_path": "D:\\DDTV\\录播\\5440\\2026-12-26_12-00-00_original_fix.mp4",
+          "size_bytes": 9000,
+          "duration_seconds": 10.0,
+          "opened_at": "2026-12-26T12:00:00Z",
+          "closed_at": "2026-12-26T12:10:00Z",
+          "status": "closed"
+        }
+      ]
+    },
+    {
+      "id": "",
+      "room_id": 7000,
+      "room_name": "匿名场次",
+      "title": "空 id",
+      "started_at": "2026-12-21T00:00:00Z",
+      "ended_at": "2026-12-21T01:00:00Z",
+      "active": false,
+      "updated_at": "2026-12-21T01:00:00Z",
+      "files": [
+        {
+          "relative_path": "7000\\anon.flv",
+          "full_path": "C:\\rec\\7000\\anon.flv",
+          "size_bytes": 10,
+          "status": "closed"
+        }
+      ]
+    },
+    {
+      "id": "duplicate",
+      "room_id": 7001,
+      "room_name": "重名场次一",
+      "title": "重名 id 一",
+      "started_at": "2026-12-22T00:00:00Z",
+      "ended_at": "2026-12-22T01:00:00Z",
+      "active": false,
+      "updated_at": "2026-12-22T01:00:00Z",
+      "files": [
+        {
+          "relative_path": "7001\\dup-a.flv",
+          "full_path": "C:\\rec\\7001\\dup-a.flv",
+          "size_bytes": 11,
+          "status": "closed"
+        }
+      ]
+    },
+    {
+      "id": "duplicate",
+      "room_id": 7002,
+      "room_name": "重名场次二",
+      "title": "重名 id 二",
+      "started_at": "2026-12-23T00:00:00Z",
+      "ended_at": "2026-12-23T01:00:00Z",
+      "active": false,
+      "updated_at": "2026-12-23T01:00:00Z",
+      "files": [
+        {
+          "relative_path": "7002\\dup-b.flv",
+          "full_path": "C:\\rec\\7002\\dup-b.flv",
+          "size_bytes": 12,
+          "status": "closed"
+        }
+      ]
+    },
+    {
+      "id": "bad-room",
+      "room_id": 0,
+      "room_name": "没有直播间号",
+      "title": "坏行",
+      "started_at": "2026-12-24T00:00:00Z",
+      "ended_at": "2026-12-24T01:00:00Z",
+      "active": false,
+      "updated_at": "2026-12-24T01:00:00Z",
+      "files": [
+        {
+          "relative_path": "0\\bad.flv",
+          "full_path": "C:\\rec\\0\\bad.flv",
+          "size_bytes": 1,
+          "status": "closed"
+        }
+      ]
+    },
+    {
+      "id": "empty-session",
+      "room_id": 7003,
+      "room_name": "没有文件",
+      "title": "空场次",
+      "started_at": "2026-12-24T00:00:00Z",
+      "ended_at": "2026-12-24T01:00:00Z",
+      "active": false,
+      "updated_at": "2026-12-24T01:00:00Z",
+      "files": []
+    },
+    {
+      "id": "bad-files",
+      "room_id": 7004,
+      "room_name": "路径缺失",
+      "title": "坏文件行",
+      "started_at": "2026-12-24T00:00:00Z",
+      "ended_at": "2026-12-24T01:00:00Z",
+      "active": false,
+      "updated_at": "2026-12-24T01:00:00Z",
+      "files": [
+        {
+          "relative_path": "",
+          "full_path": "",
+          "size_bytes": 5,
+          "status": "closed"
+        }
+      ]
+    },
+    {
+      "id": "failed-session",
+      "room_id": 7005,
+      "room_name": "写入失败",
+      "title": "失败文件",
+      "started_at": "2026-12-25T00:00:00Z",
+      "ended_at": "2026-12-25T01:00:00Z",
+      "active": false,
+      "updated_at": "2026-12-25T01:00:00Z",
+      "files": [
+        {
+          "relative_path": "7005\\broken.flv",
+          "full_path": "C:\\rec\\7005\\broken.flv",
+          "size_bytes": 5,
+          "closed_at": "2026-12-25T00:30:00Z",
+          "status": "failed"
+        }
+      ]
+    },
+    {
+      "id": "dedupe-session",
+      "room_id": 5440,
+      "room_name": "与领域历史重名",
+      "title": "去重",
+      "started_at": "2026-12-26T13:00:00Z",
+      "ended_at": "2026-12-26T14:00:00Z",
+      "active": false,
+      "updated_at": "2026-12-26T14:00:00Z",
+      "files": [
+        {
+          "relative_path": "5440\\existing.flv",
+          "full_path": "C:/rec/5440/existing.flv",
+          "size_bytes": 50,
+          "closed_at": "2026-12-26T13:30:00Z",
+          "status": "closed"
+        },
+        {
+          "relative_path": "5440\\new.flv",
+          "full_path": "C:\\rec\\5440\\new.flv",
+          "size_bytes": 60,
+          "closed_at": "2026-12-26T14:00:00Z",
+          "status": "closed"
+        }
+      ]
+    },
+    {
+      "id": "existing-only",
+      "room_id": 5440,
+      "room_name": "全部重复",
+      "title": "去重后没有新文件",
+      "started_at": "2026-12-27T00:00:00Z",
+      "ended_at": "2026-12-27T01:00:00Z",
+      "active": false,
+      "updated_at": "2026-12-27T01:00:00Z",
+      "files": [
+        {
+          "relative_path": "5440\\existing.flv",
+          "full_path": "C:/rec/5440/existing.flv",
+          "size_bytes": 50,
+          "closed_at": "2026-12-27T00:30:00Z",
+          "status": "closed"
+        }
+      ]
+    }
+  ],
+  "events": [
+    {
+      "id": "old-event-closed",
+      "event_type": "FileClosed",
+      "raw_type": "recording.output.closed",
+      "occurred_at": "2026-12-20T13:00:00Z",
+      "received_at": "2026-12-20T14:00:00Z",
+      "room_id": 5440,
+      "room_name": "阿岚的测试频道",
+      "title": "已结束的直播",
+      "session_id": "ended-session",
+      "relative_path": "5440\\ended_1.flv",
+      "absolute_path": null,
+      "records_root": null,
+      "file_size": 1000,
+      "duration_seconds": 60.5,
+      "raw": {"type": "recording.output.closed", "secret": "raw-secret-payload", "data": {"RelativePath": "5440\\ended_1.flv"}}
+    },
+    {
+      "id": "old-event-opening",
+      "event_type": "FileOpening",
+      "raw_type": "recording.output.opened",
+      "occurred_at": "2026-12-26T11:59:00Z",
+      "received_at": "2026-12-26T11:59:00Z",
+      "room_id": 6000,
+      "room_name": "正在直播的主播",
+      "title": "旧版本认为仍在进行的直播",
+      "session_id": "active-session",
+      "relative_path": "6000\\open.flv",
+      "absolute_path": null,
+      "records_root": null,
+      "file_size": null,
+      "duration_seconds": null,
+      "raw": "opaque raw payload that the ledger must never persist"
+    },
+    {
+      "id": "",
+      "event_type": "FileClosed",
+      "raw_type": "recording.output.closed",
+      "occurred_at": null,
+      "received_at": "2026-12-26T11:59:00Z",
+      "room_id": 6000,
+      "room_name": "正在直播的主播",
+      "title": "空事件 id",
+      "session_id": "active-session",
+      "relative_path": "6000\\good.flv",
+      "absolute_path": null,
+      "records_root": null,
+      "file_size": 777,
+      "duration_seconds": 12.0,
+      "raw": {"type": "recording.output.closed"}
+    }
+  ]
+}

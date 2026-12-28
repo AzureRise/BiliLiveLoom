@@ -615,8 +615,30 @@ fn real_managed_recorder_webhook_and_automation_loop() {
     let snap = backend.snapshot();
     assert_eq!(snap.tasks.len(), task_count_before, "duplicate webhook created a new task");
     assert_eq!(snap.automation.runs.iter().filter(|r| r.rule_id == rule.id).count(), 1);
-    assert_eq!(snap.live.events.iter().filter(|e| e.id == "e2e-file-closed-1").count(), 1);
-    assert!(snap.live.sessions.iter().any(|s| s.room_id == 5440 && s.files.iter().any(|f| f.status == "closed")));
+    // The BililiveRecorder event lands in the unified recording store (the
+    // legacy live store is gone): exactly one video media row for the closed
+    // file, not duplicated by the replay.
+    assert_eq!(
+        snap.recording
+            .media_files
+            .iter()
+            .filter(|media| {
+                media.relative_path == "recording.mp4"
+                    && media.kind == bililiveloom_core::recording::MediaFileKind::Video
+            })
+            .count(),
+        1,
+        "the event and its replay must produce exactly one video media row"
+    );
+    assert!(snap
+        .recording
+        .sessions
+        .iter()
+        .any(|session| session.room_id == 5440 && session.media_files.len() == 1));
+    // Idempotency is durable as a bounded, metadata-only ledger file; the
+    // removed live.json store must not be written any more.
+    assert!(root.join("webhook-ledger.json").is_file(), "idempotency ledger must be persisted");
+    assert!(!root.join("live.json").exists(), "legacy live.json must no longer be written");
 
     // Stop/restart lifecycle and removal. Rooms live in the shared managed pool.
     let stopped = backend.stop_recorder();

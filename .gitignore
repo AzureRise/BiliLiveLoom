@@ -25,7 +25,14 @@ presets.json
 automation.json
 inbox.json
 subscriptions.json
+# Legacy live.json is read once at startup and then archived as live.legacy-*.json.
 live.json
+live.legacy-*.json
+# WebHook idempotency ledger and unified recording store (runtime data when
+# the data directory is the repo root). Anchored so the Rust `recording/`
+# source modules are not ignored.
+webhook-ledger.json
+/recording/
 cookies.json
 *.pem
 *.key

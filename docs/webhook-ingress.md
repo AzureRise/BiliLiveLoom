@@ -1,6 +1,6 @@
 # WebHook 入站适配
 
-BiliLiveLoom 的 WebHook 接收器只监听回环地址 `127.0.0.1`（默认端口 `23572`，可在「自动化 → WebHook 事件」修改），用于把外部录播工具的事件接入内存与持久化的直播事件账本（`live.events`）、场次聚合和自动化规则。本文档说明各入站路由接受的负载、DDTV / oneLiveRec 的合成事件语义、时间与路径近似，以及它们分别进入哪些存储。
+BiliLiveLoom 的 WebHook 接收器只监听回环地址 `127.0.0.1`（默认端口 `23572`，可在「自动化 → WebHook 事件」修改），用于把外部录播工具的事件接入幂等账本（`webhook-ledger.json`，仅元数据）、EventHub 与自动化规则。旧版 `live.json` 的事件账本与场次聚合已移除；BililiveRecorder 事件仍会映射到统一录制存储（直播录制页的历史与统计来源），升级前的旧 `live.json` 场次会被一次性导入该存储。本文档说明各入站路由接受的负载、DDTV / oneLiveRec 的合成事件语义、时间与路径近似，以及它们分别进入哪些存储。
 
 ## 路由一览
 
@@ -18,9 +18,9 @@ BiliLiveLoom 的 WebHook 接收器只监听回环地址 `127.0.0.1`（默认端�
 其它行为沿用原有接收器：
 
 - 非 `POST` 请求返回 405；未知路径返回 404；非法 JSON 或规范化校验失败返回 400，响应体为 `{"ok":false,"error":"…"}`。
-- 请求体上限 2 MiB；每个事件的 `raw` 字段保留原始 JSON（同一请求合成两个事件时两者都保存同一份原始负载，因此不会超过该上限）。DDTV 的弹幕文件路径（`DanmuFile`）不单独提取，仍可从 `raw` 读取。
+- 请求体上限 2 MiB；每个事件的 `raw` 字段在内存中保留原始 JSON，供 EventHub 订阅者与（解除暂停后的）自动化使用；同一请求合成两个事件时两者都持有同一份原始负载。`raw`、标题、房间名与文件路径都不会写入 `webhook-ledger.json`。DDTV 的弹幕文件路径（`DanmuFile`）不单独提取，仍可从内存事件的 `raw` 读取。
 - 成功返回 200 与 `{"ok":true,"message":"…"}`。原有的单事件提供方仍返回 `事件已接收` / `重复事件，已幂等忽略` / `命中 WebHook 黑名单，已忽略`；DDTV / oneLiveRec 的两事件请求返回汇总，例如 `已接收 2 个事件（FileOpening、FileClosed）`，重投时返回 `重复事件，已幂等忽略（2 个：FileOpening、FileClosed）`。
-- 单个请求的事件按 `FileOpening` → `FileClosed` 顺序依次走既有逐事件管线；每个事件各自做黑名单与幂等检查、写入账本并发布到 EventHub。校验在任何入库之前完成；如果进程在写入第一个事件之后、第二个事件之前中断，重投时第一个事件会被判重、第二个事件继续入库（返回 `已接收 1 个事件（FileClosed）；1 个重复事件已幂等忽略（FileOpening）`）。`persist_live` 的磁盘写入失败沿用现有契约，记录为后台警告，不回滚内存账本。
+- 单个请求的事件按 `FileOpening` → `FileClosed` 顺序依次走既有逐事件管线；每个事件各自做黑名单与幂等检查、在幂等账本记一行并发布到 EventHub。校验在任何入库之前完成；如果进程在第一个事件写入（并持久化）之后、第二个事件之前中断，重投时第一个事件会被判重、第二个事件继续入库（返回 `已接收 1 个事件（FileClosed）；1 个重复事件已幂等忽略（FileOpening）`）。`webhook-ledger.json` 的磁盘写入失败沿用现有契约：记录为后台警告，不回滚内存账本，事件仍会发布，下一次成功写入时再持久化。BililiveRecorder 领域存储保存失败同样只是警告，不影响事件被接收与发布。
 
 ## DDTV：`POST /webhook/ddtv`
 
@@ -101,7 +101,7 @@ DDTV 的 WebHook 与其 WebSocket 推送使用同一条 JSON 消息（`cmd`、`c
 
 oneLiveRec 只在完成后上报，负载里没有标题、主播名或直播开始时间。BiliLive-Tools 会用 `ffprobe` 读取文件标签（`parseMeta`）补全这些信息，并等待 1 秒、5 秒后再模拟结束事件；本适配器**不会**在入站线程执行 ffprobe、标签解析、网络请求或长睡眠，而是直接同步合成开始/结束事件。因此 `title` / `room_name` 在未提供可选字段时为空，自动化规则模板里的 `{title}`、`{room_name}` 也会为空；需要打标签请在后续任务里处理。
 
-`data.channel` 不是数字（例如 oneLiveRec 上报了非 B 站平台）或缺失时，事件仍会进入账本与 EventHub，但 `room_id` 为空：按直播间号限定的自动化规则和黑名单不会命中（黑名单 `*` 除外），也不能形成正常的按直播间聚合的场次文件行。BiliLiveLoom 只跟踪 B 站直播间；若需要完整接入，请在 oneLiveRec 侧使用数字频道号。
+`data.channel` 不是数字（例如 oneLiveRec 上报了非 B 站平台）或缺失时，事件仍会进入幂等账本与 EventHub，但 `room_id` 为空：按直播间号限定的自动化规则和黑名单不会命中（黑名单 `*` 除外），也不会进入统一录制存储。BiliLiveLoom 只跟踪 B 站直播间；若需要完整接入，请在 oneLiveRec 侧使用数字频道号。
 
 ## 合成事件、时间与路径
 
@@ -114,13 +114,13 @@ DDTV 与 oneLiveRec 都只上报“完成”。适配器按 BiliLive-Tools 的�
 
 - `raw_type` 保留提供方事件名（DDTV 的 `cmd`、oneLiveRec 的 `video_transmux_finish`）。因此针对原始类型的规则（只能通过保存的规则/API 出现，界面只提供 `FileClosed`、`StreamEnded` 与“任意事件”）会同时匹配同一请求合成出的开始与结束事件；按 `FileClosed` 或任意事件写的规则只会对相应事件各触发一次。
 - **时间都是近似值**：`DownInfo.StartTime` 与 `ts` 之外的“文件创建时间”来自本机文件系统（best-effort），不是录制引擎报告的精确开始时间；无时区的 `YYYY-MM-DD HH:MM:SS` 按 UTC 解释（不会随主机时区变化）。接收时间才是 BiliLiveLoom 获知事件的时间。参考实现会先睡 1 秒再读元数据、再延迟 5 秒发结束事件；这里不复制这些延迟，两个事件共享同一个 `received_at`。
-- 文件创建时间只对本机常规文件做一次 `metadata` 查询：路径以 `\\` 或 `//` 开头（UNC / 扩展前缀）时不做探测，直接退回接收时间，避免在单一 WebHook 线程上访问网络共享；文件不存在、不是文件或文件系统不提供创建时间时同样退回接收时间。
-- 为了不让同一请求的开始/结束事件（以及同日同一房间的分片）因为跨越日期边界而被拆进不同场次，适配器会写入自己的 `session_id`：DDTV 为 `ddtv-<room>-<YYYYMMDD>`，oneLiveRec 为 `oneliverec-<channel 或 unknown>-<YYYYMMDD>`，日期取开始事件时间（UTC）。这是账本聚合键，不是提供方提供的会话 id。
+- 文件创建时间只对本机常规文件做一次 `metadata` 查询，且**只探测本地盘符绝对路径**（形如 `C:\...` 或 `C:/...`）；UNC（`\\server`、`//server`）、根相对路径（`/server`、`\server`）、混合前缀（`/\server\share`、`\/server/...`）、盘符相对路径（`C:relative`）以及扩展/设备命名空间（`\\?\...`、`\\.\...`）一律不探测，直接退回接收时间，避免在单一 WebHook 线程上从不可信负载打开 SMB 共享（NTLM 泄露/阻塞）。映射的网络盘符（如 `Z:\...`）以及指向共享的目录联接（junction）仍会被当作本地盘符路径探测，这是本机配置带来的剩余风险，不由此处的路径前缀过滤覆盖。文件不存在、不是文件或文件系统不提供创建时间时同样退回接收时间。
+- 为了不让同一请求的开始/结束事件（以及同日同一房间的分片）因为跨越日期边界而被拆进不同分组，适配器会写入自己的 `session_id`：DDTV 为 `ddtv-<room>-<YYYYMMDD>`，oneLiveRec 为 `oneliverec-<channel 或 unknown>-<YYYYMMDD>`，日期取开始事件时间（UTC）。这是事件上的分组提示，供订阅者把同一对事件配在一起；旧版用它聚合场次的 `live.sessions` 已移除，它不再产生历史记录行，也不是提供方提供的会话 id。
 - 路径会用现有的 `classify_webhook_path` 处理：文件位于 `records_dir` 下时 `relative_path` 为工作区相对路径；否则 `relative_path` 保留负载中的原始路径，同时 `absolute_path` 保存解析后的绝对路径候选。路径中的 `..` 与越界绝对路径仍受现有自动化文件策略约束。
 
 ## 事件 ID 与幂等
 
-去重依据是 `live.events` 中是否已存在相同 `id`（内存账本 + 持久化的旧版 live 存储）。各提供方的 id 规则：
+去重依据是 `<data_dir>/webhook-ledger.json`：键为 `(source, id)`（`source` 是 `EventSource::as_str()`，例如 `ddtv`、`oneliverec`、`custom`、`bililive_recorder`）。同一个 `id` 经两个不同提供方上报会各自被接受；相同来源的同一 `id` 才是重复。升级前 `live.json` 里的旧事件以保留来源 `legacy` 写入，并按 `id` 单独匹配（复刻旧版按原始 id 去重的行为），因此任何提供方重投旧 id 都会被判重。各提供方的 id 规则：
 
 - BililiveRecorder：负载自带的 `id` / `EventId`。
 - custom / blrec：负载自带的 `id` / `eventId`，否则用事件类型、房间、文件与时间计算的稳定哈希（`custom-…` / `blrec-…`）。
@@ -129,22 +129,48 @@ DDTV 与 oneLiveRec 都只上报“完成”。适配器按 BiliLive-Tools 的�
 
 因此：
 
-- 相同请求重投时两个事件都会命中已有 id，返回重复提示，不新增账本行、不再次触发 EventHub/自动化。
+- 相同请求重投时两个事件都会命中已有 `(source, id)`，返回重复提示，不新增账本行、不再次触发 EventHub/自动化。
 - 两个合成事件 id 不同，所以第一次投递时都会入库；同一请求不会自我去重。
 - 幂等只按 id 判断，不比较负载内容：如果提供方用相同语义字段重发但格式不同（例如路径大小写/分隔符变化），DDTV 的 id 可能不同而被当作新事件；固定间隔重发同一 JSON 则稳定去重。
+- 账本有界：默认最多保留 2000 条且只保留 30 天（按 `received_at`）。超出窗口的同一 id 重投会再次被当作新事件——旧版 `live.json` 固定最多保留 600 条事件且不按时间过期，同样不是永久幂等；提供方的稳定 id 只在保留窗口内保证幂等。
+- 幂等账本只保存元数据；EventHub 订阅者收到的是完整的内存事件（含 `raw`）。重启后完整事件不会从账本恢复。
 
 ## 进入哪些存储
 
 | 存储 | DDTV / oneLiveRec | 说明 |
 | --- | --- | --- |
-| `live.events` 事件账本（WebHook 事件页、规则运行来源） | 两个合成事件都进入 | 受 `webhook_blacklist` 约束；命中黑名单时不入账、不发布。 |
-| `live.sessions` / 文件行（直播记录里的旧版场次聚合） | 进入；同请求的开始/结束合并为一条 `closed` 文件 | 依赖上面的 `session_id` 与相对路径匹配；仅用于账本展示。 |
-| EventHub 发布（`RecordingEvent.source` 为 `ddtv` / `oneliverec`） | 两个事件按顺序各发布一次 | 订阅者收到的是正常化的 `FileOpening` / `FileClosed`。 |
+| `webhook-ledger.json` 幂等账本 | 两个合成事件都进入（各一行元数据） | 受 `webhook_blacklist` 约束；命中黑名单时不入账、不发布。只写 `source` / `id` / `received_at` / `event_type` / `room_id`；不写 `raw`、标题、房间名、文件路径。 |
+| 旧版 `live.events` / `live.sessions`（`live.json`） | **已移除** | 不再写入 `live.json`；升级时读取一次旧文件（见下文），之后归档为 `live.legacy-*.json`。没有可展示的旧版事件列表。 |
+| EventHub 发布（`RecordingEvent.source` 为 `ddtv` / `oneliverec`） | 两个事件按顺序各发布一次 | 订阅者收到的是正常化的 `FileOpening` / `FileClosed`，含完整 `raw`（仅内存）。 |
 | 自动化规则 `run_rules_for_event` | 与其它 WebHook 事件相同，走同一个 EventHub 订阅 | **`execution.automation_paused` 默认且当前为真，所有规则动作与规则通知继续被该开关拦截；本适配器没有放宽任何门禁。** 上传暂停、订阅自动暂停等其它门禁也不受影响。 |
 | 录制开始/完成通知（`recorder_notify_start` / `recorder_notify_end`） | 不触发 | 这两个开关仍只适用于 `bililive_recorder` 与 `ffmpeg_internal` 事件（与 blrec/custom 一致）；需要通知时使用（解除暂停后的）自动化规则。 |
-| 统一录制存储（直播录制页的场次 / 尝试 / 媒体文件，`recording_store`） | **不进入** | 该领域存储只接受 BililiveRecorder WebHook 与进程内录制引擎事件，并只接受工作区相对路径。即使文件位于 `records_dir` 内，DDTV / oneLiveRec / blrec / custom 事件也**不会**被映射成领域场次、尝试或媒体文件；这是有意的保守边界，避免把外部提供方的路径与生命周期语义混入本地录制领域。需要对这类文件做后续处理时，使用自动化规则。 |
+| 统一录制存储（直播录制页的场次 / 尝试 / 媒体文件，`recording_store`；也是「直播记录」与概览录制统计的唯一来源） | **不进入** | 该领域存储只接受 BililiveRecorder WebHook 与进程内录制引擎事件，并只接受工作区相对路径。即使文件位于 `records_dir` 内，DDTV / oneLiveRec / blrec / custom 事件也**不会**被映射成领域场次、尝试或媒体文件；这是有意的保守边界，避免把外部提供方的路径与生命周期语义混入本地录制领域。需要后续处理时使用自动化规则。 |
 
 自动化规则对文件的访问沿用现有策略：文件位于 `records_dir` 内时可直接使用；位于目录外时需要显式开启「允许 custom / blrec / ddtv / oneliverec WebHook 引用录制目录之外的绝对文件路径（高风险）」，否则依赖文件的任务动作会以“录制文件不在录制目录内”之类的错误失败（纯通知动作不受影响）。DDTV / oneLiveRec 的文件通常位于 BiliLiveLoom 工作区之外，所以实际使用自动化前通常需要开启该开关。不要通过放宽工作区路径校验来绕过它。
+
+## 幂等账本与旧 `live.json` 升级
+
+### 幂等账本 `webhook-ledger.json`
+
+- 位置：`<data_dir>/webhook-ledger.json`（`LEDGER_FILE`，`schema_version = 1`）。每条记录只有 `source`、`id`、`received_at`、`event_type`、`room_id`；`raw`、标题、房间名、`session_id` 与任何文件路径从不落盘。完整事件只在内存中用于 EventHub 分发，重启后不会恢复。
+- 键：`(source, id)`；`legacy` 来源的条目按 `id` 匹配所有提供方（见上）。
+- 边界：最多 2000 条（`MAX_ENTRIES`），保留 30 天（`TTL_DAYS`，按 `received_at`）。超过任一边界时丢弃最旧的 `received_at` 条目；在加载与每次插入后都会裁剪。
+- 写入时机：黑名单 → 账本早查（重复直接返回，不做领域映射、不通知、不发布）→ BililiveRecorder 领域映射 → 锁内重查并插入 + 裁剪 + 原子持久化 → 通知 → revision bump → EventHub 发布。
+- 失败：账本读取失败 / 无法解析 / 版本不受支持时，以空账本启动并给出后台警告；无法解析或版本不支持的文件会先按 `read_json_or_default` 的约定复制为 `webhook-ledger.json.corrupt-<时间戳>`（原文件保留）。账本写入失败只记录后台警告，事件仍在内存中接收（内存账本继续去重）并发布；下一次成功写入时持久化。账本 I/O 不会阻止事件接收、领域映射、通知或发布。
+- 崩溃窗口：账本写入发生在发布之前。如果进程在账本写入后、EventHub 发布前崩溃，重投会被当作重复而不再发布该事件（自动化等订阅者收不到这一次）；如果账本写入失败后进程重启，重投可能被再次接收并发布。账本目标是避免重复处理，不提供跨重启的精确一次投递。
+
+### 旧 `live.json` 一次性导入
+
+- 数据目录中不再写入或更新 `live.json`。启动时若录制领域存储加载成功且其 `legacy_live_imported` 标记为 false：
+  - 若 `live.json` 不存在：在下次保存录制存储时把标记置为 true，不读取、不归档任何文件。
+  - 若存在：用严格类型化结构解析（不使用 `read_json_or_default`，不会把损坏文件当空文件或静默备份），并把旧事件 id 以 `legacy` 来源写入幂等账本（幂等、可重复执行）。旧事件同样受 2000 条 / 30 天边界约束：超出窗口的旧 id 不会被保留，对应重投不再去重。
+  - 旧 `sessions` 一次性转换为已结束的领域历史：会话 id 为 `legacy-live:<旧 id>`（空/重复旧 id 用确定性的 `legacy-live:session-<序号>` / `legacy-live:<旧 id>-<序号>` 兜底），全部为 `Ended` + `LegacyImport`（旧 `active` 会话在升级时结束，旧 `ended_at` 缺失时用升级时间）；每个会话生成一个尝试 `<sid>:attempt:1`（引擎记为 `Bililive`，并带“原始引擎未知”的尝试警告）和每个可用文件一条视频媒体 `<attempt-id>:media:<n>`。
+  - 旧文件状态映射：`closed` 且报告体积 > 0 → `Closed`；`recording`（仍打开）、`failed`、零字节 `closed` 或未知状态 → `Failed`（领域存储的已关闭媒体必须非空，导入器不能证明旧打开文件已完成）。旧 `relative_path` 能规范化为可移植相对路径时改写为 `/` 分隔；外部绝对路径（DDTV / oneLiveRec / custom 等）原样保留在 `relative_path` 与 `path`。
+  - 去重：按规范化（分隔符、大小写折叠）的视频路径与现有领域媒体及本次导入内已见路径比较；重复文件跳过，因此不会复制已有历史；一个文件都没新增的会话整体跳过。房间池不会被 upsert（导入只写历史）。
+  - 只有候选存储通过 `validate()` 才保存；导入行与 `legacy_live_imported = true` 在同一次存储写入中落盘。读取 / 解析 / 校验 / 保存任一失败：标记保持 false，`live.json` 原样保留，给出后台警告，下次启动重试。
+  - 成功后 best-effort 把 `live.json` 改名为 `live.legacy-<UTC 时间戳>.json`（目标已存在时追加序号避免覆盖）；归档失败只警告，标记已置位，不会再次导入。若录制领域存储加载失败（`recording_store = None`），整个导入与归档跳过（账本也不播种），下次启动重试。
+  - 账本播种先于存储保存持久化：若账本写入后、存储写入前崩溃，下次启动会幂等地重新播种并重试导入，旧 `live.json` 仍在，不会丢失。若存储写入后、归档前崩溃，标记阻止再次导入，旧 `live.json` 留在原位（归档不自动重试）。
+- 因此，「直播记录」与概览统计只来自统一录制存储：本机 FFmpeg、mesio、内嵌录播姬的录制，外部 BililiveRecorder 的 WebHook 映射，以及上述一次性导入的旧 `live.json` 行。**DDTV、oneLiveRec、blrec、custom 的新录制从来不在这个领域存储中，移除 `live.json` 后它们也不会出现在历史中；它们的 WebHook 事件仍进入幂等账本、EventHub 与（解除暂停后的）自动化。**
 
 ## 已知限制
 

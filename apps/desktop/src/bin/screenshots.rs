@@ -25,7 +25,11 @@ use bililiveloom_core::MediaInfo;
 use chrono::{Duration as ChronoDuration, Utc};
 use cpui::{Context, Offscreen, Theme};
 use forms::*;
-use serde_json::json;
+use bililiveloom_core::recording::{
+    self, AttemptEndCause, AttemptState, AttemptTrigger, EngineKind, LiveEndReason,
+    LiveSession, LiveSessionState, MediaFileKind, MediaFileOwner, MediaFileState,
+    RecordingAttempt, RecordingStore, Room,
+};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -590,7 +594,9 @@ fn apply_display(
     snap.tools = tools.clone();
     snap.webhook = webhook.clone();
     snap.tasks = synthetic_tasks(records, outputs);
-    snap.live = synthetic_live(records);
+    // Recording history/stats come from a valid recording-domain store fixture
+    // only; there is no legacy live store to populate.
+    snap.recording = synthetic_recording(records);
     snap.automation = synthetic_automation();
     snap.inbox = synthetic_inbox();
     snap.subscriptions = synthetic_subscriptions(outputs);
@@ -673,10 +679,11 @@ fn dashboard_stats(snap: &AppSnapshot) -> DashboardStats {
             TaskStatus::Cancelled => {}
         }
     }
-    s.recordings = snap.live.sessions.len();
-    s.active_recordings = snap.live.sessions.iter().filter(|x| x.active).count();
-    s.recorded_bytes = snap.live.sessions.iter().map(|x| x.total_bytes()).sum();
-    s.recordings_duration = snap.live.sessions.iter().map(|x| x.total_duration()).sum();
+    let recording = recording::history::dashboard_recording_stats(&snap.recording);
+    s.recordings = recording.recordings;
+    s.active_recordings = recording.active_recordings;
+    s.recorded_bytes = recording.recorded_bytes;
+    s.recordings_duration = recording.recordings_duration;
     s.unread_notifications = snap.inbox.items.iter().filter(|n| !n.read).count();
     s
 }
@@ -790,34 +797,186 @@ fn synthetic_tasks(records: &Path, outputs: &Path) -> Vec<TaskSnapshot> {
     tasks
 }
 
-fn synthetic_live(records: &Path) -> LiveStore {
-    let rec = records.to_string_lossy().into_owned();
+/// A valid recording-domain fixture: two rooms, one live session with a
+/// completed (rotated) attempt and a running attempt owning two video rows,
+/// and one ended session with a single completed attempt. `validate()` is
+/// checked so the History screenshot shows exactly what the real store accepts.
+fn synthetic_recording(records: &Path) -> RecordingStore {
     let now = Utc::now();
-    let s1 = LiveSession {
-        id: "sess-live-1226".into(), room_id: 5440, room_name: "阿岚的测试频道".into(),
-        title: "深夜电台：把这一年聊完".into(),
-        started_at: Some(now - ChronoDuration::minutes(126)),
-        ended_at: None, active: true, updated_at: now - ChronoDuration::seconds(12),
-        files: vec![
-            RecordedFile { relative_path: "5440\\深夜电台_20261226_2100.flv".into(), full_path: format!("{rec}\\5440\\深夜电台_20261226_2100.flv"), size_bytes: 1_842_331_648, duration_seconds: Some(2538.0), opened_at: Some(now - ChronoDuration::minutes(126)), closed_at: Some(now - ChronoDuration::minutes(42)), status: "closed".into() },
-            RecordedFile { relative_path: "5440\\深夜电台_20261226_2142.flv".into(), full_path: format!("{rec}\\5440\\深夜电台_20261226_2142.flv"), size_bytes: 946_339_840, duration_seconds: Some(1983.0), opened_at: Some(now - ChronoDuration::minutes(42)), closed_at: None, status: "recording".into() },
-        ],
-    };
-    let s2 = LiveSession {
-        id: "sess-live-1225".into(), room_id: 223344, room_name: "星野记录员".into(),
-        title: "周五夜谈 · 读评论".into(),
-        started_at: Some(now - ChronoDuration::days(1) - ChronoDuration::minutes(92)),
-        ended_at: Some(now - ChronoDuration::days(1)),
-        active: false, updated_at: now - ChronoDuration::days(1),
-        files: vec![RecordedFile { relative_path: "223344\\周五夜谈_20261225.flv".into(), full_path: format!("{rec}\\223344\\周五夜谈_20261225.flv"), size_bytes: 2_106_667_212, duration_seconds: Some(5412.0), opened_at: Some(now - ChronoDuration::days(1) - ChronoDuration::minutes(90)), closed_at: Some(now - ChronoDuration::days(1)), status: "closed".into() }],
-    };
-    let events = vec![
-        WebhookEvent { id: "evt-0004".into(), event_type: "FileClosed".into(), raw_type: "recording.output.closed".into(), occurred_at: Some(now - ChronoDuration::minutes(121)), received_at: now - ChronoDuration::minutes(121), room_id: Some(223344), room_name: "星野记录员".into(), title: "周五夜谈 · 读评论".into(), session_id: Some("sess-live-1225".into()), relative_path: Some("223344\\周五夜谈_20261225.flv".into()), absolute_path: None, records_root: None, file_size: Some(2_106_667_212), duration_seconds: Some(5412.0), raw: json!({"version":3,"id":"evt-0004","type":"recording.output.closed","occurredAt":(now - ChronoDuration::minutes(121)).to_rfc3339(),"room":{"number":223344,"name":"星野记录员","title":"周五夜谈 · 读评论"},"data":{"SessionId":"sess-live-1225","RelativePath":"223344\\周五夜谈_20261225.flv","FileSize":2106667212,"MediaDurationSeconds":5412.0}}) },
-        WebhookEvent { id: "evt-0003".into(), event_type: "FileOpening".into(), raw_type: "recording.output.opened".into(), occurred_at: Some(now - ChronoDuration::minutes(42)), received_at: now - ChronoDuration::minutes(42), room_id: Some(5440), room_name: "阿岚的测试频道".into(), title: "深夜电台：把这一年聊完".into(), session_id: Some("sess-live-1226".into()), relative_path: Some("5440\\深夜电台_20261226_2142.flv".into()), absolute_path: None, records_root: None, file_size: None, duration_seconds: None, raw: json!({"version":3,"id":"evt-0003","type":"recording.output.opened","room":{"number":5440,"name":"阿岚的测试频道","title":"深夜电台：把这一年聊完"},"data":{"SessionId":"sess-live-1226","RelativePath":"5440\\深夜电台_20261226_2142.flv"}}) },
-        WebhookEvent { id: "evt-0002".into(), event_type: "FileClosed".into(), raw_type: "recording.output.closed".into(), occurred_at: Some(now - ChronoDuration::minutes(42)), received_at: now - ChronoDuration::minutes(42), room_id: Some(5440), room_name: "阿岚的测试频道".into(), title: "深夜电台：把这一年聊完".into(), session_id: Some("sess-live-1226".into()), relative_path: Some("5440\\深夜电台_20261226_2100.flv".into()), absolute_path: None, records_root: None, file_size: Some(1_842_331_648), duration_seconds: Some(2538.0), raw: json!({"version":3,"id":"evt-0002","type":"recording.output.closed","room":{"number":5440,"name":"阿岚的测试频道","title":"深夜电台：把这一年聊完"},"data":{"SessionId":"sess-live-1226","RelativePath":"5440\\深夜电台_20261226_2100.flv","FileSize":1842331648,"MediaDurationSeconds":2538.0}}) },
-        WebhookEvent { id: "evt-0001".into(), event_type: "SessionStarted".into(), raw_type: "recording.started".into(), occurred_at: Some(now - ChronoDuration::minutes(126)), received_at: now - ChronoDuration::minutes(126), room_id: Some(5440), room_name: "阿岚的测试频道".into(), title: "深夜电台：把这一年聊完".into(), session_id: Some("sess-live-1226".into()), relative_path: None, absolute_path: None, records_root: None, file_size: None, duration_seconds: None, raw: json!({"version":3,"id":"evt-0001","type":"recording.started","room":{"number":5440},"data":{"SessionId":"sess-live-1226"}}) },
-    ];
-    LiveStore { sessions: vec![s1, s2], events }
+    let rec = records.to_string_lossy().into_owned();
+    let mut store = RecordingStore::default();
+    for (room_id, name, title) in [
+        (5440u32, "阿岚的测试频道", "晚安，明天见"),
+        (223344, "星野记录员", "周五夜谈 · 读评论"),
+    ] {
+        let mut room = Room::new(room_id, true, now - ChronoDuration::days(30));
+        room.name = name.into();
+        room.title = title.into();
+        store.rooms.push(room);
+    }
+
+    // Live session: attempt 1 completed when the segment rotated; attempt 2 is
+    // still running and owns one closed part plus one part being written.
+    let mut live = LiveSession::start("sess-live-1226", 5440, now - ChronoDuration::minutes(126));
+    live.room_name = "阿岚的测试频道".into();
+    live.title = "深夜电台：把这一年聊完".into();
+    live.state = LiveSessionState::Live;
+    live.updated_at = now - ChronoDuration::seconds(12);
+    let mut first_attempt = RecordingAttempt::new(
+        "sess-live-1226:attempt:1",
+        "sess-live-1226",
+        5440,
+        1,
+        AttemptTrigger::Auto,
+        EngineKind::BililiveFlv,
+        now - ChronoDuration::minutes(126),
+    );
+    first_attempt.state = AttemptState::Completed;
+    first_attempt.started_at = Some(now - ChronoDuration::minutes(126));
+    first_attempt.ended_at = Some(now - ChronoDuration::minutes(42));
+    first_attempt.end_cause = Some(AttemptEndCause::OutputRotated);
+    add_video(
+        &mut store,
+        &mut live,
+        &mut first_attempt,
+        "sess-live-1226:attempt:1:media:1",
+        "5440",
+        "深夜电台_20261226_2100.flv",
+        &rec,
+        MediaFileState::Closed,
+        1_842_331_648,
+        Some(2538.0),
+        now - ChronoDuration::minutes(126),
+        Some(now - ChronoDuration::minutes(42)),
+    );
+    live.attempts.push(first_attempt.id.clone());
+    store.attempts.push(first_attempt);
+    let mut second_attempt = RecordingAttempt::new(
+        "sess-live-1226:attempt:2",
+        "sess-live-1226",
+        5440,
+        2,
+        AttemptTrigger::Retry,
+        EngineKind::BililiveFlv,
+        now - ChronoDuration::minutes(42),
+    );
+    second_attempt.state = AttemptState::Running;
+    second_attempt.started_at = Some(now - ChronoDuration::minutes(42));
+    second_attempt.retry_of = Some("sess-live-1226:attempt:1".into());
+    add_video(
+        &mut store,
+        &mut live,
+        &mut second_attempt,
+        "sess-live-1226:attempt:2:media:1",
+        "5440",
+        "深夜电台_20261226_2242.flv",
+        &rec,
+        MediaFileState::Closed,
+        512_000_000,
+        Some(990.0),
+        now - ChronoDuration::minutes(42),
+        Some(now - ChronoDuration::minutes(2)),
+    );
+    add_video(
+        &mut store,
+        &mut live,
+        &mut second_attempt,
+        "sess-live-1226:attempt:2:media:2",
+        "5440",
+        "深夜电台_20261226_2300.flv",
+        &rec,
+        MediaFileState::Writing,
+        48_000_000,
+        None,
+        now - ChronoDuration::minutes(2),
+        None,
+    );
+    live.attempts.push(second_attempt.id.clone());
+    store.attempts.push(second_attempt);
+    store.sessions.push(live);
+
+    // Ended session, one completed attempt with one closed video file.
+    let mut ended = LiveSession::start(
+        "sess-live-1225",
+        223344,
+        now - ChronoDuration::days(1) - ChronoDuration::minutes(92),
+    );
+    ended.room_name = "星野记录员".into();
+    ended.title = "周五夜谈 · 读评论".into();
+    ended.state = LiveSessionState::Ended;
+    ended.ended_at = Some(now - ChronoDuration::days(1));
+    ended.end_reason = Some(LiveEndReason::Offline);
+    ended.updated_at = now - ChronoDuration::days(1);
+    let mut ended_attempt = RecordingAttempt::new(
+        "sess-live-1225:attempt:1",
+        "sess-live-1225",
+        223344,
+        1,
+        AttemptTrigger::Auto,
+        EngineKind::BililiveFlv,
+        now - ChronoDuration::days(1) - ChronoDuration::minutes(92),
+    );
+    ended_attempt.state = AttemptState::Completed;
+    ended_attempt.started_at = Some(now - ChronoDuration::days(1) - ChronoDuration::minutes(92));
+    ended_attempt.ended_at = Some(now - ChronoDuration::days(1));
+    ended_attempt.end_cause = Some(AttemptEndCause::StreamEnded);
+    add_video(
+        &mut store,
+        &mut ended,
+        &mut ended_attempt,
+        "sess-live-1225:attempt:1:media:1",
+        "223344",
+        "周五夜谈_20261225.flv",
+        &rec,
+        MediaFileState::Closed,
+        2_106_667_212,
+        Some(5412.0),
+        now - ChronoDuration::days(1) - ChronoDuration::minutes(92),
+        Some(now - ChronoDuration::days(1)),
+    );
+    ended.attempts.push(ended_attempt.id.clone());
+    store.attempts.push(ended_attempt);
+    store.sessions.push(ended);
+
+    let violations = store.validate();
+    assert!(
+        violations.is_empty(),
+        "screenshot recording fixture must be valid: {violations:?}"
+    );
+    store
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_video(
+    store: &mut RecordingStore,
+    session: &mut LiveSession,
+    attempt: &mut RecordingAttempt,
+    id: &str,
+    room_dir: &str,
+    file_name: &str,
+    records: &str,
+    state: MediaFileState,
+    size_bytes: u64,
+    duration_seconds: Option<f64>,
+    opened_at: chrono::DateTime<Utc>,
+    closed_at: Option<chrono::DateTime<Utc>>,
+) {
+    let mut media = bililiveloom_core::recording::MediaFile::new(
+        id,
+        session.id.clone(),
+        MediaFileOwner::attempt(attempt.id.clone()),
+        MediaFileKind::Video,
+        format!("{records}\\{room_dir}\\{file_name}"),
+        format!("{room_dir}/{file_name}"),
+        opened_at,
+    );
+    media.state = state;
+    media.size_bytes = size_bytes;
+    media.duration_seconds = duration_seconds;
+    media.closed_at = closed_at;
+    attempt.media_files.push(media.id.clone());
+    session.media_files.push(media.id.clone());
+    store.media_files.push(media);
 }
 
 fn synthetic_automation() -> AutomationStore {

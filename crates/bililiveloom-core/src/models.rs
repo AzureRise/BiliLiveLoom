@@ -2846,49 +2846,6 @@ impl LiveRoomInfo {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
-pub struct RecordedFile {
-    pub relative_path: String,
-    pub full_path: String,
-    #[serde(default)]
-    pub size_bytes: u64,
-    #[serde(default)]
-    pub duration_seconds: Option<f64>,
-    #[serde(default)]
-    pub opened_at: Option<DateTime<Utc>>,
-    #[serde(default)]
-    pub closed_at: Option<DateTime<Utc>>,
-    /// "recording", "closed", or "failed"
-    pub status: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct LiveSession {
-    pub id: String,
-    pub room_id: u32,
-    pub room_name: String,
-    #[serde(default)]
-    pub title: String,
-    #[serde(default)]
-    pub started_at: Option<DateTime<Utc>>,
-    #[serde(default)]
-    pub ended_at: Option<DateTime<Utc>>,
-    #[serde(default)]
-    pub files: Vec<RecordedFile>,
-    #[serde(default)]
-    pub active: bool,
-    pub updated_at: DateTime<Utc>,
-}
-
-impl LiveSession {
-    pub fn total_bytes(&self) -> u64 {
-        self.files.iter().map(|f| f.size_bytes).sum()
-    }
-    pub fn total_duration(&self) -> f64 {
-        self.files.iter().filter_map(|f| f.duration_seconds).sum()
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WebhookEvent {
     pub id: String,
@@ -3038,13 +2995,6 @@ pub struct RuleRun {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
-pub struct LiveStore {
-    pub sessions: Vec<LiveSession>,
-    pub events: Vec<WebhookEvent>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(default)]
 pub struct AutomationStore {
     pub rules: Vec<AutomationRule>,
     pub runs: Vec<RuleRun>,
@@ -3131,14 +3081,13 @@ pub struct AppSnapshot {
     pub settings: Settings,
     #[serde(default)]
     pub accounts: AccountStore,
-    /// New recording-domain store (room pool, overrides, sessions, attempts,
-    /// media files). The legacy `live` and `recorder` views remain for now
-    /// while the supervisor is migrated incrementally.
+    /// Recording-domain store (room pool, overrides, sessions, attempts,
+    /// media files). It is the single source for recording history and
+    /// statistics; `recorder` remains only as live engine state.
     #[serde(default)]
     pub recording: crate::recording::RecordingStore,
     pub tasks: Vec<TaskSnapshot>,
     pub presets: PresetStore,
-    pub live: LiveStore,
     pub automation: AutomationStore,
     pub inbox: InboxStore,
     #[serde(default)]

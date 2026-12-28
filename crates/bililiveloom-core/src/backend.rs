@@ -2,7 +2,7 @@
 //! recorder supervision and the facade used by the desktop UI.
 
 use crate::accounts;
-use crate::automation::{apply_event_to_live_store, plan_action, rule_matches, RuleEffect};
+use crate::automation::{plan_action, rule_matches, RuleEffect};
 use crate::bili_api::{fetch_room_info, parse_room_reference};
 use crate::biliup;
 use crate::embedded_engine;
@@ -22,6 +22,7 @@ use crate::webhook_events::{
     normalize_blrec_webhook, normalize_custom_webhook, normalize_ddtv_webhook, normalize_oneliverec_webhook,
     normalize_webhook, WebhookBatch,
 };
+use crate::webhook_ledger::WebhookLedger;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -456,7 +457,10 @@ pub(crate) struct Inner {
     legacy_account_block: AtomicBool,
     pub(crate) tasks: Mutex<TasksState>,
     pub(crate) presets: Mutex<PresetStore>,
-    pub(crate) live: Mutex<LiveStore>,
+    /// Bounded, metadata-only idempotency ledger for accepted WebHook events.
+    /// Full events (including `raw`) are only held in memory for the EventHub
+    /// fan-out and are never persisted.
+    pub(crate) webhook_ledger: Mutex<WebhookLedger>,
     pub(crate) automation: Mutex<AutomationStore>,
     pub(crate) inbox: Mutex<InboxStore>,
     pub(crate) subscriptions: Mutex<SubscriptionStore>,
@@ -807,7 +811,6 @@ fn task_has_legacy_account_ref(spec: &TaskSpec) -> bool {
 }
 fn tasks_path(data_dir: &Path) -> PathBuf { data_dir.join("tasks.json") }
 fn presets_path(data_dir: &Path) -> PathBuf { data_dir.join("presets.json") }
-fn live_path(data_dir: &Path) -> PathBuf { data_dir.join("live.json") }
 fn automation_path(data_dir: &Path) -> PathBuf { data_dir.join("automation.json") }
 fn inbox_path(data_dir: &Path) -> PathBuf { data_dir.join("inbox.json") }
 fn subscriptions_path(data_dir: &Path) -> PathBuf { data_dir.join("subscriptions.json") }
@@ -1106,7 +1109,6 @@ impl Backend {
             let _ = write_json(&presets_path(&data_dir), &seeds);
             seeds
         };
-        let live: LiveStore = read_json_or_default(&live_path(&data_dir));
         let mut automation: AutomationStore = read_json_or_default(&automation_path(&data_dir));
         automation.runs.truncate(500);
         let inbox: InboxStore = read_json_or_default(&inbox_path(&data_dir));
@@ -1187,7 +1189,7 @@ impl Backend {
                 Err(err) => account_bootstrap_error = Some(err),
             }
         }
-        let (recording_store, recording_startup_error, recording_recovery_note) = match recording::RecordingStore::open(
+        let (mut recording_store, recording_startup_error, recording_recovery_note) = match recording::RecordingStore::open(
             &data_dir,
             recording::EngineKind::from(settings.recorder_engine),
             now(),
@@ -1221,6 +1223,42 @@ impl Backend {
             Err(err) => (None, Some(format!("录制领域存储未加载，旧引擎将继续运行：{err}")), None),
         };
 
+        // WebHook idempotency ledger: metadata only. A corrupt/unsupported file
+        // is backed up beside the original and reported; a missing file is a
+        // clean empty ledger. Ledger load problems must never prevent the
+        // backend from starting or accepting events.
+        let (mut webhook_ledger, ledger_warning) = WebhookLedger::load(&data_dir, now());
+        let mut startup_error = recording_startup_error;
+        let mut legacy_live_notice: Option<String> = None;
+        if let Some(warning) = ledger_warning {
+            append_startup_note(&mut startup_error, warning);
+        }
+        // Upgrade path: import the removed legacy `live.json` history exactly
+        // once. When the domain store itself failed to load there is nowhere
+        // safe to import into, so skip import/archive and retry next startup.
+        if let Some(store) = recording_store.as_mut() {
+            let report = recording::legacy_live::import_legacy_live(
+                store,
+                &mut webhook_ledger,
+                &data_dir,
+                now(),
+            );
+            if let Some(err) = &report.error {
+                append_startup_note(&mut startup_error, format!(
+                    "旧版直播记录迁移尚未完成，将在下次启动重试：{err}"
+                ));
+            }
+            if report.imported_sessions > 0 {
+                legacy_live_notice = Some(format!(
+                    "已将 {} 个旧版直播场次、{} 个视频文件导入录制历史；旧记录已结束并标记为旧版导入，原始引擎未知的尝试按录播姬归类。",
+                    report.imported_sessions, report.imported_media_files
+                ));
+            }
+            for warning in &report.warnings {
+                append_startup_note(&mut startup_error, warning.clone());
+            }
+        }
+
         let initial_default_engine = settings.recorder_engine;
         let inner = Arc::new(Inner {
             data_dir: data_dir.clone(),
@@ -1234,7 +1272,7 @@ impl Backend {
             legacy_account_block: AtomicBool::new(false),
             tasks: Mutex::new(TasksState { tasks }),
             presets: Mutex::new(presets),
-            live: Mutex::new(live),
+            webhook_ledger: Mutex::new(webhook_ledger),
             automation: Mutex::new(automation),
             inbox: Mutex::new(inbox),
             subscriptions: Mutex::new(subscriptions),
@@ -1310,12 +1348,17 @@ impl Backend {
             let message = warnings.join(" | ");
             backend.inner.note_error(format!("B 站账户升级迁移未完成：{message}"));
         }
-        if let Some(err) = recording_startup_error {
+        if let Some(err) = startup_error {
             let existing = lock(&backend.inner.state_error).clone();
             backend.inner.note_error(match existing {
                 Some(previous) => format!("{previous} | {err}"),
                 None => err,
             });
+        }
+        if let Some(note) = legacy_live_notice {
+            backend
+                .inner
+                .push_notification("旧版直播记录已导入", &note, "info");
         }
         backend.inner.schedule();
         Ok(backend)
@@ -1340,7 +1383,6 @@ impl Backend {
         let recording = lock(&inner.recording_store).clone().unwrap_or_default();
         let tasks = lock(&inner.tasks).tasks.clone();
         let presets = lock(&inner.presets).clone();
-        let live = lock(&inner.live).clone();
         let automation = lock(&inner.automation).clone();
         let inbox = lock(&inner.inbox).clone();
         let subscriptions = lock(&inner.subscriptions).subscriptions.clone();
@@ -1355,7 +1397,7 @@ impl Backend {
             cache
         };
         let state_error = lock(&inner.state_error).clone();
-        let stats = compute_stats(&tasks, &live, &inbox, &recorder);
+        let stats = compute_stats(&tasks, &recording, &inbox);
         AppSnapshot {
             revision: inner.revision.load(Ordering::SeqCst),
             data_dir: inner.data_dir.to_string_lossy().into_owned(),
@@ -1364,7 +1406,6 @@ impl Backend {
             recording,
             tasks,
             presets,
-            live,
             automation,
             inbox,
             subscriptions,
@@ -6837,11 +6878,25 @@ fn subscription_notification_text(name: &str, items: &[crate::subscription::Arch
     (title, body)
 }
 
+/// Append one startup diagnostic to the (possibly already populated) note.
+fn append_startup_note(slot: &mut Option<String>, note: String) {
+    match slot {
+        Some(existing) => {
+            existing.push_str(" | ");
+            existing.push_str(&note);
+        }
+        None => *slot = Some(note),
+    }
+}
+
+/// Queue/notification counts plus recording figures derived exclusively from
+/// the domain store (sessions, active = non-ended, and video-only bytes and
+/// duration). `RecorderCached` is engine runtime state only and never
+/// contributes to recording history or statistics.
 fn compute_stats(
     tasks: &[TaskSnapshot],
-    live: &LiveStore,
+    recording: &recording::RecordingStore,
     inbox: &InboxStore,
-    recorder: &RecorderCached,
 ) -> DashboardStats {
     let mut stats = DashboardStats::default();
     for task in tasks {
@@ -6853,17 +6908,11 @@ fn compute_stats(
             TaskStatus::Cancelled => {}
         }
     }
-    stats.recordings = live.sessions.len();
-    stats.active_recordings = live
-        .sessions
-        .iter()
-        .filter(|s| s.active || s.files.iter().any(|f| f.status == "recording"))
-        .count();
-    stats.active_recordings = stats
-        .active_recordings
-        .max(recorder.rooms.iter().filter(|r| r.is_recording).count());
-    stats.recorded_bytes = live.sessions.iter().map(|s| s.total_bytes()).sum();
-    stats.recordings_duration = live.sessions.iter().map(|s| s.total_duration()).sum();
+    let recording_stats = recording::history::dashboard_recording_stats(recording);
+    stats.recordings = recording_stats.recordings;
+    stats.active_recordings = recording_stats.active_recordings;
+    stats.recorded_bytes = recording_stats.recorded_bytes;
+    stats.recordings_duration = recording_stats.recordings_duration;
     stats.unread_notifications = inbox.items.iter().filter(|n| !n.read).count();
     stats
 }
@@ -7140,12 +7189,6 @@ impl Inner {
 
     fn persist_presets(&self, presets: &PresetStore) -> Result<(), String> {
         write_json(&presets_path(&self.data_dir), presets).map_err(|e| format!("保存预设失败：{e}"))
-    }
-
-    fn persist_live(&self, store: &LiveStore) {
-        if let Err(err) = write_json(&live_path(&self.data_dir), store) {
-            *lock(&self.state_error) = Some(format!("保存直播记录失败：{err}"));
-        }
     }
 
     fn persist_automation(&self, store: &AutomationStore) -> Result<(), String> {
@@ -7569,8 +7612,18 @@ impl Inner {
     }
 
     /// Push one normalized event through the shared per-event pipeline in
-    /// order: blacklist -> idempotency -> BililiveRecorder domain mapping ->
-    /// legacy live ledger -> recorder notifications -> EventHub publish.
+    /// order: blacklist -> idempotency ledger (early seen check) ->
+    /// BililiveRecorder domain mapping -> idempotency ledger (locked re-check +
+    /// insert + prune + persist) -> recorder notifications -> revision bump ->
+    /// EventHub publish.
+    ///
+    /// The durable ledger keeps metadata only (`source`, `id`, `received_at`,
+    /// `event_type`, `room_id`); the full event (including its `raw` payload)
+    /// stays in memory for subscribers and is never written by this pipeline.
+    /// A ledger persist error is a backend warning: the event is still
+    /// accepted in memory and published. A failed domain save is likewise only
+    /// a warning and never drops the event from notifications/automation.
+    ///
     /// Automation is an EventHub subscriber (`run_rules_for_event`) and keeps
     /// its own `automation_paused` gate, so DDTV/oneLiveRec events follow the
     /// same gates as blrec/custom events. Each event of a synthesized pair is
@@ -7586,7 +7639,8 @@ impl Inner {
         if webhook_room_blacklisted(&settings.webhook_blacklist, event.room_id) {
             return Ok(WebhookIngestOutcome::Blacklisted);
         }
-        if lock(&self.live).events.iter().any(|existing| existing.id == event.id) {
+        let source_name = source.as_str();
+        if lock(&self.webhook_ledger).is_seen(source_name, &event.id) {
             return Ok(WebhookIngestOutcome::Duplicate);
         }
         // External BililiveRecorder is self-scheduling and reports progress
@@ -7596,7 +7650,8 @@ impl Inner {
         // the supervisor directly and must never be fed through this adapter.
         // DDTV/oneLiveRec/blrec/custom stay out of the recorder domain store:
         // it only accepts workspace-relative paths and BililiveRecorder
-        // session semantics; those providers use the event ledger + EventHub.
+        // session semantics; those providers use the idempotency ledger +
+        // EventHub (and their files never appear in History).
         let bililive_event = source == EventSource::BililiveRecorder;
         if bililive_event {
             let backend = Backend { inner: self.clone() };
@@ -7643,35 +7698,24 @@ impl Inner {
                 self.note_error(err);
             }
         }
-        let duplicate = {
-            let mut live = lock(&self.live);
-            if live.events.iter().any(|existing| existing.id == event.id) {
-                true
-            } else {
-                apply_event_to_live_store(&mut live, &event, &records_dir);
-                live.events.push(event.clone());
-                if live.events.len() > 600 {
-                    let cut = live.events.len() - 600;
-                    live.events.drain(0..cut);
-                }
-                if live.sessions.len() > 300 {
-                    let mut excess = live.sessions.len() - 300;
-                    let mut i = 0;
-                    while excess > 0 && i < live.sessions.len() {
-                        if !live.sessions[i].active {
-                            live.sessions.remove(i);
-                            excess -= 1;
-                        } else {
-                            i += 1;
-                        }
-                    }
-                }
-                self.persist_live(&live);
-                false
+        // Re-check and record acceptance under one lock: the WebHook thread and
+        // in-process FFmpeg event emitters can race on the same id. The whole
+        // ledger is persisted while the lock is held so a slower writer can
+        // never replace a newer snapshot with an older one. Ledger I/O errors
+        // never fail or drop the event; the in-memory ledger still dedupes
+        // until the next successful save.
+        let ledger_persist_error = {
+            let mut ledger = lock(&self.webhook_ledger);
+            if !ledger.insert(source_name, &event, now()) {
+                return Ok(WebhookIngestOutcome::Duplicate);
             }
+            ledger
+                .save(&self.data_dir)
+                .err()
+                .map(|err| format!("保存 WebHook 幂等账本失败：{err}"))
         };
-        if duplicate {
-            return Ok(WebhookIngestOutcome::Duplicate);
+        if let Some(err) = ledger_persist_error {
+            self.note_error(err);
         }
         let recorder_source = matches!(
             source,
@@ -8043,6 +8087,22 @@ mod tests {
         // save_settings may keep server running if it was auto-started; stop it.
         b.stop_webhook();
         (b, dir)
+    }
+
+    /// Collect every `RecordingEvent` published through the EventHub. This is
+    /// the runtime successor of the removed persisted `live.events` list: the
+    /// full event (including `raw`) exists in memory for subscribers, while the
+    /// durable ledger keeps only metadata.
+    fn capture_events(b: &Backend) -> Arc<Mutex<Vec<crate::events::RecordingEvent>>> {
+        let sink: Arc<Mutex<Vec<crate::events::RecordingEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let target = sink.clone();
+        b.inner.event_hub.subscribe(move |event| {
+            let LoomEvent::Recording(record) = event else {
+                return;
+            };
+            target.lock().unwrap().push(record.clone());
+        });
+        sink
     }
 
     fn add_test_account(b: &Backend, name: &str) {
@@ -9906,6 +9966,7 @@ mod tests {
     #[test]
     fn embedded_split_parts_are_registered_as_media_and_events() {
         let (b, dir) = backend();
+        let emitted = capture_events(&b);
         let records = dir.join("flv-split");
         let room_dir = records.join("5440");
         std::fs::create_dir_all(&room_dir).unwrap();
@@ -9999,35 +10060,35 @@ mod tests {
         assert!(media_id.is_empty(), "segmented attempts create rows only for valid parts");
         let session = snap.recording.sessions.iter().find(|session| session.id == "split-session").unwrap();
         assert_eq!(session.media_files.len(), 2);
+        let events = emitted.lock().unwrap().clone();
         for path in ["5440/标题_PART000.flv", "5440/标题_PART002.flv"] {
-            assert!(snap.live.events.iter().any(|event| {
-                event.relative_path.as_deref() == Some(path) && event.event_type == "FileClosed"
+            assert!(events.iter().any(|record| {
+                record.event.relative_path.as_deref() == Some(path)
+                    && record.event.event_type == "FileClosed"
             }), "every valid part must emit a closed event: {path}");
-            assert!(snap.live.events.iter().any(|event| {
-                event.relative_path.as_deref() == Some(path) && event.event_type == "FileOpening"
+            assert!(events.iter().any(|record| {
+                record.event.relative_path.as_deref() == Some(path)
+                    && record.event.event_type == "FileOpening"
             }), "every valid part should emit an opening event: {path}");
         }
-        assert!(snap.live.events.iter().all(|event| {
-            !event.relative_path.as_deref().is_some_and(|path| path.contains("PART001"))
-                && !event.relative_path
+        assert!(events.iter().all(|record| {
+            !record.event.relative_path.as_deref().is_some_and(|path| path.contains("PART001"))
+                && !record.event.relative_path
                     .as_deref()
                     .is_some_and(|path| path.contains("PART003"))
         }), "the empty part must not produce rows or events");
-        let closed_before = snap
-            .live
-            .events
+        let closed_before = events
             .iter()
-            .filter(|event| event.event_type == "FileClosed")
+            .filter(|record| record.event.event_type == "FileClosed")
             .count();
         let repeated = b.finalize_recording_parts(&proc, true);
         assert_eq!(repeated.valid_count, 2);
-        let snap_again = b.snapshot();
         assert_eq!(
-            snap_again
-                .live
-                .events
+            emitted
+                .lock()
+                .unwrap()
                 .iter()
-                .filter(|event| event.event_type == "FileClosed")
+                .filter(|record| record.event.event_type == "FileClosed")
                 .count(),
             closed_before,
             "a repeated reconcile must not double-emit closed events"
@@ -10134,6 +10195,7 @@ mod tests {
     #[test]
     fn ffmpeg_time_segments_become_final_media_rows_and_events() {
         let (b, dir) = backend();
+        let emitted = capture_events(&b);
         let mut settings = b.snapshot().settings;
         settings.ffmpeg_path = fake_recorder_binary().to_string_lossy().into_owned();
         b.save_settings(settings).unwrap();
@@ -10196,25 +10258,24 @@ mod tests {
                 .unwrap()
                 .to_string_lossy()
                 .replace('\\', "/");
+            let events = emitted.lock().unwrap();
             assert_eq!(
-                snap.live
-                    .events
+                events
                     .iter()
-                    .filter(|event| {
-                        event.relative_path.as_deref() == Some(relative.as_str())
-                            && event.event_type == "FileClosed"
+                    .filter(|record| {
+                        record.event.relative_path.as_deref() == Some(relative.as_str())
+                            && record.event.event_type == "FileClosed"
                     })
                     .count(),
                 1,
                 "exactly one close event for {relative}"
             );
             assert_eq!(
-                snap.live
-                    .events
+                events
                     .iter()
-                    .filter(|event| {
-                        event.relative_path.as_deref() == Some(relative.as_str())
-                            && event.event_type == "FileOpening"
+                    .filter(|record| {
+                        record.event.relative_path.as_deref() == Some(relative.as_str())
+                            && record.event.event_type == "FileOpening"
                     })
                     .count(),
                 1,
@@ -11033,6 +11094,7 @@ mod tests {
     #[test]
     fn only_the_internal_ffmpeg_path_carries_a_trusted_records_root() {
         let (b, dir) = backend();
+        let emitted = capture_events(&b);
         let room_root = dir.join("room-output");
         let payload = json!({
             "version": 3,
@@ -11046,7 +11108,13 @@ mod tests {
             .clone()
             .ingest_webhook("/webhook/internal-ffmpeg", payload.clone())
             .unwrap();
-        let event = b.snapshot().live.events.last().cloned().unwrap();
+        let event = emitted
+            .lock()
+            .unwrap()
+            .last()
+            .expect("internal event published")
+            .event
+            .clone();
         assert_eq!(event.records_root.as_deref(), Some(room_root.to_string_lossy().as_ref()));
         let global = PathBuf::from(&b.snapshot().settings.records_dir);
         assert_eq!(
@@ -11062,7 +11130,13 @@ mod tests {
             .clone()
             .ingest_webhook(crate::webhook::WEBHOOK_PATH, external)
             .unwrap();
-        let external_event = b.snapshot().live.events.last().cloned().unwrap();
+        let external_event = emitted
+            .lock()
+            .unwrap()
+            .last()
+            .expect("external event published")
+            .event
+            .clone();
         assert_eq!(external_event.records_root, None);
         assert_eq!(
             crate::automation::event_file_path(&external_event, &global),
@@ -11473,6 +11547,7 @@ mod tests {
     #[test]
     fn custom_webhook_route_ingests_workspace_file_and_unknown_providers_are_rejected() {
         let (b, dir) = backend();
+        let emitted = capture_events(&b);
         let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = probe.local_addr().unwrap().port();
         drop(probe);
@@ -11492,14 +11567,27 @@ mod tests {
         let (code, body) = crate::webhook::post_local(addr, crate::webhook::CUSTOM_WEBHOOK_PATH, &payload).unwrap();
         assert_eq!(code, 200, "{body}");
         assert_eq!(body["ok"], true);
-        let snap = b.snapshot();
-        let ev = snap.live.events.last().expect("custom event recorded");
+        let ev = emitted
+            .lock()
+            .unwrap()
+            .last()
+            .expect("custom event published")
+            .event
+            .clone();
         assert_eq!(ev.event_type, "FileClosed");
         assert_eq!(ev.room_id, Some(5440));
         assert_eq!(ev.room_name, "测试主播");
         assert_eq!(ev.title, "自定义事件");
         assert_eq!(ev.relative_path.as_deref(), Some("custom/part.mp4"));
         assert_eq!(ev.absolute_path.as_deref().map(Path::new), Some(inside.as_path()));
+        {
+            let ledger = lock(&b.inner.webhook_ledger);
+            assert!(ledger.is_seen("custom", &ev.id), "accepted event must be recorded in the ledger");
+            let entry = ledger.entries.iter().find(|entry| entry.id == ev.id).expect("custom ledger entry");
+            assert_eq!(entry.source, "custom");
+            assert_eq!(entry.event_type, "FileClosed");
+            assert_eq!(entry.room_id, Some(5440));
+        }
         // A blrec payload with an unsupported event type is rejected cleanly (no metadata fetch).
         let (code, body) = crate::webhook::post_local(addr, crate::webhook::BLREC_WEBHOOK_PATH, &json!({"type":"OtherEvent","data":{}})).unwrap();
         assert_eq!(code, 400, "{body}");
@@ -11678,7 +11766,14 @@ mod tests {
         );
         assert!(ingest.is_ok(), "WebHook ingestion must stay available: {ingest:?}");
         let snap = b.snapshot();
-        assert!(snap.live.events.iter().any(|event| event.id == "evt-paused-rule-1"), "events must still be recorded while automation is paused");
+        assert!(
+            lock(&b.inner.webhook_ledger).is_seen("bililive_recorder", "evt-paused-rule-1"),
+            "accepted events must still be recorded in the idempotency ledger while automation is paused"
+        );
+        assert!(
+            snap.recording.sessions.iter().any(|session| session.room_id == 5440),
+            "BililiveRecorder events must still map into the recording domain store while automation is paused"
+        );
         assert!(snap.automation.runs.is_empty());
         assert!(snap.automation.processed.is_empty());
         assert!(!snap.inbox.items.iter().any(|item| item.title == "暂停期规则通知"));
@@ -11967,10 +12062,18 @@ mod tests {
         });
         let result = b.inner.clone().ingest_webhook(crate::webhook::WEBHOOK_PATH, payload("evt-blacklisted", 5440));
         assert!(result.unwrap().contains("黑名单"));
-        assert!(b.snapshot().live.events.is_empty(), "blacklisted events must not enter the ledger");
+        assert!(
+            lock(&b.inner.webhook_ledger).entries.is_empty(),
+            "blacklisted events must not enter the ledger"
+        );
         let result = b.inner.clone().ingest_webhook(crate::webhook::LEGACY_WEBHOOK_PATH, payload("evt-allowed", 5441));
         assert!(result.is_ok());
-        assert_eq!(b.snapshot().live.events.len(), 1);
+        let ledger = lock(&b.inner.webhook_ledger);
+        assert_eq!(ledger.entries.len(), 1);
+        assert_eq!(ledger.entries[0].id, "evt-allowed");
+        assert_eq!(ledger.entries[0].source, "bililive_recorder");
+        assert_eq!(ledger.entries[0].room_id, Some(5441));
+        drop(ledger);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -11985,14 +12088,7 @@ mod tests {
         b.save_settings(settings).unwrap();
         assert!(b.snapshot().settings.execution.automation_paused);
 
-        let seen = Arc::new(Mutex::new(Vec::<(EventSource, String)>::new()));
-        let sink = seen.clone();
-        b.inner.event_hub.subscribe(move |event| {
-            let LoomEvent::Recording(recording) = event else {
-                return;
-            };
-            sink.lock().unwrap().push((recording.source, recording.event.event_type.clone()));
-        });
+        let seen = capture_events(&b);
         b.save_rule(AutomationRule {
             id: String::new(),
             name: "DDTV 暂停期规则".into(),
@@ -12039,7 +12135,13 @@ mod tests {
             "unexpected message: {message}"
         );
         let snap = b.snapshot();
-        let events: Vec<_> = snap.live.events.iter().filter(|event| event.room_id == Some(5440)).collect();
+        let events: Vec<WebhookEvent> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|record| record.event.room_id == Some(5440))
+            .map(|record| record.event.clone())
+            .collect();
         assert_eq!(events.len(), 2, "expected exactly the synthesized pair");
         assert_eq!(events[0].event_type, "FileOpening");
         assert_eq!(events[1].event_type, "FileClosed");
@@ -12059,24 +12161,26 @@ mod tests {
         assert_eq!(events[1].occurred_at, Some(events[1].received_at));
         let opened_id = events[0].id.clone();
         let closed_id = events[1].id.clone();
+        let observed: Vec<(EventSource, String)> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|record| (record.source, record.event.event_type.clone()))
+            .collect();
         assert_eq!(
-            *seen.lock().unwrap(),
+            observed,
             vec![
                 (EventSource::Ddtv, "FileOpening".to_string()),
                 (EventSource::Ddtv, "FileClosed".to_string()),
             ],
             "both events must reach EventHub in order with the ddtv source"
         );
-        // The adapter's session_id groups the synthesized pair into one file
-        // row: opened at StartTime, closed at the receive time.
-        let session = snap.live.sessions.iter().find(|session| session.room_id == 5440).expect("ddtv live session");
-        assert_eq!(session.id, format!("ddtv-5440-{}", start.format("%Y%m%d")));
-        assert_eq!(session.files.len(), 1, "opening+closing must coalesce into one file row");
-        assert_eq!(session.files[0].status, "closed");
-        assert_eq!(session.files[0].relative_path, video_text);
-        assert_eq!(session.files[0].full_path, video_text);
-        assert_eq!(session.files[0].opened_at, Some(start));
-        assert_eq!(session.files[0].closed_at, events[1].occurred_at);
+        // The adapter's session_id still groups the synthesized pair, but it
+        // is only an event hint now: DDTV never creates a legacy session row
+        // and never enters the recording domain store.
+        let expected_session = format!("ddtv-5440-{}", start.format("%Y%m%d"));
+        assert_eq!(events[0].session_id.as_deref(), Some(expected_session.as_str()));
+        assert_eq!(events[1].session_id.as_deref(), Some(expected_session.as_str()));
         // DDTV is not BililiveRecorder: the unified recording domain store is
         // untouched (files live outside records_dir here anyway).
         assert!(snap.recording.sessions.is_empty());
@@ -12090,9 +12194,17 @@ mod tests {
         let message = again.expect("redelivery");
         assert!(message.contains("重复") && message.contains("2"), "unexpected redelivery message: {message}");
         let snap = b.snapshot();
-        assert_eq!(snap.live.events.iter().filter(|event| event.room_id == Some(5440)).count(), 2);
-        assert!(snap.live.events.iter().any(|event| event.id == opened_id));
-        assert!(snap.live.events.iter().any(|event| event.id == closed_id));
+        {
+            let ledger = lock(&b.inner.webhook_ledger);
+            let ddtv_entries: Vec<_> = ledger
+                .entries
+                .iter()
+                .filter(|entry| entry.source == "ddtv" && entry.room_id == Some(5440))
+                .collect();
+            assert_eq!(ddtv_entries.len(), 2, "redelivery must not add ledger rows");
+            assert!(ddtv_entries.iter().any(|entry| entry.id == opened_id));
+            assert!(ddtv_entries.iter().any(|entry| entry.id == closed_id));
+        }
         assert_eq!(seen.lock().unwrap().len(), 2, "redelivery must not be published again");
         assert!(snap.automation.runs.is_empty(), "automation must remain paused");
         // StartRecording with the same resolvable file is a distinct provider
@@ -12103,7 +12215,11 @@ mod tests {
         assert!(result.is_ok(), "StartRecording with a file must be accepted: {result:?}");
         let snap = b.snapshot();
         assert_eq!(
-            snap.live.events.iter().filter(|event| event.room_id == Some(5440)).count(),
+            lock(&b.inner.webhook_ledger)
+                .entries
+                .iter()
+                .filter(|entry| entry.source == "ddtv" && entry.room_id == Some(5440))
+                .count(),
             4,
             "StartRecording and RecordingEnd for the same file must not collide"
         );
@@ -12115,14 +12231,7 @@ mod tests {
     #[test]
     fn oneliverec_webhook_ingests_synthesized_pair_once_with_empty_metadata_defaults() {
         let (b, dir) = backend();
-        let seen = Arc::new(Mutex::new(Vec::<(EventSource, String)>::new()));
-        let sink = seen.clone();
-        b.inner.event_hub.subscribe(move |event| {
-            let LoomEvent::Recording(recording) = event else {
-                return;
-            };
-            sink.lock().unwrap().push((recording.source, recording.event.event_type.clone()));
-        });
+        let seen = capture_events(&b);
         let video = dir.join("oneliverec-out").join("record.mp4");
         std::fs::create_dir_all(video.parent().unwrap()).unwrap();
         std::fs::write(&video, b"oneliverec-media").unwrap();
@@ -12139,7 +12248,13 @@ mod tests {
             "unexpected message: {message}"
         );
         let snap = b.snapshot();
-        let events: Vec<_> = snap.live.events.iter().filter(|event| event.room_id == Some(6000)).collect();
+        let events: Vec<WebhookEvent> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|record| record.event.room_id == Some(6000))
+            .map(|record| record.event.clone())
+            .collect();
         assert_eq!(events.len(), 2, "expected exactly the synthesized pair");
         assert_eq!(events[0].event_type, "FileOpening");
         assert_eq!(events[1].event_type, "FileClosed");
@@ -12163,25 +12278,37 @@ mod tests {
             Some(created) => assert_eq!(events[0].occurred_at, Some(created)),
             None => assert_eq!(events[0].occurred_at, Some(events[0].received_at)),
         }
+        let observed: Vec<(EventSource, String)> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|record| (record.source, record.event.event_type.clone()))
+            .collect();
         assert_eq!(
-            *seen.lock().unwrap(),
+            observed,
             vec![
                 (EventSource::OneliveRec, "FileOpening".to_string()),
                 (EventSource::OneliveRec, "FileClosed".to_string()),
             ],
             "both events must reach EventHub in order with the oneliverec source"
         );
-        let session = snap.live.sessions.iter().find(|session| session.room_id == 6000).expect("oneliverec live session");
-        assert_eq!(session.files.len(), 1, "opening+closing must coalesce into one file row");
-        assert_eq!(session.files[0].status, "closed");
-        assert_eq!(session.files[0].full_path, video_text);
+        assert_eq!(events[0].session_id, events[1].session_id);
+        assert!(events[0].session_id.as_deref().is_some_and(|id| id.starts_with("oneliverec-6000-")));
         assert!(snap.recording.sessions.is_empty(), "oneLiveRec must not enter the bililive recording domain");
         assert!(snap.recording.media_files.is_empty());
         // Redelivery dedupes both synthesized events.
         let again = b.inner.clone().ingest_webhook(crate::webhook::ONELIVEREC_WEBHOOK_PATH, payload.clone());
         let message = again.expect("redelivery");
         assert!(message.contains("重复") && message.contains("2"), "unexpected redelivery message: {message}");
-        assert_eq!(b.snapshot().live.events.iter().filter(|event| event.room_id == Some(6000)).count(), 2);
+        assert_eq!(
+            lock(&b.inner.webhook_ledger)
+                .entries
+                .iter()
+                .filter(|entry| entry.source == "oneliverec" && entry.room_id == Some(6000))
+                .count(),
+            2,
+            "redelivery must not add ledger rows"
+        );
         assert_eq!(seen.lock().unwrap().len(), 2, "redelivery must not be published again");
         // Missing output is a clear validation error and never creates events.
         let invalid = json!({
@@ -12189,7 +12316,7 @@ mod tests {
         });
         let err = b.inner.clone().ingest_webhook(crate::webhook::ONELIVEREC_WEBHOOK_PATH, invalid).unwrap_err();
         assert!(err.contains("data.output"), "{err}");
-        assert_eq!(b.snapshot().live.events.len(), 2);
+        assert_eq!(lock(&b.inner.webhook_ledger).entries.len(), 2, "a rejected payload creates no ledger row");
         b.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -12197,6 +12324,7 @@ mod tests {
     #[test]
     fn ddtv_start_recording_without_media_is_ignored_and_recording_end_without_file_is_rejected() {
         let (b, dir) = backend();
+        let emitted = capture_events(&b);
         let base_data = json!({
             "RoomId": 5440, "Name": "主播", "Title": {"Value": "标题"},
             "DownInfo": {
@@ -12211,11 +12339,19 @@ mod tests {
             .ingest_webhook(crate::webhook::DDTV_WEBHOOK_PATH, pending)
             .expect("pending StartRecording");
         assert!(message.contains("StartRecording") && message.contains("忽略"), "{message}");
-        assert!(b.snapshot().live.events.is_empty(), "a pending StartRecording must not fabricate a file");
+        assert!(
+            lock(&b.inner.webhook_ledger).entries.is_empty(),
+            "a pending StartRecording must not enter the ledger"
+        );
+        assert!(emitted.lock().unwrap().is_empty(), "a pending StartRecording must not be published");
         let unresolved = json!({"cmd": "RecordingEnd", "data": base_data});
         let err = b.inner.clone().ingest_webhook(crate::webhook::DDTV_WEBHOOK_PATH, unresolved).unwrap_err();
         assert!(err.contains("未能在") && err.contains("VideoFile"), "{err}");
-        assert!(b.snapshot().live.events.is_empty(), "a rejected RecordingEnd must not enter the ledger");
+        assert!(
+            lock(&b.inner.webhook_ledger).entries.is_empty(),
+            "a rejected RecordingEnd must not enter the ledger"
+        );
+        assert!(emitted.lock().unwrap().is_empty(), "a rejected RecordingEnd must not be published");
         b.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -12966,6 +13102,71 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn ledger_test_payload(id: &str, room: u32, relative: &str) -> Value {
+        json!({
+            "version": 3, "id": id, "type": "recording.output.closed",
+            "occurredAt": "2026-12-28T12:00:00Z",
+            "room": {"number": room, "name": "测试主播", "title": "账本测试标题"},
+            "data": {"SessionId": format!("{id}-session"), "RelativePath": relative, "FileSize": 64, "MediaDurationSeconds": 3.0}
+        })
+    }
+
+    #[test]
+    fn webhook_ledger_persists_across_reopen_and_replay_is_not_republished() {
+        let (b, dir) = backend();
+        let emitted = capture_events(&b);
+        let payload = ledger_test_payload("evt-ledger-reopen", 5440, "5440/ledger.flv");
+        let first = b
+            .inner
+            .clone()
+            .ingest_webhook(crate::webhook::WEBHOOK_PATH, payload.clone())
+            .unwrap();
+        assert_eq!(first, "事件已接收");
+        assert_eq!(emitted.lock().unwrap().len(), 1);
+
+        let ledger_path = dir.join(crate::webhook_ledger::LEDGER_FILE);
+        assert!(ledger_path.is_file(), "the ledger must be persisted when an event is accepted");
+        let text = std::fs::read_to_string(&ledger_path).unwrap();
+        assert!(text.contains("evt-ledger-reopen"));
+        // Only metadata: no raw payload, title, path or session id.
+        for forbidden in ["raw", "测试主播", "账本测试标题", "ledger.flv", "evt-ledger-reopen-session"] {
+            assert!(
+                !text.contains(forbidden),
+                "ledger must stay metadata-only, found {forbidden}: {text}"
+            );
+        }
+        assert!(!dir.join("live.json").exists(), "legacy live.json must no longer be written");
+        let sessions_before = b.snapshot().recording.sessions.len();
+        b.shutdown();
+        drop(b);
+
+        // Reopen the same data directory: the ledger loads from disk, the
+        // replay is rejected before domain mapping or EventHub publish, and
+        // history is not duplicated.
+        let b = Backend::open(&dir).unwrap();
+        let emitted = capture_events(&b);
+        let replay = b
+            .inner
+            .clone()
+            .ingest_webhook(crate::webhook::WEBHOOK_PATH, payload)
+            .unwrap();
+        assert!(replay.contains("重复"), "replay after restart must be a duplicate: {replay}");
+        assert!(emitted.lock().unwrap().is_empty(), "a duplicate must not be republished");
+        assert_eq!(lock(&b.inner.webhook_ledger).entries.len(), 1);
+        let snap = b.snapshot();
+        assert_eq!(snap.recording.sessions.len(), sessions_before, "duplicate must not be re-mapped");
+        assert_eq!(
+            snap.recording
+                .media_files
+                .iter()
+                .filter(|media| media.relative_path == "5440/ledger.flv")
+                .count(),
+            1
+        );
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn embedded_case_variant_paths_dedupe_media_rows_and_anchor_from_callback() {
         if !cfg!(windows) {
@@ -13027,6 +13228,59 @@ mod tests {
         assert!(snap.recording.validate().is_empty(), "{:?}", snap.recording.validate());
         b.recording_finish_ffmpeg_attempt(&proc, false, true);
         assert!(b.snapshot().recording.validate().is_empty());
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn corrupt_ledger_is_backed_up_warned_and_does_not_block_ingest() {
+        let (b, dir) = backend();
+        b.shutdown();
+        drop(b);
+        let ledger_path = dir.join(crate::webhook_ledger::LEDGER_FILE);
+        std::fs::write(&ledger_path, b"{ broken ledger").unwrap();
+
+        let b = Backend::open(&dir).unwrap();
+        let error = b
+            .snapshot()
+            .state_error
+            .expect("a corrupt ledger must surface a backend warning");
+        assert!(
+            error.contains("WebHook 幂等账本") && error.contains("无法解析"),
+            "unexpected warning: {error}"
+        );
+        assert!(lock(&b.inner.webhook_ledger).entries.is_empty());
+        let backups = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("webhook-ledger.json.corrupt-")
+            })
+            .count();
+        assert_eq!(backups, 1, "the corrupt ledger is backed up beside the original");
+        assert_eq!(
+            std::fs::read(&ledger_path).unwrap(),
+            b"{ broken ledger",
+            "the original corrupt bytes are preserved"
+        );
+
+        // Ingest still works and the next successful save replaces the bad file.
+        let emitted = capture_events(&b);
+        let message = b
+            .inner
+            .clone()
+            .ingest_webhook(
+                crate::webhook::WEBHOOK_PATH,
+                ledger_test_payload("evt-after-corrupt", 5440, "5440/after-corrupt.flv"),
+            )
+            .unwrap();
+        assert_eq!(message, "事件已接收");
+        assert_eq!(emitted.lock().unwrap().len(), 1);
+        assert!(lock(&b.inner.webhook_ledger).is_seen("bililive_recorder", "evt-after-corrupt"));
+        let recovered = std::fs::read_to_string(&ledger_path).unwrap();
+        assert!(recovered.contains("evt-after-corrupt"));
         b.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -13306,6 +13560,298 @@ mod tests {
         let danmaku = snap.recording.danmaku_sessions.iter().find(|d| d.session_id == attempt.session_id).unwrap();
         assert_eq!(danmaku.state, recording::DanmakuSessionState::Stopped);
         assert!(snap.recording.validate().is_empty(), "{:?}", snap.recording.validate());
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn ledger_write_failure_warns_but_never_blocks_ingest() {
+        let (b, dir) = backend();
+        b.shutdown();
+        drop(b);
+        // A directory in place of the ledger file makes both load and save fail.
+        std::fs::create_dir_all(dir.join(crate::webhook_ledger::LEDGER_FILE)).unwrap();
+        let b = Backend::open(&dir).unwrap();
+        let emitted = capture_events(&b);
+        let payload = ledger_test_payload("evt-ledger-io", 5440, "5440/ledger-io.flv");
+        let message = b
+            .inner
+            .clone()
+            .ingest_webhook(crate::webhook::WEBHOOK_PATH, payload.clone())
+            .unwrap();
+        assert_eq!(message, "事件已接收", "ledger I/O must not block ingest");
+        assert_eq!(emitted.lock().unwrap().len(), 1, "the event is still published");
+        assert!(lock(&b.inner.webhook_ledger).is_seen("bililive_recorder", "evt-ledger-io"));
+        let error = b.snapshot().state_error.unwrap_or_default();
+        assert!(error.contains("保存 WebHook 幂等账本失败"), "unexpected state_error: {error}");
+        // In-memory dedupe still prevents a second publish in this process.
+        let again = b
+            .inner
+            .clone()
+            .ingest_webhook(crate::webhook::WEBHOOK_PATH, payload)
+            .unwrap();
+        assert!(again.contains("重复"), "{again}");
+        assert_eq!(emitted.lock().unwrap().len(), 1);
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_live_history_is_imported_once_and_old_ids_seed_the_ledger() {
+        let dir = std::env::temp_dir().join(format!("blt-legacy-backend-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut settings = Settings::for_dir(&dir);
+        settings.auto_start_webhook = false;
+        write_json(&settings_path(&dir), &settings).unwrap();
+        let fixture = include_str!("../tests/fixtures/legacy-live.json");
+        std::fs::write(dir.join("live.json"), fixture).unwrap();
+
+        let b = Backend::open(&dir).unwrap();
+        let snap = b.snapshot();
+        assert!(!dir.join("live.json").exists(), "live.json is archived after a successful import");
+        let archives = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with("live.legacy-"))
+            .count();
+        assert_eq!(archives, 1);
+        assert!(snap.recording.legacy_live_imported);
+        let legacy_sessions: Vec<_> = snap
+            .recording
+            .sessions
+            .iter()
+            .filter(|session| session.id.starts_with("legacy-live:"))
+            .collect();
+        assert_eq!(
+            legacy_sessions.len(),
+            8,
+            "every fixture session that adds new media is imported (all-duplicate rows are dropped)"
+        );
+        assert!(legacy_sessions.iter().all(|session| {
+            session.state == recording::LiveSessionState::Ended
+                && session.end_reason == Some(recording::LiveEndReason::LegacyImport)
+        }));
+        assert!(snap.recording.rooms.is_empty(), "the import is history only and never upserts rooms");
+        assert!(
+            snap.inbox.items.iter().any(|item| item.title == "旧版直播记录已导入"),
+            "a successful import is announced in the inbox"
+        );
+        let startup = snap.state_error.clone().unwrap_or_default();
+        assert!(!startup.contains("尚未完成"), "the fixture must import cleanly: {startup}");
+        assert!(!startup.contains("无法解析"), "{startup}");
+        assert!(
+            startup.contains("直播间号为 0"),
+            "skipped legacy rows are surfaced as backend warnings: {startup}"
+        );
+
+        // Old raw event ids (migrated as source "legacy") dedupe from any provider.
+        let emitted = capture_events(&b);
+        let records_dir = std::path::PathBuf::from(&snap.settings.records_dir);
+        let old_path = records_dir.join("custom").join("old.flv");
+        std::fs::create_dir_all(old_path.parent().unwrap()).unwrap();
+        std::fs::write(&old_path, b"old").unwrap();
+        let replay = b
+            .inner
+            .clone()
+            .ingest_webhook(
+                crate::webhook::CUSTOM_WEBHOOK_PATH,
+                json!({
+                    "id": "old-event-closed", "event": "FileClosed",
+                    "filePath": old_path.to_string_lossy(), "roomId": "5440",
+                    "time": "2026-12-28T12:00:00Z", "title": "旧事件重投", "username": "主播"
+                }),
+            )
+            .unwrap();
+        assert!(replay.contains("重复"), "an old live.json event id must dedupe: {replay}");
+        assert!(emitted.lock().unwrap().is_empty(), "an old migrated id must not be republished");
+
+        // A genuinely new BililiveRecorder event is accepted, recorded in the
+        // ledger, mapped into the domain store and published to EventHub.
+        let message = b
+            .inner
+            .clone()
+            .ingest_webhook(
+                crate::webhook::WEBHOOK_PATH,
+                json!({
+                    "version": 3, "id": "evt-new-after-upgrade", "type": "recording.output.closed",
+                    "occurredAt": "2026-12-28T12:00:00Z",
+                    "room": {"number": 5440, "name": "主播", "title": "升级后的直播"},
+                    "data": {"SessionId": "post-upgrade-session", "RelativePath": "5440/after.flv", "FileSize": 10, "MediaDurationSeconds": 2.0}
+                }),
+            )
+            .unwrap();
+        assert_eq!(message, "事件已接收");
+        {
+            let seen = emitted.lock().unwrap();
+            assert_eq!(seen.len(), 1, "the new event is published once");
+            assert_eq!(seen[0].event.id, "evt-new-after-upgrade");
+            assert_eq!(seen[0].source, EventSource::BililiveRecorder);
+        }
+        assert!(lock(&b.inner.webhook_ledger).is_seen("bililive_recorder", "evt-new-after-upgrade"));
+        let snap = b.snapshot();
+        let media = snap
+            .recording
+            .media_files
+            .iter()
+            .find(|media| media.relative_path == "5440/after.flv")
+            .expect("the new BililiveRecorder event still maps into the domain store");
+        assert_eq!(media.kind, recording::MediaFileKind::Video);
+        assert_eq!(media.state, recording::MediaFileState::Closed);
+        assert_eq!(media.size_bytes, 10);
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_domain_store_load_skips_legacy_live_import_and_retries_later() {
+        let dir = std::env::temp_dir().join(format!("blt-legacy-no-store-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("recording")).unwrap();
+        let mut settings = Settings::for_dir(&dir);
+        settings.auto_start_webhook = false;
+        write_json(&settings_path(&dir), &settings).unwrap();
+        let fixture = include_str!("../tests/fixtures/legacy-live.json");
+        std::fs::write(dir.join("live.json"), fixture).unwrap();
+        let store_path = dir.join("recording").join("store.json");
+        std::fs::write(&store_path, b"{ broken store").unwrap();
+
+        let b = Backend::open(&dir).unwrap();
+        let snap = b.snapshot();
+        assert!(snap.recording.sessions.is_empty(), "the domain store failed to load");
+        assert!(dir.join("live.json").is_file(), "live.json must stay untouched without a domain store");
+        assert_eq!(
+            std::fs::read(&store_path).unwrap(),
+            b"{ broken store",
+            "an unreadable domain store is never overwritten by the import"
+        );
+        let archives = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with("live.legacy-"))
+            .count();
+        assert_eq!(archives, 0, "no archive while the domain store is unavailable");
+        assert!(
+            lock(&b.inner.webhook_ledger).entries.is_empty(),
+            "ledger seeding is skipped together with the domain import"
+        );
+        assert!(!dir.join(crate::webhook_ledger::LEDGER_FILE).exists());
+        assert!(
+            snap.state_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("录制领域存储未加载"),
+            "unexpected state_error: {:?}",
+            snap.state_error
+        );
+        b.shutdown();
+        drop(b);
+
+        // Once the domain store can be created again, the next startup imports
+        // the still-untouched legacy file.
+        std::fs::remove_file(&store_path).unwrap();
+        let b = Backend::open(&dir).unwrap();
+        let snap = b.snapshot();
+        assert!(snap.recording.legacy_live_imported);
+        assert!(snap
+            .recording
+            .sessions
+            .iter()
+            .any(|session| session.id == "legacy-live:ended-session"));
+        assert!(!dir.join("live.json").exists());
+        assert!(lock(&b.inner.webhook_ledger)
+            .entries
+            .iter()
+            .any(|entry| entry.source == "legacy" && entry.id == "old-event-closed"));
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dashboard_recording_stats_come_from_the_domain_store_only() {
+        let (b, dir) = backend();
+        let before = b.snapshot().stats;
+        assert_eq!(
+            (before.recordings, before.active_recordings, before.recorded_bytes),
+            (0, 0, 0),
+            "a fresh domain store starts with zero recording figures"
+        );
+        // Two domain sessions: one live (Video Closed + Cover media) and one
+        // ended. The non-video row must never affect counts or totals, and the
+        // runtime recorder cache must not either.
+        {
+            let mut guard = lock(&b.inner.recording_store);
+            let store = guard.as_mut().unwrap();
+            let now = now();
+            let attempt_id = "stats-session:attempt:1".to_string();
+            let mut session = recording::LiveSession::start("stats-session", 5440, now);
+            session.attempts.push(attempt_id.clone());
+            session.media_files.push(format!("{attempt_id}:media:1"));
+            session.media_files.push(format!("{attempt_id}:media:2"));
+            let mut attempt = recording::RecordingAttempt::new(
+                attempt_id.clone(),
+                "stats-session",
+                5440,
+                1,
+                recording::AttemptTrigger::Auto,
+                recording::EngineKind::Ffmpeg,
+                now,
+            );
+            attempt.state = recording::AttemptState::Running;
+            attempt.started_at = Some(now);
+            attempt.media_files.push(format!("{attempt_id}:media:1"));
+            attempt.media_files.push(format!("{attempt_id}:media:2"));
+            let mut video = recording::MediaFile::new(
+                format!("{attempt_id}:media:1"),
+                "stats-session",
+                recording::MediaFileOwner::attempt(attempt_id.clone()),
+                recording::MediaFileKind::Video,
+                "C:/rec/5440/stats.flv",
+                "5440/stats.flv",
+                now,
+            );
+            video.state = recording::MediaFileState::Closed;
+            video.size_bytes = 4096;
+            video.duration_seconds = Some(65.0);
+            video.closed_at = Some(now);
+            let mut cover = recording::MediaFile::new(
+                format!("{attempt_id}:media:2"),
+                "stats-session",
+                recording::MediaFileOwner::attempt(attempt_id.clone()),
+                recording::MediaFileKind::Cover,
+                "C:/rec/5440/stats.jpg",
+                "5440/stats.jpg",
+                now,
+            );
+            cover.state = recording::MediaFileState::Closed;
+            cover.size_bytes = 999_999;
+            cover.duration_seconds = Some(999.0);
+            cover.closed_at = Some(now);
+            store.sessions.push(session);
+            store.attempts.push(attempt);
+            store.media_files.push(video);
+            store.media_files.push(cover);
+            let mut ended = recording::LiveSession::start("stats-ended", 6000, now);
+            ended.state = recording::LiveSessionState::Ended;
+            ended.ended_at = Some(now);
+            ended.end_reason = Some(recording::LiveEndReason::UserStopped);
+            ended.updated_at = now;
+            store.sessions.push(ended);
+            assert!(store.validate().is_empty(), "{:?}", store.validate());
+        }
+        {
+            // Runtime recorder state claims a recording room; stats ignore it.
+            let mut rec = lock(&b.inner.recorder);
+            rec.cached.rooms.push(RecorderRoom {
+                id: "runtime-recording-room".into(),
+                room_id: 7777,
+                is_streaming: true,
+                is_recording: true,
+                ..RecorderRoom::default()
+            });
+        }
+        let stats = b.snapshot().stats;
+        assert_eq!(stats.recordings, 2, "one per domain session, including the ended one");
+        assert_eq!(stats.active_recordings, 1, "only the non-ended session is active");
+        assert_eq!(stats.recorded_bytes, 4096, "video media only");
+        assert_eq!(stats.recordings_duration, 65.0, "video media only");
         b.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }

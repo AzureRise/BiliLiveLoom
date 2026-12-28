@@ -9,6 +9,8 @@
 
 pub mod bililive;
 pub mod config;
+pub mod history;
+pub mod legacy_live;
 pub mod model;
 pub mod store;
 
