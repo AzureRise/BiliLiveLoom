@@ -1,0 +1,175 @@
+# Recording engine runtime and fallback contract
+
+Status: implementation in progress (2026-12-28). This document records the
+runtime contract being built by the reconstruction; it is not a claim that every
+item below is already wired into the desktop application.
+
+## 1. Engine family
+
+The product has exactly three recording engines after the v2 removal:
+
+| Engine | Deployment | Source | Containers | Audio-only | FLV repair |
+|---|---|---|---|---|---|
+| FFmpeg | external binary | FLV / HLS-TS / HLS-fMP4 from Bilibili play-info | Auto (follow source), FLV, TS, MKV, MP4 | yes | no (repair is engine-specific) |
+| mesio | external binary (pinned 0.9.3) | FLV-first scope in Loom | FLV only currently | no | yes (`--fix`) |
+| 录播姬 | **in-process library** | FLV from Bilibili play-info | FLV only | yes (upstream audio-only rule) | yes (embedded fixer) |
+
+The legacy full BililiveRecorder v2 CLI/HTTP/GraphQL daemon is removed. Its
+WebHook receiver and external-program interoperability remain. The transitional
+fork CLI engine is deleted once the embedded library is wired into every start
+path; it must not remain a fallback or a hidden dependency.
+
+Engine capabilities are declared in
+`crates/bililiveloom-core/src/engine.rs`. UI labels, diagnostics and scheduler
+decisions must use this single matrix rather than duplicating "FLV only" or
+"FFmpeg only" checks.
+
+## 2. Configuration and selection
+
+Resolution order (lowest to highest):
+
+1. `Settings.recorder_engine` — default engine for rooms with no override.
+2. `RoomOverrides.engine` — optional per-room preference.
+
+Output format and segmentation follow the same field-level inheritance in
+`recording::EffectiveConfig`. The chosen engine is a preference for a room, not
+an immutable property of the app.
+
+Monitoring, manual start, retry and recovery all use the room's effective
+configuration. A global engine switch changes the default for inheriting rooms;
+it must not silently stop a room that explicitly chose another engine. The
+supervisor must therefore track the actual engine of every active room rather
+than deriving it from the current global setting.
+
+## 3. Incompatibility and fallback
+
+Fallback is a repair of one failed attempt chain, not a second concurrent
+recording. It follows these rules:
+
+* Before spawn, the preferred engine is checked against the effective request:
+  target container, audio-only, and source format (the FLV-only engines reject
+  non-FLV sources).
+* A missing/unavailable preferred engine, a start failure, a start that exits
+  without usable data, or a live failure after the engine produced usable data
+  may trigger the fallback when the room is still live.
+* The only fallback target is FFmpeg. FFmpeg never falls back to another
+  engine. mesio/录播姬 fall back at most once per fault chain, inside the
+  same `LiveSession`. A fallback that also fails ends the chain with an
+  explicit error; it must not loop.
+* Stop requests, offline transitions, and normal completion with usable output
+  are not fallback triggers. FLV repair never falls back.
+* The failed attempt remains in history as failed. The fallback start is a new
+  attempt (trigger `fallback`) in the same session, with requested engine,
+  actual engine and the structured fallback trigger/reason recorded.
+* Only one active recording per room is permitted. A fallback start waits for
+  the failed attempt to be fully reaped/finalized; it must not race another
+  start or double-emit output-closed events.
+
+`engine::FallbackTracker` is the in-memory one-shot allowance keyed by a fault
+chain (normally the LiveSession id). Persistent history comes from the attempt
+fields, not from the tracker.
+
+## 4. Embedded 录播姬 library
+
+### 4.1 ABI
+
+The managed facade and vendored upstream sources live under `native/`. The C ABI
+is documented in `native/BililiveFlvEngine/blf_engine.h` (ABI 2):
+
+* `blf_engine_start/stop/cut/wait/release` for a session.
+* `blf_engine_repair` for synchronous FLV repair.
+* Monotonic handle ids; stale/double release is rejected.
+* Callbacks may fire before `start` returns and are serialized except for
+  same-thread nested events caused by calling stop from a callback.
+* Release returns `BUSY` instead of freeing while a callback or completion is
+  still in flight; the host may only drop callback state after release returns
+  `OK`.
+* ABI 2 has additive event metadata: `severity`, `fatal`, `endReason` and, for
+  repair results, per-output `outputHasMedia`. Older ABI-2 engines lacked these;
+  the host must treat absent `fatal` conservatively but recognize the historic
+  `upstream-log` diagnostics as non-fatal.
+* Empty parts are flagged (`hasMedia: false`) rather than silently deleted. The
+  supervisor decides whether to register or remove them; an empty part must
+  never create an orphan XML.
+
+Evidence and remaining native gaps (including NativeAOT prerequisites and
+reflection work) are tracked in `native/PHASE0.md`. NativeAOT is the release
+goal; a hostfxr + app-local runtime layout is a verified development/fallback
+layout.
+
+### 4.2 Rust host
+
+`crates/bililiveloom-core/src/native_engine.rs` loads either:
+
+* a native library exporting `blf_*` directly (NativeAOT), or
+* a managed engine assembly with `.runtimeconfig.json` plus a hostfxr/runtime
+  layout under the engine directory or a configured runtime root.
+
+The host caches one engine/runtime per location. It provides a safe
+`NativeRecording` event-pump worker with stop/cut commands, ordered callbacks,
+coalesced progress samples (memory bound), panic containment for supervisor
+callbacks, completion signalling, error/end-reason reporting, and an explicit
+`join` for orderly shutdown. Dropping a session or handle is deliberately
+bounded and leaks rather than freeing state while a callback could still run;
+normal shutdown must use `shutdown`/`join`.
+
+Runtime asset layout expected by the loader:
+
+```
+tools/bililive/                 # engine directory
+  BililiveFlvEngine.dll         # NativeAOT library OR managed assembly
+  BililiveFlvEngine.runtimeconfig.json  # present only for hostfxr layout
+  ...engine dependencies
+  runtime/ or host/fxr/<ver>/hostfxr.dll + shared/Microsoft.NETCore.App/<ver>/  # hostfxr
+```
+
+Packaging must place the chosen layout in a predictable directory and provide
+the engine directory (and runtime root, when needed) to the loader. The single
+engine must be embedded/loaded in the Loom process; no child CLI/daemon is part
+of the production 录播姬 engine.
+
+## 5. Containers, segmentation and repair boundaries
+
+Phase-0 measurements are in `experiments/phase0-media/REPORT.md`:
+
+* FFmpeg copy remux works for FLV/TS/MKV/MP4 across FLV, HLS-TS and HLS-fMP4
+  sources, except AV1 → MPEG-TS (reported as private data). MP4 needs live-safe
+  fragmented flags while recording; a final normal MP4 can be produced later by
+  remux if desired.
+* FFmpeg's native segment muxer handles time rotation for all four containers
+  and preserves frames. `-fs` is not a size-rotation implementation.
+* Size rotation uses a host FLV-pipe splitter at keyframes with per-part remux
+  for non-FLV targets. The Rust production version must handle Enhanced-FLV
+  (HEVC/AV1), audio-only, reconnects and timestamps, not only the phase-0
+  legacy FLV prototype.
+* mesio's `-d` is keyframe-granular; `-m` is not a hard size cap. Its emitted
+  names must be predictable by enumerating the configured template, not by
+  parsing localized logs.
+* The embedded 录播姬 engine has native time/size/manual-cut callbacks. Its
+  `<base>_PARTnnn.flv` naming and empty-part flags are engine facts; the
+  supervisor maps them to the product's per-segment MediaFile naming and XML
+  bindings.
+
+Formats/segmentation and manual cut are only complete when: settings/room
+overrides are wired to engine arguments; MediaFile rows are created per part;
+the attempt succeeds with at least one valid part; and same-base danmaku XML
+follows each accepted video part. The danmaku contract is in
+`docs/phase0-danmaku-binding.md`.
+
+## 6. Current implementation checkpoints
+
+At the time of this document:
+
+* execution pause gates for upload/automation/subscription — implemented;
+* full v2 CLI engine removal — implemented;
+* engine capability matrix and per-room `engine` override — implemented;
+* FFmpeg/mesio format and time-segment argument helpers — in progress;
+* Rust embedded-engine host — implemented and tested via hostfxr; NativeAOT
+  build/CI and production supervisor wiring are in progress;
+* supervisor per-room selection and one-shot fallback — in progress;
+* per-segment MediaFile / XML binding and full message-type danmaku — in
+  progress (protocol crate expansion and design exist; session binding not yet
+  wired);
+* WebHook outbound and DDTV/oneLiveRec inbound adapters — pending;
+* recording-account credential bridge/Provider boundary, per-room monitor modes,
+  unified-store legacy removal and complete UI — pending or partially present.
