@@ -319,9 +319,12 @@ At the time of this document:
   per-part remux for non-FLV targets;
 * Rust embedded-engine host — implemented and tested via hostfxr (eight host
   tests including the product embedded adapter, embedded FLV repair task and
-  manual cut); NativeAOT build/CI is wired but its first linked run remains
-  pending; a real live-room recording through the hostfxr layout is verified
-  by the opt-in `real_backend_e2e` (2026-12-29, room 47867);
+  manual cut); NativeAOT build/CI is wired and its first linked GitHub Actions
+  run passed on 2026-12-29 (Native FLV engine run 52334148342: NativeAOT
+  engine, hostfxr fallback layout and pinned upstream patch-set jobs). Real
+  live-room recordings through the hostfxr layout AND the CI-built NativeAOT
+  artifact (downloaded locally) are verified by the opt-in
+  `real_backend_e2e` (2026-12-29, room 47867);
 * supervisor per-room selection, one-shot fallback, embedded runtime transport,
   native final-part registration/events (no rename), crash recovery,
   per-segment MediaFile rows, manual cut and start hand-off reservations —
@@ -413,6 +416,8 @@ At the time of this document:
   lines. Each completed attempt reported the requested engine
   (`engine`/`requested_engine` equal, no `fallback_reason`, no FFmpeg
   fallback attempt). mesio is still not bundled and remains experimental;
-  NativeAOT embedded layout real-room recording is not verified. The real
+  the CI-built NativeAOT layout was additionally downloaded and run through
+  the same test on 2026-12-29: 12.0 s H.264/AAC 1280x720, one
+  `<base>_PART000.flv` part, 9 rows / 9 dialogue lines, no fallback. The real
   logged-in account path and the crate-level real-room smoke remain separate
   opt-in checks.

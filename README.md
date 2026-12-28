@@ -100,7 +100,7 @@ cargo test -p bililiveloom-core --test real_backend_e2e -- --nocapture --test-th
 - mesio：15.0 秒 H.264/AAC（1280x720）单文件，8 条弹幕 / 8 行 XML / 8 句 ASS；
 - 内嵌录播姬（hostfxr 布局）：15.0 秒 H.264/AAC（1280x720）`<base>_PART000.flv` 单段，25 条弹幕 / 25 行同名 XML / 25 句 ASS。
 
-三次尝试均为请求的引擎（`engine`/`requested_engine` 一致、无 `fallback_reason`、无 FFmpeg 回退）。真实登录账户仍未验证。
+三次尝试均为请求的引擎（`engine`/`requested_engine` 一致、无 `fallback_reason`、无 FFmpeg 回退）。2026-12-29 还用 GitHub Actions 的 Native FLV engine 工作流（run 52334148342）首次构建并通过 NativeAOT 布局（以及 hostfxr 回退布局与上游补丁集检查）；下载该 AOT 产物后在房间 47867 以 `embedded` 引擎运行同一 E2E 通过：12.0 秒 H.264/AAC、`<base>_PART000.flv`、9 条弹幕 / 9 行 XML / 9 句 ASS、无回退。真实登录账户仍未验证。
 
 可选的弹幕真实房间冒烟测试（默认 `ignored`，需要网络与正在直播的房间；在 crate 层验证匿名实时传输 → 分段协调器 → 同名 XML，不覆盖 core 后端绑定、录制会话或登录凭证）：
 
