@@ -162,7 +162,7 @@ DDTV 与 oneLiveRec 都只上报“完成”。适配器按 BiliLive-Tools 的�
 ### 旧 `live.json` 一次性导入
 
 - 数据目录中不再写入或更新 `live.json`。启动时若录制领域存储加载成功且其 `legacy_live_imported` 标记为 false：
-  - 若 `live.json` 不存在：在下次保存录制存储时把标记置为 true，不读取、不归档任何文件。
+  - 若 `live.json` 不存在：启动时立即把录制存储中的标记置为 true 并保存，不读取、不归档任何文件（若此时保存失败，下次启动重试）。
   - 若存在：用严格类型化结构解析（不使用 `read_json_or_default`，不会把损坏文件当空文件或静默备份），并把旧事件 id 以 `legacy` 来源写入幂等账本（幂等、可重复执行）。旧事件同样受 2000 条 / 30 天边界约束：超出窗口的旧 id 不会被保留，对应重投不再去重。
   - 旧 `sessions` 一次性转换为已结束的领域历史：会话 id 为 `legacy-live:<旧 id>`（空/重复旧 id 用确定性的 `legacy-live:session-<序号>` / `legacy-live:<旧 id>-<序号>` 兜底），全部为 `Ended` + `LegacyImport`（旧 `active` 会话在升级时结束，旧 `ended_at` 缺失时用升级时间）；每个会话生成一个尝试 `<sid>:attempt:1`（引擎记为 `Bililive`，并带“原始引擎未知”的尝试警告）和每个可用文件一条视频媒体 `<attempt-id>:media:<n>`。
   - 旧文件状态映射：`closed` 且报告体积 > 0 → `Closed`；`recording`（仍打开）、`failed`、零字节 `closed` 或未知状态 → `Failed`（领域存储的已关闭媒体必须非空，导入器不能证明旧打开文件已完成）。旧 `relative_path` 能规范化为可移植相对路径时改写为 `/` 分隔；外部绝对路径（DDTV / oneLiveRec / custom 等）原样保留在 `relative_path` 与 `path`。

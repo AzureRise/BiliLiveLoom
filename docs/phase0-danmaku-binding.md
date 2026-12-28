@@ -1689,11 +1689,12 @@ scope of this offline environment.
 * Desktop binding/session view and the new settings switches in the UI —
   completed in §12 (global enable/content switches, per-room override badge,
   XML media beside the paired video in Attempts).
-* Authenticated danmaku account lease/token bridge (R8; anonymous only now).
+* Authenticated danmaku account lease/token bridge (R8).
   Reviewer H1 (a credentials-token socket that closes/EOFs/times out or fails
   before any `AUTH_REPLY` not triggering the one-time anonymous degradation) is
   fixed in the crate (commit `f5a35e6`); the account selection/lease bridge
-  remains future work (see `docs/plans/danmaku-account-bridge.md`).
+  landed later as Phase 0+1 in §13 (per-room selection, refresh/revocation and
+  real-account E2E remain future work; see `docs/plans/danmaku-account-bridge.md`).
 * Real-network E2E against a live Bilibili room and a DanmakuFactory
   conversion run were not executed as part of this binding work; coverage is
   deterministic store/filesystem/fake-transport tests plus a real local
@@ -1780,14 +1781,15 @@ stable second load.
 * **Room config sheet** shows "随录像保存弹幕（XML）" for every engine, with
   inherit / room-enable / room-disable via the existing override switch plus
   boolean switch, and hints describing the same behaviour for FFmpeg, mesio and
-  the embedded engine (anonymous-only today; empty parts get no XML).
+  the embedded engine (anonymous by default; the account lease is opt-in; empty
+  parts get no XML).
 * Room cards show a passive session-bound badge (`弹幕连接中/弹幕接收中/
   弹幕重连中/弹幕已停止`) driven by the room's active `LiveSession` →
   `DanmakuSession.state`, with no manual control.
 * The Attempts view lists an attempt's `Danmaku` media as "弹幕 XML" beside its
-  video rows and shows the paired same-base video filename. The separate
-  History tab still renders the legacy snapshot file list, so Danmaku sidecars
-  are not shown there yet; that is left to the history unification.
+  video rows and shows the paired same-base video filename. The History tab
+  now reads the recording-domain store but lists video media only; Danmaku
+  sidecars are not shown there yet (Attempts lists them).
 
 ### 12.4 Verification
 
@@ -1808,8 +1810,10 @@ untouched.
 
 ### 12.5 Still open
 
-* Logged-in danmaku account lease/token bridge (R8): anonymous only.
-  The crate's close-before-`AUTH_REPLY` degradation is fixed (`f5a35e6`).
+* Logged-in danmaku account lease/token bridge: the explicit global biliup
+  account lease landed later in §13 (anonymous remains the default; per-room
+  selection, refresh/revocation and real-account E2E remain open). The crate's
+  close-before-`AUTH_REPLY` degradation is fixed (`f5a35e6`).
 * Real-network backend E2E (real Bilibili room through the supervisor and
   backend store) and a DanmakuFactory conversion run: not executed here. The
   crate-level opt-in real-room smoke (`tests/live_session_public_room.rs`,
@@ -1818,3 +1822,39 @@ untouched.
   state are shown in Attempts but not yet in History.
 * `LoomEvent::Danmaku` still has no ledger/rules; upload/automation/subscription
   execution remains paused.
+
+## 13. Recording-account credential bridge (2026-12-28, feat/danmaku-auth-bridge)
+
+Commit `8465a16` implements Phase 0+1 of `docs/plans/danmaku-account-bridge.md`.
+Anonymous remains the default; the bridge is explicit opt-in.
+
+* **Selection:** `Settings.recorder_danmaku_account_id` (`""` = anonymous)
+  references an application biliup-backed `Account.id`; it is never derived
+  from `biliup_account` or biliup's current active account.
+* **Provider:** `recording_credentials.rs` reads only
+  `$BILIUP_CONFIG_DIR`/OS config → `accounts/<backend_key>.json`, read-only,
+  with name validation (Windows device names included), symlink/reparse and
+  regular-file checks, a 1 MiB cap, UID equality with `Account.uid`, and fixed
+  path/cookie-free errors. Only `SESSDATA`, a positive `DedeUserID` and optional
+  `buvid3` are copied; OAuth tokens/`bili_jct` are ignored. The biliup 1.5.1
+  managed-file layout was confirmed with a fake-credential import into a
+  throwaway config dir; no real login was used.
+* **Lease:** one credential snapshot is resolved on the worker at LiveSession
+  start (only when capture is enabled), frozen for the session, passed into
+  `LiveSessionConfig::with_credentials` with anonymous fallback forced on, and
+  never written to settings/recording store/snapshots/logs. Missing, unusable
+  or invalid selection starts the transport anonymously and persists
+  `DanmakuAuthMode::Degraded` (`credential_unavailable`); a crate-side auth
+  failure records `auth_failed`. The non-secret `DanmakuAuthMode` plus
+  `auth_account_id`/`auth_account_label`/`auth_degraded_reason` are stored on
+  the `DanmakuSession` row; old `"anonymous"` JSON loads unchanged.
+* **UI:** Settings → 直播录制 → 弹幕 has an account picker (匿名（默认） plus
+  usable accounts with consent/cookie-lifetime hints), account cards show the
+  selected-account badge and deleting it warns; live cards show
+  匿名/账户/已降级 reasons.
+* **Not implemented:** per-room account selection, per-attempt re-lease,
+  automatic refresh/revocation, biliup export or OS keyring. Real-account
+  authenticated capture (non-zero WS uid, server expiry/fallback) has not been
+  verified end to end; Windows file permissions are inherited ACLs, and the
+  cookie is plaintext in same-user process memory. Upload account handling and
+  all execution pause gates are untouched.

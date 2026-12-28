@@ -50,7 +50,8 @@ it. It has **no dependency on FFmpeg or the video recording pipeline**.
   in-memory `DanmakuCredentials` cookie is sent only on the `getDanmuInfo`
   request; `buvid`/`buvid3` is sent in the auth body and cookie as the
   reference clients do. Token/cookie values are redacted from `Debug` and
-  never logged. Core uses anonymous only (R8).
+  never logged. Core defaults to anonymous; an explicit opt-in biliup
+  managed-account lease can supply credentials (see the backend status below).
 - Full-content parser: `DANMU_MSG`, `SEND_GIFT`, `GUARD_BUY`,
   `SUPER_CHAT_MESSAGE`, `ROOM_CHANGE`, plus non-XML `INTERACT_WORD`, room
   lifecycle and room-stats events. Known duplicate/aggregate commands
@@ -284,7 +285,8 @@ path, an XML writer or a segment.
   and rotated; the configured endpoint list is the fallback. WBI keys are
   cached, tokens are not.
 * Both a caller-supplied token and live credentials are optional; the core
-  backend uses neither (anonymous only). With credentials and
+  backend is anonymous by default and can supply credentials only through its
+  explicit opt-in biliup account lease. With credentials and
   `anonymous_fallback` enabled, a failed authenticated token fetch or a
   WebSocket `AuthRejected` of a credentials-fetched token degrades once to the
   anonymous flow and reports `LiveAuthMode::Degraded`. A WebSocket that
@@ -325,8 +327,10 @@ credentials. A caller may optionally supply:
 
 Tokens appear only in auth requests and are redacted from `Debug` output. The
 token/account lease itself (refresh, revocation, account choice) remains the
-host's responsibility. The core backend does not wire logged-in acquisition
-(R8): phase 1 is anonymous only.
+host's responsibility. The core backend wires an explicit global biliup
+managed-account selection (Phase 0+1): one lease per LiveSession, anonymous
+fallback, no auto-refresh, no per-room selection or mid-session revocation yet;
+anonymous remains the default.
 
 ## Testing
 
@@ -397,10 +401,11 @@ parser, segment writer and recovery used by that wiring.
 
 - One `DanmakuLiveSession` transport and one `DanmakuSegmentActor` per
   recording `LiveSession` while the effective `danmaku_enabled` flag is on.
-  Transport connects are anonymous only (R8); no credentials/token bridge is
-  wired. The transport is started at LiveSession creation and only reconnects
-  on transport failure (R1) — never on segment switch, attempt retry or engine
-  fallback.
+  Transport connects are anonymous by default; an explicit opt-in biliup
+  managed-account lease can supply credentials for one LiveSession (Phase 1),
+  with anonymous fallback. The transport is started at LiveSession creation and
+  only reconnects on transport failure (R1) — never on segment switch, attempt
+  retry or engine fallback.
 - One ordered dispatcher thread per runtime owns every actor mutation:
   supervisor `open`/`accept`/`session_end` commands are prioritized in send
   order, transport rows arrive through a **bounded drop-oldest ingress ring**
@@ -479,11 +484,14 @@ parser, segment writer and recovery used by that wiring.
 
 ### Remaining / not done here
 
-- **Auth bridge pending (R8).** Logged-in token/cookie lease acquisition is
-  not wired; core uses anonymous only. The crate's one-time anonymous
-  degradation now also covers a credential-token attempt whose socket closes/
-  EOFs/times out/fails before any `AUTH_REPLY`; caller-supplied identities and
-  fallback-disabled sessions keep their normal retry behavior.
+- **Auth bridge Phase 2+ pending.** Phase 0+1 provide an explicit global
+  biliup account selection, a read-only credential provider, one lease per
+  LiveSession, anonymous fallback and persisted auth status. Per-room
+  selection, per-attempt re-lease/refresh/revocation and keyring/export remain
+  future work; no real-account authenticated run has been verified. The crate's
+  one-time anonymous degradation covers a credential-token attempt whose socket
+  closes/EOFs/times out/fails before any `AUTH_REPLY`; caller-supplied
+  identities and fallback-disabled sessions keep their normal retry behavior.
 - **Real-network backend E2E pending.** A live Bilibili room through the
   recording supervisor and backend store, plus a DanmakuFactory conversion run,
   were not executed here. The crate-level `live_session_public_room` smoke is
