@@ -1,0 +1,4376 @@
+{
+  "ffmpeg": "D:\\Documents\\deepseek-harness\\default-workspace\\.dev-toolchains\\ffmpeg-bundled\\ffmpeg.exe",
+  "ffprobe": "D:\\Documents\\deepseek-harness\\default-workspace\\.dev-toolchains\\ffmpeg-bundled\\ffprobe.exe",
+  "started_at": "2026-12-28T18:55:25+0800",
+  "groups": {
+    "remux": [
+      {
+        "group": "remux",
+        "id": "local-flv--flv",
+        "command": [
+          "D:\\Documents\\deepseek-harness\\default-workspace\\.dev-toolchains\\ffmpeg-bundled\\ffmpeg.exe",
+          "-hide_banner",
+          "-nostdin",
+          "-y",
+          "-v",
+          "warning",
+          "-i",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\fixtures\\h264_aac_20s.flv",
+          "-map",
+          "0:v:0",
+          "-map",
+          "0:a:0?",
+          "-c",
+          "copy",
+          "-f",
+          "flv",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\remux\\local-flv\\out.flv"
+        ],
+        "exit": 0,
+        "elapsed_ms": 59.55,
+        "stderr_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\logs\\ffmpeg\\remux\\local-flv--flv.stderr.log",
+        "stderr_tail": "",
+        "expected_ok": true,
+        "outcome_as_expected": true,
+        "source": "local-flv",
+        "source_codecs": "h264/aac",
+        "target": "flv",
+        "output": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\remux\\local-flv\\out.flv",
+        "validation": {
+          "probe_exit": 0,
+          "probe_ok": true,
+          "probe_elapsed_ms": 72.79,
+          "probe_stderr": "",
+          "format_name": "flv",
+          "format_duration": "20.038000",
+          "format_size": "715999",
+          "format_start_time": "0.000000",
+          "streams": [
+            {
+              "index": 0,
+              "codec_type": "video",
+              "codec_name": "h264",
+              "codec_tag_string": "[0][0][0][0]",
+              "width": 160,
+              "height": 120,
+              "start_time": "0.023000",
+              "nb_read_frames": "300"
+            },
+            {
+              "index": 1,
+              "codec_type": "audio",
+              "codec_name": "aac",
+              "codec_tag_string": "[0][0][0][0]",
+              "start_time": "0.000000",
+              "nb_read_frames": "863"
+            }
+          ],
+          "decode_exit": 0,
+          "decode_ok": true,
+          "decode_elapsed_ms": 74.7,
+          "decode_stderr": "",
+          "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\remux\\local-flv\\out.flv",
+          "bytes": 715999
+        },
+        "codec_check": {
+          "expected_video": "h264",
+          "expected_audio": "aac",
+          "actual_video_codecs": [
+            "h264"
+          ],
+          "actual_audio_codecs": [
+            "aac"
+          ],
+          "ok": true
+        },
+        "expected_codec_incompatibility": false
+      },
+      {
+        "group": "remux",
+        "id": "local-flv--ts",
+        "command": [
+          "D:\\Documents\\deepseek-harness\\default-workspace\\.dev-toolchains\\ffmpeg-bundled\\ffmpeg.exe",
+          "-hide_banner",
+          "-nostdin",
+          "-y",
+          "-v",
+          "warning",
+          "-i",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\fixtures\\h264_aac_20s.flv",
+          "-map",
+          "0:v:0",
+          "-map",
+          "0:a:0?",
+          "-c",
+          "copy",
+          "-f",
+          "mpegts",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\remux\\local-flv\\out.ts"
+        ],
+        "exit": 0,
+        "elapsed_ms": 57.95,
+        "stderr_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\logs\\ffmpeg\\remux\\local-flv--ts.stderr.log",
+        "stderr_tail": "",
+        "expected_ok": true,
+        "outcome_as_expected": true,
+        "source": "local-flv",
+        "source_codecs": "h264/aac",
+        "target": "ts",
+        "output": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\remux\\local-flv\\out.ts",
+        "validation": {
+          "probe_exit": 0,
+          "probe_ok": true,
+          "probe_elapsed_ms": 74.07,
+          "probe_stderr": "",
+          "format_name": "mpegts",
+          "format_duration": "20.022667",
+          "format_size": "820620",
+          "format_start_time": "1.400000",
+          "streams": [
+            {
+              "index": 0,
+              "codec_type": "video",
+              "codec_name": "h264",
+              "codec_tag_string": "[27][0][0][0]",
+              "width": 160,
+              "height": 120,
+              "start_time": "1.423000",
+              "duration": "19.999667",
+              "nb_read_frames": "300"
+            },
+            {
+              "index": 1,
+              "codec_type": "audio",
+              "codec_name": "aac",
+              "codec_tag_string": "[15][0][0][0]",
+              "start_time": "1.400000",
+              "duration": "19.713533",
+              "nb_read_frames": "863"
+            }
+          ],
+          "decode_exit": 0,
+          "decode_ok": true,
+          "decode_elapsed_ms": 77.08,
+          "decode_stderr": "",
+          "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\remux\\local-flv\\out.ts",
+          "bytes": 820620
+        },
+        "codec_check": {
+          "expected_video": "h264",
+          "expected_audio": "aac",
+          "actual_video_codecs": [
+            "h264"
+          ],
+          "actual_audio_codecs": [
+            "aac"
+          ],
+          "ok": true
+        },
+        "expected_codec_incompatibility": false
+      },
+      {
+        "group": "remux",
+        "id": "local-flv--mkv",
+        "command": [
+          "D:\\Documents\\deepseek-harness\\default-workspace\\.dev-toolchains\\ffmpeg-bundled\\ffmpeg.exe",
+          "-hide_banner",
+          "-nostdin",
+          "-y",
+          "-v",
+          "warning",
+          "-i",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\fixtures\\h264_aac_20s.flv",
+          "-map",
+          "0:v:0",
+          "-map",
+          "0:a:0?",
+          "-c",
+          "copy",
+          "-f",
+          "matroska",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\remux\\local-flv\\out.mkv"
+        ],
+        "exit": 0,
+        "elapsed_ms": 60.33,
+        "stderr_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\logs\\ffmpeg\\remux\\local-flv--mkv.stderr.log",
+        "stderr_tail": "",
+        "expected_ok": true,
+        "outcome_as_expected": true,
+        "source": "local-flv",
+        "source_codecs": "h264/aac",
+        "target": "mkv",
+        "output": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\remux\\local-flv\\out.mkv",
+        "validation": {
+          "probe_exit": 0,
+          "probe_ok": true,
+          "probe_elapsed_ms": 71.84,
+          "probe_stderr": "",
+          "format_name": "matroska,webm",
+          "format_duration": "20.038000",
+          "format_size": "703241",
+          "format_start_time": "0.000000",
+          "streams": [
+            {
+              "index": 0,
+              "codec_type": "video",
+              "codec_name": "h264",
+              "codec_tag_string": "[0][0][0][0]",
+              "width": 160,
+              "height": 120,
+              "start_time": "0.023000",
+              "nb_read_frames": "300"
+            },
+            {
+              "index": 1,
+              "codec_type": "audio",
+              "codec_name": "aac",
+              "codec_tag_string": "[0][0][0][0]",
+              "start_time": "0.000000",
+              "nb_read_frames": "863"
+            }
+          ],
+          "decode_exit": 0,
+          "decode_ok": true,
+          "decode_elapsed_ms": 73.74,
+          "decode_stderr": "",
+          "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\remux\\local-flv\\out.mkv",
+          "bytes": 703241
+        },
+        "codec_check": {
+          "expected_video": "h264",
+          "expected_audio": "aac",
+          "actual_video_codecs": [
+            "h264"
+          ],
+          "actual_audio_codecs": [
+            "aac"
+          ],
+          "ok": true
+        },
+        "expected_codec_incompatibility": false
+      },
+      {
+        "group": "remux",
+        "id": "local-flv--mp4",
+        "command": [
+          "D:\\Documents\\deepseek-harness\\default-workspace\\.dev-toolchains\\ffmpeg-bundled\\ffmpeg.exe",
+          "-hide_banner",
+          "-nostdin",
+          "-y",
+          "-v",
+          "warning",
+          "-i",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\fixtures\\h264_aac_20s.flv",
+          "-map",
+          "0:v:0",
+          "-map",
+          "0:a:0?",
+          "-c",
+          "copy",
+          "-movflags",
+          "+faststart",
+          "-f",
+          "mp4",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\remux\\local-flv\\out.mp4"
+        ],
+        "exit": 0,
+        "elapsed_ms": 57.53,
+        "stderr_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\logs\\ffmpeg\\remux\\local-flv--mp4.stderr.log",
+        "stderr_tail": "",
+        "expected_ok": true,
+        "outcome_as_expected": true,
+        "source": "local-flv",
+        "source_codecs": "h264/aac",
+        "target": "mp4",
+        "output": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\remux\\local-flv\\out.mp4",
+        "validation": {
+          "probe_exit": 0,
+          "probe_ok": true,
+          "probe_elapsed_ms": 71.54,
+          "probe_stderr": "",
+          "format_name": "mov,mp4,m4a,3gp,3g2,mj2",
+          "format_duration": "20.038390",
+          "format_size": "705971",
+          "format_start_time": "0.000000",
+          "streams": [
+            {
+              "index": 0,
+              "codec_type": "video",
+              "codec_name": "h264",
+              "codec_tag_string": "avc1",
+              "width": 160,
+              "height": 120,
+              "start_time": "0.023000",
+              "duration": "19.999000",
+              "nb_read_frames": "300"
+            },
+            {
+              "index": 1,
+              "codec_type": "audio",
+              "codec_name": "aac",
+              "codec_tag_string": "mp4a",
+              "start_time": "0.000000",
+              "duration": "20.038390",
+              "nb_read_frames": "863"
+            }
+          ],
+          "decode_exit": 0,
+          "decode_ok": true,
+          "decode_elapsed_ms": 75.06,
+          "decode_stderr": "",
+          "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\remux\\local-flv\\out.mp4",
+          "bytes": 705971
+        },
+        "codec_check": {
+          "expected_video": "h264",
+          "expected_audio": "aac",
+          "actual_video_codecs": [
+            "h264"
+          ],
+          "actual_audio_codecs": [
+            "aac"
+          ],
+          "ok": true
+        },
+        "expected_codec_incompatibility": false
+      },
+      {
+        "group": "remux",
+        "id": "http-flv--flv",
+        "command": [
+          "D:\\Documents\\deepseek-harness\\default-workspace\\.dev-toolchains\\ffmpeg-bundled\\ffmpeg.exe",
+          "-hide_banner",
+          "-nostdin",
+          "-y",
+          "-v",
+          "warning",
+          "-i",
+          "http://127.0.0.1:60280/h264_aac_20s.flv",
+          "-map",
+          "0:v:0",
+          "-map",
+          "0:a:0?",
+          "-c",
+          "copy",
+          "-f",
+          "flv",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\remux\\http-flv\\out.flv"
+        ],
+        "exit": 0,
+        "elapsed_ms": 110.82,
+        "stderr_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\logs\\ffmpeg\\remux\\http-flv--flv.stderr.log",
+        "stderr_tail": "",
+        "expected_ok": true,
+        "outcome_as_expected": true,
+        "source": "http-flv",
+        "source_codecs": "h264/aac",
+        "target": "flv",
+        "output": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\remux\\http-flv\\out.flv",
+        "validation": {
+          "probe_exit": 0,
+          "probe_ok": true,
+          "probe_elapsed_ms": 68.95,
+          "probe_stderr": "",
+          "format_name": "flv",
+          "format_duration": "20.038000",
+          "format_size": "715999",
+          "format_start_time": "0.000000",
+          "streams": [
+            {
+              "index": 0,
+              "codec_type": "video",
+              "codec_name": "h264",
+              "codec_tag_string": "[0][0][0][0]",
+              "width": 160,
+              "height": 120,
+              "start_time": "0.023000",
+              "nb_read_frames": "300"
+            },
+            {
+              "index": 1,
+              "codec_type": "audio",
+              "codec_name": "aac",
+              "codec_tag_string": "[0][0][0][0]",
+              "start_time": "0.000000",
+              "nb_read_frames": "863"
+            }
+          ],
+          "decode_exit": 0,
+          "decode_ok": true,
+          "decode_elapsed_ms": 74.54,
+          "decode_stderr": "",
+          "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\remux\\http-flv\\out.flv",
+          "bytes": 715999
+        },
+        "codec_check": {
+          "expected_video": "h264",
+          "expected_audio": "aac",
+          "actual_video_codecs": [
+            "h264"
+          ],
+          "actual_audio_codecs": [
+            "aac"
+          ],
+          "ok": true
+        },
+        "expected_codec_incompatibility": false
+      },
+      {
+        "group": "remux",
+        "id": "http-flv--ts",
+        "command": [
+          "D:\\Documents\\deepseek-harness\\default-workspace\\.dev-toolchains\\ffmpeg-bundled\\ffmpeg.exe",
+          "-hide_banner",
+          "-nostdin",
+          "-y",
+          "-v",
+          "warning",
+          "-i",
+          "http://127.0.0.1:60280/h264_aac_20s.flv",
+          "-map",
+          "0:v:0",
+          "-map",
+          "0:a:0?",
+          "-c",
+          "copy",
+          "-f",
+          "mpegts",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\remux\\http-flv\\out.ts"
+        ],
+        "exit": 0,
+        "elapsed_ms": 57.27,
+        "stderr_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\logs\\ffmpeg\\remux\\http-flv--ts.stderr.log",
+        "stderr_tail": "",
+        "expected_ok": true,
+        "outcome_as_expected": true,
+        "source": "http-flv",
+        "source_codecs": "h264/aac",
+        "target": "ts",
+        "output": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\remux\\http-flv\\out.ts",
+        "validation": {
+          "probe_exit": 0,
+          "probe_ok": true,
+          "probe_elapsed_ms": 69.7,
+          "probe_stderr": "",
+          "format_name": "mpegts",
+          "format_duration": "20.022667",
+          "format_size": "820620",
+          "format_start_time": "1.400000",
+          "streams": [
+            {
+              "index": 0,
+              "codec_type": "video",
+              "codec_name": "h264",
+              "codec_tag_string": "[27][0][0][0]",
+              "width": 160,
+              "height": 120,
+              "start_time": "1.423000",
+              "duration": "19.999667",
+              "nb_read_frames": "300"
+            },
+            {
+              "index": 1,
+              "codec_type": "audio",
+              "codec_name": "aac",
+              "codec_tag_string": "[15][0][0][0]",
+              "start_time": "1.400000",
+              "duration": "19.713533",
+              "nb_read_frames": "863"
+            }
+          ],
+          "decode_exit": 0,
+          "decode_ok": true,
+          "decode_elapsed_ms": 72.64,
+          "decode_stderr": "",
+          "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\remux\\http-flv\\out.ts",
+          "bytes": 820620
+        },
+        "codec_check": {
+          "expected_video": "h264",
+          "expected_audio": "aac",
+          "actual_video_codecs": [
+            "h264"
+          ],
+          "actual_audio_codecs": [
+            "aac"
+          ],
+          "ok": true
+        },
+        "expected_codec_incompatibility": false
+      },
+      {
+        "group": "remux",
+        "id": "http-flv--mkv",
+        "command": [
+          "D:\\Documents\\deepseek-harness\\default-workspace\\.dev-toolchains\\ffmpeg-bundled\\ffmpeg.exe",
+          "-hide_banner",
+          "-nostdin",
+          "-y",
+          "-v",
+          "warning",
+          "-i",
+          "http://127.0.0.1:60280/h264_aac_20s.flv",
+          "-map",
+          "0:v:0",
+          "-map",
+          "0:a:0?",
+          "-c",
+          "copy",
+          "-f",
+          "matroska",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\remux\\http-flv\\out.mkv"
+        ],
+        "exit": 0,
+        "elapsed_ms": 65.47,
+        "stderr_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\logs\\ffmpeg\\remux\\http-flv--mkv.stderr.log",
+        "stderr_tail": "",
+        "expected_ok": true,
+        "outcome_as_expected": true,
+        "source": "http-flv",
+        "source_codecs": "h264/aac",
+        "target": "mkv",
+        "output": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\remux\\http-flv\\out.mkv",
+        "validation": {
+          "probe_exit": 0,
+          "probe_ok": true,
+          "probe_elapsed_ms": 69.0,
+          "probe_stderr": "",
+          "format_name": "matroska,webm",
+          "format_duration": "20.038000",
+          "format_size": "703241",
+          "format_start_time": "0.000000",
+          "streams": [
+            {
+              "index": 0,
+              "codec_type": "video",
+              "codec_name": "h264",
+              "codec_tag_string": "[0][0][0][0]",
+              "width": 160,
+              "height": 120,
+              "start_time": "0.023000",
+              "nb_read_frames": "300"
+            },
+            {
+              "index": 1,
+              "codec_type": "audio",
+              "codec_name": "aac",
+              "codec_tag_string": "[0][0][0][0]",
+              "start_time": "0.000000",
+              "nb_read_frames": "863"
+            }
+          ],
+          "decode_exit": 0,
+          "decode_ok": true,
+          "decode_elapsed_ms": 73.83,
+          "decode_stderr": "",
+          "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\remux\\http-flv\\out.mkv",
+          "bytes": 703241
+        },
+        "codec_check": {
+          "expected_video": "h264",
+          "expected_audio": "aac",
+          "actual_video_codecs": [
+            "h264"
+          ],
+          "actual_audio_codecs": [
+            "aac"
+          ],
+          "ok": true
+        },
+        "expected_codec_incompatibility": false
+      },
+      {
+        "group": "remux",
+        "id": "http-flv--mp4",
+        "command": [
+          "D:\\Documents\\deepseek-harness\\default-workspace\\.dev-toolchains\\ffmpeg-bundled\\ffmpeg.exe",
+          "-hide_banner",
+          "-nostdin",
+          "-y",
+          "-v",
+          "warning",
+          "-i",
+          "http://127.0.0.1:60280/h264_aac_20s.flv",
+          "-map",
+          "0:v:0",
+          "-map",
+          "0:a:0?",
+          "-c",
+          "copy",
+          "-movflags",
+          "+faststart",
+          "-f",
+          "mp4",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\remux\\http-flv\\out.mp4"
+        ],
+        "exit": 0,
+        "elapsed_ms": 65.39,
+        "stderr_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\logs\\ffmpeg\\remux\\http-flv--mp4.stderr.log",
+        "stderr_tail": "",
+        "expected_ok": true,
+        "outcome_as_expected": true,
+        "source": "http-flv",
+        "source_codecs": "h264/aac",
+        "target": "mp4",
+        "output": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\remux\\http-flv\\out.mp4",
+        "validation": {
+          "probe_exit": 0,
+          "probe_ok": true,
+          "probe_elapsed_ms": 69.76,
+          "probe_stderr": "",
+          "format_name": "mov,mp4,m4a,3gp,3g2,mj2",
+          "format_duration": "20.038390",
+          "format_size": "705971",
+          "format_start_time": "0.000000",
+          "streams": [
+            {
+              "index": 0,
+              "codec_type": "video",
+              "codec_name": "h264",
+              "codec_tag_string": "avc1",
+              "width": 160,
+              "height": 120,
+              "start_time": "0.023000",
+              "duration": "19.999000",
+              "nb_read_frames": "300"
+            },
+            {
+              "index": 1,
+              "codec_type": "audio",
+              "codec_name": "aac",
+              "codec_tag_string": "mp4a",
+              "start_time": "0.000000",
+              "duration": "20.038390",
+              "nb_read_frames": "863"
+            }
+          ],
+          "decode_exit": 0,
+          "decode_ok": true,
+          "decode_elapsed_ms": 76.69,
+          "decode_stderr": "",
+          "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\remux\\http-flv\\out.mp4",
+          "bytes": 705971
+        },
+        "codec_check": {
+          "expected_video": "h264",
+          "expected_audio": "aac",
+          "actual_video_codecs": [
+            "h264"
+          ],
+          "actual_audio_codecs": [
+            "aac"
+          ],
+          "ok": true
+        },
+        "expected_codec_incompatibility": false
+      },
+      {
+        "group": "remux",
+        "id": "hls-ts--flv",
+        "command": [
+          "D:\\Documents\\deepseek-harness\\default-workspace\\.dev-toolchains\\ffmpeg-bundled\\ffmpeg.exe",
+          "-hide_banner",
+          "-nostdin",
+          "-y",
+          "-v",
+          "warning",
+          "-i",
+          "http://127.0.0.1:60280/hls_ts/index.m3u8",
+          "-map",
+          "0:v:0",
+          "-map",
+          "0:a:0?",
+          "-c",
+          "copy",
+          "-f",
+          "flv",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\remux\\hls-ts\\out.flv"
+        ],
+        "exit": 0,
+        "elapsed_ms": 150.35,
+        "stderr_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\logs\\ffmpeg\\remux\\hls-ts--flv.stderr.log",
+        "stderr_tail": "",
+        "expected_ok": true,
+        "outcome_as_expected": true,
+        "source": "hls-ts",
+        "source_codecs": "h264/aac",
+        "target": "flv",
+        "output": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\remux\\hls-ts\\out.flv",
+        "validation": {
+          "probe_exit": 0,
+          "probe_ok": true,
+          "probe_elapsed_ms": 73.22,
+          "probe_stderr": "",
+          "format_name": "flv",
+          "format_duration": "20.038000",
+          "format_size": "718173",
+          "format_start_time": "0.000000",
+          "streams": [
+            {
+              "index": 0,
+              "codec_type": "video",
+              "codec_name": "h264",
+              "codec_tag_string": "[0][0][0][0]",
+              "width": 160,
+              "height": 120,
+              "start_time": "0.023000",
+              "nb_read_frames": "300"
+            },
+            {
+              "index": 1,
+              "codec_type": "audio",
+              "codec_name": "aac",
+              "codec_tag_string": "[0][0][0][0]",
+              "start_time": "0.000000",
+              "nb_read_frames": "863"
+            }
+          ],
+          "decode_exit": 0,
+          "decode_ok": true,
+          "decode_elapsed_ms": 73.36,
+          "decode_stderr": "",
+          "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\remux\\hls-ts\\out.flv",
+          "bytes": 718173
+        },
+        "codec_check": {
+          "expected_video": "h264",
+          "expected_audio": "aac",
+          "actual_video_codecs": [
+            "h264"
+          ],
+          "actual_audio_codecs": [
+            "aac"
+          ],
+          "ok": true
+        },
+        "expected_codec_incompatibility": false
+      },
+      {
+        "group": "remux",
+        "id": "hls-ts--ts",
+        "command": [
+          "D:\\Documents\\deepseek-harness\\default-workspace\\.dev-toolchains\\ffmpeg-bundled\\ffmpeg.exe",
+          "-hide_banner",
+          "-nostdin",
+          "-y",
+          "-v",
+          "warning",
+          "-i",
+          "http://127.0.0.1:60280/hls_ts/index.m3u8",
+          "-map",
+          "0:v:0",
+          "-map",
+          "0:a:0?",
+          "-c",
+          "copy",
+          "-f",
+          "mpegts",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\remux\\hls-ts\\out.ts"
+        ],
+        "exit": 0,
+        "elapsed_ms": 132.59,
+        "stderr_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\logs\\ffmpeg\\remux\\hls-ts--ts.stderr.log",
+        "stderr_tail": "",
+        "expected_ok": true,
+        "outcome_as_expected": true,
+        "source": "hls-ts",
+        "source_codecs": "h264/aac",
+        "target": "ts",
+        "output": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\remux\\hls-ts\\out.ts",
+        "validation": {
+          "probe_exit": 0,
+          "probe_ok": true,
+          "probe_elapsed_ms": 73.76,
+          "probe_stderr": "",
+          "format_name": "mpegts",
+          "format_duration": "20.022667",
+          "format_size": "820620",
+          "format_start_time": "1.400000",
+          "streams": [
+            {
+              "index": 0,
+              "codec_type": "video",
+              "codec_name": "h264",
+              "codec_tag_string": "[27][0][0][0]",
+              "width": 160,
+              "height": 120,
+              "start_time": "1.423000",
+              "duration": "19.999667",
+              "nb_read_frames": "300"
+            },
+            {
+              "index": 1,
+              "codec_type": "audio",
+              "codec_name": "aac",
+              "codec_tag_string": "[15][0][0][0]",
+              "start_time": "1.400000",
+              "duration": "19.713533",
+              "nb_read_frames": "863"
+            }
+          ],
+          "decode_exit": 0,
+          "decode_ok": true,
+          "decode_elapsed_ms": 73.93,
+          "decode_stderr": "",
+          "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\remux\\hls-ts\\out.ts",
+          "bytes": 820620
+        },
+        "codec_check": {
+          "expected_video": "h264",
+          "expected_audio": "aac",
+          "actual_video_codecs": [
+            "h264"
+          ],
+          "actual_audio_codecs": [
+            "aac"
+          ],
+          "ok": true
+        },
+        "expected_codec_incompatibility": false
+      },
+      {
+        "group": "remux",
+        "id": "hls-ts--mkv",
+        "command": [
+          "D:\\Documents\\deepseek-harness\\default-workspace\\.dev-toolchains\\ffmpeg-bundled\\ffmpeg.exe",
+          "-hide_banner",
+          "-nostdin",
+          "-y",
+          "-v",
+          "warning",
+          "-i",
+          "http://127.0.0.1:60280/hls_ts/index.m3u8",
+          "-map",
+          "0:v:0",
+          "-map",
+          "0:a:0?",
+          "-c",
+          "copy",
+          "-f",
+          "matroska",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\remux\\hls-ts\\out.mkv"
+        ],
+        "exit": 0,
+        "elapsed_ms": 152.77,
+        "stderr_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\logs\\ffmpeg\\remux\\hls-ts--mkv.stderr.log",
+        "stderr_tail": "",
+        "expected_ok": true,
+        "outcome_as_expected": true,
+        "source": "hls-ts",
+        "source_codecs": "h264/aac",
+        "target": "mkv",
+        "output": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\remux\\hls-ts\\out.mkv",
+        "validation": {
+          "probe_exit": 0,
+          "probe_ok": true,
+          "probe_elapsed_ms": 71.48,
+          "probe_stderr": "",
+          "format_name": "matroska,webm",
+          "format_duration": "20.038000",
+          "format_size": "705775",
+          "format_start_time": "0.000000",
+          "streams": [
+            {
+              "index": 0,
+              "codec_type": "video",
+              "codec_name": "h264",
+              "codec_tag_string": "[0][0][0][0]",
+              "width": 160,
+              "height": 120,
+              "start_time": "0.023000",
+              "nb_read_frames": "300"
+            },
+            {
+              "index": 1,
+              "codec_type": "audio",
+              "codec_name": "aac",
+              "codec_tag_string": "[0][0][0][0]",
+              "start_time": "0.000000",
+              "nb_read_frames": "863"
+            }
+          ],
+          "decode_exit": 0,
+          "decode_ok": true,
+          "decode_elapsed_ms": 75.11,
+          "decode_stderr": "",
+          "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\remux\\hls-ts\\out.mkv",
+          "bytes": 705775
+        },
+        "codec_check": {
+          "expected_video": "h264",
+          "expected_audio": "aac",
+          "actual_video_codecs": [
+            "h264"
+          ],
+          "actual_audio_codecs": [
+            "aac"
+          ],
+          "ok": true
+        },
+        "expected_codec_incompatibility": false
+      },
+      {
+        "group": "remux",
+        "id": "hls-ts--mp4",
+        "command": [
+          "D:\\Documents\\deepseek-harness\\default-workspace\\.dev-toolchains\\ffmpeg-bundled\\ffmpeg.exe",
+          "-hide_banner",
+          "-nostdin",
+          "-y",
+          "-v",
+          "warning",
+          "-i",
+          "http://127.0.0.1:60280/hls_ts/index.m3u8",
+          "-map",
+          "0:v:0",
+          "-map",
+          "0:a:0?",
+          "-c",
+          "copy",
+          "-movflags",
+          "+faststart",
+          "-f",
+          "mp4",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\remux\\hls-ts\\out.mp4"
+        ],
+        "exit": 0,
+        "elapsed_ms": 196.79,
+        "stderr_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\logs\\ffmpeg\\remux\\hls-ts--mp4.stderr.log",
+        "stderr_tail": "",
+        "expected_ok": true,
+        "outcome_as_expected": true,
+        "source": "hls-ts",
+        "source_codecs": "h264/aac",
+        "target": "mp4",
+        "output": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\remux\\hls-ts\\out.mp4",
+        "validation": {
+          "probe_exit": 0,
+          "probe_ok": true,
+          "probe_elapsed_ms": 70.97,
+          "probe_stderr": "",
+          "format_name": "mov,mp4,m4a,3gp,3g2,mj2",
+          "format_duration": "20.038617",
+          "format_size": "708704",
+          "format_start_time": "0.000000",
+          "streams": [
+            {
+              "index": 0,
+              "codec_type": "video",
+              "codec_name": "h264",
+              "codec_tag_string": "avc1",
+              "width": 160,
+              "height": 120,
+              "start_time": "0.023000",
+              "duration": "19.999667",
+              "nb_read_frames": "300"
+            },
+            {
+              "index": 1,
+              "codec_type": "audio",
+              "codec_name": "aac",
+              "codec_tag_string": "mp4a",
+              "start_time": "0.000000",
+              "duration": "20.038617",
+              "nb_read_frames": "863"
+            }
+          ],
+          "decode_exit": 0,
+          "decode_ok": true,
+          "decode_elapsed_ms": 75.37,
+          "decode_stderr": "",
+          "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\remux\\hls-ts\\out.mp4",
+          "bytes": 708704
+        },
+        "codec_check": {
+          "expected_video": "h264",
+          "expected_audio": "aac",
+          "actual_video_codecs": [
+            "h264"
+          ],
+          "actual_audio_codecs": [
+            "aac"
+          ],
+          "ok": true
+        },
+        "expected_codec_incompatibility": false
+      },
+      {
+        "group": "remux",
+        "id": "hls-fmp4--flv",
+        "command": [
+          "D:\\Documents\\deepseek-harness\\default-workspace\\.dev-toolchains\\ffmpeg-bundled\\ffmpeg.exe",
+          "-hide_banner",
+          "-nostdin",
+          "-y",
+          "-v",
+          "warning",
+          "-i",
+          "http://127.0.0.1:60280/hls_fmp4/index.m3u8",
+          "-map",
+          "0:v:0",
+          "-map",
+          "0:a:0?",
+          "-c",
+          "copy",
+          "-f",
+          "flv",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\remux\\hls-fmp4\\out.flv"
+        ],
+        "exit": 0,
+        "elapsed_ms": 150.41,
+        "stderr_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\logs\\ffmpeg\\remux\\hls-fmp4--flv.stderr.log",
+        "stderr_tail": "",
+        "expected_ok": true,
+        "outcome_as_expected": true,
+        "source": "hls-fmp4",
+        "source_codecs": "h264/aac",
+        "target": "flv",
+        "output": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\remux\\hls-fmp4\\out.flv",
+        "validation": {
+          "probe_exit": 0,
+          "probe_ok": true,
+          "probe_elapsed_ms": 71.31,
+          "probe_stderr": "",
+          "format_name": "flv",
+          "format_duration": "20.038000",
+          "format_size": "715999",
+          "format_start_time": "0.000000",
+          "streams": [
+            {
+              "index": 0,
+              "codec_type": "video",
+              "codec_name": "h264",
+              "codec_tag_string": "[0][0][0][0]",
+              "width": 160,
+              "height": 120,
+              "start_time": "0.023000",
+              "nb_read_frames": "300"
+            },
+            {
+              "index": 1,
+              "codec_type": "audio",
+              "codec_name": "aac",
+              "codec_tag_string": "[0][0][0][0]",
+              "start_time": "0.000000",
+              "nb_read_frames": "863"
+            }
+          ],
+          "decode_exit": 0,
+          "decode_ok": true,
+          "decode_elapsed_ms": 77.15,
+          "decode_stderr": "",
+          "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\remux\\hls-fmp4\\out.flv",
+          "bytes": 715999
+        },
+        "codec_check": {
+          "expected_video": "h264",
+          "expected_audio": "aac",
+          "actual_video_codecs": [
+            "h264"
+          ],
+          "actual_audio_codecs": [
+            "aac"
+          ],
+          "ok": true
+        },
+        "expected_codec_incompatibility": false
+      },
+      {
+        "group": "remux",
+        "id": "hls-fmp4--ts",
+        "command": [
+          "D:\\Documents\\deepseek-harness\\default-workspace\\.dev-toolchains\\ffmpeg-bundled\\ffmpeg.exe",
+          "-hide_banner",
+          "-nostdin",
+          "-y",
+          "-v",
+          "warning",
+          "-i",
+          "http://127.0.0.1:60280/hls_fmp4/index.m3u8",
+          "-map",
+          "0:v:0",
+          "-map",
+          "0:a:0?",
+          "-c",
+          "copy",
+          "-f",
+          "mpegts",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\remux\\hls-fmp4\\out.ts"
+        ],
+        "exit": 0,
+        "elapsed_ms": 156.87,
+        "stderr_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\logs\\ffmpeg\\remux\\hls-fmp4--ts.stderr.log",
+        "stderr_tail": "",
+        "expected_ok": true,
+        "outcome_as_expected": true,
+        "source": "hls-fmp4",
+        "source_codecs": "h264/aac",
+        "target": "ts",
+        "output": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\remux\\hls-fmp4\\out.ts",
+        "validation": {
+          "probe_exit": 0,
+          "probe_ok": true,
+          "probe_elapsed_ms": 74.85,
+          "probe_stderr": "",
+          "format_name": "mpegts",
+          "format_duration": "20.022667",
+          "format_size": "820620",
+          "format_start_time": "1.400000",
+          "streams": [
+            {
+              "index": 0,
+              "codec_type": "video",
+              "codec_name": "h264",
+              "codec_tag_string": "[27][0][0][0]",
+              "width": 160,
+              "height": 120,
+              "start_time": "1.423000",
+              "duration": "19.999667",
+              "nb_read_frames": "300"
+            },
+            {
+              "index": 1,
+              "codec_type": "audio",
+              "codec_name": "aac",
+              "codec_tag_string": "[15][0][0][0]",
+              "start_time": "1.400000",
+              "duration": "19.713533",
+              "nb_read_frames": "863"
+            }
+          ],
+          "decode_exit": 0,
+          "decode_ok": true,
+          "decode_elapsed_ms": 75.4,
+          "decode_stderr": "",
+          "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\remux\\hls-fmp4\\out.ts",
+          "bytes": 820620
+        },
+        "codec_check": {
+          "expected_video": "h264",
+          "expected_audio": "aac",
+          "actual_video_codecs": [
+            "h264"
+          ],
+          "actual_audio_codecs": [
+            "aac"
+          ],
+          "ok": true
+        },
+        "expected_codec_incompatibility": false
+      },
+      {
+        "group": "remux",
+        "id": "hls-fmp4--mkv",
+        "command": [
+          "D:\\Documents\\deepseek-harness\\default-workspace\\.dev-toolchains\\ffmpeg-bundled\\ffmpeg.exe",
+          "-hide_banner",
+          "-nostdin",
+          "-y",
+          "-v",
+          "warning",
+          "-i",
+          "http://127.0.0.1:60280/hls_fmp4/index.m3u8",
+          "-map",
+          "0:v:0",
+          "-map",
+          "0:a:0?",
+          "-c",
+          "copy",
+          "-f",
+          "matroska",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\remux\\hls-fmp4\\out.mkv"
+        ],
+        "exit": 0,
+        "elapsed_ms": 149.19,
+        "stderr_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\logs\\ffmpeg\\remux\\hls-fmp4--mkv.stderr.log",
+        "stderr_tail": "",
+        "expected_ok": true,
+        "outcome_as_expected": true,
+        "source": "hls-fmp4",
+        "source_codecs": "h264/aac",
+        "target": "mkv",
+        "output": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\remux\\hls-fmp4\\out.mkv",
+        "validation": {
+          "probe_exit": 0,
+          "probe_ok": true,
+          "probe_elapsed_ms": 68.97,
+          "probe_stderr": "",
+          "format_name": "matroska,webm",
+          "format_duration": "20.038000",
+          "format_size": "703525",
+          "format_start_time": "0.000000",
+          "streams": [
+            {
+              "index": 0,
+              "codec_type": "video",
+              "codec_name": "h264",
+              "codec_tag_string": "[0][0][0][0]",
+              "width": 160,
+              "height": 120,
+              "start_time": "0.023000",
+              "nb_read_frames": "300"
+            },
+            {
+              "index": 1,
+              "codec_type": "audio",
+              "codec_name": "aac",
+              "codec_tag_string": "[0][0][0][0]",
+              "start_time": "0.000000",
+              "nb_read_frames": "863"
+            }
+          ],
+          "decode_exit": 0,
+          "decode_ok": true,
+          "decode_elapsed_ms": 72.96,
+          "decode_stderr": "",
+          "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\remux\\hls-fmp4\\out.mkv",
+          "bytes": 703525
+        },
+        "codec_check": {
+          "expected_video": "h264",
+          "expected_audio": "aac",
+          "actual_video_codecs": [
+            "h264"
+          ],
+          "actual_audio_codecs": [
+            "aac"
+          ],
+          "ok": true
+        },
+        "expected_codec_incompatibility": false
+      },
+      {
+        "group": "remux",
+        "id": "hls-fmp4--mp4",
+        "command": [
+          "D:\\Documents\\deepseek-harness\\default-workspace\\.dev-toolchains\\ffmpeg-bundled\\ffmpeg.exe",
+          "-hide_banner",
+          "-nostdin",
+          "-y",
+          "-v",
+          "warning",
+          "-i",
+          "http://127.0.0.1:60280/hls_fmp4/index.m3u8",
+          "-map",
+          "0:v:0",
+          "-map",
+          "0:a:0?",
+          "-c",
+          "copy",
+          "-movflags",
+          "+faststart",
+          "-f",
+          "mp4",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\remux\\hls-fmp4\\out.mp4"
+        ],
+        "exit": 0,
+        "elapsed_ms": 126.46,
+        "stderr_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\logs\\ffmpeg\\remux\\hls-fmp4--mp4.stderr.log",
+        "stderr_tail": "",
+        "expected_ok": true,
+        "outcome_as_expected": true,
+        "source": "hls-fmp4",
+        "source_codecs": "h264/aac",
+        "target": "mp4",
+        "output": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\remux\\hls-fmp4\\out.mp4",
+        "validation": {
+          "probe_exit": 0,
+          "probe_ok": true,
+          "probe_elapsed_ms": 70.47,
+          "probe_stderr": "",
+          "format_name": "mov,mp4,m4a,3gp,3g2,mj2",
+          "format_duration": "20.038617",
+          "format_size": "706067",
+          "format_start_time": "0.000000",
+          "streams": [
+            {
+              "index": 0,
+              "codec_type": "video",
+              "codec_name": "h264",
+              "codec_tag_string": "avc1",
+              "width": 160,
+              "height": 120,
+              "start_time": "0.023000",
+              "duration": "19.999625",
+              "nb_read_frames": "300"
+            },
+            {
+              "index": 1,
+              "codec_type": "audio",
+              "codec_name": "aac",
+              "codec_tag_string": "mp4a",
+              "start_time": "0.000000",
+              "duration": "20.038617",
+              "nb_read_frames": "863"
+            }
+          ],
+          "decode_exit": 0,
+          "decode_ok": true,
+          "decode_elapsed_ms": 75.89,
+          "decode_stderr": "",
+          "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\remux\\hls-fmp4\\out.mp4",
+          "bytes": 706067
+        },
+        "codec_check": {
+          "expected_video": "h264",
+          "expected_audio": "aac",
+          "actual_video_codecs": [
+            "h264"
+          ],
+          "actual_audio_codecs": [
+            "aac"
+          ],
+          "ok": true
+        },
+        "expected_codec_incompatibility": false
+      },
+      {
+        "group": "remux",
+        "id": "hevc-local--flv",
+        "command": [
+          "D:\\Documents\\deepseek-harness\\default-workspace\\.dev-toolchains\\ffmpeg-bundled\\ffmpeg.exe",
+          "-hide_banner",
+          "-nostdin",
+          "-y",
+          "-v",
+          "warning",
+          "-i",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\fixtures\\hevc_aac_4s.mp4",
+          "-map",
+          "0:v:0",
+          "-map",
+          "0:a:0?",
+          "-c",
+          "copy",
+          "-f",
+          "flv",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\remux\\hevc-local\\out.flv"
+        ],
+        "exit": 0,
+        "elapsed_ms": 55.02,
+        "stderr_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\logs\\ffmpeg\\remux\\hevc-local--flv.stderr.log",
+        "stderr_tail": "",
+        "expected_ok": true,
+        "outcome_as_expected": true,
+        "source": "hevc-local",
+        "source_codecs": "hevc/aac",
+        "target": "flv",
+        "output": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\remux\\hevc-local\\out.flv",
+        "validation": {
+          "probe_exit": 0,
+          "probe_ok": true,
+          "probe_elapsed_ms": 61.68,
+          "probe_stderr": "",
+          "format_name": "flv",
+          "format_duration": "4.133000",
+          "format_size": "88258",
+          "format_start_time": "0.110000",
+          "streams": [
+            {
+              "index": 0,
+              "codec_type": "video",
+              "codec_name": "hevc",
+              "codec_tag_string": "[0][0][0][0]",
+              "width": 160,
+              "height": 120,
+              "start_time": "0.133000",
+              "nb_read_frames": "60"
+            },
+            {
+              "index": 1,
+              "codec_type": "audio",
+              "codec_name": "aac",
+              "codec_tag_string": "[0][0][0][0]",
+              "start_time": "0.110000",
+              "nb_read_frames": "174"
+            }
+          ],
+          "decode_exit": 0,
+          "decode_ok": true,
+          "decode_elapsed_ms": 65.63,
+          "decode_stderr": "",
+          "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\remux\\hevc-local\\out.flv",
+          "bytes": 88258
+        },
+        "codec_check": {
+          "expected_video": "hevc",
+          "expected_audio": "aac",
+          "actual_video_codecs": [
+            "hevc"
+          ],
+          "actual_audio_codecs": [
+            "aac"
+          ],
+          "ok": true
+        },
+        "expected_codec_incompatibility": false
+      },
+      {
+        "group": "remux",
+        "id": "hevc-local--ts",
+        "command": [
+          "D:\\Documents\\deepseek-harness\\default-workspace\\.dev-toolchains\\ffmpeg-bundled\\ffmpeg.exe",
+          "-hide_banner",
+          "-nostdin",
+          "-y",
+          "-v",
+          "warning",
+          "-i",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\fixtures\\hevc_aac_4s.mp4",
+          "-map",
+          "0:v:0",
+          "-map",
+          "0:a:0?",
+          "-c",
+          "copy",
+          "-f",
+          "mpegts",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\remux\\hevc-local\\out.ts"
+        ],
+        "exit": 0,
+        "elapsed_ms": 53.17,
+        "stderr_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\logs\\ffmpeg\\remux\\hevc-local--ts.stderr.log",
+        "stderr_tail": "",
+        "expected_ok": true,
+        "outcome_as_expected": true,
+        "source": "hevc-local",
+        "source_codecs": "hevc/aac",
+        "target": "ts",
+        "output": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\remux\\hevc-local\\out.ts",
+        "validation": {
+          "probe_exit": 0,
+          "probe_ok": true,
+          "probe_elapsed_ms": 64.03,
+          "probe_stderr": "",
+          "format_name": "mpegts",
+          "format_duration": "4.023222",
+          "format_size": "110356",
+          "format_start_time": "1.510111",
+          "streams": [
+            {
+              "index": 0,
+              "codec_type": "video",
+              "codec_name": "hevc",
+              "codec_tag_string": "HEVC",
+              "width": 160,
+              "height": 120,
+              "start_time": "1.533333",
+              "duration": "4.000000",
+              "nb_read_frames": "60"
+            },
+            {
+              "index": 1,
+              "codec_type": "audio",
+              "codec_name": "aac",
+              "codec_tag_string": "[15][0][0][0]",
+              "start_time": "1.510111",
+              "duration": "3.738411",
+              "nb_read_frames": "174"
+            }
+          ],
+          "decode_exit": 0,
+          "decode_ok": true,
+          "decode_elapsed_ms": 69.18,
+          "decode_stderr": "",
+          "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\remux\\hevc-local\\out.ts",
+          "bytes": 110356
+        },
+        "codec_check": {
+          "expected_video": "hevc",
+          "expected_audio": "aac",
+          "actual_video_codecs": [
+            "hevc"
+          ],
+          "actual_audio_codecs": [
+            "aac"
+          ],
+          "ok": true
+        },
+        "expected_codec_incompatibility": false
+      },
+      {
+        "group": "remux",
+        "id": "hevc-local--mkv",
+        "command": [
+          "D:\\Documents\\deepseek-harness\\default-workspace\\.dev-toolchains\\ffmpeg-bundled\\ffmpeg.exe",
+          "-hide_banner",
+          "-nostdin",
+          "-y",
+          "-v",
+          "warning",
+          "-i",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\fixtures\\hevc_aac_4s.mp4",
+          "-map",
+          "0:v:0",
+          "-map",
+          "0:a:0?",
+          "-c",
+          "copy",
+          "-f",
+          "matroska",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\remux\\hevc-local\\out.mkv"
+        ],
+        "exit": 0,
+        "elapsed_ms": 55.08,
+        "stderr_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\logs\\ffmpeg\\remux\\hevc-local--mkv.stderr.log",
+        "stderr_tail": "",
+        "expected_ok": true,
+        "outcome_as_expected": true,
+        "source": "hevc-local",
+        "source_codecs": "hevc/aac",
+        "target": "mkv",
+        "output": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\remux\\hevc-local\\out.mkv",
+        "validation": {
+          "probe_exit": 0,
+          "probe_ok": true,
+          "probe_elapsed_ms": 61.78,
+          "probe_stderr": "",
+          "format_name": "matroska,webm",
+          "format_duration": "4.023000",
+          "format_size": "85907",
+          "format_start_time": "0.000000",
+          "streams": [
+            {
+              "index": 0,
+              "codec_type": "video",
+              "codec_name": "hevc",
+              "codec_tag_string": "[0][0][0][0]",
+              "width": 160,
+              "height": 120,
+              "start_time": "0.023000",
+              "nb_read_frames": "60"
+            },
+            {
+              "index": 1,
+              "codec_type": "audio",
+              "codec_name": "aac",
+              "codec_tag_string": "[0][0][0][0]",
+              "start_time": "0.000000",
+              "nb_read_frames": "174"
+            }
+          ],
+          "decode_exit": 0,
+          "decode_ok": true,
+          "decode_elapsed_ms": 65.32,
+          "decode_stderr": "",
+          "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\remux\\hevc-local\\out.mkv",
+          "bytes": 85907
+        },
+        "codec_check": {
+          "expected_video": "hevc",
+          "expected_audio": "aac",
+          "actual_video_codecs": [
+            "hevc"
+          ],
+          "actual_audio_codecs": [
+            "aac"
+          ],
+          "ok": true
+        },
+        "expected_codec_incompatibility": false
+      },
+      {
+        "group": "remux",
+        "id": "hevc-local--mp4",
+        "command": [
+          "D:\\Documents\\deepseek-harness\\default-workspace\\.dev-toolchains\\ffmpeg-bundled\\ffmpeg.exe",
+          "-hide_banner",
+          "-nostdin",
+          "-y",
+          "-v",
+          "warning",
+          "-i",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\fixtures\\hevc_aac_4s.mp4",
+          "-map",
+          "0:v:0",
+          "-map",
+          "0:a:0?",
+          "-c",
+          "copy",
+          "-movflags",
+          "+faststart",
+          "-f",
+          "mp4",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\remux\\hevc-local\\out.mp4"
+        ],
+        "exit": 0,
+        "elapsed_ms": 57.41,
+        "stderr_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\logs\\ffmpeg\\remux\\hevc-local--mp4.stderr.log",
+        "stderr_tail": "",
+        "expected_ok": true,
+        "outcome_as_expected": true,
+        "source": "hevc-local",
+        "source_codecs": "hevc/aac",
+        "target": "mp4",
+        "output": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\remux\\hevc-local\\out.mp4",
+        "validation": {
+          "probe_exit": 0,
+          "probe_ok": true,
+          "probe_elapsed_ms": 61.36,
+          "probe_stderr": "",
+          "format_name": "mov,mp4,m4a,3gp,3g2,mj2",
+          "format_duration": "4.000000",
+          "format_size": "87035",
+          "format_start_time": "0.000000",
+          "streams": [
+            {
+              "index": 0,
+              "codec_type": "video",
+              "codec_name": "hevc",
+              "codec_tag_string": "hvc1",
+              "width": 160,
+              "height": 120,
+              "start_time": "0.000000",
+              "duration": "4.000000",
+              "nb_read_frames": "60"
+            },
+            {
+              "index": 1,
+              "codec_type": "audio",
+              "codec_name": "aac",
+              "codec_tag_string": "mp4a",
+              "start_time": "0.000000",
+              "duration": "4.000000",
+              "nb_read_frames": "173"
+            }
+          ],
+          "decode_exit": 0,
+          "decode_ok": true,
+          "decode_elapsed_ms": 66.98,
+          "decode_stderr": "",
+          "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\remux\\hevc-local\\out.mp4",
+          "bytes": 87035
+        },
+        "codec_check": {
+          "expected_video": "hevc",
+          "expected_audio": "aac",
+          "actual_video_codecs": [
+            "hevc"
+          ],
+          "actual_audio_codecs": [
+            "aac"
+          ],
+          "ok": true
+        },
+        "expected_codec_incompatibility": false
+      },
+      {
+        "group": "remux",
+        "id": "av1-local--flv",
+        "command": [
+          "D:\\Documents\\deepseek-harness\\default-workspace\\.dev-toolchains\\ffmpeg-bundled\\ffmpeg.exe",
+          "-hide_banner",
+          "-nostdin",
+          "-y",
+          "-v",
+          "warning",
+          "-i",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\fixtures\\av1_aac_4s.mp4",
+          "-map",
+          "0:v:0",
+          "-map",
+          "0:a:0?",
+          "-c",
+          "copy",
+          "-f",
+          "flv",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\remux\\av1-local\\out.flv"
+        ],
+        "exit": 0,
+        "elapsed_ms": 52.25,
+        "stderr_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\logs\\ffmpeg\\remux\\av1-local--flv.stderr.log",
+        "stderr_tail": "",
+        "expected_ok": true,
+        "outcome_as_expected": true,
+        "source": "av1-local",
+        "source_codecs": "av1/aac",
+        "target": "flv",
+        "output": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\remux\\av1-local\\out.flv",
+        "validation": {
+          "probe_exit": 0,
+          "probe_ok": true,
+          "probe_elapsed_ms": 57.88,
+          "probe_stderr": "",
+          "format_name": "flv",
+          "format_duration": "4.022999",
+          "format_size": "46339",
+          "format_start_time": "0.000000",
+          "streams": [
+            {
+              "index": 0,
+              "codec_type": "video",
+              "codec_name": "av1",
+              "codec_tag_string": "[0][0][0][0]",
+              "width": 160,
+              "height": 120,
+              "start_time": "0.023000",
+              "nb_read_frames": "60"
+            },
+            {
+              "index": 1,
+              "codec_type": "audio",
+              "codec_name": "aac",
+              "codec_tag_string": "[0][0][0][0]",
+              "start_time": "0.000000",
+              "nb_read_frames": "174"
+            }
+          ],
+          "decode_exit": 0,
+          "decode_ok": true,
+          "decode_elapsed_ms": 59.94,
+          "decode_stderr": "",
+          "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\remux\\av1-local\\out.flv",
+          "bytes": 46339
+        },
+        "codec_check": {
+          "expected_video": "av1",
+          "expected_audio": "aac",
+          "actual_video_codecs": [
+            "av1"
+          ],
+          "actual_audio_codecs": [
+            "aac"
+          ],
+          "ok": true
+        },
+        "expected_codec_incompatibility": false
+      },
+      {
+        "group": "remux",
+        "id": "av1-local--ts",
+        "command": [
+          "D:\\Documents\\deepseek-harness\\default-workspace\\.dev-toolchains\\ffmpeg-bundled\\ffmpeg.exe",
+          "-hide_banner",
+          "-nostdin",
+          "-y",
+          "-v",
+          "warning",
+          "-i",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\fixtures\\av1_aac_4s.mp4",
+          "-map",
+          "0:v:0",
+          "-map",
+          "0:a:0?",
+          "-c",
+          "copy",
+          "-f",
+          "mpegts",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\remux\\av1-local\\out.ts"
+        ],
+        "exit": 0,
+        "elapsed_ms": 54.97,
+        "stderr_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\logs\\ffmpeg\\remux\\av1-local--ts.stderr.log",
+        "stderr_tail": "[mpegts @ 00000261284b2e00] Stream 0, codec av1, is muxed as a private data stream and may not be recognized upon reading.",
+        "expected_ok": true,
+        "outcome_as_expected": true,
+        "source": "av1-local",
+        "source_codecs": "av1/aac",
+        "target": "ts",
+        "output": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\remux\\av1-local\\out.ts",
+        "validation": {
+          "probe_exit": 0,
+          "probe_ok": true,
+          "probe_elapsed_ms": 51.74,
+          "probe_stderr": "",
+          "format_name": "mpegts",
+          "format_duration": "3.956555",
+          "format_size": "65612",
+          "format_start_time": "1.400000",
+          "streams": [
+            {
+              "index": 0,
+              "codec_type": "data",
+              "codec_name": "bin_data",
+              "codec_tag_string": "[6][0][0][0]",
+              "start_time": "1.423222",
+              "duration": "3.933333"
+            },
+            {
+              "index": 1,
+              "codec_type": "audio",
+              "codec_name": "aac",
+              "codec_tag_string": "[15][0][0][0]",
+              "start_time": "1.400000",
+              "duration": "3.738411",
+              "nb_read_frames": "174"
+            }
+          ],
+          "decode_exit": 0,
+          "decode_ok": true,
+          "decode_elapsed_ms": 56.83,
+          "decode_stderr": "",
+          "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\remux\\av1-local\\out.ts",
+          "bytes": 65612
+        },
+        "codec_check": {
+          "expected_video": "av1",
+          "expected_audio": "aac",
+          "actual_video_codecs": [],
+          "actual_audio_codecs": [
+            "aac"
+          ],
+          "ok": false
+        },
+        "expected_codec_incompatibility": true
+      },
+      {
+        "group": "remux",
+        "id": "av1-local--mkv",
+        "command": [
+          "D:\\Documents\\deepseek-harness\\default-workspace\\.dev-toolchains\\ffmpeg-bundled\\ffmpeg.exe",
+          "-hide_banner",
+          "-nostdin",
+          "-y",
+          "-v",
+          "warning",
+          "-i",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\fixtures\\av1_aac_4s.mp4",
+          "-map",
+          "0:v:0",
+          "-map",
+          "0:a:0?",
+          "-c",
+          "copy",
+          "-f",
+          "matroska",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\remux\\av1-local\\out.mkv"
+        ],
+        "exit": 0,
+        "elapsed_ms": 52.27,
+        "stderr_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\logs\\ffmpeg\\remux\\av1-local--mkv.stderr.log",
+        "stderr_tail": "",
+        "expected_ok": true,
+        "outcome_as_expected": true,
+        "source": "av1-local",
+        "source_codecs": "av1/aac",
+        "target": "mkv",
+        "output": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\remux\\av1-local\\out.mkv",
+        "validation": {
+          "probe_exit": 0,
+          "probe_ok": true,
+          "probe_elapsed_ms": 53.42,
+          "probe_stderr": "",
+          "format_name": "matroska,webm",
+          "format_duration": "4.023000",
+          "format_size": "44079",
+          "format_start_time": "0.000000",
+          "streams": [
+            {
+              "index": 0,
+              "codec_type": "video",
+              "codec_name": "av1",
+              "codec_tag_string": "[0][0][0][0]",
+              "width": 160,
+              "height": 120,
+              "start_time": "0.023000",
+              "nb_read_frames": "60"
+            },
+            {
+              "index": 1,
+              "codec_type": "audio",
+              "codec_name": "aac",
+              "codec_tag_string": "[0][0][0][0]",
+              "start_time": "0.000000",
+              "nb_read_frames": "174"
+            }
+          ],
+          "decode_exit": 0,
+          "decode_ok": true,
+          "decode_elapsed_ms": 57.48,
+          "decode_stderr": "",
+          "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\remux\\av1-local\\out.mkv",
+          "bytes": 44079
+        },
+        "codec_check": {
+          "expected_video": "av1",
+          "expected_audio": "aac",
+          "actual_video_codecs": [
+            "av1"
+          ],
+          "actual_audio_codecs": [
+            "aac"
+          ],
+          "ok": true
+        },
+        "expected_codec_incompatibility": false
+      },
+      {
+        "group": "remux",
+        "id": "av1-local--mp4",
+        "command": [
+          "D:\\Documents\\deepseek-harness\\default-workspace\\.dev-toolchains\\ffmpeg-bundled\\ffmpeg.exe",
+          "-hide_banner",
+          "-nostdin",
+          "-y",
+          "-v",
+          "warning",
+          "-i",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\fixtures\\av1_aac_4s.mp4",
+          "-map",
+          "0:v:0",
+          "-map",
+          "0:a:0?",
+          "-c",
+          "copy",
+          "-movflags",
+          "+faststart",
+          "-f",
+          "mp4",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\remux\\av1-local\\out.mp4"
+        ],
+        "exit": 0,
+        "elapsed_ms": 71.95,
+        "stderr_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\logs\\ffmpeg\\remux\\av1-local--mp4.stderr.log",
+        "stderr_tail": "",
+        "expected_ok": true,
+        "outcome_as_expected": true,
+        "source": "av1-local",
+        "source_codecs": "av1/aac",
+        "target": "mp4",
+        "output": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\remux\\av1-local\\out.mp4",
+        "validation": {
+          "probe_exit": 0,
+          "probe_ok": true,
+          "probe_elapsed_ms": 58.4,
+          "probe_stderr": "",
+          "format_name": "mov,mp4,m4a,3gp,3g2,mj2",
+          "format_duration": "4.000000",
+          "format_size": "44674",
+          "format_start_time": "0.000000",
+          "streams": [
+            {
+              "index": 0,
+              "codec_type": "video",
+              "codec_name": "av1",
+              "codec_tag_string": "av01",
+              "width": 160,
+              "height": 120,
+              "start_time": "0.000000",
+              "duration": "4.000000",
+              "nb_read_frames": "60"
+            },
+            {
+              "index": 1,
+              "codec_type": "audio",
+              "codec_name": "aac",
+              "codec_tag_string": "mp4a",
+              "start_time": "0.000000",
+              "duration": "4.000000",
+              "nb_read_frames": "173"
+            }
+          ],
+          "decode_exit": 0,
+          "decode_ok": true,
+          "decode_elapsed_ms": 60.17,
+          "decode_stderr": "",
+          "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\remux\\av1-local\\out.mp4",
+          "bytes": 44674
+        },
+        "codec_check": {
+          "expected_video": "av1",
+          "expected_audio": "aac",
+          "actual_video_codecs": [
+            "av1"
+          ],
+          "actual_audio_codecs": [
+            "aac"
+          ],
+          "ok": true
+        },
+        "expected_codec_incompatibility": false
+      }
+    ],
+    "pipe": [
+      {
+        "group": "pipe",
+        "id": "flv-plain",
+        "command": [
+          "D:\\Documents\\deepseek-harness\\default-workspace\\.dev-toolchains\\ffmpeg-bundled\\ffmpeg.exe",
+          "-hide_banner",
+          "-nostdin",
+          "-y",
+          "-v",
+          "warning",
+          "-i",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\fixtures\\h264_aac_20s.flv",
+          "-map",
+          "0:v:0",
+          "-map",
+          "0:a:0?",
+          "-c",
+          "copy",
+          "-f",
+          "flv",
+          "pipe:1"
+        ],
+        "exit": 0,
+        "elapsed_ms": 59.06,
+        "stderr_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\logs\\ffmpeg\\pipe\\flv-plain.stderr.log",
+        "stderr_tail": "[flv @ 000001a083974d40] Failed to update header with correct duration.\r\n[flv @ 000001a083974d40] Failed to update header with correct filesize.",
+        "expected_ok": true,
+        "outcome_as_expected": true,
+        "output": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\pipe\\flv-plain.flv",
+        "validation": {
+          "probe_exit": 0,
+          "probe_ok": true,
+          "probe_elapsed_ms": 72.09,
+          "probe_stderr": "",
+          "format_name": "flv",
+          "format_duration": "19.956000",
+          "format_size": "715999",
+          "format_start_time": "0.000000",
+          "streams": [
+            {
+              "index": 0,
+              "codec_type": "video",
+              "codec_name": "h264",
+              "codec_tag_string": "[0][0][0][0]",
+              "width": 160,
+              "height": 120,
+              "start_time": "0.023000",
+              "nb_read_frames": "300"
+            },
+            {
+              "index": 1,
+              "codec_type": "audio",
+              "codec_name": "aac",
+              "codec_tag_string": "[0][0][0][0]",
+              "start_time": "0.000000",
+              "nb_read_frames": "863"
+            }
+          ],
+          "decode_exit": 0,
+          "decode_ok": true,
+          "decode_elapsed_ms": 75.43,
+          "decode_stderr": "",
+          "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\pipe\\flv-plain.flv",
+          "bytes": 715999
+        }
+      },
+      {
+        "group": "pipe",
+        "id": "flv-no-duration-filesize",
+        "command": [
+          "D:\\Documents\\deepseek-harness\\default-workspace\\.dev-toolchains\\ffmpeg-bundled\\ffmpeg.exe",
+          "-hide_banner",
+          "-nostdin",
+          "-y",
+          "-v",
+          "warning",
+          "-i",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\fixtures\\h264_aac_20s.flv",
+          "-map",
+          "0:v:0",
+          "-map",
+          "0:a:0?",
+          "-c",
+          "copy",
+          "-flvflags",
+          "no_duration_filesize",
+          "-f",
+          "flv",
+          "pipe:1"
+        ],
+        "exit": 0,
+        "elapsed_ms": 62.54,
+        "stderr_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\logs\\ffmpeg\\pipe\\flv-no-duration-filesize.stderr.log",
+        "stderr_tail": "",
+        "expected_ok": true,
+        "outcome_as_expected": true,
+        "output": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\pipe\\flv-no-duration-filesize.flv",
+        "validation": {
+          "probe_exit": 0,
+          "probe_ok": true,
+          "probe_elapsed_ms": 70.55,
+          "probe_stderr": "",
+          "format_name": "flv",
+          "format_duration": "19.956000",
+          "format_size": "715961",
+          "format_start_time": "0.000000",
+          "streams": [
+            {
+              "index": 0,
+              "codec_type": "video",
+              "codec_name": "h264",
+              "codec_tag_string": "[0][0][0][0]",
+              "width": 160,
+              "height": 120,
+              "start_time": "0.023000",
+              "nb_read_frames": "300"
+            },
+            {
+              "index": 1,
+              "codec_type": "audio",
+              "codec_name": "aac",
+              "codec_tag_string": "[0][0][0][0]",
+              "start_time": "0.000000",
+              "nb_read_frames": "863"
+            }
+          ],
+          "decode_exit": 0,
+          "decode_ok": true,
+          "decode_elapsed_ms": 75.62,
+          "decode_stderr": "",
+          "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\pipe\\flv-no-duration-filesize.flv",
+          "bytes": 715961
+        }
+      },
+      {
+        "group": "pipe",
+        "id": "ts-pipe",
+        "command": [
+          "D:\\Documents\\deepseek-harness\\default-workspace\\.dev-toolchains\\ffmpeg-bundled\\ffmpeg.exe",
+          "-hide_banner",
+          "-nostdin",
+          "-y",
+          "-v",
+          "warning",
+          "-i",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\fixtures\\h264_aac_20s.flv",
+          "-map",
+          "0:v:0",
+          "-map",
+          "0:a:0?",
+          "-c",
+          "copy",
+          "-f",
+          "mpegts",
+          "pipe:1"
+        ],
+        "exit": 0,
+        "elapsed_ms": 57.84,
+        "stderr_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\logs\\ffmpeg\\pipe\\ts-pipe.stderr.log",
+        "stderr_tail": "",
+        "expected_ok": true,
+        "outcome_as_expected": true,
+        "output": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\pipe\\ts-pipe.ts",
+        "validation": {
+          "probe_exit": 0,
+          "probe_ok": true,
+          "probe_elapsed_ms": 73.52,
+          "probe_stderr": "",
+          "format_name": "mpegts",
+          "format_duration": "20.022667",
+          "format_size": "820620",
+          "format_start_time": "1.400000",
+          "streams": [
+            {
+              "index": 0,
+              "codec_type": "video",
+              "codec_name": "h264",
+              "codec_tag_string": "[27][0][0][0]",
+              "width": 160,
+              "height": 120,
+              "start_time": "1.423000",
+              "duration": "19.999667",
+              "nb_read_frames": "300"
+            },
+            {
+              "index": 1,
+              "codec_type": "audio",
+              "codec_name": "aac",
+              "codec_tag_string": "[15][0][0][0]",
+              "start_time": "1.400000",
+              "duration": "19.713533",
+              "nb_read_frames": "863"
+            }
+          ],
+          "decode_exit": 0,
+          "decode_ok": true,
+          "decode_elapsed_ms": 76.97,
+          "decode_stderr": "",
+          "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\pipe\\ts-pipe.ts",
+          "bytes": 820620
+        }
+      },
+      {
+        "group": "pipe",
+        "id": "mkv-plain-pipe",
+        "command": [
+          "D:\\Documents\\deepseek-harness\\default-workspace\\.dev-toolchains\\ffmpeg-bundled\\ffmpeg.exe",
+          "-hide_banner",
+          "-nostdin",
+          "-y",
+          "-v",
+          "warning",
+          "-i",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\fixtures\\h264_aac_20s.flv",
+          "-map",
+          "0:v:0",
+          "-map",
+          "0:a:0?",
+          "-c",
+          "copy",
+          "-f",
+          "matroska",
+          "pipe:1"
+        ],
+        "exit": 0,
+        "elapsed_ms": 72.75,
+        "stderr_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\logs\\ffmpeg\\pipe\\mkv-plain-pipe.stderr.log",
+        "stderr_tail": "",
+        "expected_ok": true,
+        "outcome_as_expected": true,
+        "output": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\pipe\\mkv-plain-pipe.mkv",
+        "validation": {
+          "probe_exit": 0,
+          "probe_ok": true,
+          "probe_elapsed_ms": 69.79,
+          "probe_stderr": "",
+          "format_name": "matroska,webm",
+          "format_duration": null,
+          "format_size": "703170",
+          "format_start_time": "0.000000",
+          "streams": [
+            {
+              "index": 0,
+              "codec_type": "video",
+              "codec_name": "h264",
+              "codec_tag_string": "[0][0][0][0]",
+              "width": 160,
+              "height": 120,
+              "start_time": "0.023000",
+              "nb_read_frames": "300"
+            },
+            {
+              "index": 1,
+              "codec_type": "audio",
+              "codec_name": "aac",
+              "codec_tag_string": "[0][0][0][0]",
+              "start_time": "0.000000",
+              "nb_read_frames": "863"
+            }
+          ],
+          "decode_exit": 0,
+          "decode_ok": true,
+          "decode_elapsed_ms": 77.14,
+          "decode_stderr": "",
+          "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\pipe\\mkv-plain-pipe.mkv",
+          "bytes": 703170
+        }
+      },
+      {
+        "group": "pipe",
+        "id": "mkv-live-pipe",
+        "command": [
+          "D:\\Documents\\deepseek-harness\\default-workspace\\.dev-toolchains\\ffmpeg-bundled\\ffmpeg.exe",
+          "-hide_banner",
+          "-nostdin",
+          "-y",
+          "-v",
+          "warning",
+          "-i",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\fixtures\\h264_aac_20s.flv",
+          "-map",
+          "0:v:0",
+          "-map",
+          "0:a:0?",
+          "-c",
+          "copy",
+          "-live",
+          "1",
+          "-f",
+          "matroska",
+          "pipe:1"
+        ],
+        "exit": 0,
+        "elapsed_ms": 57.29,
+        "stderr_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\logs\\ffmpeg\\pipe\\mkv-live-pipe.stderr.log",
+        "stderr_tail": "",
+        "expected_ok": true,
+        "outcome_as_expected": true,
+        "output": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\pipe\\mkv-live-pipe.mkv",
+        "validation": {
+          "probe_exit": 0,
+          "probe_ok": true,
+          "probe_elapsed_ms": 72.29,
+          "probe_stderr": "",
+          "format_name": "matroska,webm",
+          "format_duration": null,
+          "format_size": "703170",
+          "format_start_time": "0.000000",
+          "streams": [
+            {
+              "index": 0,
+              "codec_type": "video",
+              "codec_name": "h264",
+              "codec_tag_string": "[0][0][0][0]",
+              "width": 160,
+              "height": 120,
+              "start_time": "0.023000",
+              "nb_read_frames": "300"
+            },
+            {
+              "index": 1,
+              "codec_type": "audio",
+              "codec_name": "aac",
+              "codec_tag_string": "[0][0][0][0]",
+              "start_time": "0.000000",
+              "nb_read_frames": "863"
+            }
+          ],
+          "decode_exit": 0,
+          "decode_ok": true,
+          "decode_elapsed_ms": 74.58,
+          "decode_stderr": "",
+          "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\pipe\\mkv-live-pipe.mkv",
+          "bytes": 703170
+        }
+      },
+      {
+        "group": "pipe",
+        "id": "mp4-plain-pipe",
+        "command": [
+          "D:\\Documents\\deepseek-harness\\default-workspace\\.dev-toolchains\\ffmpeg-bundled\\ffmpeg.exe",
+          "-hide_banner",
+          "-nostdin",
+          "-y",
+          "-v",
+          "warning",
+          "-i",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\fixtures\\h264_aac_20s.flv",
+          "-map",
+          "0:v:0",
+          "-map",
+          "0:a:0?",
+          "-c",
+          "copy",
+          "-f",
+          "mp4",
+          "pipe:1"
+        ],
+        "exit": 4294967274,
+        "elapsed_ms": 51.78,
+        "stderr_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\logs\\ffmpeg\\pipe\\mp4-plain-pipe.stderr.log",
+        "stderr_tail": "[mp4 @ 0000026800422580] muxer does not support non seekable output\r\n[out#0/mp4 @ 000002680038cd00] Could not write header (incorrect codec parameters ?): Invalid argument",
+        "expected_ok": false,
+        "outcome_as_expected": true,
+        "output": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\pipe\\mp4-plain-pipe.mp4",
+        "validation": {
+          "probe_ok": false,
+          "decode_ok": false
+        }
+      },
+      {
+        "group": "pipe",
+        "id": "mp4-frag-keyframe-only-pipe",
+        "command": [
+          "D:\\Documents\\deepseek-harness\\default-workspace\\.dev-toolchains\\ffmpeg-bundled\\ffmpeg.exe",
+          "-hide_banner",
+          "-nostdin",
+          "-y",
+          "-v",
+          "warning",
+          "-i",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\fixtures\\h264_aac_20s.flv",
+          "-map",
+          "0:v:0",
+          "-map",
+          "0:a:0?",
+          "-c",
+          "copy",
+          "-movflags",
+          "+frag_keyframe",
+          "-f",
+          "mp4",
+          "pipe:1"
+        ],
+        "exit": 0,
+        "elapsed_ms": 56.32,
+        "stderr_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\logs\\ffmpeg\\pipe\\mp4-frag-keyframe-only-pipe.stderr.log",
+        "stderr_tail": "",
+        "expected_ok": true,
+        "outcome_as_expected": true,
+        "output": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\pipe\\mp4-frag-keyframe-only-pipe.mp4",
+        "validation": {
+          "probe_exit": 0,
+          "probe_ok": true,
+          "probe_elapsed_ms": 70.73,
+          "probe_stderr": "",
+          "format_name": "mov,mp4,m4a,3gp,3g2,mj2",
+          "format_duration": "20.038390",
+          "format_size": "705153",
+          "format_start_time": "0.000000",
+          "streams": [
+            {
+              "index": 0,
+              "codec_type": "video",
+              "codec_name": "h264",
+              "codec_tag_string": "avc1",
+              "width": 160,
+              "height": 120,
+              "start_time": "0.000000",
+              "duration": "20.022000",
+              "nb_read_frames": "300"
+            },
+            {
+              "index": 1,
+              "codec_type": "audio",
+              "codec_name": "aac",
+              "codec_tag_string": "mp4a",
+              "start_time": "0.000000",
+              "duration": "20.038390",
+              "nb_read_frames": "863"
+            }
+          ],
+          "decode_exit": 0,
+          "decode_ok": true,
+          "decode_elapsed_ms": 74.17,
+          "decode_stderr": "",
+          "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\pipe\\mp4-frag-keyframe-only-pipe.mp4",
+          "bytes": 705153
+        }
+      },
+      {
+        "group": "pipe",
+        "id": "mp4-empty-moov-only-pipe",
+        "command": [
+          "D:\\Documents\\deepseek-harness\\default-workspace\\.dev-toolchains\\ffmpeg-bundled\\ffmpeg.exe",
+          "-hide_banner",
+          "-nostdin",
+          "-y",
+          "-v",
+          "warning",
+          "-i",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\fixtures\\h264_aac_20s.flv",
+          "-map",
+          "0:v:0",
+          "-map",
+          "0:a:0?",
+          "-c",
+          "copy",
+          "-movflags",
+          "+empty_moov",
+          "-f",
+          "mp4",
+          "pipe:1"
+        ],
+        "exit": 0,
+        "elapsed_ms": 59.48,
+        "stderr_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\logs\\ffmpeg\\pipe\\mp4-empty-moov-only-pipe.stderr.log",
+        "stderr_tail": "",
+        "expected_ok": true,
+        "outcome_as_expected": true,
+        "output": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\pipe\\mp4-empty-moov-only-pipe.mp4",
+        "validation": {
+          "probe_exit": 0,
+          "probe_ok": true,
+          "probe_elapsed_ms": 70.78,
+          "probe_stderr": "",
+          "format_name": "mov,mp4,m4a,3gp,3g2,mj2",
+          "format_duration": "20.038390",
+          "format_size": "705205",
+          "format_start_time": "0.000000",
+          "streams": [
+            {
+              "index": 0,
+              "codec_type": "video",
+              "codec_name": "h264",
+              "codec_tag_string": "avc1",
+              "width": 160,
+              "height": 120,
+              "start_time": "0.000000",
+              "duration": "20.022000",
+              "nb_read_frames": "300"
+            },
+            {
+              "index": 1,
+              "codec_type": "audio",
+              "codec_name": "aac",
+              "codec_tag_string": "mp4a",
+              "start_time": "0.000000",
+              "duration": "20.038390",
+              "nb_read_frames": "863"
+            }
+          ],
+          "decode_exit": 0,
+          "decode_ok": true,
+          "decode_elapsed_ms": 75.93,
+          "decode_stderr": "",
+          "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\pipe\\mp4-empty-moov-only-pipe.mp4",
+          "bytes": 705205
+        }
+      },
+      {
+        "group": "pipe",
+        "id": "mp4-frag-keyframe-empty-moov-pipe",
+        "command": [
+          "D:\\Documents\\deepseek-harness\\default-workspace\\.dev-toolchains\\ffmpeg-bundled\\ffmpeg.exe",
+          "-hide_banner",
+          "-nostdin",
+          "-y",
+          "-v",
+          "warning",
+          "-i",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\fixtures\\h264_aac_20s.flv",
+          "-map",
+          "0:v:0",
+          "-map",
+          "0:a:0?",
+          "-c",
+          "copy",
+          "-movflags",
+          "+frag_keyframe+empty_moov",
+          "-f",
+          "mp4",
+          "pipe:1"
+        ],
+        "exit": 0,
+        "elapsed_ms": 65.37,
+        "stderr_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\logs\\ffmpeg\\pipe\\mp4-frag-keyframe-empty-moov-pipe.stderr.log",
+        "stderr_tail": "",
+        "expected_ok": true,
+        "outcome_as_expected": true,
+        "output": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\pipe\\mp4-frag-keyframe-empty-moov-pipe.mp4",
+        "validation": {
+          "probe_exit": 0,
+          "probe_ok": true,
+          "probe_elapsed_ms": 74.96,
+          "probe_stderr": "",
+          "format_name": "mov,mp4,m4a,3gp,3g2,mj2",
+          "format_duration": "20.038390",
+          "format_size": "705205",
+          "format_start_time": "0.000000",
+          "streams": [
+            {
+              "index": 0,
+              "codec_type": "video",
+              "codec_name": "h264",
+              "codec_tag_string": "avc1",
+              "width": 160,
+              "height": 120,
+              "start_time": "0.000000",
+              "duration": "20.022000",
+              "nb_read_frames": "300"
+            },
+            {
+              "index": 1,
+              "codec_type": "audio",
+              "codec_name": "aac",
+              "codec_tag_string": "mp4a",
+              "start_time": "0.000000",
+              "duration": "20.038390",
+              "nb_read_frames": "863"
+            }
+          ],
+          "decode_exit": 0,
+          "decode_ok": true,
+          "decode_elapsed_ms": 75.41,
+          "decode_stderr": "",
+          "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\pipe\\mp4-frag-keyframe-empty-moov-pipe.mp4",
+          "bytes": 705205
+        }
+      },
+      {
+        "group": "pipe",
+        "id": "mp4-frag-keyframe-empty-moov-default-base-moof-pipe",
+        "command": [
+          "D:\\Documents\\deepseek-harness\\default-workspace\\.dev-toolchains\\ffmpeg-bundled\\ffmpeg.exe",
+          "-hide_banner",
+          "-nostdin",
+          "-y",
+          "-v",
+          "warning",
+          "-i",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\fixtures\\h264_aac_20s.flv",
+          "-map",
+          "0:v:0",
+          "-map",
+          "0:a:0?",
+          "-c",
+          "copy",
+          "-movflags",
+          "+frag_keyframe+empty_moov+default_base_moof",
+          "-f",
+          "mp4",
+          "pipe:1"
+        ],
+        "exit": 0,
+        "elapsed_ms": 61.12,
+        "stderr_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\logs\\ffmpeg\\pipe\\mp4-frag-keyframe-empty-moov-default-base-moof-pipe.stderr.log",
+        "stderr_tail": "",
+        "expected_ok": true,
+        "outcome_as_expected": true,
+        "output": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\pipe\\mp4-frag-keyframe-empty-moov-default-base-moof-pipe.mp4",
+        "validation": {
+          "probe_exit": 0,
+          "probe_ok": true,
+          "probe_elapsed_ms": 70.81,
+          "probe_stderr": "",
+          "format_name": "mov,mp4,m4a,3gp,3g2,mj2",
+          "format_duration": "20.038390",
+          "format_size": "705037",
+          "format_start_time": "0.000000",
+          "streams": [
+            {
+              "index": 0,
+              "codec_type": "video",
+              "codec_name": "h264",
+              "codec_tag_string": "avc1",
+              "width": 160,
+              "height": 120,
+              "start_time": "0.000000",
+              "duration": "20.022000",
+              "nb_read_frames": "300"
+            },
+            {
+              "index": 1,
+              "codec_type": "audio",
+              "codec_name": "aac",
+              "codec_tag_string": "mp4a",
+              "start_time": "0.000000",
+              "duration": "20.038390",
+              "nb_read_frames": "863"
+            }
+          ],
+          "decode_exit": 0,
+          "decode_ok": true,
+          "decode_elapsed_ms": 75.39,
+          "decode_stderr": "",
+          "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\pipe\\mp4-frag-keyframe-empty-moov-default-base-moof-pipe.mp4",
+          "bytes": 705037
+        }
+      },
+      {
+        "group": "pipe",
+        "id": "hevc-enhanced-flv-pipe",
+        "command": [
+          "D:\\Documents\\deepseek-harness\\default-workspace\\.dev-toolchains\\ffmpeg-bundled\\ffmpeg.exe",
+          "-hide_banner",
+          "-nostdin",
+          "-y",
+          "-v",
+          "warning",
+          "-i",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\fixtures\\hevc_aac_4s.mp4",
+          "-map",
+          "0:v:0",
+          "-map",
+          "0:a:0?",
+          "-c",
+          "copy",
+          "-f",
+          "flv",
+          "pipe:1"
+        ],
+        "exit": 0,
+        "elapsed_ms": 51.23,
+        "stderr_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\logs\\ffmpeg\\pipe\\hevc-enhanced-flv-pipe.stderr.log",
+        "stderr_tail": "[flv @ 00000156cfc7c700] Failed to update header with correct duration.\r\n[flv @ 00000156cfc7c700] Failed to update header with correct filesize.",
+        "expected_ok": true,
+        "outcome_as_expected": true,
+        "output": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\pipe\\hevc-enhanced-flv-pipe.flv",
+        "validation": {
+          "probe_exit": 0,
+          "probe_ok": true,
+          "probe_elapsed_ms": 56.4,
+          "probe_stderr": "",
+          "format_name": "flv",
+          "format_duration": "4.127000",
+          "format_size": "88258",
+          "format_start_time": "0.110000",
+          "streams": [
+            {
+              "index": 0,
+              "codec_type": "video",
+              "codec_name": "hevc",
+              "codec_tag_string": "[0][0][0][0]",
+              "width": 160,
+              "height": 120,
+              "start_time": "0.133000",
+              "nb_read_frames": "60"
+            },
+            {
+              "index": 1,
+              "codec_type": "audio",
+              "codec_name": "aac",
+              "codec_tag_string": "[0][0][0][0]",
+              "start_time": "0.110000",
+              "nb_read_frames": "174"
+            }
+          ],
+          "decode_exit": 0,
+          "decode_ok": true,
+          "decode_elapsed_ms": 63.58,
+          "decode_stderr": "",
+          "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\pipe\\hevc-enhanced-flv-pipe.flv",
+          "bytes": 88258
+        }
+      },
+      {
+        "group": "pipe",
+        "id": "av1-enhanced-flv-pipe",
+        "command": [
+          "D:\\Documents\\deepseek-harness\\default-workspace\\.dev-toolchains\\ffmpeg-bundled\\ffmpeg.exe",
+          "-hide_banner",
+          "-nostdin",
+          "-y",
+          "-v",
+          "warning",
+          "-i",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\fixtures\\av1_aac_4s.mp4",
+          "-map",
+          "0:v:0",
+          "-map",
+          "0:a:0?",
+          "-c",
+          "copy",
+          "-f",
+          "flv",
+          "pipe:1"
+        ],
+        "exit": 0,
+        "elapsed_ms": 54.58,
+        "stderr_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\logs\\ffmpeg\\pipe\\av1-enhanced-flv-pipe.stderr.log",
+        "stderr_tail": "[flv @ 0000028b7cd2bb40] Failed to update header with correct duration.\r\n[flv @ 0000028b7cd2bb40] Failed to update header with correct filesize.",
+        "expected_ok": true,
+        "outcome_as_expected": true,
+        "output": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\pipe\\av1-enhanced-flv-pipe.flv",
+        "validation": {
+          "probe_exit": 0,
+          "probe_ok": true,
+          "probe_elapsed_ms": 57.43,
+          "probe_stderr": "",
+          "format_name": "flv",
+          "format_duration": "4.017000",
+          "format_size": "46339",
+          "format_start_time": "0.000000",
+          "streams": [
+            {
+              "index": 0,
+              "codec_type": "video",
+              "codec_name": "av1",
+              "codec_tag_string": "[0][0][0][0]",
+              "width": 160,
+              "height": 120,
+              "start_time": "0.023000",
+              "nb_read_frames": "60"
+            },
+            {
+              "index": 1,
+              "codec_type": "audio",
+              "codec_name": "aac",
+              "codec_tag_string": "[0][0][0][0]",
+              "start_time": "0.000000",
+              "nb_read_frames": "174"
+            }
+          ],
+          "decode_exit": 0,
+          "decode_ok": true,
+          "decode_elapsed_ms": 59.54,
+          "decode_stderr": "",
+          "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\pipe\\av1-enhanced-flv-pipe.flv",
+          "bytes": 46339
+        }
+      }
+    ],
+    "segment_time": [
+      {
+        "group": "segment_time",
+        "id": "flv",
+        "command": [
+          "D:\\Documents\\deepseek-harness\\default-workspace\\.dev-toolchains\\ffmpeg-bundled\\ffmpeg.exe",
+          "-hide_banner",
+          "-nostdin",
+          "-y",
+          "-v",
+          "warning",
+          "-i",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\fixtures\\h264_aac_20s.flv",
+          "-map",
+          "0:v:0",
+          "-map",
+          "0:a:0?",
+          "-c",
+          "copy",
+          "-f",
+          "segment",
+          "-segment_time",
+          "6",
+          "-reset_timestamps",
+          "1",
+          "-segment_format",
+          "flv",
+          "-segment_list",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\segmentation\\time\\flv\\segments.csv",
+          "-segment_list_type",
+          "csv",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\segmentation\\time\\flv\\flv_part%03d.flv"
+        ],
+        "exit": 0,
+        "elapsed_ms": 60.18,
+        "stderr_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\logs\\ffmpeg\\segment-time\\flv.stderr.log",
+        "stderr_tail": "",
+        "expected_ok": true,
+        "outcome_as_expected": true,
+        "target": "flv",
+        "pattern": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\segmentation\\time\\flv\\flv_part%03d.flv",
+        "segment_list": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\segmentation\\time\\flv\\segments.csv",
+        "segment_list_entries": 4,
+        "files": [
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\segmentation\\time\\flv\\flv_part000.flv",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\segmentation\\time\\flv\\flv_part001.flv",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\segmentation\\time\\flv\\flv_part002.flv",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\segmentation\\time\\flv\\flv_part003.flv"
+        ],
+        "file_count": 4,
+        "parts": [
+          {
+            "probe_exit": 0,
+            "probe_ok": true,
+            "probe_elapsed_ms": 54.82,
+            "probe_stderr": "",
+            "format_name": "flv",
+            "format_duration": "6.037000",
+            "format_size": "212934",
+            "format_start_time": "0.000000",
+            "streams": [
+              {
+                "index": 0,
+                "codec_type": "video",
+                "codec_name": "h264",
+                "codec_tag_string": "[0][0][0][0]",
+                "width": 160,
+                "height": 120,
+                "start_time": "0.023000",
+                "nb_read_frames": "90"
+              },
+              {
+                "index": 1,
+                "codec_type": "audio",
+                "codec_name": "aac",
+                "codec_tag_string": "[0][0][0][0]",
+                "start_time": "0.000000",
+                "nb_read_frames": "260"
+              }
+            ],
+            "decode_exit": 0,
+            "decode_ok": true,
+            "decode_elapsed_ms": 67.02,
+            "decode_stderr": "",
+            "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\segmentation\\time\\flv\\flv_part000.flv",
+            "bytes": 212934,
+            "video_frames": 90,
+            "audio_frames": 260
+          },
+          {
+            "probe_exit": 0,
+            "probe_ok": true,
+            "probe_elapsed_ms": 53.38,
+            "probe_stderr": "",
+            "format_name": "flv",
+            "format_duration": "6.004000",
+            "format_size": "214777",
+            "format_start_time": "0.000000",
+            "streams": [
+              {
+                "index": 0,
+                "codec_type": "video",
+                "codec_name": "h264",
+                "codec_tag_string": "[0][0][0][0]",
+                "width": 160,
+                "height": 120,
+                "start_time": "0.000000",
+                "nb_read_frames": "90"
+              },
+              {
+                "index": 1,
+                "codec_type": "audio",
+                "codec_name": "aac",
+                "codec_tag_string": "[0][0][0][0]",
+                "start_time": "0.014000",
+                "nb_read_frames": "258"
+              }
+            ],
+            "decode_exit": 0,
+            "decode_ok": true,
+            "decode_elapsed_ms": 63.86,
+            "decode_stderr": "",
+            "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\segmentation\\time\\flv\\flv_part001.flv",
+            "bytes": 214777,
+            "video_frames": 90,
+            "audio_frames": 258
+          },
+          {
+            "probe_exit": 0,
+            "probe_ok": true,
+            "probe_elapsed_ms": 54.29,
+            "probe_stderr": "",
+            "format_name": "flv",
+            "format_duration": "6.018000",
+            "format_size": "214204",
+            "format_start_time": "0.000000",
+            "streams": [
+              {
+                "index": 0,
+                "codec_type": "video",
+                "codec_name": "h264",
+                "codec_tag_string": "[0][0][0][0]",
+                "width": 160,
+                "height": 120,
+                "start_time": "0.000000",
+                "nb_read_frames": "90"
+              },
+              {
+                "index": 1,
+                "codec_type": "audio",
+                "codec_name": "aac",
+                "codec_tag_string": "[0][0][0][0]",
+                "start_time": "0.005000",
+                "nb_read_frames": "259"
+              }
+            ],
+            "decode_exit": 0,
+            "decode_ok": true,
+            "decode_elapsed_ms": 66.78,
+            "decode_stderr": "",
+            "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\segmentation\\time\\flv\\flv_part002.flv",
+            "bytes": 214204,
+            "video_frames": 90,
+            "audio_frames": 259
+          },
+          {
+            "probe_exit": 0,
+            "probe_ok": true,
+            "probe_elapsed_ms": 49.89,
+            "probe_stderr": "",
+            "format_name": "flv",
+            "format_duration": "2.015000",
+            "format_size": "75347",
+            "format_start_time": "0.000000",
+            "streams": [
+              {
+                "index": 0,
+                "codec_type": "video",
+                "codec_name": "h264",
+                "codec_tag_string": "[0][0][0][0]",
+                "width": 160,
+                "height": 120,
+                "start_time": "0.000000",
+                "nb_read_frames": "30"
+              },
+              {
+                "index": 1,
+                "codec_type": "audio",
+                "codec_name": "aac",
+                "codec_tag_string": "[0][0][0][0]",
+                "start_time": "0.019000",
+                "nb_read_frames": "86"
+              }
+            ],
+            "decode_exit": 0,
+            "decode_ok": true,
+            "decode_elapsed_ms": 61.77,
+            "decode_stderr": "",
+            "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\segmentation\\time\\flv\\flv_part003.flv",
+            "bytes": 75347,
+            "video_frames": 30,
+            "audio_frames": 86
+          }
+        ],
+        "all_probe_ok": true,
+        "all_decode_ok": true,
+        "sum_video_frames": 300,
+        "sum_audio_frames": 863,
+        "source_video_frames": 300,
+        "source_audio_frames": 863
+      },
+      {
+        "group": "segment_time",
+        "id": "ts",
+        "command": [
+          "D:\\Documents\\deepseek-harness\\default-workspace\\.dev-toolchains\\ffmpeg-bundled\\ffmpeg.exe",
+          "-hide_banner",
+          "-nostdin",
+          "-y",
+          "-v",
+          "warning",
+          "-i",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\fixtures\\h264_aac_20s.flv",
+          "-map",
+          "0:v:0",
+          "-map",
+          "0:a:0?",
+          "-c",
+          "copy",
+          "-f",
+          "segment",
+          "-segment_time",
+          "6",
+          "-reset_timestamps",
+          "1",
+          "-segment_format",
+          "mpegts",
+          "-segment_list",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\segmentation\\time\\ts\\segments.csv",
+          "-segment_list_type",
+          "csv",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\segmentation\\time\\ts\\ts_part%03d.ts"
+        ],
+        "exit": 0,
+        "elapsed_ms": 60.72,
+        "stderr_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\logs\\ffmpeg\\segment-time\\ts.stderr.log",
+        "stderr_tail": "",
+        "expected_ok": true,
+        "outcome_as_expected": true,
+        "target": "ts",
+        "pattern": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\segmentation\\time\\ts\\ts_part%03d.ts",
+        "segment_list": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\segmentation\\time\\ts\\segments.csv",
+        "segment_list_entries": 4,
+        "files": [
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\segmentation\\time\\ts\\ts_part000.ts",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\segmentation\\time\\ts\\ts_part001.ts",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\segmentation\\time\\ts\\ts_part002.ts",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\segmentation\\time\\ts\\ts_part003.ts"
+        ],
+        "file_count": 4,
+        "parts": [
+          {
+            "probe_exit": 0,
+            "probe_ok": true,
+            "probe_elapsed_ms": 55.03,
+            "probe_stderr": "",
+            "format_name": "mpegts",
+            "format_duration": "6.022667",
+            "format_size": "244588",
+            "format_start_time": "1.400000",
+            "streams": [
+              {
+                "index": 0,
+                "codec_type": "video",
+                "codec_name": "h264",
+                "codec_tag_string": "[27][0][0][0]",
+                "width": 160,
+                "height": 120,
+                "start_time": "1.423000",
+                "duration": "5.999667",
+                "nb_read_frames": "90"
+              },
+              {
+                "index": 1,
+                "codec_type": "audio",
+                "codec_name": "aac",
+                "codec_tag_string": "[15][0][0][0]",
+                "start_time": "1.400000",
+                "duration": "5.990533",
+                "nb_read_frames": "260"
+              }
+            ],
+            "decode_exit": 0,
+            "decode_ok": true,
+            "decode_elapsed_ms": 65.21,
+            "decode_stderr": "",
+            "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\segmentation\\time\\ts\\ts_part000.ts",
+            "bytes": 244588,
+            "video_frames": 90,
+            "audio_frames": 260
+          },
+          {
+            "probe_exit": 0,
+            "probe_ok": true,
+            "probe_elapsed_ms": 56.96,
+            "probe_stderr": "",
+            "format_name": "mpegts",
+            "format_duration": "5.999667",
+            "format_size": "245528",
+            "format_start_time": "1.400000",
+            "streams": [
+              {
+                "index": 0,
+                "codec_type": "video",
+                "codec_name": "h264",
+                "codec_tag_string": "[27][0][0][0]",
+                "width": 160,
+                "height": 120,
+                "start_time": "1.400000",
+                "duration": "5.999667",
+                "nb_read_frames": "90"
+              },
+              {
+                "index": 1,
+                "codec_type": "audio",
+                "codec_name": "aac",
+                "codec_tag_string": "[15][0][0][0]",
+                "start_time": "1.413989",
+                "duration": "5.944300",
+                "nb_read_frames": "258"
+              }
+            ],
+            "decode_exit": 0,
+            "decode_ok": true,
+            "decode_elapsed_ms": 65.5,
+            "decode_stderr": "",
+            "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\segmentation\\time\\ts\\ts_part001.ts",
+            "bytes": 245528,
+            "video_frames": 90,
+            "audio_frames": 258
+          },
+          {
+            "probe_exit": 0,
+            "probe_ok": true,
+            "probe_elapsed_ms": 52.06,
+            "probe_stderr": "",
+            "format_name": "mpegts",
+            "format_duration": "5.999667",
+            "format_size": "245904",
+            "format_start_time": "1.400000",
+            "streams": [
+              {
+                "index": 0,
+                "codec_type": "video",
+                "codec_name": "h264",
+                "codec_tag_string": "[27][0][0][0]",
+                "width": 160,
+                "height": 120,
+                "start_time": "1.400000",
+                "duration": "5.999667",
+                "nb_read_frames": "90"
+              },
+              {
+                "index": 1,
+                "codec_type": "audio",
+                "codec_name": "aac",
+                "codec_tag_string": "[15][0][0][0]",
+                "start_time": "1.404733",
+                "duration": "5.967522",
+                "nb_read_frames": "259"
+              }
+            ],
+            "decode_exit": 0,
+            "decode_ok": true,
+            "decode_elapsed_ms": 63.96,
+            "decode_stderr": "",
+            "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\segmentation\\time\\ts\\ts_part002.ts",
+            "bytes": 245904,
+            "video_frames": 90,
+            "audio_frames": 259
+          },
+          {
+            "probe_exit": 0,
+            "probe_ok": true,
+            "probe_elapsed_ms": 50.85,
+            "probe_stderr": "",
+            "format_name": "mpegts",
+            "format_duration": "1.999667",
+            "format_size": "85540",
+            "format_start_time": "1.400000",
+            "streams": [
+              {
+                "index": 0,
+                "codec_type": "video",
+                "codec_name": "h264",
+                "codec_tag_string": "[27][0][0][0]",
+                "width": 160,
+                "height": 120,
+                "start_time": "1.400000",
+                "duration": "1.999667",
+                "nb_read_frames": "30"
+              },
+              {
+                "index": 1,
+                "codec_type": "audio",
+                "codec_name": "aac",
+                "codec_tag_string": "[15][0][0][0]",
+                "start_time": "1.418700",
+                "duration": "1.950467",
+                "nb_read_frames": "86"
+              }
+            ],
+            "decode_exit": 0,
+            "decode_ok": true,
+            "decode_elapsed_ms": 62.44,
+            "decode_stderr": "",
+            "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\segmentation\\time\\ts\\ts_part003.ts",
+            "bytes": 85540,
+            "video_frames": 30,
+            "audio_frames": 86
+          }
+        ],
+        "all_probe_ok": true,
+        "all_decode_ok": true,
+        "sum_video_frames": 300,
+        "sum_audio_frames": 863,
+        "source_video_frames": 300,
+        "source_audio_frames": 863
+      },
+      {
+        "group": "segment_time",
+        "id": "mkv",
+        "command": [
+          "D:\\Documents\\deepseek-harness\\default-workspace\\.dev-toolchains\\ffmpeg-bundled\\ffmpeg.exe",
+          "-hide_banner",
+          "-nostdin",
+          "-y",
+          "-v",
+          "warning",
+          "-i",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\fixtures\\h264_aac_20s.flv",
+          "-map",
+          "0:v:0",
+          "-map",
+          "0:a:0?",
+          "-c",
+          "copy",
+          "-f",
+          "segment",
+          "-segment_time",
+          "6",
+          "-reset_timestamps",
+          "1",
+          "-segment_format",
+          "matroska",
+          "-segment_list",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\segmentation\\time\\mkv\\segments.csv",
+          "-segment_list_type",
+          "csv",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\segmentation\\time\\mkv\\mkv_part%03d.mkv"
+        ],
+        "exit": 0,
+        "elapsed_ms": 62.85,
+        "stderr_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\logs\\ffmpeg\\segment-time\\mkv.stderr.log",
+        "stderr_tail": "",
+        "expected_ok": true,
+        "outcome_as_expected": true,
+        "target": "mkv",
+        "pattern": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\segmentation\\time\\mkv\\mkv_part%03d.mkv",
+        "segment_list": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\segmentation\\time\\mkv\\segments.csv",
+        "segment_list_entries": 4,
+        "files": [
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\segmentation\\time\\mkv\\mkv_part000.mkv",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\segmentation\\time\\mkv\\mkv_part001.mkv",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\segmentation\\time\\mkv\\mkv_part002.mkv",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\segmentation\\time\\mkv\\mkv_part003.mkv"
+        ],
+        "file_count": 4,
+        "parts": [
+          {
+            "probe_exit": 0,
+            "probe_ok": true,
+            "probe_elapsed_ms": 52.37,
+            "probe_stderr": "",
+            "format_name": "matroska,webm",
+            "format_duration": "6.037000",
+            "format_size": "209294",
+            "format_start_time": "0.000000",
+            "streams": [
+              {
+                "index": 0,
+                "codec_type": "video",
+                "codec_name": "h264",
+                "codec_tag_string": "[0][0][0][0]",
+                "width": 160,
+                "height": 120,
+                "start_time": "0.023000",
+                "nb_read_frames": "90"
+              },
+              {
+                "index": 1,
+                "codec_type": "audio",
+                "codec_name": "aac",
+                "codec_tag_string": "[0][0][0][0]",
+                "start_time": "0.000000",
+                "nb_read_frames": "260"
+              }
+            ],
+            "decode_exit": 0,
+            "decode_ok": true,
+            "decode_elapsed_ms": 62.82,
+            "decode_stderr": "",
+            "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\segmentation\\time\\mkv\\mkv_part000.mkv",
+            "bytes": 209294,
+            "video_frames": 90,
+            "audio_frames": 260
+          },
+          {
+            "probe_exit": 0,
+            "probe_ok": true,
+            "probe_elapsed_ms": 52.66,
+            "probe_stderr": "",
+            "format_name": "matroska,webm",
+            "format_duration": "6.004000",
+            "format_size": "211157",
+            "format_start_time": "0.000000",
+            "streams": [
+              {
+                "index": 0,
+                "codec_type": "video",
+                "codec_name": "h264",
+                "codec_tag_string": "[0][0][0][0]",
+                "width": 160,
+                "height": 120,
+                "start_time": "0.000000",
+                "nb_read_frames": "90"
+              },
+              {
+                "index": 1,
+                "codec_type": "audio",
+                "codec_name": "aac",
+                "codec_tag_string": "[0][0][0][0]",
+                "start_time": "0.014000",
+                "nb_read_frames": "258"
+              }
+            ],
+            "decode_exit": 0,
+            "decode_ok": true,
+            "decode_elapsed_ms": 62.65,
+            "decode_stderr": "",
+            "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\segmentation\\time\\mkv\\mkv_part001.mkv",
+            "bytes": 211157,
+            "video_frames": 90,
+            "audio_frames": 258
+          },
+          {
+            "probe_exit": 0,
+            "probe_ok": true,
+            "probe_elapsed_ms": 52.57,
+            "probe_stderr": "",
+            "format_name": "matroska,webm",
+            "format_duration": "6.018000",
+            "format_size": "210575",
+            "format_start_time": "0.000000",
+            "streams": [
+              {
+                "index": 0,
+                "codec_type": "video",
+                "codec_name": "h264",
+                "codec_tag_string": "[0][0][0][0]",
+                "width": 160,
+                "height": 120,
+                "start_time": "0.000000",
+                "nb_read_frames": "90"
+              },
+              {
+                "index": 1,
+                "codec_type": "audio",
+                "codec_name": "aac",
+                "codec_tag_string": "[0][0][0][0]",
+                "start_time": "0.005000",
+                "nb_read_frames": "259"
+              }
+            ],
+            "decode_exit": 0,
+            "decode_ok": true,
+            "decode_elapsed_ms": 64.64,
+            "decode_stderr": "",
+            "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\segmentation\\time\\mkv\\mkv_part002.mkv",
+            "bytes": 210575,
+            "video_frames": 90,
+            "audio_frames": 259
+          },
+          {
+            "probe_exit": 0,
+            "probe_ok": true,
+            "probe_elapsed_ms": 49.28,
+            "probe_stderr": "",
+            "format_name": "matroska,webm",
+            "format_duration": "2.015000",
+            "format_size": "74327",
+            "format_start_time": "0.000000",
+            "streams": [
+              {
+                "index": 0,
+                "codec_type": "video",
+                "codec_name": "h264",
+                "codec_tag_string": "[0][0][0][0]",
+                "width": 160,
+                "height": 120,
+                "start_time": "0.000000",
+                "nb_read_frames": "30"
+              },
+              {
+                "index": 1,
+                "codec_type": "audio",
+                "codec_name": "aac",
+                "codec_tag_string": "[0][0][0][0]",
+                "start_time": "0.019000",
+                "nb_read_frames": "86"
+              }
+            ],
+            "decode_exit": 0,
+            "decode_ok": true,
+            "decode_elapsed_ms": 62.85,
+            "decode_stderr": "",
+            "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\segmentation\\time\\mkv\\mkv_part003.mkv",
+            "bytes": 74327,
+            "video_frames": 30,
+            "audio_frames": 86
+          }
+        ],
+        "all_probe_ok": true,
+        "all_decode_ok": true,
+        "sum_video_frames": 300,
+        "sum_audio_frames": 863,
+        "source_video_frames": 300,
+        "source_audio_frames": 863
+      },
+      {
+        "group": "segment_time",
+        "id": "mp4",
+        "command": [
+          "D:\\Documents\\deepseek-harness\\default-workspace\\.dev-toolchains\\ffmpeg-bundled\\ffmpeg.exe",
+          "-hide_banner",
+          "-nostdin",
+          "-y",
+          "-v",
+          "warning",
+          "-i",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\fixtures\\h264_aac_20s.flv",
+          "-map",
+          "0:v:0",
+          "-map",
+          "0:a:0?",
+          "-c",
+          "copy",
+          "-f",
+          "segment",
+          "-segment_time",
+          "6",
+          "-reset_timestamps",
+          "1",
+          "-segment_format",
+          "mp4",
+          "-segment_list",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\segmentation\\time\\mp4\\segments.csv",
+          "-segment_list_type",
+          "csv",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\segmentation\\time\\mp4\\mp4_part%03d.mp4"
+        ],
+        "exit": 0,
+        "elapsed_ms": 61.81,
+        "stderr_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\logs\\ffmpeg\\segment-time\\mp4.stderr.log",
+        "stderr_tail": "",
+        "expected_ok": true,
+        "outcome_as_expected": true,
+        "target": "mp4",
+        "pattern": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\segmentation\\time\\mp4\\mp4_part%03d.mp4",
+        "segment_list": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\segmentation\\time\\mp4\\segments.csv",
+        "segment_list_entries": 4,
+        "files": [
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\segmentation\\time\\mp4\\mp4_part000.mp4",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\segmentation\\time\\mp4\\mp4_part001.mp4",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\segmentation\\time\\mp4\\mp4_part002.mp4",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\segmentation\\time\\mp4\\mp4_part003.mp4"
+        ],
+        "file_count": 4,
+        "parts": [
+          {
+            "probe_exit": 0,
+            "probe_ok": true,
+            "probe_elapsed_ms": 55.35,
+            "probe_stderr": "",
+            "format_name": "mov,mp4,m4a,3gp,3g2,mj2",
+            "format_duration": "6.036757",
+            "format_size": "210629",
+            "format_start_time": "0.000000",
+            "streams": [
+              {
+                "index": 0,
+                "codec_type": "video",
+                "codec_name": "h264",
+                "codec_tag_string": "avc1",
+                "width": 160,
+                "height": 120,
+                "start_time": "0.023000",
+                "duration": "5.999000",
+                "nb_read_frames": "90"
+              },
+              {
+                "index": 1,
+                "codec_type": "audio",
+                "codec_name": "aac",
+                "codec_tag_string": "mp4a",
+                "start_time": "0.000000",
+                "duration": "6.036757",
+                "nb_read_frames": "260"
+              }
+            ],
+            "decode_exit": 0,
+            "decode_ok": true,
+            "decode_elapsed_ms": 62.48,
+            "decode_stderr": "",
+            "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\segmentation\\time\\mp4\\mp4_part000.mp4",
+            "bytes": 210629,
+            "video_frames": 90,
+            "audio_frames": 260
+          },
+          {
+            "probe_exit": 0,
+            "probe_ok": true,
+            "probe_elapsed_ms": 54.46,
+            "probe_stderr": "",
+            "format_name": "mov,mp4,m4a,3gp,3g2,mj2",
+            "format_duration": "6.003515",
+            "format_size": "212474",
+            "format_start_time": "0.000000",
+            "streams": [
+              {
+                "index": 0,
+                "codec_type": "video",
+                "codec_name": "h264",
+                "codec_tag_string": "avc1",
+                "width": 160,
+                "height": 120,
+                "start_time": "0.000000",
+                "duration": "5.999000",
+                "nb_read_frames": "90"
+              },
+              {
+                "index": 1,
+                "codec_type": "audio",
+                "codec_name": "aac",
+                "codec_tag_string": "mp4a",
+                "start_time": "0.012993",
+                "duration": "5.990522",
+                "nb_read_frames": "258"
+              }
+            ],
+            "decode_exit": 0,
+            "decode_ok": true,
+            "decode_elapsed_ms": 64.46,
+            "decode_stderr": "",
+            "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\segmentation\\time\\mp4\\mp4_part001.mp4",
+            "bytes": 212474,
+            "video_frames": 90,
+            "audio_frames": 258
+          },
+          {
+            "probe_exit": 0,
+            "probe_ok": true,
+            "probe_elapsed_ms": 51.1,
+            "probe_stderr": "",
+            "format_name": "mov,mp4,m4a,3gp,3g2,mj2",
+            "format_duration": "6.017732",
+            "format_size": "211864",
+            "format_start_time": "0.000000",
+            "streams": [
+              {
+                "index": 0,
+                "codec_type": "video",
+                "codec_name": "h264",
+                "codec_tag_string": "avc1",
+                "width": 160,
+                "height": 120,
+                "start_time": "0.000000",
+                "duration": "5.999000",
+                "nb_read_frames": "90"
+              },
+              {
+                "index": 1,
+                "codec_type": "audio",
+                "codec_name": "aac",
+                "codec_tag_string": "mp4a",
+                "start_time": "0.003991",
+                "duration": "6.013741",
+                "nb_read_frames": "259"
+              }
+            ],
+            "decode_exit": 0,
+            "decode_ok": true,
+            "decode_elapsed_ms": 63.22,
+            "decode_stderr": "",
+            "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\segmentation\\time\\mp4\\mp4_part002.mp4",
+            "bytes": 211864,
+            "video_frames": 90,
+            "audio_frames": 259
+          },
+          {
+            "probe_exit": 0,
+            "probe_ok": true,
+            "probe_elapsed_ms": 50.45,
+            "probe_stderr": "",
+            "format_name": "mov,mp4,m4a,3gp,3g2,mj2",
+            "format_duration": "2.014694",
+            "format_size": "75240",
+            "format_start_time": "0.000000",
+            "streams": [
+              {
+                "index": 0,
+                "codec_type": "video",
+                "codec_name": "h264",
+                "codec_tag_string": "avc1",
+                "width": 160,
+                "height": 120,
+                "start_time": "0.000000",
+                "duration": "1.999000",
+                "nb_read_frames": "30"
+              },
+              {
+                "index": 1,
+                "codec_type": "audio",
+                "codec_name": "aac",
+                "codec_tag_string": "mp4a",
+                "start_time": "0.018005",
+                "duration": "1.996689",
+                "nb_read_frames": "86"
+              }
+            ],
+            "decode_exit": 0,
+            "decode_ok": true,
+            "decode_elapsed_ms": 61.35,
+            "decode_stderr": "",
+            "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\segmentation\\time\\mp4\\mp4_part003.mp4",
+            "bytes": 75240,
+            "video_frames": 30,
+            "audio_frames": 86
+          }
+        ],
+        "all_probe_ok": true,
+        "all_decode_ok": true,
+        "sum_video_frames": 300,
+        "sum_audio_frames": 863,
+        "source_video_frames": 300,
+        "source_audio_frames": 863
+      }
+    ],
+    "fs": [
+      {
+        "group": "fs",
+        "id": "fs-flv-alone",
+        "command": [
+          "D:\\Documents\\deepseek-harness\\default-workspace\\.dev-toolchains\\ffmpeg-bundled\\ffmpeg.exe",
+          "-hide_banner",
+          "-nostdin",
+          "-y",
+          "-v",
+          "warning",
+          "-i",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\fixtures\\h264_aac_20s.flv",
+          "-map",
+          "0:v:0",
+          "-map",
+          "0:a:0?",
+          "-c",
+          "copy",
+          "-fs",
+          "300000",
+          "-f",
+          "flv",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\fs\\fs-flv-alone\\out.flv"
+        ],
+        "exit": 0,
+        "elapsed_ms": 53.76,
+        "stderr_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\logs\\ffmpeg\\fs\\fs-flv-alone.stderr.log",
+        "stderr_tail": "",
+        "expected_ok": true,
+        "outcome_as_expected": true,
+        "target": "flv",
+        "segment_time": null,
+        "pattern": null,
+        "files": [
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\fs\\fs-flv-alone\\out.flv"
+        ],
+        "file_count": 1,
+        "parts": [
+          {
+            "probe_exit": 0,
+            "probe_ok": true,
+            "probe_elapsed_ms": 60.0,
+            "probe_stderr": "",
+            "format_name": "flv",
+            "format_duration": "14.822000",
+            "format_size": "526388",
+            "format_start_time": "0.000000",
+            "streams": [
+              {
+                "index": 0,
+                "codec_type": "video",
+                "codec_name": "h264",
+                "codec_tag_string": "[0][0][0][0]",
+                "width": 160,
+                "height": 120,
+                "start_time": "0.023000",
+                "nb_read_frames": "222"
+              },
+              {
+                "index": 1,
+                "codec_type": "audio",
+                "codec_name": "aac",
+                "codec_tag_string": "[0][0][0][0]",
+                "start_time": "0.000000",
+                "nb_read_frames": "637"
+              }
+            ],
+            "decode_exit": 0,
+            "decode_ok": true,
+            "decode_elapsed_ms": 67.11,
+            "decode_stderr": "",
+            "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\fs\\fs-flv-alone\\out.flv",
+            "bytes": 526388,
+            "video_frames": 222,
+            "audio_frames": 637
+          }
+        ],
+        "all_decode_ok": true,
+        "total_duration_from_metadata": 14.822
+      },
+      {
+        "group": "fs",
+        "id": "fs-ts-alone",
+        "command": [
+          "D:\\Documents\\deepseek-harness\\default-workspace\\.dev-toolchains\\ffmpeg-bundled\\ffmpeg.exe",
+          "-hide_banner",
+          "-nostdin",
+          "-y",
+          "-v",
+          "warning",
+          "-i",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\fixtures\\h264_aac_20s.flv",
+          "-map",
+          "0:v:0",
+          "-map",
+          "0:a:0?",
+          "-c",
+          "copy",
+          "-fs",
+          "300000",
+          "-f",
+          "mpegts",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\fs\\fs-ts-alone\\out.ts"
+        ],
+        "exit": 0,
+        "elapsed_ms": 51.42,
+        "stderr_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\logs\\ffmpeg\\fs\\fs-ts-alone.stderr.log",
+        "stderr_tail": "",
+        "expected_ok": true,
+        "outcome_as_expected": true,
+        "target": "ts",
+        "segment_time": null,
+        "pattern": null,
+        "files": [
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\fs\\fs-ts-alone\\out.ts"
+        ],
+        "file_count": 1,
+        "parts": [
+          {
+            "probe_exit": 0,
+            "probe_ok": true,
+            "probe_elapsed_ms": 62.21,
+            "probe_stderr": "",
+            "format_name": "mpegts",
+            "format_duration": "12.889667",
+            "format_size": "526588",
+            "format_start_time": "1.400000",
+            "streams": [
+              {
+                "index": 0,
+                "codec_type": "video",
+                "codec_name": "h264",
+                "codec_tag_string": "[27][0][0][0]",
+                "width": 160,
+                "height": 120,
+                "start_time": "1.423000",
+                "duration": "12.866667",
+                "nb_read_frames": "193"
+              },
+              {
+                "index": 1,
+                "codec_type": "audio",
+                "codec_name": "aac",
+                "codec_tag_string": "[15][0][0][0]",
+                "start_time": "1.400000",
+                "duration": "12.654667",
+                "nb_read_frames": "554"
+              }
+            ],
+            "decode_exit": 0,
+            "decode_ok": true,
+            "decode_elapsed_ms": 72.69,
+            "decode_stderr": "",
+            "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\fs\\fs-ts-alone\\out.ts",
+            "bytes": 526588,
+            "video_frames": 193,
+            "audio_frames": 554
+          }
+        ],
+        "all_decode_ok": true,
+        "total_duration_from_metadata": 12.889667
+      },
+      {
+        "group": "fs",
+        "id": "fs-flv-limit-100000",
+        "command": [
+          "D:\\Documents\\deepseek-harness\\default-workspace\\.dev-toolchains\\ffmpeg-bundled\\ffmpeg.exe",
+          "-hide_banner",
+          "-nostdin",
+          "-y",
+          "-v",
+          "warning",
+          "-i",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\fixtures\\h264_aac_20s.flv",
+          "-map",
+          "0:v:0",
+          "-map",
+          "0:a:0?",
+          "-c",
+          "copy",
+          "-fs",
+          "100000",
+          "-f",
+          "flv",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\fs\\fs-flv-limit-100000\\out.flv"
+        ],
+        "exit": 0,
+        "elapsed_ms": 52.26,
+        "stderr_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\logs\\ffmpeg\\fs\\fs-flv-limit-100000.stderr.log",
+        "stderr_tail": "",
+        "expected_ok": true,
+        "outcome_as_expected": true,
+        "target": "flv",
+        "segment_time": null,
+        "pattern": null,
+        "files": [
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\fs\\fs-flv-limit-100000\\out.flv"
+        ],
+        "file_count": 1,
+        "parts": [
+          {
+            "probe_exit": 0,
+            "probe_ok": true,
+            "probe_elapsed_ms": 51.79,
+            "probe_stderr": "",
+            "format_name": "flv",
+            "format_duration": "2.889000",
+            "format_size": "100418",
+            "format_start_time": "0.000000",
+            "streams": [
+              {
+                "index": 0,
+                "codec_type": "video",
+                "codec_name": "h264",
+                "codec_tag_string": "[0][0][0][0]",
+                "width": 160,
+                "height": 120,
+                "start_time": "0.023000",
+                "nb_read_frames": "43"
+              },
+              {
+                "index": 1,
+                "codec_type": "audio",
+                "codec_name": "aac",
+                "codec_tag_string": "[0][0][0][0]",
+                "start_time": "0.000000",
+                "nb_read_frames": "123"
+              }
+            ],
+            "decode_exit": 0,
+            "decode_ok": true,
+            "decode_elapsed_ms": 61.25,
+            "decode_stderr": "",
+            "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\fs\\fs-flv-limit-100000\\out.flv",
+            "bytes": 100418,
+            "video_frames": 43,
+            "audio_frames": 123
+          }
+        ],
+        "all_decode_ok": true,
+        "total_duration_from_metadata": 2.889
+      },
+      {
+        "group": "fs",
+        "id": "fs-flv-limit-500000",
+        "command": [
+          "D:\\Documents\\deepseek-harness\\default-workspace\\.dev-toolchains\\ffmpeg-bundled\\ffmpeg.exe",
+          "-hide_banner",
+          "-nostdin",
+          "-y",
+          "-v",
+          "warning",
+          "-i",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\fixtures\\h264_aac_20s.flv",
+          "-map",
+          "0:v:0",
+          "-map",
+          "0:a:0?",
+          "-c",
+          "copy",
+          "-fs",
+          "500000",
+          "-f",
+          "flv",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\fs\\fs-flv-limit-500000\\out.flv"
+        ],
+        "exit": 0,
+        "elapsed_ms": 53.01,
+        "stderr_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\logs\\ffmpeg\\fs\\fs-flv-limit-500000.stderr.log",
+        "stderr_tail": "",
+        "expected_ok": true,
+        "outcome_as_expected": true,
+        "target": "flv",
+        "segment_time": null,
+        "pattern": null,
+        "files": [
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\fs\\fs-flv-limit-500000\\out.flv"
+        ],
+        "file_count": 1,
+        "parts": [
+          {
+            "probe_exit": 0,
+            "probe_ok": true,
+            "probe_elapsed_ms": 59.58,
+            "probe_stderr": "",
+            "format_name": "flv",
+            "format_duration": "14.822000",
+            "format_size": "526388",
+            "format_start_time": "0.000000",
+            "streams": [
+              {
+                "index": 0,
+                "codec_type": "video",
+                "codec_name": "h264",
+                "codec_tag_string": "[0][0][0][0]",
+                "width": 160,
+                "height": 120,
+                "start_time": "0.023000",
+                "nb_read_frames": "222"
+              },
+              {
+                "index": 1,
+                "codec_type": "audio",
+                "codec_name": "aac",
+                "codec_tag_string": "[0][0][0][0]",
+                "start_time": "0.000000",
+                "nb_read_frames": "637"
+              }
+            ],
+            "decode_exit": 0,
+            "decode_ok": true,
+            "decode_elapsed_ms": 72.7,
+            "decode_stderr": "",
+            "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\fs\\fs-flv-limit-500000\\out.flv",
+            "bytes": 526388,
+            "video_frames": 222,
+            "audio_frames": 637
+          }
+        ],
+        "all_decode_ok": true,
+        "total_duration_from_metadata": 14.822
+      },
+      {
+        "group": "fs",
+        "id": "fs-flv-limit-700000",
+        "command": [
+          "D:\\Documents\\deepseek-harness\\default-workspace\\.dev-toolchains\\ffmpeg-bundled\\ffmpeg.exe",
+          "-hide_banner",
+          "-nostdin",
+          "-y",
+          "-v",
+          "warning",
+          "-i",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\fixtures\\h264_aac_20s.flv",
+          "-map",
+          "0:v:0",
+          "-map",
+          "0:a:0?",
+          "-c",
+          "copy",
+          "-fs",
+          "700000",
+          "-f",
+          "flv",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\fs\\fs-flv-limit-700000\\out.flv"
+        ],
+        "exit": 0,
+        "elapsed_ms": 53.81,
+        "stderr_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\logs\\ffmpeg\\fs\\fs-flv-limit-700000.stderr.log",
+        "stderr_tail": "",
+        "expected_ok": true,
+        "outcome_as_expected": true,
+        "target": "flv",
+        "segment_time": null,
+        "pattern": null,
+        "files": [
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\fs\\fs-flv-limit-700000\\out.flv"
+        ],
+        "file_count": 1,
+        "parts": [
+          {
+            "probe_exit": 0,
+            "probe_ok": true,
+            "probe_elapsed_ms": 67.83,
+            "probe_stderr": "",
+            "format_name": "flv",
+            "format_duration": "20.038000",
+            "format_size": "715999",
+            "format_start_time": "0.000000",
+            "streams": [
+              {
+                "index": 0,
+                "codec_type": "video",
+                "codec_name": "h264",
+                "codec_tag_string": "[0][0][0][0]",
+                "width": 160,
+                "height": 120,
+                "start_time": "0.023000",
+                "nb_read_frames": "300"
+              },
+              {
+                "index": 1,
+                "codec_type": "audio",
+                "codec_name": "aac",
+                "codec_tag_string": "[0][0][0][0]",
+                "start_time": "0.000000",
+                "nb_read_frames": "863"
+              }
+            ],
+            "decode_exit": 0,
+            "decode_ok": true,
+            "decode_elapsed_ms": 69.98,
+            "decode_stderr": "",
+            "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\fs\\fs-flv-limit-700000\\out.flv",
+            "bytes": 715999,
+            "video_frames": 300,
+            "audio_frames": 863
+          }
+        ],
+        "all_decode_ok": true,
+        "total_duration_from_metadata": 20.038
+      },
+      {
+        "group": "fs",
+        "id": "fs-flv-segment-time-100",
+        "command": [
+          "D:\\Documents\\deepseek-harness\\default-workspace\\.dev-toolchains\\ffmpeg-bundled\\ffmpeg.exe",
+          "-hide_banner",
+          "-nostdin",
+          "-y",
+          "-v",
+          "warning",
+          "-i",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\fixtures\\h264_aac_20s.flv",
+          "-map",
+          "0:v:0",
+          "-map",
+          "0:a:0?",
+          "-c",
+          "copy",
+          "-fs",
+          "300000",
+          "-f",
+          "segment",
+          "-segment_time",
+          "100",
+          "-reset_timestamps",
+          "1",
+          "-segment_format",
+          "flv",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\fs\\fs-flv-segment-time-100\\seg_%03d.flv"
+        ],
+        "exit": 0,
+        "elapsed_ms": 55.09,
+        "stderr_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\logs\\ffmpeg\\fs\\fs-flv-segment-time-100.stderr.log",
+        "stderr_tail": "",
+        "expected_ok": true,
+        "outcome_as_expected": true,
+        "target": "flv",
+        "segment_time": 100,
+        "pattern": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\fs\\fs-flv-segment-time-100\\seg_%03d.flv",
+        "files": [
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\fs\\fs-flv-segment-time-100\\seg_000.flv"
+        ],
+        "file_count": 1,
+        "parts": [
+          {
+            "probe_exit": 0,
+            "probe_ok": true,
+            "probe_elapsed_ms": 70.95,
+            "probe_stderr": "",
+            "format_name": "flv",
+            "format_duration": "20.038000",
+            "format_size": "715999",
+            "format_start_time": "0.000000",
+            "streams": [
+              {
+                "index": 0,
+                "codec_type": "video",
+                "codec_name": "h264",
+                "codec_tag_string": "[0][0][0][0]",
+                "width": 160,
+                "height": 120,
+                "start_time": "0.023000",
+                "nb_read_frames": "300"
+              },
+              {
+                "index": 1,
+                "codec_type": "audio",
+                "codec_name": "aac",
+                "codec_tag_string": "[0][0][0][0]",
+                "start_time": "0.000000",
+                "nb_read_frames": "863"
+              }
+            ],
+            "decode_exit": 0,
+            "decode_ok": true,
+            "decode_elapsed_ms": 77.35,
+            "decode_stderr": "",
+            "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\fs\\fs-flv-segment-time-100\\seg_000.flv",
+            "bytes": 715999,
+            "video_frames": 300,
+            "audio_frames": 863
+          }
+        ],
+        "all_decode_ok": true,
+        "total_duration_from_metadata": 20.038
+      },
+      {
+        "group": "fs",
+        "id": "fs-flv-segment-time-4",
+        "command": [
+          "D:\\Documents\\deepseek-harness\\default-workspace\\.dev-toolchains\\ffmpeg-bundled\\ffmpeg.exe",
+          "-hide_banner",
+          "-nostdin",
+          "-y",
+          "-v",
+          "warning",
+          "-i",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\fixtures\\h264_aac_20s.flv",
+          "-map",
+          "0:v:0",
+          "-map",
+          "0:a:0?",
+          "-c",
+          "copy",
+          "-fs",
+          "300000",
+          "-f",
+          "segment",
+          "-segment_time",
+          "4",
+          "-reset_timestamps",
+          "1",
+          "-segment_format",
+          "flv",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\fs\\fs-flv-segment-time-4\\seg_%03d.flv"
+        ],
+        "exit": 0,
+        "elapsed_ms": 59.31,
+        "stderr_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\logs\\ffmpeg\\fs\\fs-flv-segment-time-4.stderr.log",
+        "stderr_tail": "",
+        "expected_ok": true,
+        "outcome_as_expected": true,
+        "target": "flv",
+        "segment_time": 4,
+        "pattern": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\fs\\fs-flv-segment-time-4\\seg_%03d.flv",
+        "files": [
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\fs\\fs-flv-segment-time-4\\seg_000.flv",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\fs\\fs-flv-segment-time-4\\seg_001.flv",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\fs\\fs-flv-segment-time-4\\seg_002.flv",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\fs\\fs-flv-segment-time-4\\seg_003.flv",
+          "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\fs\\fs-flv-segment-time-4\\seg_004.flv"
+        ],
+        "file_count": 5,
+        "parts": [
+          {
+            "probe_exit": 0,
+            "probe_ok": true,
+            "probe_elapsed_ms": 56.01,
+            "probe_stderr": "",
+            "format_name": "flv",
+            "format_duration": "4.040000",
+            "format_size": "141748",
+            "format_start_time": "0.000000",
+            "streams": [
+              {
+                "index": 0,
+                "codec_type": "video",
+                "codec_name": "h264",
+                "codec_tag_string": "[0][0][0][0]",
+                "width": 160,
+                "height": 120,
+                "start_time": "0.023000",
+                "nb_read_frames": "60"
+              },
+              {
+                "index": 1,
+                "codec_type": "audio",
+                "codec_name": "aac",
+                "codec_tag_string": "[0][0][0][0]",
+                "start_time": "0.000000",
+                "nb_read_frames": "174"
+              }
+            ],
+            "decode_exit": 0,
+            "decode_ok": true,
+            "decode_elapsed_ms": 68.58,
+            "decode_stderr": "",
+            "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\fs\\fs-flv-segment-time-4\\seg_000.flv",
+            "bytes": 141748,
+            "video_frames": 60,
+            "audio_frames": 174
+          },
+          {
+            "probe_exit": 0,
+            "probe_ok": true,
+            "probe_elapsed_ms": 56.35,
+            "probe_stderr": "",
+            "format_name": "flv",
+            "format_duration": "4.011000",
+            "format_size": "146851",
+            "format_start_time": "0.000000",
+            "streams": [
+              {
+                "index": 0,
+                "codec_type": "video",
+                "codec_name": "h264",
+                "codec_tag_string": "[0][0][0][0]",
+                "width": 160,
+                "height": 120,
+                "start_time": "0.000000",
+                "nb_read_frames": "60"
+              },
+              {
+                "index": 1,
+                "codec_type": "audio",
+                "codec_name": "aac",
+                "codec_tag_string": "[0][0][0][0]",
+                "start_time": "0.017000",
+                "nb_read_frames": "172"
+              }
+            ],
+            "decode_exit": 0,
+            "decode_ok": true,
+            "decode_elapsed_ms": 67.21,
+            "decode_stderr": "",
+            "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\fs\\fs-flv-segment-time-4\\seg_001.flv",
+            "bytes": 146851,
+            "video_frames": 60,
+            "audio_frames": 172
+          },
+          {
+            "probe_exit": 0,
+            "probe_ok": true,
+            "probe_elapsed_ms": 55.47,
+            "probe_stderr": "",
+            "format_name": "flv",
+            "format_duration": "4.003999",
+            "format_size": "139533",
+            "format_start_time": "0.000000",
+            "streams": [
+              {
+                "index": 0,
+                "codec_type": "video",
+                "codec_name": "h264",
+                "codec_tag_string": "[0][0][0][0]",
+                "width": 160,
+                "height": 120,
+                "start_time": "0.000000",
+                "nb_read_frames": "60"
+              },
+              {
+                "index": 1,
+                "codec_type": "audio",
+                "codec_name": "aac",
+                "codec_tag_string": "[0][0][0][0]",
+                "start_time": "0.011000",
+                "nb_read_frames": "172"
+              }
+            ],
+            "decode_exit": 0,
+            "decode_ok": true,
+            "decode_elapsed_ms": 66.9,
+            "decode_stderr": "",
+            "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\fs\\fs-flv-segment-time-4\\seg_002.flv",
+            "bytes": 139533,
+            "video_frames": 60,
+            "audio_frames": 172
+          },
+          {
+            "probe_exit": 0,
+            "probe_ok": true,
+            "probe_elapsed_ms": 55.6,
+            "probe_stderr": "",
+            "format_name": "flv",
+            "format_duration": "4.022000",
+            "format_size": "142888",
+            "format_start_time": "0.000000",
+            "streams": [
+              {
+                "index": 0,
+                "codec_type": "video",
+                "codec_name": "h264",
+                "codec_tag_string": "[0][0][0][0]",
+                "width": 160,
+                "height": 120,
+                "start_time": "0.000000",
+                "nb_read_frames": "60"
+              },
+              {
+                "index": 1,
+                "codec_type": "audio",
+                "codec_name": "aac",
+                "codec_tag_string": "[0][0][0][0]",
+                "start_time": "0.005000",
+                "nb_read_frames": "173"
+              }
+            ],
+            "decode_exit": 0,
+            "decode_ok": true,
+            "decode_elapsed_ms": 68.8,
+            "decode_stderr": "",
+            "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\fs\\fs-flv-segment-time-4\\seg_003.flv",
+            "bytes": 142888,
+            "video_frames": 60,
+            "audio_frames": 173
+          },
+          {
+            "probe_exit": 0,
+            "probe_ok": true,
+            "probe_elapsed_ms": 55.63,
+            "probe_stderr": "",
+            "format_name": "flv",
+            "format_duration": "4.014999",
+            "format_size": "146663",
+            "format_start_time": "0.000000",
+            "streams": [
+              {
+                "index": 0,
+                "codec_type": "video",
+                "codec_name": "h264",
+                "codec_tag_string": "[0][0][0][0]",
+                "width": 160,
+                "height": 120,
+                "start_time": "0.000000",
+                "nb_read_frames": "60"
+              },
+              {
+                "index": 1,
+                "codec_type": "audio",
+                "codec_name": "aac",
+                "codec_tag_string": "[0][0][0][0]",
+                "start_time": "0.022000",
+                "nb_read_frames": "172"
+              }
+            ],
+            "decode_exit": 0,
+            "decode_ok": true,
+            "decode_elapsed_ms": 67.06,
+            "decode_stderr": "",
+            "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\fs\\fs-flv-segment-time-4\\seg_004.flv",
+            "bytes": 146663,
+            "video_frames": 60,
+            "audio_frames": 172
+          }
+        ],
+        "all_decode_ok": true,
+        "total_duration_from_metadata": 20.091998
+      }
+    ]
+  },
+  "elapsed_seconds": 14.898,
+  "validation_failures": [],
+  "known_incompatibilities": [
+    {
+      "group": "remux",
+      "id": "av1-local--ts",
+      "reason": "stream codec not preserved / not recognized",
+      "check": {
+        "expected_video": "av1",
+        "expected_audio": "aac",
+        "actual_video_codecs": [],
+        "actual_audio_codecs": [
+          "aac"
+        ],
+        "ok": false
+      }
+    }
+  ]
+}

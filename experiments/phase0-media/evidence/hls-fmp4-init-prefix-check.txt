@@ -1,0 +1,6 @@
+﻿Checks whether each mesio HLS fMP4 duration-5s part begins with fixtures/hls_fmp4/init.mp4 (1334 bytes).
+hls_fm5_000.m4s: init_prefix_match=True init_bytes=1334 file_bytes=140927
+hls_fm5_001.m4s: init_prefix_match=True init_bytes=1334 file_bytes=146048
+hls_fm5_002.m4s: init_prefix_match=True init_bytes=1334 file_bytes=138730
+hls_fm5_003.m4s: init_prefix_match=True init_bytes=1334 file_bytes=142076
+hls_fm5_004.m4s: init_prefix_match=True init_bytes=1334 file_bytes=145860

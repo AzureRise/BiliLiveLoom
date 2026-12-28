@@ -1,0 +1,2 @@
+﻿-fs <limit_size>    set the limit file size in bytes
+  -flvflags          <flags>      E.......... FLV muxer flags (default 0)

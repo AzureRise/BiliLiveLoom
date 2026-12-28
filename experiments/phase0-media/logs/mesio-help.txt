@@ -1,0 +1,258 @@
+﻿A powerful tool for downloading, processing, and repairing media streams.
+Part of the stream-rec project: https://github.com/hua0512/rust-rec
+
+This tool supports multiple protocols (FLV, HLS, MPEG-DASH) and can fix common
+issues such as timestamp anomalies, out-of-order frames, and metadata
+inconsistencies. It supports processing individual files, entire directories,
+or downloading directly from URLs with automatic protocol detection.
+
+Usage: mesio.exe [OPTIONS] <INPUT>...
+
+Arguments:
+  <INPUT>...
+          Path to file(s), directory containing media files, or URL(s) to download
+
+Options:
+  -o, --output-dir <OUTPUT_DIR>
+          Directory where processed files will be saved (default: ./fix)
+
+  -O, --output-format <OUTPUT_FORMAT>
+          Output format: 'file' for files, 'stdout' or 'stderr' to pipe the media to that stream
+
+          Possible values:
+          - file:   Write to a file
+          - stdout: Write to stdout
+          - stderr: Write to stderr
+          
+          [default: file]
+
+  -m, --max-size <MAX_SIZE>
+          Maximum size for output files with optional unit (B, KB, MB, GB, TB). Examples: "4GB", "500MB". Use 0 for unlimited.
+          
+          [default: 0]
+
+  -d, --max-duration <MAX_DURATION>
+          Maximum duration for output files with optional unit (s, m, h). Examples: "30m", "1.5h", "90s". Use 0 for unlimited.
+          
+          [default: 0]
+
+  -v, --verbose
+          Enable detailed debug logging
+
+      --disable-log-file
+          Disable writing logs to mesio.log
+
+  -k, --keyframe-index[=<KEYFRAME_INDEX>]
+          Inject keyframe index in metadata for better seeking (disable with --keyframe-index=false)
+          
+          [default: true]
+          [possible values: true, false]
+
+      --fix
+          Enable processing/fixing pipeline (by default streams are downloaded as raw data)
+
+  -b, --channel-size <CHANNEL_SIZE>
+          Channel size for internal processing channels
+          
+          [default: 64]
+
+      --download-buffer <DOWNLOAD_BUFFER>
+          Buffer size for downloading in bytes
+          
+          [default: 65536]
+
+      --flv-stall-timeout <DURATION>
+          Fail an HTTP-FLV stream when no audio/video tag arrives for this long (e.g. 90s, 2m). 0 disables the watchdog
+          
+          [default: 90s]
+
+      --timeout <TIMEOUT>
+          Overall timeout in seconds for HTTP requests
+          
+          [default: 0]
+
+      --connect-timeout <CONNECT_TIMEOUT>
+          Connection timeout in seconds (time to establish initial connection)
+          
+          [default: 30]
+
+      --read-timeout <READ_TIMEOUT>
+          Read timeout in seconds (maximum time between receiving data chunks)
+          
+          [default: 30]
+
+      --proxy <PROXY>
+          Proxy server URL for downloads (e.g., "http://proxy.example.com:8080")
+
+      --proxy-type <PROXY_TYPE>
+          Proxy type
+
+          Possible values:
+          - http:   HTTP proxy
+          - https:  HTTPS proxy
+          - socks5: SOCKS5 proxy
+          
+          [default: http]
+
+      --proxy-user <PROXY_USER>
+          Username for proxy authentication
+
+      --proxy-pass <PROXY_PASS>
+          Password for proxy authentication
+
+      --use-system-proxy[=<USE_SYSTEM_PROXY>]
+          Use system proxy settings for downloads if no explicit proxy is configured (disable with --use-system-proxy=false)
+          
+          [default: true]
+          [possible values: true, false]
+
+  -n, --name <OUTPUT_NAME_TEMPLATE>
+          Output file name template with placeholders (e.g., %u%Y%m%d_%H%M%S_p%i'). Supported placeholders: %u (unique identifier), %Y (year), %m (month), %d (day), %H (hour), %M (minute), %S (second), %i (output index)
+          
+          [default: %u%Y%m%d_%H%M%S_p%i]
+
+  -H, --header <HEADER>
+          Add custom HTTP header to requests (can be used multiple times). Format: 'Name: Value'
+
+  -p, --param <PARAM>
+          Add custom parameter to requests (can be used multiple times). Format: 'Name=Value'
+
+  -P, --progress
+          Show progress bars for download and processing operations
+
+      --no-proxy
+          Disable all proxy settings (including system proxy) for downloads
+
+      --hls-concurrency <HLS_CONCURRENCY>
+          Maximum number of concurrent segment downloads for HLS streams
+          
+          [default: 3]
+
+      --hls-playlist-fetch-timeout <HLS_PLAYLIST_FETCH_TIMEOUT>
+          Timeout for fetching the initial HLS playlist in seconds
+          
+          [default: 15]
+
+      --hls-playlist-min-refresh-interval <HLS_PLAYLIST_MIN_REFRESH_INTERVAL>
+          Minimum interval for refreshing HLS playlists in seconds
+          
+          [default: 1]
+
+      --hls-playlist-retries <HLS_PLAYLIST_RETRIES>
+          Number of retry attempts for failed HLS playlist downloads
+          
+          [default: 5]
+
+      --hls-retries <HLS_RETRIES>
+          Number of retry attempts for failed HLS segment downloads
+          
+          [default: 3]
+
+      --hls-segment-timeout <HLS_SEGMENT_TIMEOUT>
+          Timeout for individual HLS segment downloads in seconds
+          
+          [default: 10]
+
+      --hls-max-stall <DURATION>
+          Fail a live HLS stream when no media arrives for this long (e.g. 60s, 2m). 0 disables the watchdog
+          
+          [default: 60s]
+
+      --hls-segment-retry-deadline <DURATION>
+          Give up on an HLS segment once it has been retried for this long, then skip it (e.g. 45s, 2m). 0 removes the cap
+          
+          [default: 45s]
+
+      --protocol <PROTOCOL>
+          Protocol of URL inputs: 'auto' detects it from the URL (.flv, .m3u8, .mpd)
+
+          Possible values:
+          - auto: Detect from the URL
+          - flv:  HTTP-FLV
+          - hls:  HLS playlist
+          - dash: MPEG-DASH manifest (MPD)
+          
+          [default: auto]
+
+      --dash-video-quality <POLICY>
+          DASH video quality: 'highest', 'lowest', 'max-height=N' (highest bandwidth at most N pixels tall) or 'bandwidth=N' (closest to N bits/s)
+          
+          [default: highest]
+
+      --dash-audio-quality <POLICY>
+          DASH audio quality within the chosen language: 'highest', 'lowest' or 'bandwidth=N' (closest to N bits/s)
+          
+          [default: highest]
+
+      --dash-audio-lang <LANG>
+          Preferred DASH audio language as a language tag (e.g. 'en', 'pt-BR'); any language is used when none matches
+
+      --dash-no-audio
+          Do not record separate audio tracks of DASH streams (audio inside the video track is kept)
+
+      --dash-no-video
+          Do not record the video track of DASH streams
+
+      --dash-concurrency <DASH_CONCURRENCY>
+          Maximum number of concurrent segment downloads per DASH track
+          
+          [default: 5]
+
+      --dash-manifest-timeout <DASH_MANIFEST_TIMEOUT>
+          Timeout for each DASH manifest (MPD) or segment index request in seconds
+          
+          [default: 15]
+
+      --dash-min-refresh-interval <DASH_MIN_REFRESH_INTERVAL>
+          Minimum interval between refreshes of a live DASH manifest in seconds; the MPD's minimumUpdatePeriod applies when longer
+          
+          [default: 1]
+
+      --dash-manifest-retries <DASH_MANIFEST_RETRIES>
+          Number of consecutive failed DASH manifest refreshes tolerated before the stream fails; also the retries of a failed segment index request
+          
+          [default: 5]
+
+      --dash-segment-timeout <DASH_SEGMENT_TIMEOUT>
+          Timeout for individual DASH segment downloads in seconds
+          
+          [default: 10]
+
+      --dash-retries <DASH_RETRIES>
+          Number of retry attempts for failed DASH segment downloads
+          
+          [default: 3]
+
+      --dash-live-start <POLICY>
+          Where recording of a live DASH stream starts: 'auto' (the MPD's suggested presentation delay, else three segments behind the live edge), 'edge' (newest segment) or 'delay=SECONDS' behind the live edge
+          
+          [default: auto]
+
+      --key <KID:KEY>
+          DRM CENC decryption key (repeatable): 32-hex KID:KEY (UUID hyphens and 0x prefix allowed), *:KEY, or bare 32-hex KEY for DASH and HLS fMP4 streams
+
+      --key-file <FILE>
+          Path to a text file with DRM CENC decryption keys (one KID:KEY, *:KEY, or KEY per line; '#' and '//' comments ignored)
+
+  -4, --ipv4
+          Force IPv4 for downloads
+
+  -6, --ipv6
+          Force IPv6 for downloads
+
+      --http-version <HTTP_VERSION>
+          HTTP version: 'auto' (default; HTTP/2 when an https server offers it and no proxy is in use, which needs --no-proxy because system-proxy mode counts as a proxy; otherwise, and for FLV, HTTP/1.1), 'http2' (HTTP/2 only; fails on servers and http:// URLs without HTTP/2), 'http1' (HTTP/1.1 only)
+          
+          [default: auto]
+          [possible values: auto, http2, http1]
+
+      --http2-keepalive <HTTP2_KEEPALIVE>
+          TCP keep-alive interval in seconds for maintaining HTTP/2 connections (default: 20)
+          
+          [default: 20]
+
+  -h, --help
+          Print help (see a summary with '-h')
+
+  -V, --version
+          Print version

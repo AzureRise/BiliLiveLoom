@@ -1,0 +1,3838 @@
+{
+  "mesio": "D:\\Documents\\deepseek-harness\\default-workspace\\.dev-toolchains\\mesio\\mesio.exe",
+  "started_at": "2026-12-28T18:55:50+0800",
+  "source_frame_counts": {
+    "video": 300,
+    "audio": 863
+  },
+  "cases": [
+    {
+      "id": "http-fix-header-single",
+      "notes": "Tests -H, --fix, --name without %i and a single-part output.",
+      "input": "http://127.0.0.1:60337/protected/h264_aac_20s.flv",
+      "options": [
+        "--fix",
+        "--disable-log-file",
+        "--no-proxy",
+        "--name",
+        "protected_basic",
+        "-H",
+        "X-Phase0-Auth: phase0-secret"
+      ],
+      "output_dir": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-fix-header-single\\out",
+      "workdir": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-fix-header-single\\work",
+      "command": [
+        "D:\\Documents\\deepseek-harness\\default-workspace\\.dev-toolchains\\mesio\\mesio.exe",
+        "--fix",
+        "--disable-log-file",
+        "--no-proxy",
+        "--name",
+        "protected_basic",
+        "-H",
+        "X-Phase0-Auth: phase0-secret",
+        "-o",
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-fix-header-single\\out",
+        "http://127.0.0.1:60337/protected/h264_aac_20s.flv"
+      ],
+      "exit": 0,
+      "timed_out": false,
+      "elapsed_ms": 192.33,
+      "expect_success": true,
+      "stdout_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-fix-header-single\\stdout.log",
+      "stderr_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-fix-header-single\\stderr.log",
+      "outputs": [
+        {
+          "probe_exit": 0,
+          "probe_ok": true,
+          "probe_elapsed_ms": 70.49,
+          "probe_stderr": "",
+          "format_name": "flv",
+          "format_duration": "20.023000",
+          "format_size": "835718",
+          "format_start_time": "0.000000",
+          "streams": [
+            {
+              "index": 0,
+              "codec_type": "video",
+              "codec_name": "h264",
+              "codec_tag_string": "[0][0][0][0]",
+              "width": 160,
+              "height": 120,
+              "start_time": "0.023000",
+              "nb_read_frames": "300"
+            },
+            {
+              "index": 1,
+              "codec_type": "audio",
+              "codec_name": "aac",
+              "codec_tag_string": "[0][0][0][0]",
+              "start_time": "0.000000",
+              "nb_read_frames": "863"
+            }
+          ],
+          "decode_exit": 0,
+          "decode_ok": true,
+          "decode_elapsed_ms": 79.89,
+          "decode_stderr": "",
+          "video_frames": 300,
+          "audio_frames": 863,
+          "bytes": 835718,
+          "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-fix-header-single\\out\\protected_basic.flv",
+          "name": "protected_basic.flv"
+        }
+      ],
+      "output_names": [
+        "protected_basic.flv"
+      ],
+      "output_count": 1,
+      "name_regex_ok": true,
+      "expected_count": 1,
+      "count_ok": true,
+      "log_opened_paths": [
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-fix-header-single\\out\\protected_basic.flv"
+      ],
+      "log_closed_paths": [
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-fix-header-single\\out\\protected_basic.flv tags=1167 duration_secs=20.023"
+      ],
+      "log_files_created": 1,
+      "log_paths_match_outputs": true,
+      "hls_detected_type": null,
+      "pipeline_config": "PipelineConfig { max_file_size: unlimited, max_duration: unlimited, channel_size: 64 }",
+      "workdir_log_files": [],
+      "requests": [
+        {
+          "time": "2026-12-28T18:55:50+0800",
+          "method": "GET",
+          "path": "/protected/h264_aac_20s.flv",
+          "client": "127.0.0.1",
+          "headers": {
+            "accept": "*/*",
+            "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36",
+            "x-phase0-auth": "phase0-secret",
+            "accept-encoding": "gzip,deflate,br",
+            "host": "127.0.0.1:60337"
+          }
+        }
+      ],
+      "requests_with_auth": [
+        {
+          "time": "2026-12-28T18:55:50+0800",
+          "method": "GET",
+          "path": "/protected/h264_aac_20s.flv",
+          "client": "127.0.0.1",
+          "headers": {
+            "accept": "*/*",
+            "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36",
+            "x-phase0-auth": "phase0-secret",
+            "accept-encoding": "gzip,deflate,br",
+            "host": "127.0.0.1:60337"
+          }
+        }
+      ],
+      "stderr_tail": "",
+      "stdout_tail": "put\\mesio\\http-fix-header-single\\out\\protected_basic.flv: FLV Statistics:\n  File size: 835718 bytes\n  Duration: 20.023s\n  Media:\n    Has video: true\n    Video codec: Legacy(Avc)\n    Resolution: 160x120\n    Frame rate: 15.13 fps\n    Video data rate: 246.57 kbps\n    Has audio: true\n    Audio codec: Legacy(Aac)\n    Sample rate: 44100 Hz\n    Sample size: 16 bits\n    Stereo: false\n    Audio data rate: 33.23 kbps\n  Tags:\n    Total tags: 1167\n    Audio tags: 864\n    Video tags: 302\n    Script tags: 1\n  Sizes:\n    Tags size: 818200 bytes\n    Audio tags size: 96086 bytes\n    Video tags size: 619593 bytes\n    Audio data size: 83126 bytes\n    Video data size: 615063 bytes\n  Timestamps:\n    Last timestamp: 20015ms\n    Last audio timestamp: 20015ms\n    Last video timestamp: 19956ms\n  Keyframes: 10\n    First: 0.02s @ position 120290\n    Last: 18.02s @ position 760772\n    Keyframe intervals: 2.00s avg, 2.00s min, 2.00s max\n index=1 input=http://127.0.0.1:60337/[redacted]\n INFO process_input:writer_processing: flv_fix::writer_task: Closed segment path=D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-fix-header-single\\out\\protected_basic.flv tags=1167 duration_secs=20.023 index=1 input=http://127.0.0.1:60337/[redacted]\n INFO process_input: mesio::processor::flv: FLV processing complete url=http://127.0.0.1:60337/[redacted] duration=3.5714ms tags_written=1167 files_created=1 output_mode=file index=1 input=http://127.0.0.1:60337/[redacted]\n",
+      "all_outputs_probe_ok": true,
+      "all_outputs_decode_ok": true,
+      "sum_video_frames": 300,
+      "sum_audio_frames": 863
+    },
+    {
+      "id": "http-header-missing",
+      "notes": "Negative control for -H: protected URL without the header.",
+      "input": "http://127.0.0.1:60337/protected/h264_aac_20s.flv",
+      "options": [
+        "--fix",
+        "--disable-log-file",
+        "--no-proxy",
+        "--name",
+        "nohdr_%i"
+      ],
+      "output_dir": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-header-missing\\out",
+      "workdir": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-header-missing\\work",
+      "command": [
+        "D:\\Documents\\deepseek-harness\\default-workspace\\.dev-toolchains\\mesio\\mesio.exe",
+        "--fix",
+        "--disable-log-file",
+        "--no-proxy",
+        "--name",
+        "nohdr_%i",
+        "-o",
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-header-missing\\out",
+        "http://127.0.0.1:60337/protected/h264_aac_20s.flv"
+      ],
+      "exit": 1,
+      "timed_out": false,
+      "elapsed_ms": 150.85,
+      "expect_success": false,
+      "stdout_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-header-missing\\stdout.log",
+      "stderr_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-header-missing\\stderr.log",
+      "outputs": [],
+      "output_names": [],
+      "output_count": 0,
+      "name_regex_ok": true,
+      "expected_count": null,
+      "count_ok": true,
+      "log_opened_paths": [],
+      "log_closed_paths": [],
+      "log_files_created": null,
+      "log_paths_match_outputs": null,
+      "hls_detected_type": null,
+      "pipeline_config": "PipelineConfig { max_file_size: unlimited, max_duration: unlimited, channel_size: 64 }",
+      "workdir_log_files": [],
+      "requests": [
+        {
+          "time": "2026-12-28T18:55:51+0800",
+          "method": "GET",
+          "path": "/protected/h264_aac_20s.flv",
+          "client": "127.0.0.1",
+          "headers": {
+            "accept": "*/*",
+            "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36",
+            "accept-encoding": "gzip,deflate,br",
+            "host": "127.0.0.1:60337"
+          }
+        }
+      ],
+      "requests_with_auth": [],
+      "stderr_tail": "Error: Download error: request failed with HTTP 403 Forbidden during initial_request for http://127.0.0.1:60337/protected/h264_aac_20s.flv\n",
+      "stdout_tail": " INFO mesio: ███╗   ███╗███████╗███████╗██╗ ██████╗ \n INFO mesio: ████╗ ████║██╔════╝██╔════╝██║██╔═══██╗\n INFO mesio: ██╔████╔██║█████╗  ███████╗██║██║   ██║\n INFO mesio: ██║╚██╔╝██║██╔══╝  ╚════██║██║██║   ██║\n INFO mesio: ██║ ╚═╝ ██║███████╗███████║██║╚██████╔╝\n INFO mesio: ╚═╝     ╚═╝╚══════╝╚══════╝╚═╝ ╚═════╝ \n INFO mesio: \n INFO mesio: Media Streaming Downloader\n INFO mesio: GitHub: https://github.com/hua0512/rust-srec\n INFO mesio: ==================================================================\n INFO mesio: PipelineConfig { max_file_size: unlimited, max_duration: unlimited, channel_size: 64 }\n INFO mesio: HTTP timeout configuration: overall=0s, connect=30s, read=30s\n INFO mesio: Keyframe index enabled with default configuration\n INFO mesio: All proxy settings disabled (--no-proxy flag)\n INFO mesio: Output format: file\n INFO processing_inputs: mesio::processor: Starting processing of 1 input inputs_count=1 count=1\n INFO mesio_engine::flv::flv_downloader: Starting FLV download request url=http://127.0.0.1:60337/[redacted]\n WARN mesio_engine::flv::flv_downloader: FLV request failed with non-success HTTP status url=http://127.0.0.1:60337/[redacted] status=403 Forbidden reason=\"Forbidden\" context=\"initial_request\"\nERROR mesio: Application failed error=Download(HttpStatus { status: 403, url: \"http://127.0.0.1:60337/protected/h264_aac_20s.flv\", operation: \"initial_request\" })\n",
+      "all_outputs_probe_ok": true,
+      "all_outputs_decode_ok": true,
+      "sum_video_frames": 0,
+      "sum_audio_frames": 0
+    },
+    {
+      "id": "http-long-output-dir",
+      "notes": "Long --output-dir=<dir> form, matching Loom's existing invocation.",
+      "input": "http://127.0.0.1:60337/h264_aac_20s.flv",
+      "options": [
+        "--fix",
+        "--disable-log-file",
+        "--no-proxy",
+        "--name",
+        "longout_%i"
+      ],
+      "output_dir": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-long-output-dir\\out",
+      "workdir": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-long-output-dir\\work",
+      "command": [
+        "D:\\Documents\\deepseek-harness\\default-workspace\\.dev-toolchains\\mesio\\mesio.exe",
+        "--fix",
+        "--disable-log-file",
+        "--no-proxy",
+        "--name",
+        "longout_%i",
+        "--output-dir=D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-long-output-dir\\out",
+        "http://127.0.0.1:60337/h264_aac_20s.flv"
+      ],
+      "exit": 0,
+      "timed_out": false,
+      "elapsed_ms": 156.23,
+      "expect_success": true,
+      "stdout_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-long-output-dir\\stdout.log",
+      "stderr_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-long-output-dir\\stderr.log",
+      "outputs": [
+        {
+          "probe_exit": 0,
+          "probe_ok": true,
+          "probe_elapsed_ms": 73.65,
+          "probe_stderr": "",
+          "format_name": "flv",
+          "format_duration": "20.023000",
+          "format_size": "835718",
+          "format_start_time": "0.000000",
+          "streams": [
+            {
+              "index": 0,
+              "codec_type": "video",
+              "codec_name": "h264",
+              "codec_tag_string": "[0][0][0][0]",
+              "width": 160,
+              "height": 120,
+              "start_time": "0.023000",
+              "nb_read_frames": "300"
+            },
+            {
+              "index": 1,
+              "codec_type": "audio",
+              "codec_name": "aac",
+              "codec_tag_string": "[0][0][0][0]",
+              "start_time": "0.000000",
+              "nb_read_frames": "863"
+            }
+          ],
+          "decode_exit": 0,
+          "decode_ok": true,
+          "decode_elapsed_ms": 74.72,
+          "decode_stderr": "",
+          "video_frames": 300,
+          "audio_frames": 863,
+          "bytes": 835718,
+          "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-long-output-dir\\out\\longout_000.flv",
+          "name": "longout_000.flv"
+        }
+      ],
+      "output_names": [
+        "longout_000.flv"
+      ],
+      "output_count": 1,
+      "name_regex_ok": true,
+      "expected_count": 1,
+      "count_ok": true,
+      "log_opened_paths": [
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-long-output-dir\\out\\longout_000.flv"
+      ],
+      "log_closed_paths": [
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-long-output-dir\\out\\longout_000.flv tags=1167 duration_secs=20.023"
+      ],
+      "log_files_created": 1,
+      "log_paths_match_outputs": true,
+      "hls_detected_type": null,
+      "pipeline_config": "PipelineConfig { max_file_size: unlimited, max_duration: unlimited, channel_size: 64 }",
+      "workdir_log_files": [],
+      "requests": [
+        {
+          "time": "2026-12-28T18:55:51+0800",
+          "method": "GET",
+          "path": "/h264_aac_20s.flv",
+          "client": "127.0.0.1",
+          "headers": {
+            "accept": "*/*",
+            "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36",
+            "accept-encoding": "gzip,deflate,br",
+            "host": "127.0.0.1:60337"
+          }
+        }
+      ],
+      "requests_with_auth": [],
+      "stderr_tail": "",
+      "stdout_tail": "e0-media\\output\\mesio\\http-long-output-dir\\out\\longout_000.flv: FLV Statistics:\n  File size: 835718 bytes\n  Duration: 20.023s\n  Media:\n    Has video: true\n    Video codec: Legacy(Avc)\n    Resolution: 160x120\n    Frame rate: 15.13 fps\n    Video data rate: 246.57 kbps\n    Has audio: true\n    Audio codec: Legacy(Aac)\n    Sample rate: 44100 Hz\n    Sample size: 16 bits\n    Stereo: false\n    Audio data rate: 33.23 kbps\n  Tags:\n    Total tags: 1167\n    Audio tags: 864\n    Video tags: 302\n    Script tags: 1\n  Sizes:\n    Tags size: 818200 bytes\n    Audio tags size: 96086 bytes\n    Video tags size: 619593 bytes\n    Audio data size: 83126 bytes\n    Video data size: 615063 bytes\n  Timestamps:\n    Last timestamp: 20015ms\n    Last audio timestamp: 20015ms\n    Last video timestamp: 19956ms\n  Keyframes: 10\n    First: 0.02s @ position 120290\n    Last: 18.02s @ position 760772\n    Keyframe intervals: 2.00s avg, 2.00s min, 2.00s max\n index=1 input=http://127.0.0.1:60337/[redacted]\n INFO process_input:writer_processing: flv_fix::writer_task: Closed segment path=D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-long-output-dir\\out\\longout_000.flv tags=1167 duration_secs=20.023 index=1 input=http://127.0.0.1:60337/[redacted]\n INFO process_input: mesio::processor::flv: FLV processing complete url=http://127.0.0.1:60337/[redacted] duration=3.5527ms tags_written=1167 files_created=1 output_mode=file index=1 input=http://127.0.0.1:60337/[redacted]\n",
+      "all_outputs_probe_ok": true,
+      "all_outputs_decode_ok": true,
+      "sum_video_frames": 300,
+      "sum_audio_frames": 863
+    },
+    {
+      "id": "http-fix-duration-5s",
+      "notes": "Duration rotation: keyframe-aligned overshoot, full 20 s still recorded.",
+      "input": "http://127.0.0.1:60337/h264_aac_20s.flv",
+      "options": [
+        "--fix",
+        "--disable-log-file",
+        "--no-proxy",
+        "--name",
+        "dur_%i",
+        "-d",
+        "5s"
+      ],
+      "output_dir": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-fix-duration-5s\\out",
+      "workdir": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-fix-duration-5s\\work",
+      "command": [
+        "D:\\Documents\\deepseek-harness\\default-workspace\\.dev-toolchains\\mesio\\mesio.exe",
+        "--fix",
+        "--disable-log-file",
+        "--no-proxy",
+        "--name",
+        "dur_%i",
+        "-d",
+        "5s",
+        "-o",
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-fix-duration-5s\\out",
+        "http://127.0.0.1:60337/h264_aac_20s.flv"
+      ],
+      "exit": 0,
+      "timed_out": false,
+      "elapsed_ms": 161.17,
+      "expect_success": true,
+      "stdout_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-fix-duration-5s\\stdout.log",
+      "stderr_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-fix-duration-5s\\stderr.log",
+      "outputs": [
+        {
+          "probe_exit": 0,
+          "probe_ok": true,
+          "probe_elapsed_ms": 57.98,
+          "probe_stderr": "",
+          "format_name": "flv",
+          "format_duration": "6.023000",
+          "format_size": "213311",
+          "format_start_time": "0.000000",
+          "streams": [
+            {
+              "index": 0,
+              "codec_type": "video",
+              "codec_name": "h264",
+              "codec_tag_string": "[0][0][0][0]",
+              "width": 160,
+              "height": 120,
+              "start_time": "0.023000",
+              "nb_read_frames": "90"
+            },
+            {
+              "index": 1,
+              "codec_type": "audio",
+              "codec_name": "aac",
+              "codec_tag_string": "[0][0][0][0]",
+              "start_time": "0.000000",
+              "nb_read_frames": "260"
+            }
+          ],
+          "decode_exit": 0,
+          "decode_ok": true,
+          "decode_elapsed_ms": 71.01,
+          "decode_stderr": "",
+          "video_frames": 90,
+          "audio_frames": 260,
+          "bytes": 213311,
+          "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-fix-duration-5s\\out\\dur_000.flv",
+          "name": "dur_000.flv"
+        },
+        {
+          "probe_exit": 0,
+          "probe_ok": true,
+          "probe_elapsed_ms": 58.05,
+          "probe_stderr": "",
+          "format_name": "flv",
+          "format_duration": "6.000000",
+          "format_size": "215154",
+          "format_start_time": "0.000000",
+          "streams": [
+            {
+              "index": 0,
+              "codec_type": "video",
+              "codec_name": "h264",
+              "codec_tag_string": "[0][0][0][0]",
+              "width": 160,
+              "height": 120,
+              "start_time": "0.000000",
+              "nb_read_frames": "90"
+            },
+            {
+              "index": 1,
+              "codec_type": "audio",
+              "codec_name": "aac",
+              "codec_tag_string": "[0][0][0][0]",
+              "start_time": "0.014000",
+              "nb_read_frames": "258"
+            }
+          ],
+          "decode_exit": 0,
+          "decode_ok": true,
+          "decode_elapsed_ms": 67.31,
+          "decode_stderr": "",
+          "video_frames": 90,
+          "audio_frames": 258,
+          "bytes": 215154,
+          "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-fix-duration-5s\\out\\dur_001.flv",
+          "name": "dur_001.flv"
+        },
+        {
+          "probe_exit": 0,
+          "probe_ok": true,
+          "probe_elapsed_ms": 59.9,
+          "probe_stderr": "",
+          "format_name": "flv",
+          "format_duration": "6.000000",
+          "format_size": "214581",
+          "format_start_time": "0.000000",
+          "streams": [
+            {
+              "index": 0,
+              "codec_type": "video",
+              "codec_name": "h264",
+              "codec_tag_string": "[0][0][0][0]",
+              "width": 160,
+              "height": 120,
+              "start_time": "0.000000",
+              "nb_read_frames": "90"
+            },
+            {
+              "index": 1,
+              "codec_type": "audio",
+              "codec_name": "aac",
+              "codec_tag_string": "[0][0][0][0]",
+              "start_time": "0.005000",
+              "nb_read_frames": "259"
+            }
+          ],
+          "decode_exit": 0,
+          "decode_ok": true,
+          "decode_elapsed_ms": 70.12,
+          "decode_stderr": "",
+          "video_frames": 90,
+          "audio_frames": 259,
+          "bytes": 214581,
+          "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-fix-duration-5s\\out\\dur_002.flv",
+          "name": "dur_002.flv"
+        },
+        {
+          "probe_exit": 0,
+          "probe_ok": true,
+          "probe_elapsed_ms": 53.93,
+          "probe_stderr": "",
+          "format_name": "flv",
+          "format_duration": "2.000000",
+          "format_size": "75744",
+          "format_start_time": "0.000000",
+          "streams": [
+            {
+              "index": 0,
+              "codec_type": "video",
+              "codec_name": "h264",
+              "codec_tag_string": "[0][0][0][0]",
+              "width": 160,
+              "height": 120,
+              "start_time": "0.000000",
+              "nb_read_frames": "30"
+            },
+            {
+              "index": 1,
+              "codec_type": "audio",
+              "codec_name": "aac",
+              "codec_tag_string": "[0][0][0][0]",
+              "start_time": "0.019000",
+              "nb_read_frames": "86"
+            }
+          ],
+          "decode_exit": 0,
+          "decode_ok": true,
+          "decode_elapsed_ms": 65.31,
+          "decode_stderr": "",
+          "video_frames": 30,
+          "audio_frames": 86,
+          "bytes": 75744,
+          "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-fix-duration-5s\\out\\dur_003.flv",
+          "name": "dur_003.flv"
+        }
+      ],
+      "output_names": [
+        "dur_000.flv",
+        "dur_001.flv",
+        "dur_002.flv",
+        "dur_003.flv"
+      ],
+      "output_count": 4,
+      "name_regex_ok": true,
+      "expected_count": 4,
+      "count_ok": true,
+      "log_opened_paths": [
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-fix-duration-5s\\out\\dur_000.flv",
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-fix-duration-5s\\out\\dur_001.flv",
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-fix-duration-5s\\out\\dur_002.flv",
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-fix-duration-5s\\out\\dur_003.flv"
+      ],
+      "log_closed_paths": [
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-fix-duration-5s\\out\\dur_000.flv tags=353 duration_secs=6.023",
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-fix-duration-5s\\out\\dur_001.flv tags=351 duration_secs=6.0",
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-fix-duration-5s\\out\\dur_002.flv tags=352 duration_secs=6.0",
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-fix-duration-5s\\out\\dur_003.flv tags=120 duration_secs=2.0"
+      ],
+      "log_files_created": 4,
+      "log_paths_match_outputs": true,
+      "hls_detected_type": null,
+      "pipeline_config": "PipelineConfig { max_file_size: unlimited, max_duration: 5.00s, channel_size: 64 }",
+      "workdir_log_files": [],
+      "requests": [
+        {
+          "time": "2026-12-28T18:55:51+0800",
+          "method": "GET",
+          "path": "/h264_aac_20s.flv",
+          "client": "127.0.0.1",
+          "headers": {
+            "accept": "*/*",
+            "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36",
+            "accept-encoding": "gzip,deflate,br",
+            "host": "127.0.0.1:60337"
+          }
+        }
+      ],
+      "requests_with_auth": [],
+      "stderr_tail": "",
+      "stdout_tail": "riter_processing: flv_fix::writer_task: Path : D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-fix-duration-5s\\out\\dur_003.flv: FLV Statistics:\n  File size: 75744 bytes\n  Duration: 2s\n  Media:\n    Has video: true\n    Video codec: Legacy(Avc)\n    Resolution: 160x120\n    Frame rate: 16.55 fps\n    Video data rate: 269.14 kbps\n    Has audio: true\n    Audio codec: Legacy(Aac)\n    Sample rate: 44100 Hz\n    Sample size: 16 bits\n    Stereo: false\n    Audio data rate: 32.97 kbps\n  Tags:\n    Total tags: 120\n    Audio tags: 87\n    Video tags: 32\n    Script tags: 1\n  Sizes:\n    Tags size: 73931 bytes\n    Audio tags size: 9515 bytes\n    Video tags size: 65512 bytes\n    Audio data size: 8210 bytes\n    Video data size: 65032 bytes\n  Timestamps:\n    Last timestamp: 1992ms\n    Last audio timestamp: 1992ms\n    Last video timestamp: 1933ms\n  Keyframes: 1\n    First: 0.00s @ position 798\n index=1 input=http://127.0.0.1:60337/[redacted]\n INFO process_input:writer_processing: flv_fix::writer_task: Closed segment path=D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-fix-duration-5s\\out\\dur_003.flv tags=120 duration_secs=2.0 index=1 input=http://127.0.0.1:60337/[redacted]\n INFO process_input: mesio::processor::flv: FLV processing complete url=http://127.0.0.1:60337/[redacted] duration=4.1126ms tags_written=1179 files_created=4 output_mode=file index=1 input=http://127.0.0.1:60337/[redacted]\n",
+      "all_outputs_probe_ok": true,
+      "all_outputs_decode_ok": true,
+      "sum_video_frames": 300,
+      "sum_audio_frames": 863
+    },
+    {
+      "id": "http-duration-bare-5",
+      "notes": "Bare duration value: checked whether the default unit is seconds.",
+      "input": "http://127.0.0.1:60337/h264_aac_20s.flv",
+      "options": [
+        "--fix",
+        "--disable-log-file",
+        "--no-proxy",
+        "--name",
+        "dbare_%i",
+        "-d",
+        "5"
+      ],
+      "output_dir": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-duration-bare-5\\out",
+      "workdir": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-duration-bare-5\\work",
+      "command": [
+        "D:\\Documents\\deepseek-harness\\default-workspace\\.dev-toolchains\\mesio\\mesio.exe",
+        "--fix",
+        "--disable-log-file",
+        "--no-proxy",
+        "--name",
+        "dbare_%i",
+        "-d",
+        "5",
+        "-o",
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-duration-bare-5\\out",
+        "http://127.0.0.1:60337/h264_aac_20s.flv"
+      ],
+      "exit": 0,
+      "timed_out": false,
+      "elapsed_ms": 157.82,
+      "expect_success": true,
+      "stdout_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-duration-bare-5\\stdout.log",
+      "stderr_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-duration-bare-5\\stderr.log",
+      "outputs": [
+        {
+          "probe_exit": 0,
+          "probe_ok": true,
+          "probe_elapsed_ms": 57.92,
+          "probe_stderr": "",
+          "format_name": "flv",
+          "format_duration": "6.023000",
+          "format_size": "213311",
+          "format_start_time": "0.000000",
+          "streams": [
+            {
+              "index": 0,
+              "codec_type": "video",
+              "codec_name": "h264",
+              "codec_tag_string": "[0][0][0][0]",
+              "width": 160,
+              "height": 120,
+              "start_time": "0.023000",
+              "nb_read_frames": "90"
+            },
+            {
+              "index": 1,
+              "codec_type": "audio",
+              "codec_name": "aac",
+              "codec_tag_string": "[0][0][0][0]",
+              "start_time": "0.000000",
+              "nb_read_frames": "260"
+            }
+          ],
+          "decode_exit": 0,
+          "decode_ok": true,
+          "decode_elapsed_ms": 67.13,
+          "decode_stderr": "",
+          "video_frames": 90,
+          "audio_frames": 260,
+          "bytes": 213311,
+          "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-duration-bare-5\\out\\dbare_000.flv",
+          "name": "dbare_000.flv"
+        },
+        {
+          "probe_exit": 0,
+          "probe_ok": true,
+          "probe_elapsed_ms": 58.05,
+          "probe_stderr": "",
+          "format_name": "flv",
+          "format_duration": "6.000000",
+          "format_size": "215154",
+          "format_start_time": "0.000000",
+          "streams": [
+            {
+              "index": 0,
+              "codec_type": "video",
+              "codec_name": "h264",
+              "codec_tag_string": "[0][0][0][0]",
+              "width": 160,
+              "height": 120,
+              "start_time": "0.000000",
+              "nb_read_frames": "90"
+            },
+            {
+              "index": 1,
+              "codec_type": "audio",
+              "codec_name": "aac",
+              "codec_tag_string": "[0][0][0][0]",
+              "start_time": "0.014000",
+              "nb_read_frames": "258"
+            }
+          ],
+          "decode_exit": 0,
+          "decode_ok": true,
+          "decode_elapsed_ms": 65.7,
+          "decode_stderr": "",
+          "video_frames": 90,
+          "audio_frames": 258,
+          "bytes": 215154,
+          "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-duration-bare-5\\out\\dbare_001.flv",
+          "name": "dbare_001.flv"
+        },
+        {
+          "probe_exit": 0,
+          "probe_ok": true,
+          "probe_elapsed_ms": 57.85,
+          "probe_stderr": "",
+          "format_name": "flv",
+          "format_duration": "6.000000",
+          "format_size": "214580",
+          "format_start_time": "0.000000",
+          "streams": [
+            {
+              "index": 0,
+              "codec_type": "video",
+              "codec_name": "h264",
+              "codec_tag_string": "[0][0][0][0]",
+              "width": 160,
+              "height": 120,
+              "start_time": "0.000000",
+              "nb_read_frames": "90"
+            },
+            {
+              "index": 1,
+              "codec_type": "audio",
+              "codec_name": "aac",
+              "codec_tag_string": "[0][0][0][0]",
+              "start_time": "0.005000",
+              "nb_read_frames": "259"
+            }
+          ],
+          "decode_exit": 0,
+          "decode_ok": true,
+          "decode_elapsed_ms": 67.79,
+          "decode_stderr": "",
+          "video_frames": 90,
+          "audio_frames": 259,
+          "bytes": 214580,
+          "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-duration-bare-5\\out\\dbare_002.flv",
+          "name": "dbare_002.flv"
+        },
+        {
+          "probe_exit": 0,
+          "probe_ok": true,
+          "probe_elapsed_ms": 54.72,
+          "probe_stderr": "",
+          "format_name": "flv",
+          "format_duration": "2.000000",
+          "format_size": "75744",
+          "format_start_time": "0.000000",
+          "streams": [
+            {
+              "index": 0,
+              "codec_type": "video",
+              "codec_name": "h264",
+              "codec_tag_string": "[0][0][0][0]",
+              "width": 160,
+              "height": 120,
+              "start_time": "0.000000",
+              "nb_read_frames": "30"
+            },
+            {
+              "index": 1,
+              "codec_type": "audio",
+              "codec_name": "aac",
+              "codec_tag_string": "[0][0][0][0]",
+              "start_time": "0.019000",
+              "nb_read_frames": "86"
+            }
+          ],
+          "decode_exit": 0,
+          "decode_ok": true,
+          "decode_elapsed_ms": 67.09,
+          "decode_stderr": "",
+          "video_frames": 30,
+          "audio_frames": 86,
+          "bytes": 75744,
+          "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-duration-bare-5\\out\\dbare_003.flv",
+          "name": "dbare_003.flv"
+        }
+      ],
+      "output_names": [
+        "dbare_000.flv",
+        "dbare_001.flv",
+        "dbare_002.flv",
+        "dbare_003.flv"
+      ],
+      "output_count": 4,
+      "name_regex_ok": true,
+      "expected_count": 4,
+      "count_ok": true,
+      "log_opened_paths": [
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-duration-bare-5\\out\\dbare_000.flv",
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-duration-bare-5\\out\\dbare_001.flv",
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-duration-bare-5\\out\\dbare_002.flv",
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-duration-bare-5\\out\\dbare_003.flv"
+      ],
+      "log_closed_paths": [
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-duration-bare-5\\out\\dbare_000.flv tags=353 duration_secs=6.023",
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-duration-bare-5\\out\\dbare_001.flv tags=351 duration_secs=6.0",
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-duration-bare-5\\out\\dbare_002.flv tags=352 duration_secs=6.0",
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-duration-bare-5\\out\\dbare_003.flv tags=120 duration_secs=2.0"
+      ],
+      "log_files_created": 4,
+      "log_paths_match_outputs": true,
+      "hls_detected_type": null,
+      "pipeline_config": "PipelineConfig { max_file_size: unlimited, max_duration: 5.00s, channel_size: 64 }",
+      "workdir_log_files": [],
+      "requests": [
+        {
+          "time": "2026-12-28T18:55:52+0800",
+          "method": "GET",
+          "path": "/h264_aac_20s.flv",
+          "client": "127.0.0.1",
+          "headers": {
+            "accept": "*/*",
+            "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36",
+            "accept-encoding": "gzip,deflate,br",
+            "host": "127.0.0.1:60337"
+          }
+        }
+      ],
+      "requests_with_auth": [],
+      "stderr_tail": "",
+      "stdout_tail": "r_processing: flv_fix::writer_task: Path : D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-duration-bare-5\\out\\dbare_003.flv: FLV Statistics:\n  File size: 75744 bytes\n  Duration: 2s\n  Media:\n    Has video: true\n    Video codec: Legacy(Avc)\n    Resolution: 160x120\n    Frame rate: 16.55 fps\n    Video data rate: 269.14 kbps\n    Has audio: true\n    Audio codec: Legacy(Aac)\n    Sample rate: 44100 Hz\n    Sample size: 16 bits\n    Stereo: false\n    Audio data rate: 32.97 kbps\n  Tags:\n    Total tags: 120\n    Audio tags: 87\n    Video tags: 32\n    Script tags: 1\n  Sizes:\n    Tags size: 73931 bytes\n    Audio tags size: 9515 bytes\n    Video tags size: 65512 bytes\n    Audio data size: 8210 bytes\n    Video data size: 65032 bytes\n  Timestamps:\n    Last timestamp: 1992ms\n    Last audio timestamp: 1992ms\n    Last video timestamp: 1933ms\n  Keyframes: 1\n    First: 0.00s @ position 798\n index=1 input=http://127.0.0.1:60337/[redacted]\n INFO process_input:writer_processing: flv_fix::writer_task: Closed segment path=D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-duration-bare-5\\out\\dbare_003.flv tags=120 duration_secs=2.0 index=1 input=http://127.0.0.1:60337/[redacted]\n INFO process_input: mesio::processor::flv: FLV processing complete url=http://127.0.0.1:60337/[redacted] duration=6.9206ms tags_written=1179 files_created=4 output_mode=file index=1 input=http://127.0.0.1:60337/[redacted]\n",
+      "all_outputs_probe_ok": true,
+      "all_outputs_decode_ok": true,
+      "sum_video_frames": 300,
+      "sum_audio_frames": 863
+    },
+    {
+      "id": "http-fix-size-250kb",
+      "notes": "Size rotation; actual files can exceed the requested size.",
+      "input": "http://127.0.0.1:60337/h264_aac_20s.flv",
+      "options": [
+        "--fix",
+        "--disable-log-file",
+        "--no-proxy",
+        "--name",
+        "size_%i",
+        "-m",
+        "250KB"
+      ],
+      "output_dir": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-fix-size-250kb\\out",
+      "workdir": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-fix-size-250kb\\work",
+      "command": [
+        "D:\\Documents\\deepseek-harness\\default-workspace\\.dev-toolchains\\mesio\\mesio.exe",
+        "--fix",
+        "--disable-log-file",
+        "--no-proxy",
+        "--name",
+        "size_%i",
+        "-m",
+        "250KB",
+        "-o",
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-fix-size-250kb\\out",
+        "http://127.0.0.1:60337/h264_aac_20s.flv"
+      ],
+      "exit": 0,
+      "timed_out": false,
+      "elapsed_ms": 154.97,
+      "expect_success": true,
+      "stdout_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-fix-size-250kb\\stdout.log",
+      "stderr_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-fix-size-250kb\\stderr.log",
+      "outputs": [
+        {
+          "probe_exit": 0,
+          "probe_ok": true,
+          "probe_elapsed_ms": 62.28,
+          "probe_stderr": "",
+          "format_name": "flv",
+          "format_duration": "8.023000",
+          "format_size": "407877",
+          "format_start_time": "0.000000",
+          "streams": [
+            {
+              "index": 0,
+              "codec_type": "video",
+              "codec_name": "h264",
+              "codec_tag_string": "[0][0][0][0]",
+              "width": 160,
+              "height": 120,
+              "start_time": "0.023000",
+              "nb_read_frames": "120"
+            },
+            {
+              "index": 1,
+              "codec_type": "audio",
+              "codec_name": "aac",
+              "codec_tag_string": "[0][0][0][0]",
+              "start_time": "0.000000",
+              "nb_read_frames": "346"
+            }
+          ],
+          "decode_exit": 0,
+          "decode_ok": true,
+          "decode_elapsed_ms": 68.64,
+          "decode_stderr": "",
+          "video_frames": 120,
+          "audio_frames": 346,
+          "bytes": 407877,
+          "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-fix-size-250kb\\out\\size_000.flv",
+          "name": "size_000.flv"
+        },
+        {
+          "probe_exit": 0,
+          "probe_ok": true,
+          "probe_elapsed_ms": 61.21,
+          "probe_stderr": "",
+          "format_name": "flv",
+          "format_duration": "8.000000",
+          "format_size": "401699",
+          "format_start_time": "0.000000",
+          "streams": [
+            {
+              "index": 0,
+              "codec_type": "video",
+              "codec_name": "h264",
+              "codec_tag_string": "[0][0][0][0]",
+              "width": 160,
+              "height": 120,
+              "start_time": "0.000000",
+              "nb_read_frames": "120"
+            },
+            {
+              "index": 1,
+              "codec_type": "audio",
+              "codec_name": "aac",
+              "codec_tag_string": "[0][0][0][0]",
+              "start_time": "0.011000",
+              "nb_read_frames": "345"
+            }
+          ],
+          "decode_exit": 0,
+          "decode_ok": true,
+          "decode_elapsed_ms": 69.04,
+          "decode_stderr": "",
+          "video_frames": 120,
+          "audio_frames": 345,
+          "bytes": 401699,
+          "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-fix-size-250kb\\out\\size_001.flv",
+          "name": "size_001.flv"
+        },
+        {
+          "probe_exit": 0,
+          "probe_ok": true,
+          "probe_elapsed_ms": 55.0,
+          "probe_stderr": "",
+          "format_name": "flv",
+          "format_duration": "4.000000",
+          "format_size": "266382",
+          "format_start_time": "0.000000",
+          "streams": [
+            {
+              "index": 0,
+              "codec_type": "video",
+              "codec_name": "h264",
+              "codec_tag_string": "[0][0][0][0]",
+              "width": 160,
+              "height": 120,
+              "start_time": "0.000000",
+              "nb_read_frames": "60"
+            },
+            {
+              "index": 1,
+              "codec_type": "audio",
+              "codec_name": "aac",
+              "codec_tag_string": "[0][0][0][0]",
+              "start_time": "0.022000",
+              "nb_read_frames": "172"
+            }
+          ],
+          "decode_exit": 0,
+          "decode_ok": true,
+          "decode_elapsed_ms": 65.52,
+          "decode_stderr": "",
+          "video_frames": 60,
+          "audio_frames": 172,
+          "bytes": 266382,
+          "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-fix-size-250kb\\out\\size_002.flv",
+          "name": "size_002.flv"
+        }
+      ],
+      "output_names": [
+        "size_000.flv",
+        "size_001.flv",
+        "size_002.flv"
+      ],
+      "output_count": 3,
+      "name_regex_ok": true,
+      "expected_count": 3,
+      "count_ok": true,
+      "log_opened_paths": [
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-fix-size-250kb\\out\\size_000.flv",
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-fix-size-250kb\\out\\size_001.flv",
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-fix-size-250kb\\out\\size_002.flv"
+      ],
+      "log_closed_paths": [
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-fix-size-250kb\\out\\size_000.flv tags=469 duration_secs=8.023",
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-fix-size-250kb\\out\\size_001.flv tags=468 duration_secs=8.0",
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-fix-size-250kb\\out\\size_002.flv tags=236 duration_secs=4.0"
+      ],
+      "log_files_created": 3,
+      "log_paths_match_outputs": true,
+      "hls_detected_type": null,
+      "pipeline_config": "PipelineConfig { max_file_size: 256000 bytes, max_duration: unlimited, channel_size: 64 }",
+      "workdir_log_files": [],
+      "requests": [
+        {
+          "time": "2026-12-28T18:55:54+0800",
+          "method": "GET",
+          "path": "/h264_aac_20s.flv",
+          "client": "127.0.0.1",
+          "headers": {
+            "accept": "*/*",
+            "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36",
+            "accept-encoding": "gzip,deflate,br",
+            "host": "127.0.0.1:60337"
+          }
+        }
+      ],
+      "requests_with_auth": [],
+      "stderr_tail": "",
+      "stdout_tail": "th : D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-fix-size-250kb\\out\\size_002.flv: FLV Statistics:\n  File size: 266382 bytes\n  Duration: 4s\n  Media:\n    Has video: true\n    Video codec: Legacy(Avc)\n    Resolution: 160x120\n    Frame rate: 15.76 fps\n    Video data rate: 256.95 kbps\n    Has audio: true\n    Audio codec: Legacy(Aac)\n    Sample rate: 44100 Hz\n    Sample size: 16 bits\n    Stereo: false\n    Audio data rate: 33.05 kbps\n  Tags:\n    Total tags: 236\n    Audio tags: 173\n    Video tags: 62\n    Script tags: 1\n  Sizes:\n    Tags size: 262829 bytes\n    Audio tags size: 19089 bytes\n    Video tags size: 127254 bytes\n    Audio data size: 16494 bytes\n    Video data size: 126324 bytes\n  Timestamps:\n    Last timestamp: 3992ms\n    Last audio timestamp: 3992ms\n    Last video timestamp: 3933ms\n  Keyframes: 2\n    First: 0.00s @ position 120120\n    Last: 2.00s @ position 191436\n index=1 input=http://127.0.0.1:60337/[redacted]\n INFO process_input:writer_processing: flv_fix::writer_task: Closed segment path=D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-fix-size-250kb\\out\\size_002.flv tags=236 duration_secs=4.0 index=1 input=http://127.0.0.1:60337/[redacted]\n INFO process_input: mesio::processor::flv: FLV processing complete url=http://127.0.0.1:60337/[redacted] duration=6.18ms tags_written=1175 files_created=3 output_mode=file index=1 input=http://127.0.0.1:60337/[redacted]\n",
+      "all_outputs_probe_ok": true,
+      "all_outputs_decode_ok": true,
+      "sum_video_frames": 300,
+      "sum_audio_frames": 863
+    },
+    {
+      "id": "http-raw-no-fix-duration",
+      "notes": "Control: -d is ignored without --fix in raw download mode.",
+      "input": "http://127.0.0.1:60337/h264_aac_20s.flv",
+      "options": [
+        "--disable-log-file",
+        "--no-proxy",
+        "-d",
+        "5s",
+        "--name",
+        "raw_%i"
+      ],
+      "output_dir": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-raw-no-fix-duration\\out",
+      "workdir": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-raw-no-fix-duration\\work",
+      "command": [
+        "D:\\Documents\\deepseek-harness\\default-workspace\\.dev-toolchains\\mesio\\mesio.exe",
+        "--disable-log-file",
+        "--no-proxy",
+        "-d",
+        "5s",
+        "--name",
+        "raw_%i",
+        "-o",
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-raw-no-fix-duration\\out",
+        "http://127.0.0.1:60337/h264_aac_20s.flv"
+      ],
+      "exit": 0,
+      "timed_out": false,
+      "elapsed_ms": 150.27,
+      "expect_success": true,
+      "stdout_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-raw-no-fix-duration\\stdout.log",
+      "stderr_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-raw-no-fix-duration\\stderr.log",
+      "outputs": [
+        {
+          "probe_exit": 0,
+          "probe_ok": true,
+          "probe_elapsed_ms": 69.84,
+          "probe_stderr": "",
+          "format_name": "flv",
+          "format_duration": "20.023000",
+          "format_size": "716538",
+          "format_start_time": "0.000000",
+          "streams": [
+            {
+              "index": 0,
+              "codec_type": "video",
+              "codec_name": "h264",
+              "codec_tag_string": "[0][0][0][0]",
+              "width": 160,
+              "height": 120,
+              "start_time": "0.023000",
+              "nb_read_frames": "300"
+            },
+            {
+              "index": 1,
+              "codec_type": "audio",
+              "codec_name": "aac",
+              "codec_tag_string": "[0][0][0][0]",
+              "start_time": "0.000000",
+              "nb_read_frames": "863"
+            }
+          ],
+          "decode_exit": 0,
+          "decode_ok": true,
+          "decode_elapsed_ms": 72.86,
+          "decode_stderr": "",
+          "video_frames": 300,
+          "audio_frames": 863,
+          "bytes": 716538,
+          "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-raw-no-fix-duration\\out\\raw_000.flv",
+          "name": "raw_000.flv"
+        }
+      ],
+      "output_names": [
+        "raw_000.flv"
+      ],
+      "output_count": 1,
+      "name_regex_ok": true,
+      "expected_count": 1,
+      "count_ok": true,
+      "log_opened_paths": [
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-raw-no-fix-duration\\out\\raw_000.flv"
+      ],
+      "log_closed_paths": [
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-raw-no-fix-duration\\out\\raw_000.flv tags=1167 duration_secs=20.023"
+      ],
+      "log_files_created": 1,
+      "log_paths_match_outputs": true,
+      "hls_detected_type": null,
+      "pipeline_config": "PipelineConfig { max_file_size: unlimited, max_duration: 5.00s, channel_size: 64 }",
+      "workdir_log_files": [],
+      "requests": [
+        {
+          "time": "2026-12-28T18:55:54+0800",
+          "method": "GET",
+          "path": "/h264_aac_20s.flv",
+          "client": "127.0.0.1",
+          "headers": {
+            "accept": "*/*",
+            "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36",
+            "accept-encoding": "gzip,deflate,br",
+            "host": "127.0.0.1:60337"
+          }
+        }
+      ],
+      "requests_with_auth": [],
+      "stderr_tail": "",
+      "stdout_tail": "ase0-media\\output\\mesio\\http-raw-no-fix-duration\\out\\raw_000.flv: FLV Statistics:\n  File size: 716538 bytes\n  Duration: 20.023s\n  Media:\n    Has video: true\n    Video codec: Legacy(Avc)\n    Resolution: 160x120\n    Frame rate: 15.13 fps\n    Video data rate: 246.57 kbps\n    Has audio: true\n    Audio codec: Legacy(Aac)\n    Sample rate: 44100 Hz\n    Sample size: 16 bits\n    Stereo: false\n    Audio data rate: 33.23 kbps\n  Tags:\n    Total tags: 1167\n    Audio tags: 864\n    Video tags: 302\n    Script tags: 1\n  Sizes:\n    Tags size: 699020 bytes\n    Audio tags size: 96086 bytes\n    Video tags size: 619593 bytes\n    Audio data size: 83126 bytes\n    Video data size: 615063 bytes\n  Timestamps:\n    Last timestamp: 19956ms\n    Last audio timestamp: 20015ms\n    Last video timestamp: 19956ms\n  Keyframes: 10\n    First: 0.02s @ position 1110\n    Last: 18.02s @ position 641592\n    Keyframe intervals: 2.00s avg, 2.00s min, 2.00s max\n index=1 input=http://127.0.0.1:60337/[redacted]\n INFO process_input:writer_processing: flv_fix::writer_task: Closed segment path=D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-raw-no-fix-duration\\out\\raw_000.flv tags=1167 duration_secs=20.023 index=1 input=http://127.0.0.1:60337/[redacted]\n INFO process_input: mesio::processor::flv: FLV processing complete url=http://127.0.0.1:60337/[redacted] duration=2.2119ms tags_written=1167 files_created=1 output_mode=file index=1 input=http://127.0.0.1:60337/[redacted]\n",
+      "all_outputs_probe_ok": true,
+      "all_outputs_decode_ok": true,
+      "sum_video_frames": 300,
+      "sum_audio_frames": 863
+    },
+    {
+      "id": "http-default-name-and-log",
+      "notes": "No --name and no --disable-log-file: default template and log file.",
+      "input": "http://127.0.0.1:60337/h264_aac_20s.flv",
+      "options": [
+        "--fix",
+        "--no-proxy"
+      ],
+      "output_dir": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-default-name-and-log\\out",
+      "workdir": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-default-name-and-log\\work",
+      "command": [
+        "D:\\Documents\\deepseek-harness\\default-workspace\\.dev-toolchains\\mesio\\mesio.exe",
+        "--fix",
+        "--no-proxy",
+        "-o",
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-default-name-and-log\\out",
+        "http://127.0.0.1:60337/h264_aac_20s.flv"
+      ],
+      "exit": 0,
+      "timed_out": false,
+      "elapsed_ms": 155.74,
+      "expect_success": true,
+      "stdout_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-default-name-and-log\\stdout.log",
+      "stderr_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-default-name-and-log\\stderr.log",
+      "outputs": [
+        {
+          "probe_exit": 0,
+          "probe_ok": true,
+          "probe_elapsed_ms": 73.33,
+          "probe_stderr": "",
+          "format_name": "flv",
+          "format_duration": "20.023000",
+          "format_size": "835718",
+          "format_start_time": "0.000000",
+          "streams": [
+            {
+              "index": 0,
+              "codec_type": "video",
+              "codec_name": "h264",
+              "codec_tag_string": "[0][0][0][0]",
+              "width": 160,
+              "height": 120,
+              "start_time": "0.023000",
+              "nb_read_frames": "300"
+            },
+            {
+              "index": 1,
+              "codec_type": "audio",
+              "codec_name": "aac",
+              "codec_tag_string": "[0][0][0][0]",
+              "start_time": "0.000000",
+              "nb_read_frames": "863"
+            }
+          ],
+          "decode_exit": 0,
+          "decode_ok": true,
+          "decode_elapsed_ms": 74.26,
+          "decode_stderr": "",
+          "video_frames": 300,
+          "audio_frames": 863,
+          "bytes": 835718,
+          "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-default-name-and-log\\out\\h264_aac_20s20261228_185555_p000.flv",
+          "name": "h264_aac_20s20261228_185555_p000.flv"
+        }
+      ],
+      "output_names": [
+        "h264_aac_20s20261228_185555_p000.flv"
+      ],
+      "output_count": 1,
+      "name_regex_ok": true,
+      "expected_count": 1,
+      "count_ok": true,
+      "log_opened_paths": [
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-default-name-and-log\\out\\h264_aac_20s20261228_185555_p000.flv"
+      ],
+      "log_closed_paths": [
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-default-name-and-log\\out\\h264_aac_20s20261228_185555_p000.flv tags=1167 duration_secs=20.023"
+      ],
+      "log_files_created": 1,
+      "log_paths_match_outputs": true,
+      "hls_detected_type": null,
+      "pipeline_config": "PipelineConfig { max_file_size: unlimited, max_duration: unlimited, channel_size: 64 }",
+      "workdir_log_files": [
+        "mesio.log.2026-12-28"
+      ],
+      "requests": [
+        {
+          "time": "2026-12-28T18:55:55+0800",
+          "method": "GET",
+          "path": "/h264_aac_20s.flv",
+          "client": "127.0.0.1",
+          "headers": {
+            "accept": "*/*",
+            "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36",
+            "accept-encoding": "gzip,deflate,br",
+            "host": "127.0.0.1:60337"
+          }
+        }
+      ],
+      "requests_with_auth": [],
+      "stderr_tail": "",
+      "stdout_tail": "h264_aac_20s20261228_185555_p000.flv: FLV Statistics:\n  File size: 835718 bytes\n  Duration: 20.023s\n  Media:\n    Has video: true\n    Video codec: Legacy(Avc)\n    Resolution: 160x120\n    Frame rate: 15.13 fps\n    Video data rate: 246.57 kbps\n    Has audio: true\n    Audio codec: Legacy(Aac)\n    Sample rate: 44100 Hz\n    Sample size: 16 bits\n    Stereo: false\n    Audio data rate: 33.23 kbps\n  Tags:\n    Total tags: 1167\n    Audio tags: 864\n    Video tags: 302\n    Script tags: 1\n  Sizes:\n    Tags size: 818200 bytes\n    Audio tags size: 96086 bytes\n    Video tags size: 619593 bytes\n    Audio data size: 83126 bytes\n    Video data size: 615063 bytes\n  Timestamps:\n    Last timestamp: 20015ms\n    Last audio timestamp: 20015ms\n    Last video timestamp: 19956ms\n  Keyframes: 10\n    First: 0.02s @ position 120290\n    Last: 18.02s @ position 760772\n    Keyframe intervals: 2.00s avg, 2.00s min, 2.00s max\n index=1 input=http://127.0.0.1:60337/[redacted]\n INFO process_input:writer_processing: flv_fix::writer_task: Closed segment path=D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-default-name-and-log\\out\\h264_aac_20s20261228_185555_p000.flv tags=1167 duration_secs=20.023 index=1 input=http://127.0.0.1:60337/[redacted]\n INFO process_input: mesio::processor::flv: FLV processing complete url=http://127.0.0.1:60337/[redacted] duration=4.0573ms tags_written=1167 files_created=1 output_mode=file index=1 input=http://127.0.0.1:60337/[redacted]\n",
+      "all_outputs_probe_ok": true,
+      "all_outputs_decode_ok": true,
+      "sum_video_frames": 300,
+      "sum_audio_frames": 863
+    },
+    {
+      "id": "http-name-no-index-duration",
+      "notes": "No %i with multiple parts: first fixedname.flv, later -001 style.",
+      "input": "http://127.0.0.1:60337/h264_aac_20s.flv",
+      "options": [
+        "--fix",
+        "--disable-log-file",
+        "--no-proxy",
+        "--name",
+        "fixedname",
+        "-d",
+        "5s"
+      ],
+      "output_dir": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-name-no-index-duration\\out",
+      "workdir": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-name-no-index-duration\\work",
+      "command": [
+        "D:\\Documents\\deepseek-harness\\default-workspace\\.dev-toolchains\\mesio\\mesio.exe",
+        "--fix",
+        "--disable-log-file",
+        "--no-proxy",
+        "--name",
+        "fixedname",
+        "-d",
+        "5s",
+        "-o",
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-name-no-index-duration\\out",
+        "http://127.0.0.1:60337/h264_aac_20s.flv"
+      ],
+      "exit": 0,
+      "timed_out": false,
+      "elapsed_ms": 158.58,
+      "expect_success": true,
+      "stdout_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-name-no-index-duration\\stdout.log",
+      "stderr_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-name-no-index-duration\\stderr.log",
+      "outputs": [
+        {
+          "probe_exit": 0,
+          "probe_ok": true,
+          "probe_elapsed_ms": 53.31,
+          "probe_stderr": "",
+          "format_name": "flv",
+          "format_duration": "6.000000",
+          "format_size": "215153",
+          "format_start_time": "0.000000",
+          "streams": [
+            {
+              "index": 0,
+              "codec_type": "video",
+              "codec_name": "h264",
+              "codec_tag_string": "[0][0][0][0]",
+              "width": 160,
+              "height": 120,
+              "start_time": "0.000000",
+              "nb_read_frames": "90"
+            },
+            {
+              "index": 1,
+              "codec_type": "audio",
+              "codec_name": "aac",
+              "codec_tag_string": "[0][0][0][0]",
+              "start_time": "0.014000",
+              "nb_read_frames": "258"
+            }
+          ],
+          "decode_exit": 0,
+          "decode_ok": true,
+          "decode_elapsed_ms": 66.91,
+          "decode_stderr": "",
+          "video_frames": 90,
+          "audio_frames": 258,
+          "bytes": 215153,
+          "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-name-no-index-duration\\out\\fixedname-001.flv",
+          "name": "fixedname-001.flv"
+        },
+        {
+          "probe_exit": 0,
+          "probe_ok": true,
+          "probe_elapsed_ms": 53.25,
+          "probe_stderr": "",
+          "format_name": "flv",
+          "format_duration": "6.000000",
+          "format_size": "214581",
+          "format_start_time": "0.000000",
+          "streams": [
+            {
+              "index": 0,
+              "codec_type": "video",
+              "codec_name": "h264",
+              "codec_tag_string": "[0][0][0][0]",
+              "width": 160,
+              "height": 120,
+              "start_time": "0.000000",
+              "nb_read_frames": "90"
+            },
+            {
+              "index": 1,
+              "codec_type": "audio",
+              "codec_name": "aac",
+              "codec_tag_string": "[0][0][0][0]",
+              "start_time": "0.005000",
+              "nb_read_frames": "259"
+            }
+          ],
+          "decode_exit": 0,
+          "decode_ok": true,
+          "decode_elapsed_ms": 63.7,
+          "decode_stderr": "",
+          "video_frames": 90,
+          "audio_frames": 259,
+          "bytes": 214581,
+          "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-name-no-index-duration\\out\\fixedname-002.flv",
+          "name": "fixedname-002.flv"
+        },
+        {
+          "probe_exit": 0,
+          "probe_ok": true,
+          "probe_elapsed_ms": 48.93,
+          "probe_stderr": "",
+          "format_name": "flv",
+          "format_duration": "2.000000",
+          "format_size": "75744",
+          "format_start_time": "0.000000",
+          "streams": [
+            {
+              "index": 0,
+              "codec_type": "video",
+              "codec_name": "h264",
+              "codec_tag_string": "[0][0][0][0]",
+              "width": 160,
+              "height": 120,
+              "start_time": "0.000000",
+              "nb_read_frames": "30"
+            },
+            {
+              "index": 1,
+              "codec_type": "audio",
+              "codec_name": "aac",
+              "codec_tag_string": "[0][0][0][0]",
+              "start_time": "0.019000",
+              "nb_read_frames": "86"
+            }
+          ],
+          "decode_exit": 0,
+          "decode_ok": true,
+          "decode_elapsed_ms": 63.72,
+          "decode_stderr": "",
+          "video_frames": 30,
+          "audio_frames": 86,
+          "bytes": 75744,
+          "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-name-no-index-duration\\out\\fixedname-003.flv",
+          "name": "fixedname-003.flv"
+        },
+        {
+          "probe_exit": 0,
+          "probe_ok": true,
+          "probe_elapsed_ms": 53.44,
+          "probe_stderr": "",
+          "format_name": "flv",
+          "format_duration": "6.023000",
+          "format_size": "213311",
+          "format_start_time": "0.000000",
+          "streams": [
+            {
+              "index": 0,
+              "codec_type": "video",
+              "codec_name": "h264",
+              "codec_tag_string": "[0][0][0][0]",
+              "width": 160,
+              "height": 120,
+              "start_time": "0.023000",
+              "nb_read_frames": "90"
+            },
+            {
+              "index": 1,
+              "codec_type": "audio",
+              "codec_name": "aac",
+              "codec_tag_string": "[0][0][0][0]",
+              "start_time": "0.000000",
+              "nb_read_frames": "260"
+            }
+          ],
+          "decode_exit": 0,
+          "decode_ok": true,
+          "decode_elapsed_ms": 63.65,
+          "decode_stderr": "",
+          "video_frames": 90,
+          "audio_frames": 260,
+          "bytes": 213311,
+          "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-name-no-index-duration\\out\\fixedname.flv",
+          "name": "fixedname.flv"
+        }
+      ],
+      "output_names": [
+        "fixedname-001.flv",
+        "fixedname-002.flv",
+        "fixedname-003.flv",
+        "fixedname.flv"
+      ],
+      "output_count": 4,
+      "name_regex_ok": true,
+      "expected_count": 4,
+      "count_ok": true,
+      "log_opened_paths": [
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-name-no-index-duration\\out\\fixedname.flv",
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-name-no-index-duration\\out\\fixedname-001.flv",
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-name-no-index-duration\\out\\fixedname-002.flv",
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-name-no-index-duration\\out\\fixedname-003.flv"
+      ],
+      "log_closed_paths": [
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-name-no-index-duration\\out\\fixedname.flv tags=353 duration_secs=6.023",
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-name-no-index-duration\\out\\fixedname-001.flv tags=351 duration_secs=6.0",
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-name-no-index-duration\\out\\fixedname-002.flv tags=352 duration_secs=6.0",
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-name-no-index-duration\\out\\fixedname-003.flv tags=120 duration_secs=2.0"
+      ],
+      "log_files_created": 4,
+      "log_paths_match_outputs": true,
+      "hls_detected_type": null,
+      "pipeline_config": "PipelineConfig { max_file_size: unlimited, max_duration: 5.00s, channel_size: 64 }",
+      "workdir_log_files": [],
+      "requests": [
+        {
+          "time": "2026-12-28T18:55:55+0800",
+          "method": "GET",
+          "path": "/h264_aac_20s.flv",
+          "client": "127.0.0.1",
+          "headers": {
+            "accept": "*/*",
+            "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36",
+            "accept-encoding": "gzip,deflate,br",
+            "host": "127.0.0.1:60337"
+          }
+        }
+      ],
+      "requests_with_auth": [],
+      "stderr_tail": "",
+      "stdout_tail": "x::writer_task: Path : D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-name-no-index-duration\\out\\fixedname-003.flv: FLV Statistics:\n  File size: 75744 bytes\n  Duration: 2s\n  Media:\n    Has video: true\n    Video codec: Legacy(Avc)\n    Resolution: 160x120\n    Frame rate: 16.55 fps\n    Video data rate: 269.14 kbps\n    Has audio: true\n    Audio codec: Legacy(Aac)\n    Sample rate: 44100 Hz\n    Sample size: 16 bits\n    Stereo: false\n    Audio data rate: 32.97 kbps\n  Tags:\n    Total tags: 120\n    Audio tags: 87\n    Video tags: 32\n    Script tags: 1\n  Sizes:\n    Tags size: 73931 bytes\n    Audio tags size: 9515 bytes\n    Video tags size: 65512 bytes\n    Audio data size: 8210 bytes\n    Video data size: 65032 bytes\n  Timestamps:\n    Last timestamp: 1992ms\n    Last audio timestamp: 1992ms\n    Last video timestamp: 1933ms\n  Keyframes: 1\n    First: 0.00s @ position 798\n index=1 input=http://127.0.0.1:60337/[redacted]\n INFO process_input:writer_processing: flv_fix::writer_task: Closed segment path=D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-name-no-index-duration\\out\\fixedname-003.flv tags=120 duration_secs=2.0 index=1 input=http://127.0.0.1:60337/[redacted]\n INFO process_input: mesio::processor::flv: FLV processing complete url=http://127.0.0.1:60337/[redacted] duration=9.46ms tags_written=1179 files_created=4 output_mode=file index=1 input=http://127.0.0.1:60337/[redacted]\n",
+      "all_outputs_probe_ok": true,
+      "all_outputs_decode_ok": true,
+      "sum_video_frames": 300,
+      "sum_audio_frames": 863
+    },
+    {
+      "id": "http-name-extension-doubled",
+      "notes": "mesio appends the container extension; putting .flv in the template doubles it.",
+      "input": "http://127.0.0.1:60337/h264_aac_20s.flv",
+      "options": [
+        "--fix",
+        "--disable-log-file",
+        "--no-proxy",
+        "--name",
+        "withext_%i.flv"
+      ],
+      "output_dir": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-name-extension-doubled\\out",
+      "workdir": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-name-extension-doubled\\work",
+      "command": [
+        "D:\\Documents\\deepseek-harness\\default-workspace\\.dev-toolchains\\mesio\\mesio.exe",
+        "--fix",
+        "--disable-log-file",
+        "--no-proxy",
+        "--name",
+        "withext_%i.flv",
+        "-o",
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-name-extension-doubled\\out",
+        "http://127.0.0.1:60337/h264_aac_20s.flv"
+      ],
+      "exit": 0,
+      "timed_out": false,
+      "elapsed_ms": 148.7,
+      "expect_success": true,
+      "stdout_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-name-extension-doubled\\stdout.log",
+      "stderr_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-name-extension-doubled\\stderr.log",
+      "outputs": [
+        {
+          "probe_exit": 0,
+          "probe_ok": true,
+          "probe_elapsed_ms": 72.37,
+          "probe_stderr": "",
+          "format_name": "flv",
+          "format_duration": "20.023000",
+          "format_size": "835718",
+          "format_start_time": "0.000000",
+          "streams": [
+            {
+              "index": 0,
+              "codec_type": "video",
+              "codec_name": "h264",
+              "codec_tag_string": "[0][0][0][0]",
+              "width": 160,
+              "height": 120,
+              "start_time": "0.023000",
+              "nb_read_frames": "300"
+            },
+            {
+              "index": 1,
+              "codec_type": "audio",
+              "codec_name": "aac",
+              "codec_tag_string": "[0][0][0][0]",
+              "start_time": "0.000000",
+              "nb_read_frames": "863"
+            }
+          ],
+          "decode_exit": 0,
+          "decode_ok": true,
+          "decode_elapsed_ms": 73.48,
+          "decode_stderr": "",
+          "video_frames": 300,
+          "audio_frames": 863,
+          "bytes": 835718,
+          "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-name-extension-doubled\\out\\withext_000.flv.flv",
+          "name": "withext_000.flv.flv"
+        }
+      ],
+      "output_names": [
+        "withext_000.flv.flv"
+      ],
+      "output_count": 1,
+      "name_regex_ok": true,
+      "expected_count": 1,
+      "count_ok": true,
+      "log_opened_paths": [
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-name-extension-doubled\\out\\withext_000.flv.flv"
+      ],
+      "log_closed_paths": [
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-name-extension-doubled\\out\\withext_000.flv.flv tags=1167 duration_secs=20.023"
+      ],
+      "log_files_created": 1,
+      "log_paths_match_outputs": true,
+      "hls_detected_type": null,
+      "pipeline_config": "PipelineConfig { max_file_size: unlimited, max_duration: unlimited, channel_size: 64 }",
+      "workdir_log_files": [],
+      "requests": [
+        {
+          "time": "2026-12-28T18:55:56+0800",
+          "method": "GET",
+          "path": "/h264_aac_20s.flv",
+          "client": "127.0.0.1",
+          "headers": {
+            "accept": "*/*",
+            "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36",
+            "accept-encoding": "gzip,deflate,br",
+            "host": "127.0.0.1:60337"
+          }
+        }
+      ],
+      "requests_with_auth": [],
+      "stderr_tail": "",
+      "stdout_tail": "http-name-extension-doubled\\out\\withext_000.flv.flv: FLV Statistics:\n  File size: 835718 bytes\n  Duration: 20.023s\n  Media:\n    Has video: true\n    Video codec: Legacy(Avc)\n    Resolution: 160x120\n    Frame rate: 15.13 fps\n    Video data rate: 246.57 kbps\n    Has audio: true\n    Audio codec: Legacy(Aac)\n    Sample rate: 44100 Hz\n    Sample size: 16 bits\n    Stereo: false\n    Audio data rate: 33.23 kbps\n  Tags:\n    Total tags: 1167\n    Audio tags: 864\n    Video tags: 302\n    Script tags: 1\n  Sizes:\n    Tags size: 818200 bytes\n    Audio tags size: 96086 bytes\n    Video tags size: 619593 bytes\n    Audio data size: 83126 bytes\n    Video data size: 615063 bytes\n  Timestamps:\n    Last timestamp: 20015ms\n    Last audio timestamp: 20015ms\n    Last video timestamp: 19956ms\n  Keyframes: 10\n    First: 0.02s @ position 120290\n    Last: 18.02s @ position 760772\n    Keyframe intervals: 2.00s avg, 2.00s min, 2.00s max\n index=1 input=http://127.0.0.1:60337/[redacted]\n INFO process_input:writer_processing: flv_fix::writer_task: Closed segment path=D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-name-extension-doubled\\out\\withext_000.flv.flv tags=1167 duration_secs=20.023 index=1 input=http://127.0.0.1:60337/[redacted]\n INFO process_input: mesio::processor::flv: FLV processing complete url=http://127.0.0.1:60337/[redacted] duration=3.1336ms tags_written=1167 files_created=1 output_mode=file index=1 input=http://127.0.0.1:60337/[redacted]\n",
+      "all_outputs_probe_ok": true,
+      "all_outputs_decode_ok": true,
+      "sum_video_frames": 300,
+      "sum_audio_frames": 863
+    },
+    {
+      "id": "http-name-timestamp-parts",
+      "notes": "Unified _partNNN naming; date/time tokens should not change per segment.",
+      "input": "http://127.0.0.1:60337/h264_aac_20s.flv",
+      "options": [
+        "--fix",
+        "--disable-log-file",
+        "--no-proxy",
+        "--name",
+        "loom_%Y%m%d_%H%M%S_part%i",
+        "-d",
+        "5s"
+      ],
+      "output_dir": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-name-timestamp-parts\\out",
+      "workdir": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-name-timestamp-parts\\work",
+      "command": [
+        "D:\\Documents\\deepseek-harness\\default-workspace\\.dev-toolchains\\mesio\\mesio.exe",
+        "--fix",
+        "--disable-log-file",
+        "--no-proxy",
+        "--name",
+        "loom_%Y%m%d_%H%M%S_part%i",
+        "-d",
+        "5s",
+        "-o",
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-name-timestamp-parts\\out",
+        "http://127.0.0.1:60337/h264_aac_20s.flv"
+      ],
+      "exit": 0,
+      "timed_out": false,
+      "elapsed_ms": 169.15,
+      "expect_success": true,
+      "stdout_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-name-timestamp-parts\\stdout.log",
+      "stderr_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-name-timestamp-parts\\stderr.log",
+      "outputs": [
+        {
+          "probe_exit": 0,
+          "probe_ok": true,
+          "probe_elapsed_ms": 57.81,
+          "probe_stderr": "",
+          "format_name": "flv",
+          "format_duration": "6.023000",
+          "format_size": "213311",
+          "format_start_time": "0.000000",
+          "streams": [
+            {
+              "index": 0,
+              "codec_type": "video",
+              "codec_name": "h264",
+              "codec_tag_string": "[0][0][0][0]",
+              "width": 160,
+              "height": 120,
+              "start_time": "0.023000",
+              "nb_read_frames": "90"
+            },
+            {
+              "index": 1,
+              "codec_type": "audio",
+              "codec_name": "aac",
+              "codec_tag_string": "[0][0][0][0]",
+              "start_time": "0.000000",
+              "nb_read_frames": "260"
+            }
+          ],
+          "decode_exit": 0,
+          "decode_ok": true,
+          "decode_elapsed_ms": 69.19,
+          "decode_stderr": "",
+          "video_frames": 90,
+          "audio_frames": 260,
+          "bytes": 213311,
+          "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-name-timestamp-parts\\out\\loom_20261228_185557_part000.flv",
+          "name": "loom_20261228_185557_part000.flv"
+        },
+        {
+          "probe_exit": 0,
+          "probe_ok": true,
+          "probe_elapsed_ms": 52.6,
+          "probe_stderr": "",
+          "format_name": "flv",
+          "format_duration": "6.000000",
+          "format_size": "215154",
+          "format_start_time": "0.000000",
+          "streams": [
+            {
+              "index": 0,
+              "codec_type": "video",
+              "codec_name": "h264",
+              "codec_tag_string": "[0][0][0][0]",
+              "width": 160,
+              "height": 120,
+              "start_time": "0.000000",
+              "nb_read_frames": "90"
+            },
+            {
+              "index": 1,
+              "codec_type": "audio",
+              "codec_name": "aac",
+              "codec_tag_string": "[0][0][0][0]",
+              "start_time": "0.014000",
+              "nb_read_frames": "258"
+            }
+          ],
+          "decode_exit": 0,
+          "decode_ok": true,
+          "decode_elapsed_ms": 64.25,
+          "decode_stderr": "",
+          "video_frames": 90,
+          "audio_frames": 258,
+          "bytes": 215154,
+          "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-name-timestamp-parts\\out\\loom_20261228_185557_part001.flv",
+          "name": "loom_20261228_185557_part001.flv"
+        },
+        {
+          "probe_exit": 0,
+          "probe_ok": true,
+          "probe_elapsed_ms": 53.76,
+          "probe_stderr": "",
+          "format_name": "flv",
+          "format_duration": "6.000000",
+          "format_size": "214581",
+          "format_start_time": "0.000000",
+          "streams": [
+            {
+              "index": 0,
+              "codec_type": "video",
+              "codec_name": "h264",
+              "codec_tag_string": "[0][0][0][0]",
+              "width": 160,
+              "height": 120,
+              "start_time": "0.000000",
+              "nb_read_frames": "90"
+            },
+            {
+              "index": 1,
+              "codec_type": "audio",
+              "codec_name": "aac",
+              "codec_tag_string": "[0][0][0][0]",
+              "start_time": "0.005000",
+              "nb_read_frames": "259"
+            }
+          ],
+          "decode_exit": 0,
+          "decode_ok": true,
+          "decode_elapsed_ms": 64.7,
+          "decode_stderr": "",
+          "video_frames": 90,
+          "audio_frames": 259,
+          "bytes": 214581,
+          "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-name-timestamp-parts\\out\\loom_20261228_185557_part002.flv",
+          "name": "loom_20261228_185557_part002.flv"
+        },
+        {
+          "probe_exit": 0,
+          "probe_ok": true,
+          "probe_elapsed_ms": 54.22,
+          "probe_stderr": "",
+          "format_name": "flv",
+          "format_duration": "2.000000",
+          "format_size": "75744",
+          "format_start_time": "0.000000",
+          "streams": [
+            {
+              "index": 0,
+              "codec_type": "video",
+              "codec_name": "h264",
+              "codec_tag_string": "[0][0][0][0]",
+              "width": 160,
+              "height": 120,
+              "start_time": "0.000000",
+              "nb_read_frames": "30"
+            },
+            {
+              "index": 1,
+              "codec_type": "audio",
+              "codec_name": "aac",
+              "codec_tag_string": "[0][0][0][0]",
+              "start_time": "0.019000",
+              "nb_read_frames": "86"
+            }
+          ],
+          "decode_exit": 0,
+          "decode_ok": true,
+          "decode_elapsed_ms": 63.39,
+          "decode_stderr": "",
+          "video_frames": 30,
+          "audio_frames": 86,
+          "bytes": 75744,
+          "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-name-timestamp-parts\\out\\loom_20261228_185557_part003.flv",
+          "name": "loom_20261228_185557_part003.flv"
+        }
+      ],
+      "output_names": [
+        "loom_20261228_185557_part000.flv",
+        "loom_20261228_185557_part001.flv",
+        "loom_20261228_185557_part002.flv",
+        "loom_20261228_185557_part003.flv"
+      ],
+      "output_count": 4,
+      "name_regex_ok": true,
+      "expected_count": 4,
+      "count_ok": true,
+      "log_opened_paths": [
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-name-timestamp-parts\\out\\loom_20261228_185557_part000.flv",
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-name-timestamp-parts\\out\\loom_20261228_185557_part001.flv",
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-name-timestamp-parts\\out\\loom_20261228_185557_part002.flv",
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-name-timestamp-parts\\out\\loom_20261228_185557_part003.flv"
+      ],
+      "log_closed_paths": [
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-name-timestamp-parts\\out\\loom_20261228_185557_part000.flv tags=353 duration_secs=6.023",
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-name-timestamp-parts\\out\\loom_20261228_185557_part001.flv tags=351 duration_secs=6.0",
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-name-timestamp-parts\\out\\loom_20261228_185557_part002.flv tags=352 duration_secs=6.0",
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-name-timestamp-parts\\out\\loom_20261228_185557_part003.flv tags=120 duration_secs=2.0"
+      ],
+      "log_files_created": 4,
+      "log_paths_match_outputs": true,
+      "hls_detected_type": null,
+      "pipeline_config": "PipelineConfig { max_file_size: unlimited, max_duration: 5.00s, channel_size: 64 }",
+      "workdir_log_files": [],
+      "requests": [
+        {
+          "time": "2026-12-28T18:55:57+0800",
+          "method": "GET",
+          "path": "/h264_aac_20s.flv",
+          "client": "127.0.0.1",
+          "headers": {
+            "accept": "*/*",
+            "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36",
+            "accept-encoding": "gzip,deflate,br",
+            "host": "127.0.0.1:60337"
+          }
+        }
+      ],
+      "requests_with_auth": [],
+      "stderr_tail": "",
+      "stdout_tail": "cuments\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-name-timestamp-parts\\out\\loom_20261228_185557_part003.flv: FLV Statistics:\n  File size: 75744 bytes\n  Duration: 2s\n  Media:\n    Has video: true\n    Video codec: Legacy(Avc)\n    Resolution: 160x120\n    Frame rate: 16.55 fps\n    Video data rate: 269.14 kbps\n    Has audio: true\n    Audio codec: Legacy(Aac)\n    Sample rate: 44100 Hz\n    Sample size: 16 bits\n    Stereo: false\n    Audio data rate: 32.97 kbps\n  Tags:\n    Total tags: 120\n    Audio tags: 87\n    Video tags: 32\n    Script tags: 1\n  Sizes:\n    Tags size: 73931 bytes\n    Audio tags size: 9515 bytes\n    Video tags size: 65512 bytes\n    Audio data size: 8210 bytes\n    Video data size: 65032 bytes\n  Timestamps:\n    Last timestamp: 1992ms\n    Last audio timestamp: 1992ms\n    Last video timestamp: 1933ms\n  Keyframes: 1\n    First: 0.00s @ position 798\n index=1 input=http://127.0.0.1:60337/[redacted]\n INFO process_input:writer_processing: flv_fix::writer_task: Closed segment path=D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-name-timestamp-parts\\out\\loom_20261228_185557_part003.flv tags=120 duration_secs=2.0 index=1 input=http://127.0.0.1:60337/[redacted]\n INFO process_input: mesio::processor::flv: FLV processing complete url=http://127.0.0.1:60337/[redacted] duration=8.6106ms tags_written=1179 files_created=4 output_mode=file index=1 input=http://127.0.0.1:60337/[redacted]\n",
+      "all_outputs_probe_ok": true,
+      "all_outputs_decode_ok": true,
+      "sum_video_frames": 300,
+      "sum_audio_frames": 863
+    },
+    {
+      "id": "http-audio-only-flv",
+      "notes": "Audio-only FLV input; no video stream expected.",
+      "input": "http://127.0.0.1:60337/audio_only_20s.flv",
+      "options": [
+        "--fix",
+        "--disable-log-file",
+        "--no-proxy",
+        "--name",
+        "audio_%i"
+      ],
+      "output_dir": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-audio-only-flv\\out",
+      "workdir": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-audio-only-flv\\work",
+      "command": [
+        "D:\\Documents\\deepseek-harness\\default-workspace\\.dev-toolchains\\mesio\\mesio.exe",
+        "--fix",
+        "--disable-log-file",
+        "--no-proxy",
+        "--name",
+        "audio_%i",
+        "-o",
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-audio-only-flv\\out",
+        "http://127.0.0.1:60337/audio_only_20s.flv"
+      ],
+      "exit": 0,
+      "timed_out": false,
+      "elapsed_ms": 152.56,
+      "expect_success": true,
+      "stdout_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-audio-only-flv\\stdout.log",
+      "stderr_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-audio-only-flv\\stderr.log",
+      "outputs": [
+        {
+          "probe_exit": 0,
+          "probe_ok": true,
+          "probe_elapsed_ms": 49.42,
+          "probe_stderr": "",
+          "format_name": "flv",
+          "format_duration": "20.038000",
+          "format_size": "96945",
+          "format_start_time": "0.000000",
+          "streams": [
+            {
+              "index": 0,
+              "codec_type": "audio",
+              "codec_name": "aac",
+              "codec_tag_string": "[0][0][0][0]",
+              "start_time": "0.000000",
+              "nb_read_frames": "863"
+            }
+          ],
+          "decode_exit": 0,
+          "decode_ok": true,
+          "decode_elapsed_ms": 53.96,
+          "decode_stderr": "",
+          "video_frames": null,
+          "audio_frames": 863,
+          "bytes": 96945,
+          "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-audio-only-flv\\out\\audio_000.flv",
+          "name": "audio_000.flv"
+        }
+      ],
+      "output_names": [
+        "audio_000.flv"
+      ],
+      "output_count": 1,
+      "name_regex_ok": true,
+      "expected_count": 1,
+      "count_ok": true,
+      "log_opened_paths": [
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-audio-only-flv\\out\\audio_000.flv"
+      ],
+      "log_closed_paths": [
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-audio-only-flv\\out\\audio_000.flv tags=865 duration_secs=20.038"
+      ],
+      "log_files_created": 1,
+      "log_paths_match_outputs": true,
+      "hls_detected_type": null,
+      "pipeline_config": "PipelineConfig { max_file_size: unlimited, max_duration: unlimited, channel_size: 64 }",
+      "workdir_log_files": [],
+      "requests": [
+        {
+          "time": "2026-12-28T18:55:58+0800",
+          "method": "GET",
+          "path": "/audio_only_20s.flv",
+          "client": "127.0.0.1",
+          "headers": {
+            "accept": "*/*",
+            "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36",
+            "accept-encoding": "gzip,deflate,br",
+            "host": "127.0.0.1:60337"
+          }
+        }
+      ],
+      "requests_with_auth": [],
+      "stderr_tail": "",
+      "stdout_tail": "tors::timing_repair: DefaultStreamer TimingRepair complete: Processed 865 tags, applied 0 corrections, detected 0 rebounds and 0 discontinuities\n INFO flv_fix::operators::script_filler: DefaultStreamer Script modification operator finished.\n INFO process_input:writer_processing: flv_fix::writer_task: Path : D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-audio-only-flv\\out\\audio_000.flv: FLV Statistics:\n  File size: 96945 bytes\n  Duration: 20.038s\n  Media:\n    Has video: false\n    Has audio: true\n    Audio codec: Legacy(Aac)\n    Sample rate: 44100 Hz\n    Sample size: 16 bits\n    Stereo: false\n    Audio data rate: 33.23 kbps\n  Tags:\n    Total tags: 865\n    Audio tags: 864\n    Script tags: 1\n  Sizes:\n    Tags size: 83957 bytes\n    Audio tags size: 96086 bytes\n    Audio data size: 83126 bytes\n  Timestamps:\n    Last timestamp: 20015ms\n    Last audio timestamp: 20015ms\n index=1 input=http://127.0.0.1:60337/[redacted]\n INFO process_input:writer_processing: flv_fix::writer_task: Closed segment path=D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\http-audio-only-flv\\out\\audio_000.flv tags=865 duration_secs=20.038 index=1 input=http://127.0.0.1:60337/[redacted]\n INFO process_input: mesio::processor::flv: FLV processing complete url=http://127.0.0.1:60337/[redacted] duration=2.0755ms tags_written=865 files_created=1 output_mode=file index=1 input=http://127.0.0.1:60337/[redacted]\n",
+      "all_outputs_probe_ok": true,
+      "all_outputs_decode_ok": true,
+      "sum_video_frames": 0,
+      "sum_audio_frames": 863
+    },
+    {
+      "id": "repair-local-clean",
+      "notes": "mesio --fix -o <dir> <input.flv> on a clean file.",
+      "input": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\fixtures\\h264_aac_20s.flv",
+      "options": [
+        "--fix",
+        "--disable-log-file",
+        "--no-proxy"
+      ],
+      "output_dir": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\repair-local-clean\\out",
+      "workdir": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\repair-local-clean\\work",
+      "command": [
+        "D:\\Documents\\deepseek-harness\\default-workspace\\.dev-toolchains\\mesio\\mesio.exe",
+        "--fix",
+        "--disable-log-file",
+        "--no-proxy",
+        "-o",
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\repair-local-clean\\out",
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\fixtures\\h264_aac_20s.flv"
+      ],
+      "exit": 0,
+      "timed_out": false,
+      "elapsed_ms": 146.73,
+      "expect_success": true,
+      "stdout_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\repair-local-clean\\stdout.log",
+      "stderr_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\repair-local-clean\\stderr.log",
+      "outputs": [
+        {
+          "probe_exit": 0,
+          "probe_ok": true,
+          "probe_elapsed_ms": 80.58,
+          "probe_stderr": "",
+          "format_name": "flv",
+          "format_duration": "20.023000",
+          "format_size": "835718",
+          "format_start_time": "0.000000",
+          "streams": [
+            {
+              "index": 0,
+              "codec_type": "video",
+              "codec_name": "h264",
+              "codec_tag_string": "[0][0][0][0]",
+              "width": 160,
+              "height": 120,
+              "start_time": "0.023000",
+              "nb_read_frames": "300"
+            },
+            {
+              "index": 1,
+              "codec_type": "audio",
+              "codec_name": "aac",
+              "codec_tag_string": "[0][0][0][0]",
+              "start_time": "0.000000",
+              "nb_read_frames": "863"
+            }
+          ],
+          "decode_exit": 0,
+          "decode_ok": true,
+          "decode_elapsed_ms": 77.04,
+          "decode_stderr": "",
+          "video_frames": 300,
+          "audio_frames": 863,
+          "bytes": 835718,
+          "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\repair-local-clean\\out\\h264_aac_20s_p000.flv",
+          "name": "h264_aac_20s_p000.flv"
+        }
+      ],
+      "output_names": [
+        "h264_aac_20s_p000.flv"
+      ],
+      "output_count": 1,
+      "name_regex_ok": true,
+      "expected_count": 1,
+      "count_ok": true,
+      "log_opened_paths": [
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\repair-local-clean\\out\\h264_aac_20s_p000.flv"
+      ],
+      "log_closed_paths": [
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\repair-local-clean\\out\\h264_aac_20s_p000.flv tags=1167 duration_secs=20.023"
+      ],
+      "log_files_created": 1,
+      "log_paths_match_outputs": true,
+      "hls_detected_type": null,
+      "pipeline_config": "PipelineConfig { max_file_size: unlimited, max_duration: unlimited, channel_size: 64 }",
+      "workdir_log_files": [],
+      "requests": [],
+      "requests_with_auth": [],
+      "stderr_tail": "",
+      "stdout_tail": "size: 16 bits\n    Stereo: false\n    Audio data rate: 33.23 kbps\n  Tags:\n    Total tags: 1167\n    Audio tags: 864\n    Video tags: 302\n    Script tags: 1\n  Sizes:\n    Tags size: 818200 bytes\n    Audio tags size: 96086 bytes\n    Video tags size: 619593 bytes\n    Audio data size: 83126 bytes\n    Video data size: 615063 bytes\n  Timestamps:\n    Last timestamp: 20015ms\n    Last audio timestamp: 20015ms\n    Last video timestamp: 19956ms\n  Keyframes: 10\n    First: 0.02s @ position 120290\n    Last: 18.02s @ position 760772\n    Keyframe intervals: 2.00s avg, 2.00s min, 2.00s max\n index=1 input=D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\fixtures\\h264_aac_20s.flv\n INFO process_input:flv_pipeline:writer_processing: flv_fix::writer_task: Closed segment path=D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\repair-local-clean\\out\\h264_aac_20s_p000.flv tags=1167 duration_secs=20.023 index=1 input=D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\fixtures\\h264_aac_20s.flv\n INFO process_input: mesio::processor::flv: Processing complete path=D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\fixtures\\h264_aac_20s.flv input_size=699.22 KB duration=3.984ms tags_written=1167 files_created=1 processing_enabled=true index=1 input=D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\fixtures\\h264_aac_20s.flv\n",
+      "all_outputs_probe_ok": true,
+      "all_outputs_decode_ok": true,
+      "sum_video_frames": 300,
+      "sum_audio_frames": 863
+    },
+    {
+      "id": "repair-local-name-ignored",
+      "notes": "Local-file repair ignores --name and uses <input stem>_pNNN.",
+      "input": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\fixtures\\h264_aac_20s.flv",
+      "options": [
+        "--fix",
+        "--disable-log-file",
+        "--no-proxy",
+        "--name",
+        "rep_%i"
+      ],
+      "output_dir": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\repair-local-name-ignored\\out",
+      "workdir": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\repair-local-name-ignored\\work",
+      "command": [
+        "D:\\Documents\\deepseek-harness\\default-workspace\\.dev-toolchains\\mesio\\mesio.exe",
+        "--fix",
+        "--disable-log-file",
+        "--no-proxy",
+        "--name",
+        "rep_%i",
+        "-o",
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\repair-local-name-ignored\\out",
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\fixtures\\h264_aac_20s.flv"
+      ],
+      "exit": 0,
+      "timed_out": false,
+      "elapsed_ms": 156.77,
+      "expect_success": true,
+      "stdout_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\repair-local-name-ignored\\stdout.log",
+      "stderr_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\repair-local-name-ignored\\stderr.log",
+      "outputs": [
+        {
+          "probe_exit": 0,
+          "probe_ok": true,
+          "probe_elapsed_ms": 71.16,
+          "probe_stderr": "",
+          "format_name": "flv",
+          "format_duration": "20.023000",
+          "format_size": "835718",
+          "format_start_time": "0.000000",
+          "streams": [
+            {
+              "index": 0,
+              "codec_type": "video",
+              "codec_name": "h264",
+              "codec_tag_string": "[0][0][0][0]",
+              "width": 160,
+              "height": 120,
+              "start_time": "0.023000",
+              "nb_read_frames": "300"
+            },
+            {
+              "index": 1,
+              "codec_type": "audio",
+              "codec_name": "aac",
+              "codec_tag_string": "[0][0][0][0]",
+              "start_time": "0.000000",
+              "nb_read_frames": "863"
+            }
+          ],
+          "decode_exit": 0,
+          "decode_ok": true,
+          "decode_elapsed_ms": 73.24,
+          "decode_stderr": "",
+          "video_frames": 300,
+          "audio_frames": 863,
+          "bytes": 835718,
+          "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\repair-local-name-ignored\\out\\h264_aac_20s_p000.flv",
+          "name": "h264_aac_20s_p000.flv"
+        }
+      ],
+      "output_names": [
+        "h264_aac_20s_p000.flv"
+      ],
+      "output_count": 1,
+      "name_regex_ok": true,
+      "expected_count": 1,
+      "count_ok": true,
+      "log_opened_paths": [
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\repair-local-name-ignored\\out\\h264_aac_20s_p000.flv"
+      ],
+      "log_closed_paths": [
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\repair-local-name-ignored\\out\\h264_aac_20s_p000.flv tags=1167 duration_secs=20.023"
+      ],
+      "log_files_created": 1,
+      "log_paths_match_outputs": true,
+      "hls_detected_type": null,
+      "pipeline_config": "PipelineConfig { max_file_size: unlimited, max_duration: unlimited, channel_size: 64 }",
+      "workdir_log_files": [],
+      "requests": [],
+      "requests_with_auth": [],
+      "stderr_tail": "",
+      "stdout_tail": " bits\n    Stereo: false\n    Audio data rate: 33.23 kbps\n  Tags:\n    Total tags: 1167\n    Audio tags: 864\n    Video tags: 302\n    Script tags: 1\n  Sizes:\n    Tags size: 818200 bytes\n    Audio tags size: 96086 bytes\n    Video tags size: 619593 bytes\n    Audio data size: 83126 bytes\n    Video data size: 615063 bytes\n  Timestamps:\n    Last timestamp: 20015ms\n    Last audio timestamp: 20015ms\n    Last video timestamp: 19956ms\n  Keyframes: 10\n    First: 0.02s @ position 120290\n    Last: 18.02s @ position 760772\n    Keyframe intervals: 2.00s avg, 2.00s min, 2.00s max\n index=1 input=D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\fixtures\\h264_aac_20s.flv\n INFO process_input:flv_pipeline:writer_processing: flv_fix::writer_task: Closed segment path=D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\repair-local-name-ignored\\out\\h264_aac_20s_p000.flv tags=1167 duration_secs=20.023 index=1 input=D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\fixtures\\h264_aac_20s.flv\n INFO process_input: mesio::processor::flv: Processing complete path=D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\fixtures\\h264_aac_20s.flv input_size=699.22 KB duration=4.5545ms tags_written=1167 files_created=1 processing_enabled=true index=1 input=D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\fixtures\\h264_aac_20s.flv\n",
+      "all_outputs_probe_ok": true,
+      "all_outputs_decode_ok": true,
+      "sum_video_frames": 300,
+      "sum_audio_frames": 863
+    },
+    {
+      "id": "repair-local-truncated",
+      "notes": "Truncated FLV tail: repair recovers a shorter valid file.",
+      "input": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\fixtures\\h264_aac_20s_truncated.flv",
+      "options": [
+        "--fix",
+        "--disable-log-file",
+        "--no-proxy"
+      ],
+      "output_dir": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\repair-local-truncated\\out",
+      "workdir": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\repair-local-truncated\\work",
+      "command": [
+        "D:\\Documents\\deepseek-harness\\default-workspace\\.dev-toolchains\\mesio\\mesio.exe",
+        "--fix",
+        "--disable-log-file",
+        "--no-proxy",
+        "-o",
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\repair-local-truncated\\out",
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\fixtures\\h264_aac_20s_truncated.flv"
+      ],
+      "exit": 0,
+      "timed_out": false,
+      "elapsed_ms": 151.23,
+      "expect_success": true,
+      "stdout_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\repair-local-truncated\\stdout.log",
+      "stderr_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\repair-local-truncated\\stderr.log",
+      "outputs": [
+        {
+          "probe_exit": 0,
+          "probe_ok": true,
+          "probe_elapsed_ms": 69.44,
+          "probe_stderr": "",
+          "format_name": "flv",
+          "format_duration": "16.757000",
+          "format_size": "718017",
+          "format_start_time": "0.000000",
+          "streams": [
+            {
+              "index": 0,
+              "codec_type": "video",
+              "codec_name": "h264",
+              "codec_tag_string": "[0][0][0][0]",
+              "width": 160,
+              "height": 120,
+              "start_time": "0.023000",
+              "nb_read_frames": "251"
+            },
+            {
+              "index": 1,
+              "codec_type": "audio",
+              "codec_name": "aac",
+              "codec_tag_string": "[0][0][0][0]",
+              "start_time": "0.000000",
+              "nb_read_frames": "722"
+            }
+          ],
+          "decode_exit": 0,
+          "decode_ok": true,
+          "decode_elapsed_ms": 72.03,
+          "decode_stderr": "",
+          "video_frames": 251,
+          "audio_frames": 722,
+          "bytes": 718017,
+          "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\repair-local-truncated\\out\\h264_aac_20s_truncated_p000.flv",
+          "name": "h264_aac_20s_truncated_p000.flv"
+        }
+      ],
+      "output_names": [
+        "h264_aac_20s_truncated_p000.flv"
+      ],
+      "output_count": 1,
+      "name_regex_ok": true,
+      "expected_count": 1,
+      "count_ok": true,
+      "log_opened_paths": [
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\repair-local-truncated\\out\\h264_aac_20s_truncated_p000.flv"
+      ],
+      "log_closed_paths": [
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\repair-local-truncated\\out\\h264_aac_20s_truncated_p000.flv tags=976 duration_secs=16.757"
+      ],
+      "log_files_created": 1,
+      "log_paths_match_outputs": true,
+      "hls_detected_type": null,
+      "pipeline_config": "PipelineConfig { max_file_size: unlimited, max_duration: unlimited, channel_size: 64 }",
+      "workdir_log_files": [],
+      "requests": [],
+      "requests_with_auth": [],
+      "stderr_tail": "",
+      "stdout_tail": ": 33.27 kbps\n  Tags:\n    Total tags: 976\n    Audio tags: 723\n    Video tags: 252\n    Script tags: 1\n  Sizes:\n    Tags size: 703364 bytes\n    Audio tags size: 80476 bytes\n    Video tags size: 517502 bytes\n    Audio data size: 69631 bytes\n    Video data size: 513722 bytes\n  Timestamps:\n    Last timestamp: 16741ms\n    Last audio timestamp: 16741ms\n    Last video timestamp: 16690ms\n  Keyframes: 9\n    First: 0.02s @ position 120290\n    Last: 16.02s @ position 689456\n    Keyframe intervals: 2.00s avg, 2.00s min, 2.00s max\n index=1 input=D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\fixtures\\h264_aac_20s_truncated.flv\n INFO process_input:flv_pipeline:writer_processing: flv_fix::writer_task: Closed segment path=D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\repair-local-truncated\\out\\h264_aac_20s_truncated_p000.flv tags=976 duration_secs=16.757 index=1 input=D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\fixtures\\h264_aac_20s_truncated.flv\n INFO process_input: mesio::processor::flv: Processing complete path=D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\fixtures\\h264_aac_20s_truncated.flv input_size=585.94 KB duration=3.8484ms tags_written=976 files_created=1 processing_enabled=true index=1 input=D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\fixtures\\h264_aac_20s_truncated.flv\n",
+      "all_outputs_probe_ok": true,
+      "all_outputs_decode_ok": true,
+      "sum_video_frames": 251,
+      "sum_audio_frames": 722
+    },
+    {
+      "id": "repair-local-hevc-enhanced-flv",
+      "notes": "Enhanced-FLV HEVC input produced by FFmpeg n7.1.1; repair support check.",
+      "input": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\fixtures\\hevc_aac_4s.flv",
+      "options": [
+        "--fix",
+        "--disable-log-file",
+        "--no-proxy"
+      ],
+      "output_dir": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\repair-local-hevc-enhanced-flv\\out",
+      "workdir": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\repair-local-hevc-enhanced-flv\\work",
+      "command": [
+        "D:\\Documents\\deepseek-harness\\default-workspace\\.dev-toolchains\\mesio\\mesio.exe",
+        "--fix",
+        "--disable-log-file",
+        "--no-proxy",
+        "-o",
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\repair-local-hevc-enhanced-flv\\out",
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\fixtures\\hevc_aac_4s.flv"
+      ],
+      "exit": 0,
+      "timed_out": false,
+      "elapsed_ms": 148.55,
+      "expect_success": true,
+      "stdout_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\repair-local-hevc-enhanced-flv\\stdout.log",
+      "stderr_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\repair-local-hevc-enhanced-flv\\stderr.log",
+      "outputs": [
+        {
+          "probe_exit": 0,
+          "probe_ok": true,
+          "probe_elapsed_ms": 63.22,
+          "probe_stderr": "",
+          "format_name": "flv",
+          "format_duration": "4.040000",
+          "format_size": "207977",
+          "format_start_time": "0.110000",
+          "streams": [
+            {
+              "index": 0,
+              "codec_type": "video",
+              "codec_name": "hevc",
+              "codec_tag_string": "[0][0][0][0]",
+              "width": 160,
+              "height": 120,
+              "start_time": "0.133000",
+              "nb_read_frames": "60"
+            },
+            {
+              "index": 1,
+              "codec_type": "audio",
+              "codec_name": "aac",
+              "codec_tag_string": "[0][0][0][0]",
+              "start_time": "0.110000",
+              "nb_read_frames": "174"
+            }
+          ],
+          "decode_exit": 0,
+          "decode_ok": true,
+          "decode_elapsed_ms": 64.97,
+          "decode_stderr": "",
+          "video_frames": 60,
+          "audio_frames": 174,
+          "bytes": 207977,
+          "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\repair-local-hevc-enhanced-flv\\out\\hevc_aac_4s_p000.flv",
+          "name": "hevc_aac_4s_p000.flv"
+        }
+      ],
+      "output_names": [
+        "hevc_aac_4s_p000.flv"
+      ],
+      "output_count": 1,
+      "name_regex_ok": true,
+      "expected_count": 1,
+      "count_ok": true,
+      "log_opened_paths": [
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\repair-local-hevc-enhanced-flv\\out\\hevc_aac_4s_p000.flv"
+      ],
+      "log_closed_paths": [
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\repair-local-hevc-enhanced-flv\\out\\hevc_aac_4s_p000.flv tags=238 duration_secs=4.04"
+      ],
+      "log_files_created": 1,
+      "log_paths_match_outputs": true,
+      "hls_detected_type": null,
+      "pipeline_config": "PipelineConfig { max_file_size: unlimited, max_duration: unlimited, channel_size: 64 }",
+      "workdir_log_files": [],
+      "requests": [],
+      "requests_with_auth": [],
+      "stderr_tail": "",
+      "stdout_tail": "Audio codec: Legacy(Aac)\n    Sample rate: 44100 Hz\n    Sample size: 16 bits\n    Stereo: false\n    Audio data rate: 32.35 kbps\n  Tags:\n    Total tags: 238\n    Audio tags: 175\n    Video tags: 62\n    Script tags: 1\n  Sizes:\n    Tags size: 204394 bytes\n    Audio tags size: 19313 bytes\n    Video tags size: 68550 bytes\n    Audio data size: 16688 bytes\n    Video data size: 67620 bytes\n  Timestamps:\n    Last timestamp: 4127ms\n    Last audio timestamp: 4127ms\n    Last video timestamp: 3933ms\n  Keyframes: 2\n    First: 0.00s @ position 122675\n    Last: 1.93s @ position 160504\n index=1 input=D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\fixtures\\hevc_aac_4s.flv\n INFO process_input:flv_pipeline:writer_processing: flv_fix::writer_task: Closed segment path=D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\repair-local-hevc-enhanced-flv\\out\\hevc_aac_4s_p000.flv tags=238 duration_secs=4.04 index=1 input=D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\fixtures\\hevc_aac_4s.flv\n INFO process_input: mesio::processor::flv: Processing complete path=D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\fixtures\\hevc_aac_4s.flv input_size=86.19 KB duration=2.8354ms tags_written=238 files_created=1 processing_enabled=true index=1 input=D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\fixtures\\hevc_aac_4s.flv\n",
+      "all_outputs_probe_ok": true,
+      "all_outputs_decode_ok": true,
+      "sum_video_frames": 60,
+      "sum_audio_frames": 174
+    },
+    {
+      "id": "repair-local-av1-enhanced-flv",
+      "notes": "Enhanced-FLV AV1 input produced by FFmpeg n7.1.1; repair support check.",
+      "input": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\fixtures\\av1_aac_4s.flv",
+      "options": [
+        "--fix",
+        "--disable-log-file",
+        "--no-proxy"
+      ],
+      "output_dir": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\repair-local-av1-enhanced-flv\\out",
+      "workdir": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\repair-local-av1-enhanced-flv\\work",
+      "command": [
+        "D:\\Documents\\deepseek-harness\\default-workspace\\.dev-toolchains\\mesio\\mesio.exe",
+        "--fix",
+        "--disable-log-file",
+        "--no-proxy",
+        "-o",
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\repair-local-av1-enhanced-flv\\out",
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\fixtures\\av1_aac_4s.flv"
+      ],
+      "exit": 0,
+      "timed_out": false,
+      "elapsed_ms": 152.06,
+      "expect_success": true,
+      "stdout_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\repair-local-av1-enhanced-flv\\stdout.log",
+      "stderr_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\repair-local-av1-enhanced-flv\\stderr.log",
+      "outputs": [
+        {
+          "probe_exit": 0,
+          "probe_ok": true,
+          "probe_elapsed_ms": 58.61,
+          "probe_stderr": "",
+          "format_name": "flv",
+          "format_duration": "4.022999",
+          "format_size": "166058",
+          "format_start_time": "0.000000",
+          "streams": [
+            {
+              "index": 0,
+              "codec_type": "video",
+              "codec_name": "av1",
+              "codec_tag_string": "[0][0][0][0]",
+              "width": 160,
+              "height": 120,
+              "start_time": "0.023000",
+              "nb_read_frames": "60"
+            },
+            {
+              "index": 1,
+              "codec_type": "audio",
+              "codec_name": "aac",
+              "codec_tag_string": "[0][0][0][0]",
+              "start_time": "0.000000",
+              "nb_read_frames": "174"
+            }
+          ],
+          "decode_exit": 0,
+          "decode_ok": true,
+          "decode_elapsed_ms": 62.86,
+          "decode_stderr": "",
+          "video_frames": 60,
+          "audio_frames": 174,
+          "bytes": 166058,
+          "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\repair-local-av1-enhanced-flv\\out\\av1_aac_4s_p000.flv",
+          "name": "av1_aac_4s_p000.flv"
+        }
+      ],
+      "output_names": [
+        "av1_aac_4s_p000.flv"
+      ],
+      "output_count": 1,
+      "name_regex_ok": true,
+      "expected_count": 1,
+      "count_ok": true,
+      "log_opened_paths": [
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\repair-local-av1-enhanced-flv\\out\\av1_aac_4s_p000.flv"
+      ],
+      "log_closed_paths": [
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\repair-local-av1-enhanced-flv\\out\\av1_aac_4s_p000.flv tags=238 duration_secs=4.023"
+      ],
+      "log_files_created": 1,
+      "log_paths_match_outputs": true,
+      "hls_detected_type": null,
+      "pipeline_config": "PipelineConfig { max_file_size: unlimited, max_duration: unlimited, channel_size: 64 }",
+      "workdir_log_files": [],
+      "requests": [],
+      "requests_with_auth": [],
+      "stderr_tail": "",
+      "stdout_tail": "\n    Audio codec: Legacy(Aac)\n    Sample rate: 44100 Hz\n    Sample size: 16 bits\n    Stereo: false\n    Audio data rate: 33.23 kbps\n  Tags:\n    Total tags: 238\n    Audio tags: 175\n    Video tags: 62\n    Script tags: 1\n  Sizes:\n    Tags size: 162475 bytes\n    Audio tags size: 19313 bytes\n    Video tags size: 26627 bytes\n    Audio data size: 16688 bytes\n    Video data size: 25697 bytes\n  Timestamps:\n    Last timestamp: 4017ms\n    Last audio timestamp: 4017ms\n    Last video timestamp: 3956ms\n  Keyframes: 2\n    First: 0.02s @ position 120399\n    Last: 2.02s @ position 142480\n index=1 input=D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\fixtures\\av1_aac_4s.flv\n INFO process_input:flv_pipeline:writer_processing: flv_fix::writer_task: Closed segment path=D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\repair-local-av1-enhanced-flv\\out\\av1_aac_4s_p000.flv tags=238 duration_secs=4.023 index=1 input=D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\fixtures\\av1_aac_4s.flv\n INFO process_input: mesio::processor::flv: Processing complete path=D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\fixtures\\av1_aac_4s.flv input_size=45.25 KB duration=2.8858ms tags_written=238 files_created=1 processing_enabled=true index=1 input=D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\fixtures\\av1_aac_4s.flv\n",
+      "all_outputs_probe_ok": true,
+      "all_outputs_decode_ok": true,
+      "sum_video_frames": 60,
+      "sum_audio_frames": 174
+    },
+    {
+      "id": "repair-local-default-output-dir",
+      "notes": "No -o: output goes to ./fix relative to the working directory.",
+      "input": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\fixtures\\h264_aac_20s.flv",
+      "options": [
+        "--fix",
+        "--disable-log-file",
+        "--no-proxy"
+      ],
+      "output_dir": null,
+      "workdir": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\repair-local-default-output-dir\\work",
+      "command": [
+        "D:\\Documents\\deepseek-harness\\default-workspace\\.dev-toolchains\\mesio\\mesio.exe",
+        "--fix",
+        "--disable-log-file",
+        "--no-proxy",
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\fixtures\\h264_aac_20s.flv"
+      ],
+      "exit": 0,
+      "timed_out": false,
+      "elapsed_ms": 147.7,
+      "expect_success": true,
+      "stdout_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\repair-local-default-output-dir\\stdout.log",
+      "stderr_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\repair-local-default-output-dir\\stderr.log",
+      "outputs": [
+        {
+          "probe_exit": 0,
+          "probe_ok": true,
+          "probe_elapsed_ms": 64.62,
+          "probe_stderr": "",
+          "format_name": "flv",
+          "format_duration": "20.023000",
+          "format_size": "835718",
+          "format_start_time": "0.000000",
+          "streams": [
+            {
+              "index": 0,
+              "codec_type": "video",
+              "codec_name": "h264",
+              "codec_tag_string": "[0][0][0][0]",
+              "width": 160,
+              "height": 120,
+              "start_time": "0.023000",
+              "nb_read_frames": "300"
+            },
+            {
+              "index": 1,
+              "codec_type": "audio",
+              "codec_name": "aac",
+              "codec_tag_string": "[0][0][0][0]",
+              "start_time": "0.000000",
+              "nb_read_frames": "863"
+            }
+          ],
+          "decode_exit": 0,
+          "decode_ok": true,
+          "decode_elapsed_ms": 69.57,
+          "decode_stderr": "",
+          "video_frames": 300,
+          "audio_frames": 863,
+          "bytes": 835718,
+          "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\repair-local-default-output-dir\\work\\fix\\h264_aac_20s_p000.flv",
+          "name": "h264_aac_20s_p000.flv"
+        }
+      ],
+      "output_names": [
+        "h264_aac_20s_p000.flv"
+      ],
+      "output_count": 1,
+      "name_regex_ok": true,
+      "expected_count": 1,
+      "count_ok": true,
+      "log_opened_paths": [
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\repair-local-default-output-dir\\work\\fix\\h264_aac_20s_p000.flv"
+      ],
+      "log_closed_paths": [
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\repair-local-default-output-dir\\work\\fix\\h264_aac_20s_p000.flv tags=1167 duration_secs=20.023"
+      ],
+      "log_files_created": 1,
+      "log_paths_match_outputs": true,
+      "hls_detected_type": null,
+      "pipeline_config": "PipelineConfig { max_file_size: unlimited, max_duration: unlimited, channel_size: 64 }",
+      "workdir_log_files": [],
+      "requests": [],
+      "requests_with_auth": [],
+      "stderr_tail": "",
+      "stdout_tail": "Video data rate: 246.57 kbps\n    Has audio: true\n    Audio codec: Legacy(Aac)\n    Sample rate: 44100 Hz\n    Sample size: 16 bits\n    Stereo: false\n    Audio data rate: 33.23 kbps\n  Tags:\n    Total tags: 1167\n    Audio tags: 864\n    Video tags: 302\n    Script tags: 1\n  Sizes:\n    Tags size: 818200 bytes\n    Audio tags size: 96086 bytes\n    Video tags size: 619593 bytes\n    Audio data size: 83126 bytes\n    Video data size: 615063 bytes\n  Timestamps:\n    Last timestamp: 20015ms\n    Last audio timestamp: 20015ms\n    Last video timestamp: 19956ms\n  Keyframes: 10\n    First: 0.02s @ position 120290\n    Last: 18.02s @ position 760772\n    Keyframe intervals: 2.00s avg, 2.00s min, 2.00s max\n index=1 input=D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\fixtures\\h264_aac_20s.flv\n INFO process_input:flv_pipeline:writer_processing: flv_fix::writer_task: Closed segment path=./fix\\h264_aac_20s_p000.flv tags=1167 duration_secs=20.023 index=1 input=D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\fixtures\\h264_aac_20s.flv\n INFO process_input: mesio::processor::flv: Processing complete path=D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\fixtures\\h264_aac_20s.flv input_size=699.22 KB duration=4.2585ms tags_written=1167 files_created=1 processing_enabled=true index=1 input=D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\fixtures\\h264_aac_20s.flv\n",
+      "all_outputs_probe_ok": true,
+      "all_outputs_decode_ok": true,
+      "sum_video_frames": 300,
+      "sum_audio_frames": 863
+    },
+    {
+      "id": "hls-ts-basic",
+      "notes": "HLS TS input auto-detected; output extension is .ts, not FLV.",
+      "input": "http://127.0.0.1:60337/hls_ts/index.m3u8",
+      "options": [
+        "--fix",
+        "--disable-log-file",
+        "--no-proxy",
+        "--name",
+        "hls_%i"
+      ],
+      "output_dir": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\hls-ts-basic\\out",
+      "workdir": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\hls-ts-basic\\work",
+      "command": [
+        "D:\\Documents\\deepseek-harness\\default-workspace\\.dev-toolchains\\mesio\\mesio.exe",
+        "--fix",
+        "--disable-log-file",
+        "--no-proxy",
+        "--name",
+        "hls_%i",
+        "-o",
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\hls-ts-basic\\out",
+        "http://127.0.0.1:60337/hls_ts/index.m3u8"
+      ],
+      "exit": 0,
+      "timed_out": false,
+      "elapsed_ms": 154.82,
+      "expect_success": true,
+      "stdout_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\hls-ts-basic\\stdout.log",
+      "stderr_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\hls-ts-basic\\stderr.log",
+      "outputs": [
+        {
+          "probe_exit": 0,
+          "probe_ok": true,
+          "probe_elapsed_ms": 74.49,
+          "probe_stderr": "",
+          "format_name": "mpegts",
+          "format_duration": "20.022667",
+          "format_size": "762340",
+          "format_start_time": "1.400000",
+          "streams": [
+            {
+              "index": 0,
+              "codec_type": "video",
+              "codec_name": "h264",
+              "codec_tag_string": "[27][0][0][0]",
+              "width": 160,
+              "height": 120,
+              "start_time": "1.423000",
+              "duration": "19.999667",
+              "nb_read_frames": "300"
+            },
+            {
+              "index": 1,
+              "codec_type": "audio",
+              "codec_name": "aac",
+              "codec_tag_string": "[15][0][0][0]",
+              "start_time": "1.400000",
+              "duration": "19.783189",
+              "nb_read_frames": "863"
+            }
+          ],
+          "decode_exit": 0,
+          "decode_ok": true,
+          "decode_elapsed_ms": 75.38,
+          "decode_stderr": "",
+          "video_frames": 300,
+          "audio_frames": 863,
+          "bytes": 762340,
+          "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\hls-ts-basic\\out\\hls_000.ts",
+          "name": "hls_000.ts"
+        }
+      ],
+      "output_names": [
+        "hls_000.ts"
+      ],
+      "output_count": 1,
+      "name_regex_ok": true,
+      "expected_count": 1,
+      "count_ok": true,
+      "log_opened_paths": [
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\hls-ts-basic\\out\\hls_000.ts"
+      ],
+      "log_closed_paths": [
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\hls-ts-basic\\out\\hls_000.ts items=6 duration_secs=19.96"
+      ],
+      "log_files_created": 1,
+      "log_paths_match_outputs": true,
+      "hls_detected_type": {
+        "type": "TS",
+        "extension": ".ts"
+      },
+      "pipeline_config": "PipelineConfig { max_file_size: unlimited, max_duration: unlimited, channel_size: 64 }",
+      "workdir_log_files": [],
+      "requests": [
+        {
+          "time": "2026-12-28T18:56:01+0800",
+          "method": "GET",
+          "path": "/hls_ts/index.m3u8",
+          "client": "127.0.0.1",
+          "headers": {
+            "accept": "*/*",
+            "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36",
+            "accept-encoding": "gzip,deflate,br",
+            "host": "127.0.0.1:60337"
+          }
+        },
+        {
+          "time": "2026-12-28T18:56:01+0800",
+          "method": "GET",
+          "path": "/hls_ts/seg_002.ts",
+          "client": "127.0.0.1",
+          "headers": {
+            "accept": "*/*",
+            "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36",
+            "accept-encoding": "gzip,deflate,br",
+            "host": "127.0.0.1:60337"
+          }
+        },
+        {
+          "time": "2026-12-28T18:56:01+0800",
+          "method": "GET",
+          "path": "/hls_ts/seg_001.ts",
+          "client": "127.0.0.1",
+          "headers": {
+            "accept": "*/*",
+            "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36",
+            "accept-encoding": "gzip,deflate,br",
+            "host": "127.0.0.1:60337"
+          }
+        },
+        {
+          "time": "2026-12-28T18:56:01+0800",
+          "method": "GET",
+          "path": "/hls_ts/seg_000.ts",
+          "client": "127.0.0.1",
+          "headers": {
+            "accept": "*/*",
+            "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36",
+            "accept-encoding": "gzip,deflate,br",
+            "host": "127.0.0.1:60337"
+          }
+        },
+        {
+          "time": "2026-12-28T18:56:01+0800",
+          "method": "GET",
+          "path": "/hls_ts/seg_003.ts",
+          "client": "127.0.0.1",
+          "headers": {
+            "accept": "*/*",
+            "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36",
+            "accept-encoding": "gzip,deflate,br",
+            "host": "127.0.0.1:60337"
+          }
+        },
+        {
+          "time": "2026-12-28T18:56:01+0800",
+          "method": "GET",
+          "path": "/hls_ts/seg_004.ts",
+          "client": "127.0.0.1",
+          "headers": {
+            "accept": "*/*",
+            "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36",
+            "accept-encoding": "gzip,deflate,br",
+            "host": "127.0.0.1:60337"
+          }
+        }
+      ],
+      "requests_with_auth": [],
+      "stderr_tail": "",
+      "stdout_tail": "Opening segment path=D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\hls-ts-basic\\out\\hls_000.ts index=1 input=http://127.0.0.1:60337/[redacted]\n INFO mesio_engine::segment_engine::reactor: reactor finished: authoritative end drained\n INFO mesio_engine::segment_engine::assembler: Reorder buffer statistics segments_received=5 segments_emitted=5 segments_rejected=0 gaps_detected=1 gap_skips=0 segments_skipped=0 max_buffer_depth=3\n INFO mesio_engine::segment_engine::metrics: Segment download summary protocol=\"hls\" downloads=5 download_bytes=762340 download_errors=0 avg_latency=2.20ms avg_throughput=69.30 MB/s http2_requests=0 http1_requests=5 http2_rate=\"0.0%\" http2_bytes=0 http1_bytes=762340 decryptions=0 decryption_bytes=0 prefetch_initiated=0 prefetch_used=0 prefetch_effectiveness=\"0.0%\"\n INFO process_input:writer_processing: hls_fix::analyzer: HLS analysis complete: 5 segments, 19.96s total duration index=1 input=http://127.0.0.1:60337/[redacted]\n INFO process_input:writer_processing: hls_fix::writer_task: Closed segment path=D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\hls-ts-basic\\out\\hls_000.ts items=6 duration_secs=19.96 index=1 input=http://127.0.0.1:60337/[redacted]\n INFO process_input: mesio::processor::hls: HLS download complete url=http://127.0.0.1:60337/[redacted] items=6 files=1 duration=5.3377ms output_mode=file index=1 input=http://127.0.0.1:60337/[redacted]\n",
+      "all_outputs_probe_ok": true,
+      "all_outputs_decode_ok": true,
+      "sum_video_frames": 300,
+      "sum_audio_frames": 863
+    },
+    {
+      "id": "hls-ts-duration-5s",
+      "notes": "HLS TS + -d 5s: rotates on 4 s HLS segment boundaries.",
+      "input": "http://127.0.0.1:60337/hls_ts/index.m3u8",
+      "options": [
+        "--fix",
+        "--disable-log-file",
+        "--no-proxy",
+        "--name",
+        "hls_d5_%i",
+        "-d",
+        "5s"
+      ],
+      "output_dir": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\hls-ts-duration-5s\\out",
+      "workdir": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\hls-ts-duration-5s\\work",
+      "command": [
+        "D:\\Documents\\deepseek-harness\\default-workspace\\.dev-toolchains\\mesio\\mesio.exe",
+        "--fix",
+        "--disable-log-file",
+        "--no-proxy",
+        "--name",
+        "hls_d5_%i",
+        "-d",
+        "5s",
+        "-o",
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\hls-ts-duration-5s\\out",
+        "http://127.0.0.1:60337/hls_ts/index.m3u8"
+      ],
+      "exit": 0,
+      "timed_out": false,
+      "elapsed_ms": 166.24,
+      "expect_success": true,
+      "stdout_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\hls-ts-duration-5s\\stdout.log",
+      "stderr_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\hls-ts-duration-5s\\stderr.log",
+      "outputs": [
+        {
+          "probe_exit": 0,
+          "probe_ok": true,
+          "probe_elapsed_ms": 57.72,
+          "probe_stderr": "",
+          "format_name": "mpegts",
+          "format_duration": "4.022667",
+          "format_size": "150588",
+          "format_start_time": "1.400000",
+          "streams": [
+            {
+              "index": 0,
+              "codec_type": "video",
+              "codec_name": "h264",
+              "codec_tag_string": "[27][0][0][0]",
+              "width": 160,
+              "height": 120,
+              "start_time": "1.423000",
+              "duration": "3.999667",
+              "nb_read_frames": "60"
+            },
+            {
+              "index": 1,
+              "codec_type": "audio",
+              "codec_name": "aac",
+              "codec_tag_string": "[15][0][0][0]",
+              "start_time": "1.400000",
+              "duration": "3.738200",
+              "nb_read_frames": "174"
+            }
+          ],
+          "decode_exit": 0,
+          "decode_ok": true,
+          "decode_elapsed_ms": 70.38,
+          "decode_stderr": "",
+          "video_frames": 60,
+          "audio_frames": 174,
+          "bytes": 150588,
+          "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\hls-ts-duration-5s\\out\\hls_d5_000.ts",
+          "name": "hls_d5_000.ts"
+        },
+        {
+          "probe_exit": 0,
+          "probe_ok": true,
+          "probe_elapsed_ms": 56.04,
+          "probe_stderr": "",
+          "format_name": "mpegts",
+          "format_duration": "3.999667",
+          "format_size": "156040",
+          "format_start_time": "5.423000",
+          "streams": [
+            {
+              "index": 0,
+              "codec_type": "video",
+              "codec_name": "h264",
+              "codec_tag_string": "[27][0][0][0]",
+              "width": 160,
+              "height": 120,
+              "start_time": "5.423000",
+              "duration": "3.999667",
+              "nb_read_frames": "60"
+            },
+            {
+              "index": 1,
+              "codec_type": "audio",
+              "codec_name": "aac",
+              "codec_tag_string": "[15][0][0][0]",
+              "start_time": "5.440067",
+              "duration": "3.738400",
+              "nb_read_frames": "172"
+            }
+          ],
+          "decode_exit": 0,
+          "decode_ok": true,
+          "decode_elapsed_ms": 66.05,
+          "decode_stderr": "",
+          "video_frames": 60,
+          "audio_frames": 172,
+          "bytes": 156040,
+          "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\hls-ts-duration-5s\\out\\hls_d5_001.ts",
+          "name": "hls_d5_001.ts"
+        },
+        {
+          "probe_exit": 0,
+          "probe_ok": true,
+          "probe_elapsed_ms": 57.25,
+          "probe_stderr": "",
+          "format_name": "mpegts",
+          "format_duration": "3.999667",
+          "format_size": "148144",
+          "format_start_time": "9.423000",
+          "streams": [
+            {
+              "index": 0,
+              "codec_type": "video",
+              "codec_name": "h264",
+              "codec_tag_string": "[27][0][0][0]",
+              "width": 160,
+              "height": 120,
+              "start_time": "9.423000",
+              "duration": "3.999667",
+              "nb_read_frames": "60"
+            },
+            {
+              "index": 1,
+              "codec_type": "audio",
+              "codec_name": "aac",
+              "codec_tag_string": "[15][0][0][0]",
+              "start_time": "9.433900",
+              "duration": "3.738400",
+              "nb_read_frames": "172"
+            }
+          ],
+          "decode_exit": 0,
+          "decode_ok": true,
+          "decode_elapsed_ms": 62.56,
+          "decode_stderr": "",
+          "video_frames": 60,
+          "audio_frames": 172,
+          "bytes": 148144,
+          "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\hls-ts-duration-5s\\out\\hls_d5_002.ts",
+          "name": "hls_d5_002.ts"
+        },
+        {
+          "probe_exit": 0,
+          "probe_ok": true,
+          "probe_elapsed_ms": 53.13,
+          "probe_stderr": "",
+          "format_name": "mpegts",
+          "format_duration": "3.999667",
+          "format_size": "152092",
+          "format_start_time": "13.423000",
+          "streams": [
+            {
+              "index": 0,
+              "codec_type": "video",
+              "codec_name": "h264",
+              "codec_tag_string": "[27][0][0][0]",
+              "width": 160,
+              "height": 120,
+              "start_time": "13.423000",
+              "duration": "3.999667",
+              "nb_read_frames": "60"
+            },
+            {
+              "index": 1,
+              "codec_type": "audio",
+              "codec_name": "aac",
+              "codec_tag_string": "[15][0][0][0]",
+              "start_time": "13.427733",
+              "duration": "3.738400",
+              "nb_read_frames": "173"
+            }
+          ],
+          "decode_exit": 0,
+          "decode_ok": true,
+          "decode_elapsed_ms": 62.44,
+          "decode_stderr": "",
+          "video_frames": 60,
+          "audio_frames": 173,
+          "bytes": 152092,
+          "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\hls-ts-duration-5s\\out\\hls_d5_003.ts",
+          "name": "hls_d5_003.ts"
+        },
+        {
+          "probe_exit": 0,
+          "probe_ok": true,
+          "probe_elapsed_ms": 53.08,
+          "probe_stderr": "",
+          "format_name": "mpegts",
+          "format_duration": "3.999667",
+          "format_size": "155476",
+          "format_start_time": "17.423000",
+          "streams": [
+            {
+              "index": 0,
+              "codec_type": "video",
+              "codec_name": "h264",
+              "codec_tag_string": "[27][0][0][0]",
+              "width": 160,
+              "height": 120,
+              "start_time": "17.423000",
+              "duration": "3.999667",
+              "nb_read_frames": "60"
+            },
+            {
+              "index": 1,
+              "codec_type": "audio",
+              "codec_name": "aac",
+              "codec_tag_string": "[15][0][0][0]",
+              "start_time": "17.444789",
+              "duration": "3.738400",
+              "nb_read_frames": "172"
+            }
+          ],
+          "decode_exit": 0,
+          "decode_ok": true,
+          "decode_elapsed_ms": 62.34,
+          "decode_stderr": "",
+          "video_frames": 60,
+          "audio_frames": 172,
+          "bytes": 155476,
+          "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\hls-ts-duration-5s\\out\\hls_d5_004.ts",
+          "name": "hls_d5_004.ts"
+        }
+      ],
+      "output_names": [
+        "hls_d5_000.ts",
+        "hls_d5_001.ts",
+        "hls_d5_002.ts",
+        "hls_d5_003.ts",
+        "hls_d5_004.ts"
+      ],
+      "output_count": 5,
+      "name_regex_ok": true,
+      "expected_count": 5,
+      "count_ok": true,
+      "log_opened_paths": [
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\hls-ts-duration-5s\\out\\hls_d5_000.ts",
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\hls-ts-duration-5s\\out\\hls_d5_001.ts",
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\hls-ts-duration-5s\\out\\hls_d5_002.ts",
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\hls-ts-duration-5s\\out\\hls_d5_003.ts",
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\hls-ts-duration-5s\\out\\hls_d5_004.ts"
+      ],
+      "log_closed_paths": [
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\hls-ts-duration-5s\\out\\hls_d5_000.ts items=2 duration_secs=4.0",
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\hls-ts-duration-5s\\out\\hls_d5_001.ts items=2 duration_secs=4.0",
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\hls-ts-duration-5s\\out\\hls_d5_002.ts items=2 duration_secs=4.0",
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\hls-ts-duration-5s\\out\\hls_d5_003.ts items=2 duration_secs=4.0",
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\hls-ts-duration-5s\\out\\hls_d5_004.ts items=2 duration_secs=3.96"
+      ],
+      "log_files_created": 5,
+      "log_paths_match_outputs": true,
+      "hls_detected_type": {
+        "type": "TS",
+        "extension": ".ts"
+      },
+      "pipeline_config": "PipelineConfig { max_file_size: unlimited, max_duration: 5.00s, channel_size: 64 }",
+      "workdir_log_files": [],
+      "requests": [
+        {
+          "time": "2026-12-28T18:56:01+0800",
+          "method": "GET",
+          "path": "/hls_ts/index.m3u8",
+          "client": "127.0.0.1",
+          "headers": {
+            "accept": "*/*",
+            "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36",
+            "accept-encoding": "gzip,deflate,br",
+            "host": "127.0.0.1:60337"
+          }
+        },
+        {
+          "time": "2026-12-28T18:56:01+0800",
+          "method": "GET",
+          "path": "/hls_ts/seg_002.ts",
+          "client": "127.0.0.1",
+          "headers": {
+            "accept": "*/*",
+            "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36",
+            "accept-encoding": "gzip,deflate,br",
+            "host": "127.0.0.1:60337"
+          }
+        },
+        {
+          "time": "2026-12-28T18:56:01+0800",
+          "method": "GET",
+          "path": "/hls_ts/seg_000.ts",
+          "client": "127.0.0.1",
+          "headers": {
+            "accept": "*/*",
+            "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36",
+            "accept-encoding": "gzip,deflate,br",
+            "host": "127.0.0.1:60337"
+          }
+        },
+        {
+          "time": "2026-12-28T18:56:01+0800",
+          "method": "GET",
+          "path": "/hls_ts/seg_001.ts",
+          "client": "127.0.0.1",
+          "headers": {
+            "accept": "*/*",
+            "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36",
+            "accept-encoding": "gzip,deflate,br",
+            "host": "127.0.0.1:60337"
+          }
+        },
+        {
+          "time": "2026-12-28T18:56:01+0800",
+          "method": "GET",
+          "path": "/hls_ts/seg_003.ts",
+          "client": "127.0.0.1",
+          "headers": {
+            "accept": "*/*",
+            "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36",
+            "accept-encoding": "gzip,deflate,br",
+            "host": "127.0.0.1:60337"
+          }
+        },
+        {
+          "time": "2026-12-28T18:56:01+0800",
+          "method": "GET",
+          "path": "/hls_ts/seg_004.ts",
+          "client": "127.0.0.1",
+          "headers": {
+            "accept": "*/*",
+            "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36",
+            "accept-encoding": "gzip,deflate,br",
+            "host": "127.0.0.1:60337"
+          }
+        }
+      ],
+      "requests_with_auth": [],
+      "stderr_tail": "",
+      "stdout_tail": "experiments\\phase0-media\\output\\mesio\\hls-ts-duration-5s\\out\\hls_d5_003.ts index=1 input=http://127.0.0.1:60337/[redacted]\n INFO process_input:writer_processing: hls_fix::analyzer: HLS analysis complete: 1 segments, 4.00s total duration index=1 input=http://127.0.0.1:60337/[redacted]\n INFO process_input:writer_processing: hls_fix::writer_task: Closed segment path=D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\hls-ts-duration-5s\\out\\hls_d5_003.ts items=2 duration_secs=4.0 index=1 input=http://127.0.0.1:60337/[redacted]\n INFO process_input:writer_processing: hls_fix::writer_task: Opening segment path=D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\hls-ts-duration-5s\\out\\hls_d5_004.ts index=1 input=http://127.0.0.1:60337/[redacted]\n INFO process_input:writer_processing: hls_fix::analyzer: HLS analysis complete: 1 segments, 3.96s total duration index=1 input=http://127.0.0.1:60337/[redacted]\n INFO process_input:writer_processing: hls_fix::writer_task: Closed segment path=D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\hls-ts-duration-5s\\out\\hls_d5_004.ts items=2 duration_secs=3.96 index=1 input=http://127.0.0.1:60337/[redacted]\n INFO process_input: mesio::processor::hls: HLS download complete url=http://127.0.0.1:60337/[redacted] items=10 files=5 duration=7.9359ms output_mode=file index=1 input=http://127.0.0.1:60337/[redacted]\n",
+      "all_outputs_probe_ok": true,
+      "all_outputs_decode_ok": true,
+      "sum_video_frames": 300,
+      "sum_audio_frames": 863
+    },
+    {
+      "id": "hls-ts-duration-9s",
+      "notes": "HLS TS + -d 9s: groups two 4 s source segments per file.",
+      "input": "http://127.0.0.1:60337/hls_ts/index.m3u8",
+      "options": [
+        "--fix",
+        "--disable-log-file",
+        "--no-proxy",
+        "--name",
+        "hls_d9_%i",
+        "-d",
+        "9s"
+      ],
+      "output_dir": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\hls-ts-duration-9s\\out",
+      "workdir": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\hls-ts-duration-9s\\work",
+      "command": [
+        "D:\\Documents\\deepseek-harness\\default-workspace\\.dev-toolchains\\mesio\\mesio.exe",
+        "--fix",
+        "--disable-log-file",
+        "--no-proxy",
+        "--name",
+        "hls_d9_%i",
+        "-d",
+        "9s",
+        "-o",
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\hls-ts-duration-9s\\out",
+        "http://127.0.0.1:60337/hls_ts/index.m3u8"
+      ],
+      "exit": 0,
+      "timed_out": false,
+      "elapsed_ms": 155.33,
+      "expect_success": true,
+      "stdout_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\hls-ts-duration-9s\\stdout.log",
+      "stderr_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\hls-ts-duration-9s\\stderr.log",
+      "outputs": [
+        {
+          "probe_exit": 0,
+          "probe_ok": true,
+          "probe_elapsed_ms": 60.27,
+          "probe_stderr": "",
+          "format_name": "mpegts",
+          "format_duration": "8.022667",
+          "format_size": "306628",
+          "format_start_time": "1.400000",
+          "streams": [
+            {
+              "index": 0,
+              "codec_type": "video",
+              "codec_name": "h264",
+              "codec_tag_string": "[27][0][0][0]",
+              "width": 160,
+              "height": 120,
+              "start_time": "1.423000",
+              "duration": "7.999667",
+              "nb_read_frames": "120"
+            },
+            {
+              "index": 1,
+              "codec_type": "audio",
+              "codec_name": "aac",
+              "codec_tag_string": "[15][0][0][0]",
+              "start_time": "1.400000",
+              "duration": "7.778467",
+              "nb_read_frames": "346"
+            }
+          ],
+          "decode_exit": 0,
+          "decode_ok": true,
+          "decode_elapsed_ms": 70.4,
+          "decode_stderr": "",
+          "video_frames": 120,
+          "audio_frames": 346,
+          "bytes": 306628,
+          "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\hls-ts-duration-9s\\out\\hls_d9_000.ts",
+          "name": "hls_d9_000.ts"
+        },
+        {
+          "probe_exit": 0,
+          "probe_ok": true,
+          "probe_elapsed_ms": 61.19,
+          "probe_stderr": "",
+          "format_name": "mpegts",
+          "format_duration": "7.999667",
+          "format_size": "300236",
+          "format_start_time": "9.423000",
+          "streams": [
+            {
+              "index": 0,
+              "codec_type": "video",
+              "codec_name": "h264",
+              "codec_tag_string": "[27][0][0][0]",
+              "width": 160,
+              "height": 120,
+              "start_time": "9.423000",
+              "duration": "7.999667",
+              "nb_read_frames": "120"
+            },
+            {
+              "index": 1,
+              "codec_type": "audio",
+              "codec_name": "aac",
+              "codec_tag_string": "[15][0][0][0]",
+              "start_time": "9.433900",
+              "duration": "7.732233",
+              "nb_read_frames": "345"
+            }
+          ],
+          "decode_exit": 0,
+          "decode_ok": true,
+          "decode_elapsed_ms": 74.64,
+          "decode_stderr": "",
+          "video_frames": 120,
+          "audio_frames": 345,
+          "bytes": 300236,
+          "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\hls-ts-duration-9s\\out\\hls_d9_001.ts",
+          "name": "hls_d9_001.ts"
+        },
+        {
+          "probe_exit": 0,
+          "probe_ok": true,
+          "probe_elapsed_ms": 56.51,
+          "probe_stderr": "",
+          "format_name": "mpegts",
+          "format_duration": "3.999667",
+          "format_size": "155476",
+          "format_start_time": "17.423000",
+          "streams": [
+            {
+              "index": 0,
+              "codec_type": "video",
+              "codec_name": "h264",
+              "codec_tag_string": "[27][0][0][0]",
+              "width": 160,
+              "height": 120,
+              "start_time": "17.423000",
+              "duration": "3.999667",
+              "nb_read_frames": "60"
+            },
+            {
+              "index": 1,
+              "codec_type": "audio",
+              "codec_name": "aac",
+              "codec_tag_string": "[15][0][0][0]",
+              "start_time": "17.444789",
+              "duration": "3.738400",
+              "nb_read_frames": "172"
+            }
+          ],
+          "decode_exit": 0,
+          "decode_ok": true,
+          "decode_elapsed_ms": 68.98,
+          "decode_stderr": "",
+          "video_frames": 60,
+          "audio_frames": 172,
+          "bytes": 155476,
+          "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\hls-ts-duration-9s\\out\\hls_d9_002.ts",
+          "name": "hls_d9_002.ts"
+        }
+      ],
+      "output_names": [
+        "hls_d9_000.ts",
+        "hls_d9_001.ts",
+        "hls_d9_002.ts"
+      ],
+      "output_count": 3,
+      "name_regex_ok": true,
+      "expected_count": 3,
+      "count_ok": true,
+      "log_opened_paths": [
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\hls-ts-duration-9s\\out\\hls_d9_000.ts",
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\hls-ts-duration-9s\\out\\hls_d9_001.ts",
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\hls-ts-duration-9s\\out\\hls_d9_002.ts"
+      ],
+      "log_closed_paths": [
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\hls-ts-duration-9s\\out\\hls_d9_000.ts items=3 duration_secs=8.0",
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\hls-ts-duration-9s\\out\\hls_d9_001.ts items=3 duration_secs=8.0",
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\hls-ts-duration-9s\\out\\hls_d9_002.ts items=2 duration_secs=3.96"
+      ],
+      "log_files_created": 3,
+      "log_paths_match_outputs": true,
+      "hls_detected_type": {
+        "type": "TS",
+        "extension": ".ts"
+      },
+      "pipeline_config": "PipelineConfig { max_file_size: unlimited, max_duration: 9.00s, channel_size: 64 }",
+      "workdir_log_files": [],
+      "requests": [
+        {
+          "time": "2026-12-28T18:56:02+0800",
+          "method": "GET",
+          "path": "/hls_ts/index.m3u8",
+          "client": "127.0.0.1",
+          "headers": {
+            "accept": "*/*",
+            "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36",
+            "accept-encoding": "gzip,deflate,br",
+            "host": "127.0.0.1:60337"
+          }
+        },
+        {
+          "time": "2026-12-28T18:56:02+0800",
+          "method": "GET",
+          "path": "/hls_ts/seg_000.ts",
+          "client": "127.0.0.1",
+          "headers": {
+            "accept": "*/*",
+            "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36",
+            "accept-encoding": "gzip,deflate,br",
+            "host": "127.0.0.1:60337"
+          }
+        },
+        {
+          "time": "2026-12-28T18:56:02+0800",
+          "method": "GET",
+          "path": "/hls_ts/seg_002.ts",
+          "client": "127.0.0.1",
+          "headers": {
+            "accept": "*/*",
+            "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36",
+            "accept-encoding": "gzip,deflate,br",
+            "host": "127.0.0.1:60337"
+          }
+        },
+        {
+          "time": "2026-12-28T18:56:02+0800",
+          "method": "GET",
+          "path": "/hls_ts/seg_001.ts",
+          "client": "127.0.0.1",
+          "headers": {
+            "accept": "*/*",
+            "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36",
+            "accept-encoding": "gzip,deflate,br",
+            "host": "127.0.0.1:60337"
+          }
+        },
+        {
+          "time": "2026-12-28T18:56:02+0800",
+          "method": "GET",
+          "path": "/hls_ts/seg_003.ts",
+          "client": "127.0.0.1",
+          "headers": {
+            "accept": "*/*",
+            "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36",
+            "accept-encoding": "gzip,deflate,br",
+            "host": "127.0.0.1:60337"
+          }
+        },
+        {
+          "time": "2026-12-28T18:56:02+0800",
+          "method": "GET",
+          "path": "/hls_ts/seg_004.ts",
+          "client": "127.0.0.1",
+          "headers": {
+            "accept": "*/*",
+            "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36",
+            "accept-encoding": "gzip,deflate,br",
+            "host": "127.0.0.1:60337"
+          }
+        }
+      ],
+      "requests_with_auth": [],
+      "stderr_tail": "",
+      "stdout_tail": "es=0 http1_bytes=762340 decryptions=0 decryption_bytes=0 prefetch_initiated=0 prefetch_used=0 prefetch_effectiveness=\"0.0%\"\n INFO process_input:writer_processing: hls_fix::analyzer: HLS analysis complete: 2 segments, 8.00s total duration index=1 input=http://127.0.0.1:60337/[redacted]\n INFO process_input:writer_processing: hls_fix::writer_task: Closed segment path=D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\hls-ts-duration-9s\\out\\hls_d9_001.ts items=3 duration_secs=8.0 index=1 input=http://127.0.0.1:60337/[redacted]\n INFO process_input:writer_processing: hls_fix::writer_task: Opening segment path=D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\hls-ts-duration-9s\\out\\hls_d9_002.ts index=1 input=http://127.0.0.1:60337/[redacted]\n INFO process_input:writer_processing: hls_fix::analyzer: HLS analysis complete: 1 segments, 3.96s total duration index=1 input=http://127.0.0.1:60337/[redacted]\n INFO process_input:writer_processing: hls_fix::writer_task: Closed segment path=D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\hls-ts-duration-9s\\out\\hls_d9_002.ts items=2 duration_secs=3.96 index=1 input=http://127.0.0.1:60337/[redacted]\n INFO process_input: mesio::processor::hls: HLS download complete url=http://127.0.0.1:60337/[redacted] items=8 files=3 duration=5.5825ms output_mode=file index=1 input=http://127.0.0.1:60337/[redacted]\n",
+      "all_outputs_probe_ok": true,
+      "all_outputs_decode_ok": true,
+      "sum_video_frames": 300,
+      "sum_audio_frames": 863
+    },
+    {
+      "id": "hls-fmp4-basic",
+      "notes": "HLS fMP4 with forced --protocol hls; output extension is .m4s.",
+      "input": "http://127.0.0.1:60337/hls_fmp4/index.m3u8",
+      "options": [
+        "--fix",
+        "--disable-log-file",
+        "--no-proxy",
+        "--name",
+        "hls_%i",
+        "--protocol",
+        "hls"
+      ],
+      "output_dir": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\hls-fmp4-basic\\out",
+      "workdir": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\hls-fmp4-basic\\work",
+      "command": [
+        "D:\\Documents\\deepseek-harness\\default-workspace\\.dev-toolchains\\mesio\\mesio.exe",
+        "--fix",
+        "--disable-log-file",
+        "--no-proxy",
+        "--name",
+        "hls_%i",
+        "--protocol",
+        "hls",
+        "-o",
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\hls-fmp4-basic\\out",
+        "http://127.0.0.1:60337/hls_fmp4/index.m3u8"
+      ],
+      "exit": 0,
+      "timed_out": false,
+      "elapsed_ms": 158.6,
+      "expect_success": true,
+      "stdout_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\hls-fmp4-basic\\stdout.log",
+      "stderr_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\hls-fmp4-basic\\stderr.log",
+      "outputs": [
+        {
+          "probe_exit": 0,
+          "probe_ok": true,
+          "probe_elapsed_ms": 73.36,
+          "probe_stderr": "",
+          "format_name": "mov,mp4,m4a,3gp,3g2,mj2",
+          "format_duration": "20.022000",
+          "format_size": "708305",
+          "format_start_time": "0.000000",
+          "streams": [
+            {
+              "index": 0,
+              "codec_type": "video",
+              "codec_name": "h264",
+              "codec_tag_string": "avc1",
+              "width": 160,
+              "height": 120,
+              "start_time": "0.023000",
+              "duration": "19.999000",
+              "nb_read_frames": "300"
+            },
+            {
+              "index": 1,
+              "codec_type": "audio",
+              "codec_name": "aac",
+              "codec_tag_string": "mp4a",
+              "start_time": "0.000000",
+              "duration": "20.038390",
+              "nb_read_frames": "863"
+            }
+          ],
+          "decode_exit": 0,
+          "decode_ok": true,
+          "decode_elapsed_ms": 75.48,
+          "decode_stderr": "",
+          "video_frames": 300,
+          "audio_frames": 863,
+          "bytes": 708305,
+          "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\hls-fmp4-basic\\out\\hls_000.m4s",
+          "name": "hls_000.m4s"
+        }
+      ],
+      "output_names": [
+        "hls_000.m4s"
+      ],
+      "output_count": 1,
+      "name_regex_ok": true,
+      "expected_count": 1,
+      "count_ok": true,
+      "log_opened_paths": [
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\hls-fmp4-basic\\out\\hls_000.m4s"
+      ],
+      "log_closed_paths": [
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\hls-fmp4-basic\\out\\hls_000.m4s items=6 duration_secs=19.96"
+      ],
+      "log_files_created": 1,
+      "log_paths_match_outputs": true,
+      "hls_detected_type": {
+        "type": "M4S",
+        "extension": ".m4s"
+      },
+      "pipeline_config": "PipelineConfig { max_file_size: unlimited, max_duration: unlimited, channel_size: 64 }",
+      "workdir_log_files": [],
+      "requests": [
+        {
+          "time": "2026-12-28T18:56:03+0800",
+          "method": "GET",
+          "path": "/hls_fmp4/index.m3u8",
+          "client": "127.0.0.1",
+          "headers": {
+            "accept": "*/*",
+            "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36",
+            "accept-encoding": "gzip,deflate,br",
+            "host": "127.0.0.1:60337"
+          }
+        },
+        {
+          "time": "2026-12-28T18:56:03+0800",
+          "method": "GET",
+          "path": "/hls_fmp4/init.mp4",
+          "client": "127.0.0.1",
+          "headers": {
+            "accept": "*/*",
+            "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36",
+            "accept-encoding": "gzip,deflate,br",
+            "host": "127.0.0.1:60337"
+          }
+        },
+        {
+          "time": "2026-12-28T18:56:03+0800",
+          "method": "GET",
+          "path": "/hls_fmp4/seg_000.m4s",
+          "client": "127.0.0.1",
+          "headers": {
+            "accept": "*/*",
+            "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36",
+            "accept-encoding": "gzip,deflate,br",
+            "host": "127.0.0.1:60337"
+          }
+        },
+        {
+          "time": "2026-12-28T18:56:03+0800",
+          "method": "GET",
+          "path": "/hls_fmp4/seg_001.m4s",
+          "client": "127.0.0.1",
+          "headers": {
+            "accept": "*/*",
+            "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36",
+            "accept-encoding": "gzip,deflate,br",
+            "host": "127.0.0.1:60337"
+          }
+        },
+        {
+          "time": "2026-12-28T18:56:03+0800",
+          "method": "GET",
+          "path": "/hls_fmp4/seg_002.m4s",
+          "client": "127.0.0.1",
+          "headers": {
+            "accept": "*/*",
+            "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36",
+            "accept-encoding": "gzip,deflate,br",
+            "host": "127.0.0.1:60337"
+          }
+        },
+        {
+          "time": "2026-12-28T18:56:03+0800",
+          "method": "GET",
+          "path": "/hls_fmp4/seg_003.m4s",
+          "client": "127.0.0.1",
+          "headers": {
+            "accept": "*/*",
+            "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36",
+            "accept-encoding": "gzip,deflate,br",
+            "host": "127.0.0.1:60337"
+          }
+        },
+        {
+          "time": "2026-12-28T18:56:03+0800",
+          "method": "GET",
+          "path": "/hls_fmp4/seg_004.m4s",
+          "client": "127.0.0.1",
+          "headers": {
+            "accept": "*/*",
+            "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36",
+            "accept-encoding": "gzip,deflate,br",
+            "host": "127.0.0.1:60337"
+          }
+        }
+      ],
+      "requests_with_auth": [],
+      "stderr_tail": "",
+      "stdout_tail": "g segment path=D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\hls-fmp4-basic\\out\\hls_000.m4s index=1 input=http://127.0.0.1:60337/[redacted]\n INFO mesio_engine::segment_engine::reactor: reactor finished: authoritative end drained\n INFO mesio_engine::segment_engine::assembler: Reorder buffer statistics segments_received=5 segments_emitted=6 segments_rejected=0 gaps_detected=0 gap_skips=0 segments_skipped=0 max_buffer_depth=1\n INFO mesio_engine::segment_engine::metrics: Segment download summary protocol=\"hls\" downloads=6 download_bytes=708305 download_errors=0 avg_latency=2.17ms avg_throughput=54.48 MB/s http2_requests=0 http1_requests=6 http2_rate=\"0.0%\" http2_bytes=0 http1_bytes=708305 decryptions=0 decryption_bytes=0 prefetch_initiated=0 prefetch_used=0 prefetch_effectiveness=\"0.0%\"\n INFO process_input:writer_processing: hls_fix::analyzer: HLS analysis complete: 6 segments, 19.96s total duration index=1 input=http://127.0.0.1:60337/[redacted]\n INFO process_input:writer_processing: hls_fix::writer_task: Closed segment path=D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\hls-fmp4-basic\\out\\hls_000.m4s items=6 duration_secs=19.96 index=1 input=http://127.0.0.1:60337/[redacted]\n INFO process_input: mesio::processor::hls: HLS download complete url=http://127.0.0.1:60337/[redacted] items=6 files=1 duration=5.8545ms output_mode=file index=1 input=http://127.0.0.1:60337/[redacted]\n",
+      "all_outputs_probe_ok": true,
+      "all_outputs_decode_ok": true,
+      "sum_video_frames": 300,
+      "sum_audio_frames": 863
+    },
+    {
+      "id": "hls-fmp4-duration-5s",
+      "notes": "HLS fMP4 + -d 5s: one init+segment file per source segment.",
+      "input": "http://127.0.0.1:60337/hls_fmp4/index.m3u8",
+      "options": [
+        "--fix",
+        "--disable-log-file",
+        "--no-proxy",
+        "--name",
+        "hls_fm5_%i",
+        "-d",
+        "5s"
+      ],
+      "output_dir": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\hls-fmp4-duration-5s\\out",
+      "workdir": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\hls-fmp4-duration-5s\\work",
+      "command": [
+        "D:\\Documents\\deepseek-harness\\default-workspace\\.dev-toolchains\\mesio\\mesio.exe",
+        "--fix",
+        "--disable-log-file",
+        "--no-proxy",
+        "--name",
+        "hls_fm5_%i",
+        "-d",
+        "5s",
+        "-o",
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\hls-fmp4-duration-5s\\out",
+        "http://127.0.0.1:60337/hls_fmp4/index.m3u8"
+      ],
+      "exit": 0,
+      "timed_out": false,
+      "elapsed_ms": 164.77,
+      "expect_success": true,
+      "stdout_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\hls-fmp4-duration-5s\\stdout.log",
+      "stderr_log": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\hls-fmp4-duration-5s\\stderr.log",
+      "outputs": [
+        {
+          "probe_exit": 0,
+          "probe_ok": true,
+          "probe_elapsed_ms": 58.17,
+          "probe_stderr": "",
+          "format_name": "mov,mp4,m4a,3gp,3g2,mj2",
+          "format_duration": "4.039841",
+          "format_size": "140927",
+          "format_start_time": "0.000000",
+          "streams": [
+            {
+              "index": 0,
+              "codec_type": "video",
+              "codec_name": "h264",
+              "codec_tag_string": "avc1",
+              "width": 160,
+              "height": 120,
+              "start_time": "0.023000",
+              "duration": "3.999000",
+              "nb_read_frames": "60"
+            },
+            {
+              "index": 1,
+              "codec_type": "audio",
+              "codec_name": "aac",
+              "codec_tag_string": "mp4a",
+              "start_time": "0.000000",
+              "duration": "4.039841",
+              "nb_read_frames": "174"
+            }
+          ],
+          "decode_exit": 0,
+          "decode_ok": true,
+          "decode_elapsed_ms": 66.66,
+          "decode_stderr": "",
+          "video_frames": 60,
+          "audio_frames": 174,
+          "bytes": 140927,
+          "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\hls-fmp4-duration-5s\\out\\hls_fm5_000.m4s",
+          "name": "hls_fm5_000.m4s"
+        },
+        {
+          "probe_exit": 0,
+          "probe_ok": true,
+          "probe_elapsed_ms": 57.61,
+          "probe_stderr": "",
+          "format_name": "mov,mp4,m4a,3gp,3g2,mj2",
+          "format_duration": "8.051514",
+          "format_size": "146048",
+          "format_start_time": "4.022000",
+          "streams": [
+            {
+              "index": 0,
+              "codec_type": "video",
+              "codec_name": "h264",
+              "codec_tag_string": "avc1",
+              "width": 160,
+              "height": 120,
+              "start_time": "4.022000",
+              "duration": "7.999000",
+              "nb_read_frames": "60"
+            },
+            {
+              "index": 1,
+              "codec_type": "audio",
+              "codec_name": "aac",
+              "codec_tag_string": "mp4a",
+              "start_time": "4.039841",
+              "duration": "8.033673",
+              "nb_read_frames": "172"
+            }
+          ],
+          "decode_exit": 0,
+          "decode_ok": true,
+          "decode_elapsed_ms": 65.54,
+          "decode_stderr": "",
+          "video_frames": 60,
+          "audio_frames": 172,
+          "bytes": 146048,
+          "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\hls-fmp4-duration-5s\\out\\hls_fm5_001.m4s",
+          "name": "hls_fm5_001.m4s"
+        },
+        {
+          "probe_exit": 0,
+          "probe_ok": true,
+          "probe_elapsed_ms": 55.29,
+          "probe_stderr": "",
+          "format_name": "mov,mp4,m4a,3gp,3g2,mj2",
+          "format_duration": "12.039179",
+          "format_size": "138730",
+          "format_start_time": "8.022000",
+          "streams": [
+            {
+              "index": 0,
+              "codec_type": "video",
+              "codec_name": "h264",
+              "codec_tag_string": "avc1",
+              "width": 160,
+              "height": 120,
+              "start_time": "8.022000",
+              "duration": "11.999000",
+              "nb_read_frames": "60"
+            },
+            {
+              "index": 1,
+              "codec_type": "audio",
+              "codec_name": "aac",
+              "codec_tag_string": "mp4a",
+              "start_time": "8.033673",
+              "duration": "12.027506",
+              "nb_read_frames": "172"
+            }
+          ],
+          "decode_exit": 0,
+          "decode_ok": true,
+          "decode_elapsed_ms": 65.04,
+          "decode_stderr": "",
+          "video_frames": 60,
+          "audio_frames": 172,
+          "bytes": 138730,
+          "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\hls-fmp4-duration-5s\\out\\hls_fm5_002.m4s",
+          "name": "hls_fm5_002.m4s"
+        },
+        {
+          "probe_exit": 0,
+          "probe_ok": true,
+          "probe_elapsed_ms": 54.9,
+          "probe_stderr": "",
+          "format_name": "mov,mp4,m4a,3gp,3g2,mj2",
+          "format_duration": "16.050064",
+          "format_size": "142076",
+          "format_start_time": "12.022000",
+          "streams": [
+            {
+              "index": 0,
+              "codec_type": "video",
+              "codec_name": "h264",
+              "codec_tag_string": "avc1",
+              "width": 160,
+              "height": 120,
+              "start_time": "12.022000",
+              "duration": "15.999000",
+              "nb_read_frames": "60"
+            },
+            {
+              "index": 1,
+              "codec_type": "audio",
+              "codec_name": "aac",
+              "codec_tag_string": "mp4a",
+              "start_time": "12.027506",
+              "duration": "16.044558",
+              "nb_read_frames": "173"
+            }
+          ],
+          "decode_exit": 0,
+          "decode_ok": true,
+          "decode_elapsed_ms": 68.03,
+          "decode_stderr": "",
+          "video_frames": 60,
+          "audio_frames": 173,
+          "bytes": 142076,
+          "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\hls-fmp4-duration-5s\\out\\hls_fm5_003.m4s",
+          "name": "hls_fm5_003.m4s"
+        },
+        {
+          "probe_exit": 0,
+          "probe_ok": true,
+          "probe_elapsed_ms": 53.21,
+          "probe_stderr": "",
+          "format_name": "mov,mp4,m4a,3gp,3g2,mj2",
+          "format_duration": "20.060948",
+          "format_size": "145860",
+          "format_start_time": "16.022000",
+          "streams": [
+            {
+              "index": 0,
+              "codec_type": "video",
+              "codec_name": "h264",
+              "codec_tag_string": "avc1",
+              "width": 160,
+              "height": 120,
+              "start_time": "16.022000",
+              "duration": "19.999000",
+              "nb_read_frames": "60"
+            },
+            {
+              "index": 1,
+              "codec_type": "audio",
+              "codec_name": "aac",
+              "codec_tag_string": "mp4a",
+              "start_time": "16.044558",
+              "duration": "20.038390",
+              "nb_read_frames": "172"
+            }
+          ],
+          "decode_exit": 0,
+          "decode_ok": true,
+          "decode_elapsed_ms": 63.31,
+          "decode_stderr": "",
+          "video_frames": 60,
+          "audio_frames": 172,
+          "bytes": 145860,
+          "file": "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\hls-fmp4-duration-5s\\out\\hls_fm5_004.m4s",
+          "name": "hls_fm5_004.m4s"
+        }
+      ],
+      "output_names": [
+        "hls_fm5_000.m4s",
+        "hls_fm5_001.m4s",
+        "hls_fm5_002.m4s",
+        "hls_fm5_003.m4s",
+        "hls_fm5_004.m4s"
+      ],
+      "output_count": 5,
+      "name_regex_ok": true,
+      "expected_count": 5,
+      "count_ok": true,
+      "log_opened_paths": [
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\hls-fmp4-duration-5s\\out\\hls_fm5_000.m4s",
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\hls-fmp4-duration-5s\\out\\hls_fm5_001.m4s",
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\hls-fmp4-duration-5s\\out\\hls_fm5_002.m4s",
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\hls-fmp4-duration-5s\\out\\hls_fm5_003.m4s",
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\hls-fmp4-duration-5s\\out\\hls_fm5_004.m4s"
+      ],
+      "log_closed_paths": [
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\hls-fmp4-duration-5s\\out\\hls_fm5_000.m4s items=2 duration_secs=4.0",
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\hls-fmp4-duration-5s\\out\\hls_fm5_001.m4s items=2 duration_secs=4.0",
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\hls-fmp4-duration-5s\\out\\hls_fm5_002.m4s items=2 duration_secs=4.0",
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\hls-fmp4-duration-5s\\out\\hls_fm5_003.m4s items=2 duration_secs=4.0",
+        "D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\hls-fmp4-duration-5s\\out\\hls_fm5_004.m4s items=2 duration_secs=3.96"
+      ],
+      "log_files_created": 5,
+      "log_paths_match_outputs": true,
+      "hls_detected_type": {
+        "type": "M4S",
+        "extension": ".m4s"
+      },
+      "pipeline_config": "PipelineConfig { max_file_size: unlimited, max_duration: 5.00s, channel_size: 64 }",
+      "workdir_log_files": [],
+      "requests": [
+        {
+          "time": "2026-12-28T18:56:04+0800",
+          "method": "GET",
+          "path": "/hls_fmp4/index.m3u8",
+          "client": "127.0.0.1",
+          "headers": {
+            "accept": "*/*",
+            "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36",
+            "accept-encoding": "gzip,deflate,br",
+            "host": "127.0.0.1:60337"
+          }
+        },
+        {
+          "time": "2026-12-28T18:56:04+0800",
+          "method": "GET",
+          "path": "/hls_fmp4/seg_001.m4s",
+          "client": "127.0.0.1",
+          "headers": {
+            "accept": "*/*",
+            "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36",
+            "accept-encoding": "gzip,deflate,br",
+            "host": "127.0.0.1:60337"
+          }
+        },
+        {
+          "time": "2026-12-28T18:56:04+0800",
+          "method": "GET",
+          "path": "/hls_fmp4/seg_000.m4s",
+          "client": "127.0.0.1",
+          "headers": {
+            "accept": "*/*",
+            "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36",
+            "accept-encoding": "gzip,deflate,br",
+            "host": "127.0.0.1:60337"
+          }
+        },
+        {
+          "time": "2026-12-28T18:56:04+0800",
+          "method": "GET",
+          "path": "/hls_fmp4/init.mp4",
+          "client": "127.0.0.1",
+          "headers": {
+            "accept": "*/*",
+            "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36",
+            "accept-encoding": "gzip,deflate,br",
+            "host": "127.0.0.1:60337"
+          }
+        },
+        {
+          "time": "2026-12-28T18:56:04+0800",
+          "method": "GET",
+          "path": "/hls_fmp4/seg_002.m4s",
+          "client": "127.0.0.1",
+          "headers": {
+            "accept": "*/*",
+            "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36",
+            "accept-encoding": "gzip,deflate,br",
+            "host": "127.0.0.1:60337"
+          }
+        },
+        {
+          "time": "2026-12-28T18:56:04+0800",
+          "method": "GET",
+          "path": "/hls_fmp4/seg_003.m4s",
+          "client": "127.0.0.1",
+          "headers": {
+            "accept": "*/*",
+            "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36",
+            "accept-encoding": "gzip,deflate,br",
+            "host": "127.0.0.1:60337"
+          }
+        },
+        {
+          "time": "2026-12-28T18:56:04+0800",
+          "method": "GET",
+          "path": "/hls_fmp4/seg_004.m4s",
+          "client": "127.0.0.1",
+          "headers": {
+            "accept": "*/*",
+            "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36",
+            "accept-encoding": "gzip,deflate,br",
+            "host": "127.0.0.1:60337"
+          }
+        }
+      ],
+      "requests_with_auth": [],
+      "stderr_tail": "",
+      "stdout_tail": "0-media\\output\\mesio\\hls-fmp4-duration-5s\\out\\hls_fm5_003.m4s index=1 input=http://127.0.0.1:60337/[redacted]\n INFO process_input:writer_processing: hls_fix::analyzer: HLS analysis complete: 2 segments, 4.00s total duration index=1 input=http://127.0.0.1:60337/[redacted]\n INFO process_input:writer_processing: hls_fix::writer_task: Closed segment path=D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\hls-fmp4-duration-5s\\out\\hls_fm5_003.m4s items=2 duration_secs=4.0 index=1 input=http://127.0.0.1:60337/[redacted]\n INFO process_input:writer_processing: hls_fix::writer_task: Opening segment path=D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\hls-fmp4-duration-5s\\out\\hls_fm5_004.m4s index=1 input=http://127.0.0.1:60337/[redacted]\n INFO process_input:writer_processing: hls_fix::analyzer: HLS analysis complete: 2 segments, 3.96s total duration index=1 input=http://127.0.0.1:60337/[redacted]\n INFO process_input:writer_processing: hls_fix::writer_task: Closed segment path=D:\\Documents\\deepseek-harness\\default-workspace\\BiliLiveLoom\\experiments\\phase0-media\\output\\mesio\\hls-fmp4-duration-5s\\out\\hls_fm5_004.m4s items=2 duration_secs=3.96 index=1 input=http://127.0.0.1:60337/[redacted]\n INFO process_input: mesio::processor::hls: HLS download complete url=http://127.0.0.1:60337/[redacted] items=10 files=5 duration=11.2435ms output_mode=file index=1 input=http://127.0.0.1:60337/[redacted]\n",
+      "all_outputs_probe_ok": true,
+      "all_outputs_decode_ok": true,
+      "sum_video_frames": 300,
+      "sum_audio_frames": 863
+    }
+  ],
+  "validation_failures": [],
+  "elapsed_seconds": 14.736
+}
