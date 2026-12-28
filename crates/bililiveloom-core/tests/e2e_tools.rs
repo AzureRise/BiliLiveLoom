@@ -467,13 +467,30 @@ fn real_ffmpeg_danmaku_and_queue_pipeline() {
     assert_ne!(shifted_early, shifted_blank, "1.8s should show the 0.3–2.8s subtitle on a non-zero start_time source");
     assert_eq!(shifted_late, shifted_blank, "10s container offset must not make the 10.3s subtitle appear at 1.8s");
 
-    // 8. FLV repair via FFmpeg lossless remux.
-    let repaired_mp4 = assets.join("修复 FFmpeg.mp4");
-    submit_and_wait(&backend, TaskSpec::Repair(RepairSpec {
-        input: flv.to_string_lossy().into(), output: repaired_mp4.to_string_lossy().into(),
-        overwrite: false,
-    }), Duration::from_secs(45));
-    assert!(probe(&backend, &repaired_mp4).duration_seconds.unwrap_or(0.0) > 1.0);
+    // 8. FLV repair through BiliLive-Tools-aligned engines: embedded
+    // BililiveRecorder and mesio. Engine artifacts/tools are optional in this
+    // E2E environment, so exercise each only when it is actually available.
+    let repair_settings = backend.snapshot().settings;
+    if bililiveloom_core::embedded_engine::resolve(&repair_settings).is_ok() {
+        let repaired = assets.join("修复 录播姬.flv");
+        submit_and_wait(&backend, TaskSpec::Repair(RepairSpec {
+            input: flv.to_string_lossy().into(), output: repaired.to_string_lossy().into(),
+            overwrite: false, engine: RepairEngine::Bililive,
+        }), Duration::from_secs(45));
+        assert!(probe(&backend, &repaired).duration_seconds.unwrap_or(0.0) > 1.0);
+    } else {
+        eprintln!("skipping embedded FLV repair E2E: native engine artifacts unavailable");
+    }
+    if backend.resolved_tools().mesio.is_some() {
+        let repaired = assets.join("修复 mesio.flv");
+        submit_and_wait(&backend, TaskSpec::Repair(RepairSpec {
+            input: flv.to_string_lossy().into(), output: repaired.to_string_lossy().into(),
+            overwrite: false, engine: RepairEngine::Mesio,
+        }), Duration::from_secs(45));
+        assert!(probe(&backend, &repaired).duration_seconds.unwrap_or(0.0) > 1.0);
+    } else {
+        eprintln!("skipping mesio FLV repair E2E: mesio CLI unavailable");
+    }
 
     // 9. Queue-based sync copies a real directory.
     let sync_dst = root.join("同步 目标");

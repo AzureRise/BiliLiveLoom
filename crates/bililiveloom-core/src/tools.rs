@@ -262,10 +262,10 @@ pub fn probe(settings: &Settings) -> ToolsStatus {
     let mut tools = Vec::new();
     let mut runnable = std::collections::HashMap::new();
     let specs = [
-        ("ffmpeg", "FFmpeg", "转码、压制、切片、合并、修复、音频提取", settings.ffmpeg_path.as_str(), resolved.ffmpeg.as_deref(), &["-version"][..]),
+        ("ffmpeg", "FFmpeg", "转码、压制、切片、合并、音频提取", settings.ffmpeg_path.as_str(), resolved.ffmpeg.as_deref(), &["-version"][..]),
         ("ffprobe", "FFprobe", "读取媒体元数据与时长", settings.ffprobe_path.as_str(), resolved.ffprobe.as_deref(), &["-version"][..]),
         ("danmaku", "DanmakuFactory", "XML 弹幕转 ASS、弹幕压制", settings.danmaku_factory_path.as_str(), resolved.danmaku_factory.as_deref(), &["--help"][..]),
-        ("mesio", "mesio CLI", "B 站直播 FLV 录制（实验性引擎）", settings.mesio_path.as_str(), resolved.mesio.as_deref(), &["--version"][..]),
+        ("mesio", "mesio CLI", "B 站直播 FLV 录制（实验性引擎）、FLV 修复", settings.mesio_path.as_str(), resolved.mesio.as_deref(), &["--version"][..]),
         ("biliup", "biliup CLI", "B 站登录、上传与下载", settings.biliup_path.as_str(), resolved.biliup.as_deref(), &["--version"][..]),
     ];
     for (key, label, required_for, configured, path, args) in specs {
@@ -313,7 +313,7 @@ pub fn probe(settings: &Settings) -> ToolsStatus {
 
 fn embedded_engine_tool_info(settings: &Settings) -> ToolInfo {
     let label = "内嵌录播姬引擎";
-    let purpose = "B 站直播 FLV 录制（进程内嵌；NativeAOT 优先，hostfxr 回退）";
+    let purpose = "B 站直播 FLV 录制与 FLV 修复（进程内嵌；NativeAOT 优先，hostfxr 回退）";
     match crate::embedded_engine::resolve(settings) {
         Ok(assets) => {
             let mut detail = assets.source.label().to_string();

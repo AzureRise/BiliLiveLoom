@@ -66,7 +66,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                         },
                         ToolsTab::Danmaku => ("ASS 字幕", &["ass"]),
                         ToolsTab::HotProgress => ("PNG 图像", &["png"]),
-                        ToolsTab::Repair => ("FLV / MP4 视频", &["flv", "mp4"]),
+                        ToolsTab::Repair => ("FLV 视频", &["flv"]),
                     };
                     ui.field("输出文件").children(|ui| {
                         ui.row().w_fill().gap(6).items_center().children(|ui| {
@@ -176,8 +176,9 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                             }
                         }
                         ToolsTab::Repair => {
-                            widgets::section_header(ui, "修复方式", "");
-                            widgets::hint(ui, "使用 FFmpeg 无损重封装（-fflags +genpts -err_detect ignore_err -c copy）修复损坏的 FLV；输出扩展名可选 .flv 或 .mp4。");
+                            widgets::section_header(ui, "修复引擎", "");
+                            ui.select(&mut app.tools.repair_engine, &RepairEngine::ALL).w(240);
+                            widgets::hint(ui, "录播姬：使用进程内嵌库修复；mesio：调用 mesio CLI --fix。两种方式都只接受 FLV 并输出 FLV，不做转码。");
                         }
                     }
                 });
@@ -290,7 +291,10 @@ fn engine_label_for(spec: &TaskSpec) -> Vec<&'static str> {
         TaskSpec::Transcode(_) | TaskSpec::AudioExtract(_) | TaskSpec::Clip(_) | TaskSpec::Merge(_) => vec!["ffmpeg"],
         TaskSpec::DanmakuConvert(_) => vec!["danmaku"],
         TaskSpec::HotProgress(_) => vec![],
-        TaskSpec::Repair(_) => vec!["ffmpeg"],
+        TaskSpec::Repair(s) => match s.engine {
+            RepairEngine::Bililive => vec!["bililive_engine"],
+            RepairEngine::Mesio => vec!["mesio"],
+        },
         TaskSpec::Burn(s) => {
             if extension_lower(&s.subtitle) == "xml" { vec!["ffmpeg", "danmaku"] } else { vec!["ffmpeg"] }
         }
@@ -331,7 +335,7 @@ fn drop_zone_for_tab(tab: ToolsTab) -> (&'static str, &'static str, &'static str
         ),
         ToolsTab::Repair => (
             "点击或拖拽 FLV 录播到该区域",
-            "用 FFmpeg 无损重封装修复损坏的 FLV，可输出 FLV 或 MP4",
+            "用内嵌录播姬库或 mesio CLI 修复损坏的 FLV，仅输出 FLV",
             "FLV 视频",
             &["flv"],
         ),

@@ -10068,6 +10068,7 @@ mod tests {
             input: "a.flv".into(),
             output: "b.flv".into(),
             overwrite: false,
+            ..Default::default()
         });
         let manual = TaskSnapshot::new(repair.clone(), false);
         assert_eq!(task_execution_blocked(&paused, &manual), None);

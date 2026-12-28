@@ -3,12 +3,13 @@
 
 use crate::backend::Inner;
 use crate::biliup;
+use crate::embedded_engine;
 use crate::danmaku::{
     blacklist_text, build_convert_args, generate_hot_progress, activity_times, render_hot_progress, shift_ass, shift_srt,
 };
 use crate::ffmpeg::{
     build_audio_extract_args, build_burn_args, build_burn_overlay_args, build_clip_args, build_merge_args,
-    build_repair_args, build_transcode_args, effective_duration, parse_progress_line,
+    build_transcode_args, effective_duration, parse_progress_line,
 };
 use crate::fsutil::{
     check_destination, check_source, ensure_dir, replace_file, task_temp_for, verify_output,
@@ -850,36 +851,183 @@ fn merge_stream_mismatch(infos: &[MediaInfo]) -> Option<String> {
     None
 }
 
-fn run_repair(inner: &Arc<Inner>, id: &str, spec: &RepairSpec, cancel: &CancelToken) -> Result<(Vec<String>, String), ExecError> {
+/// Temporary repair workspace beside the destination. Keeping it on the same
+/// volume lets the final move be atomic and avoids cross-device failures.
+struct RepairWorkspace(PathBuf);
+
+impl Drop for RepairWorkspace {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn mesio_repair_args(input: &Path, output_dir: &Path) -> Vec<String> {
+    vec![
+        "--fix".into(),
+        "--disable-log-file".into(),
+        "-o".into(),
+        output_dir.to_string_lossy().into_owned(),
+        input.to_string_lossy().into_owned(),
+    ]
+}
+
+fn collect_repair_outputs(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.is_file()
+                && path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("flv"))
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+/// FLV files start with the three-byte `FLV` signature. This is a lightweight
+/// structural check before publishing; the engine/tool has already parsed and
+/// rewritten the stream.
+fn verify_repair_flv(path: &Path) -> Result<u64, String> {
+    let size = verify_output(path)?;
+    use std::io::Read as _;
+    let mut header = [0u8; 3];
+    let mut file = fs::File::open(path)
+        .map_err(|err| format!("无法打开修复输出 {}：{err}", path.display()))?;
+    file.read_exact(&mut header)
+        .map_err(|err| format!("读取修复输出头失败 {}：{err}", path.display()))?;
+    if &header != b"FLV" {
+        return Err(format!("修复输出不是 FLV 文件：{}", path.display()));
+    }
+    Ok(size)
+}
+
+fn run_repair(
+    inner: &Arc<Inner>,
+    id: &str,
+    spec: &RepairSpec,
+    cancel: &CancelToken,
+) -> Result<(Vec<String>, String), ExecError> {
     let input = Path::new(&spec.input);
     check_source(input, "输入 FLV")?;
     if extension_lower(&spec.input) != "flv" {
-        return Err(ExecError::Failed("FLV 修复只接受 .flv 输入文件".into()));
+        return Err(ExecError::Failed(
+            "FLV 修复只接受 .flv 输入文件".into(),
+        ));
+    }
+    if extension_lower(&spec.output) != "flv" {
+        return Err(ExecError::Failed(
+            "FLV 修复输出必须使用 .flv 扩展名".into(),
+        ));
     }
     let dest = Path::new(&spec.output);
     check_destination(dest, spec.overwrite)?;
-    let settings = inner.settings.lock().unwrap_or_else(|p| p.into_inner()).clone();
-    let resolved = tools::resolve(&settings);
-    let ffmpeg = resolved.ffmpeg().map_err(|e| ExecError::Failed(e))?.to_path_buf();
-    let ffprobe = resolved.ffprobe.as_deref();
-    let total = duration_of(ffprobe, input);
-    if let Some(parent) = dest.parent() { ensure_dir(parent)?; }
-    let temp = task_temp_for(dest, id);
-    let _ = fs::remove_file(&temp);
-    let args = build_repair_args(spec, &temp);
-    inner.progress_task(id, 0.05, "无损重封装 FLV");
-    let run = run_ffmpeg(inner, id, &ffmpeg, &args, total, 0.05, 0.93, cancel)?;
-    if run.cancelled { let _ = fs::remove_file(&temp); return Err(cancelled()); }
-    if !run.success {
-        let _ = fs::remove_file(&temp);
-        return Err(ExecError::Failed(format!("FFmpeg 修复失败（退出码 {:?}）：{}", run.code, run.tail)));
+    if cancel.is_cancelled() {
+        return Err(cancelled());
     }
-    inner.progress_task(id, 0.985, "校验并发布修复结果");
-    let published = match publish_temp(&temp, dest, spec.overwrite) {
-        Ok(p) => p,
-        Err(err) => { let _ = fs::remove_file(&temp); return Err(ExecError::Failed(err)); }
+    let settings = inner
+        .settings
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+    ensure_dir(parent)?;
+    let short: String = id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(8)
+        .collect();
+    let workspace = parent.join(format!(".blt-repair-{short}"));
+    if workspace.exists() {
+        let _ = fs::remove_dir_all(&workspace);
+    }
+    ensure_dir(&workspace)?;
+    let _workspace = RepairWorkspace(workspace.clone());
+
+    let outputs = match spec.engine {
+        RepairEngine::Bililive => {
+            inner.progress_task(id, 0.1, "使用内嵌录播姬库修复 FLV");
+            let outputs =
+                embedded_engine::repair_flv(&settings, input, &workspace.join("repair"))
+                    .map_err(ExecError::Failed)?;
+            if cancel.is_cancelled() {
+                return Err(cancelled());
+            }
+            outputs
+        }
+        RepairEngine::Mesio => {
+            let resolved = tools::resolve(&settings);
+            let mesio = resolved
+                .mesio()
+                .map_err(ExecError::Failed)?
+                .to_path_buf();
+            inner.progress_task(id, 0.1, "使用 mesio --fix 修复 FLV");
+            let args = mesio_repair_args(input, &workspace);
+            inner.log_task(id, &format!("[命令] {} {}", mesio.display(), args.join(" ")));
+            let mut command = Command::new(&mesio);
+            command.args(&args);
+            let mut tail: VecDeque<String> = VecDeque::new();
+            let outcome = run_streaming(command, cancel, |line, _| {
+                if line.trim().is_empty() {
+                    return;
+                }
+                inner.log_task(id, line);
+                tail.push_back(line.to_string());
+                while tail.len() > 20 {
+                    tail.pop_front();
+                }
+            })
+            .map_err(ExecError::Failed)?;
+            if outcome.cancelled || cancel.is_cancelled() {
+                return Err(cancelled());
+            }
+            if !outcome.success {
+                let detail = tail.into_iter().collect::<Vec<_>>().join(" | ");
+                return Err(ExecError::Failed(format!(
+                    "mesio 修复失败（退出码 {:?}）：{detail}",
+                    outcome.code
+                )));
+            }
+            collect_repair_outputs(&workspace)
+        }
     };
-    Ok((vec![published], "已完成".into()))
+    if outputs.is_empty() {
+        return Err(ExecError::Failed(
+            "修复未产生包含媒体的 FLV 输出".into(),
+        ));
+    }
+    for path in &outputs {
+        verify_repair_flv(path).map_err(ExecError::Failed)?;
+    }
+    inner.progress_task(id, 0.98, "发布修复结果");
+
+    let mut published = Vec::with_capacity(outputs.len());
+    for (position, source) in outputs.iter().enumerate() {
+        // The first output takes the requested name (respecting overwrite).
+        // Further repaired parts never overwrite unrelated files; they use
+        // the standard " (2)", " (3)" suffixes.
+        let target = if position == 0 {
+            dest.to_path_buf()
+        } else {
+            crate::fsutil::unique_path(dest)
+        };
+        let allow_overwrite = position == 0 && spec.overwrite;
+        match publish_temp(source, &target, allow_overwrite) {
+            Ok(path) => published.push(path),
+            Err(err) => {
+                if published.is_empty() {
+                    return Err(ExecError::Failed(err));
+                }
+                return Err(ExecError::FailedWithOutputs(err, published));
+            }
+        }
+    }
+    Ok((published, "已完成".into()))
 }
 
 fn run_hot_progress(inner: &Arc<Inner>, id: &str, spec: &HotProgressSpec, cancel: &CancelToken) -> Result<(Vec<String>, String), ExecError> {
@@ -1300,10 +1448,52 @@ mod tests {
             input: "in.mp4".into(), output: "out.ogg".into(), format: AudioFormat::Mp3, bitrate_kbps: Some(192), overwrite: false,
         });
         assert!(validate_spec(&spec).is_err());
-        let spec = TaskSpec::Repair(RepairSpec { input: "a.mp4".into(), output: "b.flv".into(), overwrite: false });
-        // Spec validation allows the file name here; the worker checks the .flv input extension.
+        let spec = TaskSpec::Repair(RepairSpec { input: "a.flv".into(), output: "b.flv".into(), overwrite: false, ..Default::default() });
         assert!(validate_spec(&spec).is_ok());
+        let value = serde_json::to_value(&spec).unwrap();
+        assert_eq!(value["kind"], serde_json::json!("repair"));
+        assert_eq!(value["engine"], serde_json::json!("bililive"));
+        let wrong_input = TaskSpec::Repair(RepairSpec {
+            input: "a.mp4".into(),
+            output: "b.flv".into(),
+            overwrite: false,
+            ..Default::default()
+        });
+        assert!(validate_spec(&wrong_input).is_err());
+        let wrong_output = TaskSpec::Repair(RepairSpec {
+            input: "a.flv".into(),
+            output: "b.mp4".into(),
+            overwrite: false,
+            ..Default::default()
+        });
+        assert!(validate_spec(&wrong_output).is_err());
         let _ = stamp();
+    }
+
+    #[test]
+    fn mesio_repair_args_and_flv_output_validation() {
+        assert_eq!(
+            mesio_repair_args(Path::new("C:/in.flv"), Path::new("C:/repair-out")),
+            vec![
+                "--fix".to_string(),
+                "--disable-log-file".to_string(),
+                "-o".to_string(),
+                "C:/repair-out".to_string(),
+                "C:/in.flv".to_string(),
+            ]
+        );
+        let dir = std::env::temp_dir().join(format!("blt-repair-files-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("b.flv"), b"FLV\x01\x05\x00\x00\x00\x09").unwrap();
+        fs::write(dir.join("a.flv"), b"not an flv").unwrap();
+        fs::write(dir.join("ignore.txt"), b"FLV").unwrap();
+        let files = collect_repair_outputs(&dir);
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0].file_name().unwrap(), "a.flv");
+        assert_eq!(files[1].file_name().unwrap(), "b.flv");
+        assert!(verify_repair_flv(&files[0]).is_err());
+        assert!(verify_repair_flv(&files[1]).unwrap() > 0);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     fn merge_info(codec: &str, width: u32, height: u32, audio: &str, fps: f64) -> MediaInfo {

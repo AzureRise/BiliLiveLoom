@@ -490,3 +490,61 @@ fn stop_while_waiting_for_headers_is_not_a_fatal_error() {
     );
     let _ = std::fs::remove_dir_all(&scratch);
 }
+
+#[test]
+fn product_repair_task_uses_embedded_engine_and_publishes_flv() {
+    let Some(_dir) = engine_dir() else {
+        eprintln!("skipped: native engine artifacts not built");
+        return;
+    };
+    let data_dir = scratch("repair-task");
+    let settings = bililiveloom_core::models::Settings::for_dir(&data_dir);
+    if bililiveloom_core::embedded_engine::resolve(&settings).is_err() {
+        eprintln!("skipped: development engine assets are not resolvable from this test process");
+        let _ = std::fs::remove_dir_all(&data_dir);
+        return;
+    }
+    let mut settings = settings;
+    settings.auto_start_webhook = false;
+    bililiveloom_core::fsutil::write_json(&data_dir.join("settings.json"), &settings).unwrap();
+    let backend = bililiveloom_core::Backend::open(&data_dir).unwrap();
+    let output = data_dir.join("repaired.flv");
+    let task = backend
+        .add_task(bililiveloom_core::models::TaskSpec::Repair(
+            bililiveloom_core::models::RepairSpec {
+                input: fixture("sample20s.flv").to_string_lossy().into_owned(),
+                output: output.to_string_lossy().into_owned(),
+                overwrite: false,
+                engine: bililiveloom_core::models::RepairEngine::Bililive,
+            },
+        ))
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    let finished = loop {
+        let snapshot = backend.snapshot();
+        if let Some(current) = snapshot.tasks.iter().find(|entry| entry.id == task.id) {
+            if current.status.is_terminal() {
+                break current.clone();
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "repair task did not finish"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(
+        finished.status,
+        bililiveloom_core::models::TaskStatus::Succeeded,
+        "repair failed: {:?}\n{}",
+        finished.error,
+        finished.logs.join("\n")
+    );
+    assert!(output.is_file());
+    let bytes = std::fs::read(&output).unwrap();
+    assert!(bytes.len() > 3);
+    assert_eq!(&bytes[..3], b"FLV");
+    assert!(finished.outputs.iter().any(|path| path.ends_with("repaired.flv")));
+    backend.shutdown();
+    let _ = std::fs::remove_dir_all(&data_dir);
+}

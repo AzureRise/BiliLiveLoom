@@ -249,7 +249,7 @@ impl ToolsTab {
         (ToolsTab::Clip, "切片", "快切复制码流，或精确重编码一个片段"),
         (ToolsTab::Transcode, "转码", "换编码、压体积或调整分辨率"),
         (ToolsTab::Merge, "视频合并", "按列表顺序拼接多段同参数视频"),
-        (ToolsTab::Repair, "FLV修复", "用 FFmpeg 无损重封装修复损坏的 FLV，可输出 FLV 或 MP4"),
+        (ToolsTab::Repair, "FLV修复", "用内嵌录播姬库或 mesio CLI --fix 修复损坏的 FLV"),
         (ToolsTab::Danmaku, "弹幕转换", "用 DanmakuFactory 把 B 站 XML 转成可编辑字幕"),
         (ToolsTab::Audio, "音频提取", "从视频中导出 MP3 / AAC / Opus / FLAC"),
         (ToolsTab::HotProgress, "高能进度", "按弹幕密度画透明 PNG 曲线，无需打开播放器"),
@@ -269,6 +269,7 @@ pub struct ToolsForm {
     pub output: String,
     pub output_edited: bool,
     pub overwrite: bool,
+    pub repair_engine: RepairEngine,
     pub encode: EncodeOptions,
     pub audio_format: AudioFormat,
     pub audio_bitrate: u32,
@@ -302,6 +303,7 @@ impl ToolsForm {
             output: String::new(),
             output_edited: false,
             overwrite: false,
+            repair_engine: RepairEngine::default(),
             encode: settings.default_encode.clone(),
             audio_format: AudioFormat::Mp3,
             audio_bitrate: 192,
@@ -419,6 +421,7 @@ impl ToolsForm {
                 input,
                 output,
                 overwrite: self.overwrite,
+                engine: self.repair_engine,
             }),
         };
         validate_spec(&spec)?;

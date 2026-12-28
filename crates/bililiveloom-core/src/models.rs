@@ -1464,12 +1464,38 @@ pub struct MergeSpec {
     pub overwrite: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum RepairEngine {
+    /// In-process BililiveRecorder FLV fixer.
+    #[default]
+    Bililive,
+    /// mesio CLI `--fix` (BiliLive-Tools parity).
+    Mesio,
+}
+
+impl RepairEngine {
+    pub const ALL: [(Self, &'static str); 2] = [
+        (Self::Bililive, "录播姬（内嵌库）"),
+        (Self::Mesio, "mesio CLI"),
+    ];
+    pub fn label(self) -> &'static str {
+        Self::ALL
+            .iter()
+            .find(|(value, _)| *value == self)
+            .map(|(_, label)| *label)
+            .unwrap_or("录播姬")
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct RepairSpec {
     pub input: String,
     pub output: String,
     #[serde(default)]
     pub overwrite: bool,
+    #[serde(default)]
+    pub engine: RepairEngine,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -2240,6 +2266,12 @@ pub fn validate_spec(spec: &TaskSpec) -> Result<(), String> {
         TaskSpec::Repair(s) => {
             non_empty("输入 FLV", &s.input)?;
             non_empty("输出文件", &s.output)?;
+            if extension_lower(&s.input) != "flv" {
+                return Err("FLV 修复只接受 .flv 输入文件".into());
+            }
+            if extension_lower(&s.output) != "flv" {
+                return Err("FLV 修复输出必须使用 .flv 扩展名".into());
+            }
         }
         TaskSpec::Clip(s) => {
             non_empty("输入文件", &s.input)?;

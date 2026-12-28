@@ -4,7 +4,7 @@
 use crate::danmaku::escape_filter_value;
 use crate::models::{
     AudioCodec, AudioExtractSpec, BurnSpec, ClipSpec, EncodeOptions, HotProgressOverlayOptions, MergeSpec,
-    PreviewSpec, QualityMode, RepairSpec, TranscodeSpec, extension_lower,
+    PreviewSpec, QualityMode, TranscodeSpec, extension_lower,
 };
 use std::path::Path;
 
@@ -497,25 +497,6 @@ pub fn build_merge_args(
     }
     args.push(s(output.to_string_lossy()));
     Ok(args)
-}
-
-pub fn build_repair_args(spec: &RepairSpec, output: &Path) -> Vec<String> {
-    let mut args = Vec::new();
-    push_common(&mut args);
-    args.extend(
-        [
-            "-fflags", "+genpts", "-err_detect", "ignore_err", "-i", spec.input.as_str(), "-map", "0",
-            "-c", "copy", "-avoid_negative_ts", "make_zero",
-        ]
-        .iter()
-        .map(|v| v.to_string()),
-    );
-    if is_mp4_family(&s(output.to_string_lossy())) {
-        args.push("-movflags".into());
-        args.push("+faststart".into());
-    }
-    args.push(s(output.to_string_lossy()));
-    args
 }
 
 pub fn build_clip_args(spec: &ClipSpec, output: &Path) -> Result<Vec<String>, String> {

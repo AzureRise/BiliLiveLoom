@@ -167,6 +167,10 @@ Phase-0 measurements are in `experiments/phase0-media/REPORT.md`:
 * mesio's `-d` is keyframe-granular; `-m` is not a hard size cap. Its emitted
   names must be predictable by enumerating the configured template, not by
   parsing localized logs.
+* FLV repair is a separate task path aligned with BiliLive-Tools: only `.flv`
+  input/output, and only the embedded BililiveRecorder fixer or mesio `--fix`.
+  FFmpeg repair is removed. The embedded repair ABI is synchronous (no
+  cancellation/progress handle yet); mesio repair is a cancellable subprocess.
 * The embedded 录播姬 engine has native time/size/manual-cut callbacks. Its
   `<base>_PARTnnn.flv` naming and empty-part flags are engine facts. The
   supervisor currently adopts each valid closed part as a media file but still
@@ -200,6 +204,10 @@ At the time of this document:
   segment XML coordinator/writer/actor with crash recovery — implemented in the
   danmaku crate; per-segment MediaFile / XML backend/store binding is not
   yet wired;
+* FLV repair aligned with BiliLive-Tools — only FLV input/output, selectable
+  embedded BililiveRecorder fixer or mesio `--fix`, multi-part publication and
+  FLV-header validation are implemented; embedded repair still has no ABI
+  progress/cancellation handle;
 * WebHook outbound and DDTV/oneLiveRec inbound adapters — pending;
 * recording-account credential bridge/Provider boundary, per-room monitor modes,
   unified-store legacy removal and complete UI — pending or partially present.

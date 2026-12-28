@@ -106,7 +106,7 @@ if ($ExpectedTests -le 0) {
 if ($ExpectedTests -lt 1) { throw "Could not determine the number of #[test] functions in $testFile" }
 # Deleting tests must not silently weaken the mandatory host gate. New tests may
 # raise the count; this floor is intentionally pinned to the current suite.
-$minimumExpectedTests = 6
+$minimumExpectedTests = 7
 if ($ExpectedTests -lt $minimumExpectedTests) {
     throw "Rust host test count $ExpectedTests is below the pinned minimum $minimumExpectedTests; refusing to weaken the gate."
 }

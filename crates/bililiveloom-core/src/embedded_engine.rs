@@ -114,6 +114,39 @@ pub fn resolve(settings: &Settings) -> Result<EngineAssets, String> {
     )
 }
 
+/// Repair an FLV with the embedded engine and return the produced media FLV
+/// paths in part order. Parts explicitly flagged `outputHasMedia=false` are
+/// not returned. This is a synchronous call; cancellation is not exposed by
+/// the current repair ABI.
+pub fn repair_flv(
+    settings: &Settings,
+    input: &Path,
+    output_base: &Path,
+) -> Result<Vec<PathBuf>, String> {
+    #[cfg(windows)]
+    {
+        let assets = resolve(settings)?;
+        let engine = native_engine::load(&assets.engine_dir, assets.runtime_root.as_deref())?;
+        let outcome = engine.repair(input, output_base)?;
+        let mut outputs = Vec::new();
+        for (index, path) in outcome.result.output_paths.iter().enumerate() {
+            if outcome.result.output_has_media.get(index) == Some(&Some(false)) {
+                continue;
+            }
+            outputs.push(PathBuf::from(path));
+        }
+        if outputs.is_empty() {
+            return Err("内嵌录播姬修复未产生包含媒体的 FLV 输出".to_string());
+        }
+        Ok(outputs)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (settings, input, output_base);
+        Err("内嵌录播姬引擎当前仅支持 Windows".to_string())
+    }
+}
+
 fn resolve_with(
     settings: &Settings,
     env_engine: Option<&Path>,
