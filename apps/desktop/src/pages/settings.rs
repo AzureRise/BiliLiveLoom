@@ -193,6 +193,48 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                                     widgets::hint(ui, "未在房间配置中覆盖引擎的直播间使用此默认值；修改后从下一次录制尝试起生效，不会打断正在录制的房间。");
                                 });
                             });
+                            recorder_field(ui, "输出容器", |ui| {
+                                ui.column().w_fill().gap(4).children(|ui| {
+                                    ui.select(&mut d.recorder_output_format, &RecorderOutputFormat::ALL).w(240);
+                                    widgets::hint(ui, "自动 = 跟随直播源容器。FFmpeg 可转封装为 FLV/TS/MKV/MP4；mesio 与内嵌录播姬只输出 FLV（选择其他容器时按房间回退策略处理）。");
+                                });
+                            });
+                            recorder_field(ui, "分段方式", |ui| {
+                                ui.column().w_fill().gap(4).children(|ui| {
+                                    ui.select(&mut d.recorder_segment_mode, &RecorderSegmentMode::ALL).w(240);
+                                    let caps = bililiveloom_core::engine::capabilities(d.recorder_engine);
+                                    match d.recorder_segment_mode {
+                                        RecorderSegmentMode::Off => {
+                                            widgets::hint(ui, "关闭分段：FFmpeg/mesio 写入单个文件；内嵌录播姬仍以引擎的 _PART000.flv 作为最终文件名。");
+                                        }
+                                        RecorderSegmentMode::Time => {
+                                            widgets::hint(ui, "按时间轮转：FFmpeg/mesio 输出 <base>_partNNN.<ext>；内嵌录播姬使用 <base>_PARTnnn.flv。设置从下一次录制尝试开始生效。");
+                                        }
+                                        RecorderSegmentMode::Size => {
+                                            if caps.size_segmentation {
+                                                widgets::hint(ui, "内嵌录播姬按文件大小轮转；输出仍为 _PARTnnn.flv。");
+                                            } else {
+                                                widgets::hint(ui, "当前默认引擎不支持按大小分段；显式 FFmpeg/mesio 房间会在开始前报错。仅房间覆盖为内嵌录播姬时有效；内嵌→FFmpeg 回退会关闭分段并记录尝试警告。");
+                                            }
+                                        }
+                                    }
+                                });
+                            });
+                            if d.recorder_segment_mode == RecorderSegmentMode::Time {
+                                recorder_field(ui, "分段时长（1–1440 分钟）", |ui| {
+                                    ui.row().gap(8).items_center().children(|ui| {
+                                        ui.number_input(&mut d.recorder_segment_minutes, 1_u32..=1440).w(140);
+                                        ui.text("分钟").text_sm().muted();
+                                    });
+                                });
+                            } else if d.recorder_segment_mode == RecorderSegmentMode::Size {
+                                recorder_field(ui, "分段大小（16–1048576 MiB）", |ui| {
+                                    ui.row().gap(8).items_center().children(|ui| {
+                                        ui.number_input(&mut d.recorder_segment_size_mb, 16_u64..=1_048_576).w(160);
+                                        ui.text("MiB").text_sm().muted();
+                                    });
+                                });
+                            }
                             recorder_field(ui, "流匹配重试次数", |ui| {
                                 ui.number_input(&mut d.recorder_quality_retry, 0_u32..=10).w(140);
                             });
@@ -212,6 +254,11 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                             let d = &mut app.settings.draft;
                             ui.column().w_fill().gap(8).children(|ui| {
                                 ui.switch(&mut d.recorder_only_audio, "仅录制音频（FFmpeg / 内嵌录播姬）");
+                                if d.recorder_only_audio
+                                    && d.recorder_output_format != RecorderOutputFormat::Auto
+                                {
+                                    widgets::hint(ui, "仅录制音频只支持“自动（跟随源容器）”输出；请把输出容器改回自动，或关闭仅录制音频（保存前会校验）。");
+                                }
                             });
                             recorder_field(ui, "禁止自动录制的标题关键词", |ui| {
                                 ui.text_input(&mut d.recorder_title_keywords).w_fill().placeholder("例如：回放,录播,重播，或 /回放|录播/i");

@@ -14,6 +14,7 @@ enum LiveAct {
     Auto(u32, bool),
     StartRoom(u32),
     StopRoom(u32),
+    CutRoom(u32),
     RefreshRoom(u32),
     RemoveRoom(u32),
     OpenSession(String),
@@ -92,6 +93,12 @@ fn apply_live_action(app: &mut DesktopApp, act: LiveAct) {
             });
         }
         LiveAct::StopRoom(room_id) => app.confirm_stop_room = Some(room_id),
+        LiveAct::CutRoom(room_id) => {
+            let key = format!("live.room.cut.{room_id}");
+            app.async_rt.spawn(app.backend.clone(), key, false, Some("已请求手动切割"), move |b| {
+                b.cut_recording(room_id).map(|_| Payload::None)
+            });
+        }
         LiveAct::RefreshRoom(room_id) => {
             let key = format!("live.room.refresh.{room_id}");
             app.async_rt.spawn(app.backend.clone(), key, false, Some("已请求刷新直播间"), move |b| {
@@ -383,6 +390,17 @@ fn rooms_tab(
                     }
             // FFmpeg, mesio and the embedded engine all use the per-room managed
                     // supervisor, so inherited room configuration applies.
+                    let can_cut = room.is_recording
+                        && app
+                            .snapshot
+                            .recording
+                            .attempts
+                            .iter()
+                            .rev()
+                            .find(|attempt| {
+                                attempt.room_id == room.room_id && !attempt.state.is_terminal()
+                            })
+                            .is_some_and(|attempt| attempt.engine == EngineKind::BililiveFlv);
                     let more = ui
                         .button("更多")
                         .icon(IconName::More)
@@ -392,6 +410,14 @@ fn rooms_tab(
                         .tooltip("更多房间操作")
                         .response();
                     let menu_action = ui.dropdown_menu(&more).children(|ui| {
+                        if can_cut
+                            && ui
+                                .menu_item("手动切割分段")
+                                .description("仅内嵌录播姬引擎：立即关闭当前分段并开始下一个")
+                                .clicked()
+                        {
+                            return Some(LiveAct::CutRoom(room.room_id));
+                        }
                         if ui
                             .menu_item("房间录制配置")
                             .description("逐字段继承全局设置，可按房间覆盖")
@@ -673,6 +699,9 @@ fn attempts_tab(ui: &mut Ui<'_>, app: &mut DesktopApp, act: &mut LiveAct) {
             } else if let Some(reason) = &attempt.fallback_reason {
                 widgets::hint(ui, format!("引擎回退原因：{reason}"));
             }
+            for warning in &attempt.warnings {
+                widgets::hint(ui, format!("录制提示：{warning}"));
+            }
             if let Some(error) = &attempt.error {
                 widgets::inline_error(ui, &error.message);
             }
@@ -872,6 +901,89 @@ fn room_config_sheet(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                         base.as_ref().map(|c| c.stream_codec.value).unwrap_or(settings.recorder_stream_codec),
                         &RecorderStreamCodec::ALL,
                     );
+                    let inherited_output_format = base
+                        .as_ref()
+                        .map(|c| c.output_format.value)
+                        .unwrap_or(settings.recorder_output_format);
+                    override_select(
+                        ui,
+                        "输出容器",
+                        &mut draft.output_format,
+                        inherited_output_format,
+                        &RecorderOutputFormat::ALL,
+                    );
+                    let selected_output_format = draft.output_format.unwrap_or(inherited_output_format);
+                    if selected_engine.is_flv_only()
+                        && !matches!(
+                            selected_output_format,
+                            RecorderOutputFormat::Auto | RecorderOutputFormat::Flv
+                        )
+                    {
+                        widgets::hint(
+                            ui,
+                            format!(
+                                "当前引擎只输出 FLV；选择 {} 时会先尝试该引擎再自动回退一次 FFmpeg（Flv 以外的显式容器不会交给 mesio/内嵌引擎）。",
+                                selected_output_format.label()
+                            ),
+                        );
+                    }
+                    let inherited_segment_mode = base
+                        .as_ref()
+                        .map(|c| c.segment_mode.value)
+                        .unwrap_or(settings.recorder_segment_mode);
+                    override_select(
+                        ui,
+                        "分段方式",
+                        &mut draft.segment_mode,
+                        inherited_segment_mode,
+                        &RecorderSegmentMode::ALL,
+                    );
+                    let selected_segment_mode = draft.segment_mode.unwrap_or(inherited_segment_mode);
+                    let segment_caps = bililiveloom_core::engine::capabilities(selected_engine);
+                    match selected_segment_mode {
+                        RecorderSegmentMode::Off => {
+                            if selected_engine == RecorderEngine::BililiveFlv {
+                                widgets::hint(ui, "内嵌录播姬即使关闭分段也使用 <base>_PART000.flv 作为最终文件名；不再额外改名。");
+                            }
+                        }
+                        RecorderSegmentMode::Time => {
+                            widgets::hint(
+                                ui,
+                                "按时间轮转：FFmpeg/mesio 输出 <base>_partNNN.<ext>，内嵌录播姬输出 <base>_PARTnnn.flv；下一次录制尝试生效。",
+                            );
+                        }
+                        RecorderSegmentMode::Size => {
+                            if !segment_caps.size_segmentation {
+                                widgets::hint(
+                                    ui,
+                                    "按大小分段目前仅内嵌录播姬支持；当前引擎为 FFmpeg/mesio 时会在开始前报错。若房间选择内嵌录播姬但回退到 FFmpeg，将关闭分段并在尝试历史记录警告。",
+                                );
+                            } else {
+                                widgets::hint(ui, "内嵌录播姬按大小轮转，分段文件保持最终 _PARTnnn.flv 名称。");
+                            }
+                        }
+                    }
+                    if selected_segment_mode == RecorderSegmentMode::Time {
+                        override_u32(
+                            ui,
+                            "分段时长（1–1440 分钟）",
+                            &mut draft.segment_minutes,
+                            base.as_ref()
+                                .map(|c| c.segment_minutes.value)
+                                .unwrap_or(settings.recorder_segment_minutes),
+                            1..=1440,
+                        );
+                    } else if selected_segment_mode == RecorderSegmentMode::Size {
+                        override_u64(
+                            ui,
+                            "分段大小（16–1048576 MiB）",
+                            &mut draft.segment_size_mb,
+                            base.as_ref()
+                                .map(|c| c.segment_size_mb.value)
+                                .unwrap_or(settings.recorder_segment_size_mb),
+                            16..=1_048_576,
+                        );
+                    }
                     override_text(
                         ui,
                         "录制文件命名模板",
@@ -905,6 +1017,18 @@ fn room_config_sheet(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                             &mut draft.only_audio,
                             base.as_ref().map(|c| c.only_audio.value).unwrap_or(settings.recorder_only_audio),
                         );
+                    }
+                    let only_audio_effective = draft
+                        .only_audio
+                        .unwrap_or(
+                            base.as_ref()
+                                .map(|c| c.only_audio.value)
+                                .unwrap_or(settings.recorder_only_audio),
+                        );
+                    if only_audio_effective
+                        && selected_output_format != RecorderOutputFormat::Auto
+                    {
+                        widgets::hint(ui, "仅录制音频只支持“自动（跟随源容器）”输出；当前组合会在保存或开始前被校验拒绝。");
                     }
                     if is_ffmpeg {
                         override_bool(

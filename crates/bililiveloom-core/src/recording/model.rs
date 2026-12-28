@@ -528,6 +528,11 @@ pub struct RecordingAttempt {
     pub error: Option<AttemptError>,
     #[serde(default)]
     pub media_files: Vec<String>,
+    /// Non-fatal per-attempt notices, such as a requested size segmentation
+    /// that had to be disabled when falling back to an engine without a size
+    /// splitter. Empty for old records.
+    #[serde(default)]
+    pub warnings: Vec<String>,
     #[serde(default)]
     pub retry_of: Option<String>,
 }
@@ -550,6 +555,7 @@ impl Default for RecordingAttempt {
             end_cause: None,
             error: None,
             media_files: Vec::new(),
+            warnings: Vec::new(),
             retry_of: None,
         }
     }
@@ -814,6 +820,11 @@ pub struct MediaFile {
     pub duration_seconds: Option<f64>,
     #[serde(default)]
     pub error: Option<String>,
+    /// Zero-based part ordinal for segmented recordings. `None` for
+    /// single-file Off outputs and records written before segmentation was
+    /// tracked in the domain model.
+    #[serde(default)]
+    pub segment_index: Option<u32>,
 }
 
 impl Default for MediaFile {
@@ -831,6 +842,7 @@ impl Default for MediaFile {
             size_bytes: 0,
             duration_seconds: None,
             error: None,
+            segment_index: None,
         }
     }
 }
@@ -1523,5 +1535,38 @@ mod tests {
         assert_eq!(parsed.fallback_reason.as_deref(), Some("only_audio: mesio 不支持仅录制音频"));
         assert_eq!(parsed.engine, EngineKind::Ffmpeg);
         assert_eq!(parsed.trigger, AttemptTrigger::Fallback);
+    }
+
+    #[test]
+    fn segment_index_and_attempt_warnings_are_optional_for_old_records() {
+        let media = MediaFile::default();
+        let mut value = serde_json::to_value(&media).unwrap();
+        value.as_object_mut().unwrap().remove("segment_index");
+        let old_media: MediaFile = serde_json::from_value(value).unwrap();
+        assert_eq!(old_media.segment_index, None);
+
+        let mut media = media;
+        media.segment_index = Some(3);
+        let value = serde_json::to_value(&media).unwrap();
+        assert_eq!(value["segment_index"], 3);
+        let parsed: MediaFile = serde_json::from_value(value).unwrap();
+        assert_eq!(parsed.segment_index, Some(3));
+
+        let mut attempt = RecordingAttempt::new(
+            "a-warning",
+            "s-warning",
+            1,
+            1,
+            AttemptTrigger::Fallback,
+            EngineKind::Ffmpeg,
+            at(1),
+        );
+        attempt
+            .warnings
+            .push("按大小分段仅内嵌录播姬支持；本次回退到 FFmpeg 后已关闭分段。".into());
+        let value = serde_json::to_value(&attempt).unwrap();
+        let parsed: RecordingAttempt = serde_json::from_value(value).unwrap();
+        assert_eq!(parsed.warnings.len(), 1);
+        assert!(parsed.warnings[0].contains("关闭分段"));
     }
 }

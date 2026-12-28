@@ -172,10 +172,23 @@ Phase-0 measurements are in `experiments/phase0-media/REPORT.md`:
   FFmpeg repair is removed. The embedded repair ABI is synchronous (no
   cancellation/progress handle yet); mesio repair is a cancellable subprocess.
 * The embedded 录播姬 engine has native time/size/manual-cut callbacks. Its
-  `<base>_PARTnnn.flv` naming and empty-part flags are engine facts. The
-  supervisor currently adopts each valid closed part as a media file but still
-  renames parts to a first/extra final naming; per-segment naming and XML
-  binding are pending.
+  `<base>_PARTnnn.flv` names are final: the supervisor never renames them (a
+  single-part Off recording is therefore `<base>_PART000.flv`). Each valid part
+  is a MediaFile row under the same session/attempt with its ordinal and its
+  own opened/closed events; empty/`hasMedia=false`/zero-byte parts produce no
+  rows or events. XML binding can key off the retained PartOpened facts but is
+  owned by another workstream.
+* Time segmentation is wired: FFmpeg writes `<base>_partNNN.<ext>` through its
+  segment muxer, mesio writes `<base>_partNNN.flv` through `-d`/`--name`. Off
+  remains the single-file path. The supervisor discovers parts, registers one
+  MediaFile per part and emits per-part opened/closed events.
+* Size segmentation currently exists only in the embedded engine. Explicit
+  FFmpeg/mesio Size requests are rejected before spawn. If an embedded Size
+  request falls back to FFmpeg, segmentation is disabled and the fallback
+  attempt records a visible degraded-segmentation warning; the host FLV-pipe
+  size splitter is a later workstream.
+* Manual cut is wired only for the active embedded session
+  (`Backend::cut_recording`). FFmpeg/mesio return a clear unsupported error.
 
 Formats/segmentation and manual cut are only complete when: settings/room
 overrides are wired to engine arguments; MediaFile rows are created per part;
@@ -190,16 +203,17 @@ At the time of this document:
 * execution pause gates for upload/automation/subscription — implemented;
 * full v2 CLI engine removal — implemented;
 * engine capability matrix and per-room `engine` override — implemented;
-* FFmpeg/mesio output-container and time-segment argument helpers — implemented;
-  the supervisor wires the explicit FFmpeg output container and passes
-  time/size segmentation to the embedded engine. FFmpeg/mesio segmentation,
-  manual cut, and fallback preservation are still not wired;
+* FFmpeg/mesio output-container and time-segment arguments — wired; the
+  supervisor uses the format-aware builders and segment naming helpers.
+  Size segmentation remains embedded-only;
 * Rust embedded-engine host — implemented and tested via hostfxr (six host
   tests including the product embedded adapter); NativeAOT build/CI is wired
   but its first linked run remains pending;
 * supervisor per-room selection, one-shot fallback, embedded runtime transport,
-  native part finalization/events, crash recovery and start hand-off
-  reservations — implemented;
+  native final-part registration/events (no rename), crash recovery,
+  per-segment MediaFile rows, manual cut and start hand-off reservations —
+  implemented. Embedded→FFmpeg Time fallback is preserved; Size fallback
+  degrades with an attempt warning;
 * full message-type danmaku protocol, optional auth helpers, and a deterministic
   segment XML coordinator/writer/actor with crash recovery — implemented in the
   danmaku crate; per-segment MediaFile / XML backend/store binding is not

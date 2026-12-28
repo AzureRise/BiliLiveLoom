@@ -7,9 +7,9 @@
 //!   layout), with an explicit directory setting, environment/CI overrides and
 //!   the packaged `tools/bililive-engine` directory;
 //! * mapping Loom's effective recording request onto the engine options;
-//! * the engine's `<base>_PARTnnn.flv` writer layout, including the
-//!   `PartClosed`/`hasMedia` facts needed to finalize valid parts and discard
-//!   empty ones without polluting media history; and
+//! * the engine's `<base>_PARTnnn.flv` writer layout (part names are final),
+//!   including the `PartOpened` and `PartClosed`/`hasMedia` facts needed to
+//!   register valid parts and discard empty ones without polluting history; and
 //! * crash recovery for leftover part files.
 //!
 //! No child CLI or daemon participates in this engine.
@@ -17,12 +17,10 @@
 use crate::ffmpeg_recorder::{StreamChoice, RECORD_REFERER, RECORD_USER_AGENT};
 use crate::models::{RecorderSegmentMode, Settings};
 use crate::recording::EffectiveConfig;
-use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::thread;
 use std::time::Duration;
 
 #[cfg(windows)]
@@ -378,6 +376,16 @@ pub struct NativePartRecord {
     pub has_media: Option<bool>,
 }
 
+/// One `PartOpened` fact from the engine. The path is already the part's final
+/// name (`<base>_PARTnnn.flv`); the supervisor emits per-part events and rows
+/// once the part is known to contain media.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeOpenPart {
+    pub path: PathBuf,
+    pub session_id: Option<String>,
+    pub opened_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
 /// Facts observed from the engine's ordered callback stream. The supervisor
 /// reads this snapshot on its own tick; callbacks never touch backend locks.
 #[derive(Debug, Clone, Default)]
@@ -385,6 +393,7 @@ pub struct NativeReport {
     pub state: String,
     pub started: bool,
     pub total_output_bytes: u64,
+    pub opened_parts: Vec<NativeOpenPart>,
     pub closed_parts: Vec<NativePartRecord>,
     pub fatal_error: Option<String>,
     pub end_reason: Option<String>,
@@ -398,6 +407,7 @@ impl NativeReport {
                 .closed_parts
                 .iter()
                 .any(|part| part.has_media == Some(true))
+            || !self.opened_parts.is_empty()
     }
 }
 
@@ -452,6 +462,22 @@ fn apply_event(report: &Mutex<NativeReport>, event: EngineEvent) {
         }
         EVENT_PART_OPENED => {
             report.started = true;
+            if let Some(path) = event.path() {
+                report.opened_parts.push(NativeOpenPart {
+                    path: PathBuf::from(path),
+                    session_id: event
+                        .value
+                        .get("sessionId")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_string),
+                    opened_at: event
+                        .value
+                        .get("fileOpenTime")
+                        .and_then(serde_json::Value::as_str)
+                        .and_then(|time| chrono::DateTime::parse_from_rfc3339(time).ok())
+                        .map(|time| time.with_timezone(&chrono::Utc)),
+                });
+            }
         }
         EVENT_PART_CLOSED => {
             if let Some(path) = event.path() {
@@ -557,6 +583,10 @@ impl NativeRecorder {
         self.recording.stop();
     }
 
+    pub fn cut(&self) {
+        self.recording.cut();
+    }
+
     pub fn is_finished(&self) -> bool {
         self.recording.is_finished()
     }
@@ -582,6 +612,10 @@ pub enum NativeRecorder {}
 #[cfg(not(windows))]
 impl NativeRecorder {
     pub fn stop(&self) {
+        match *self {}
+    }
+
+    pub fn cut(&self) {
         match *self {}
     }
 
@@ -660,6 +694,41 @@ fn suffixed(path: &Path, index: u32) -> PathBuf {
     }
 }
 
+/// Path the engine opens for part `index`. The part path is final: the
+/// supervisor must not rename it after the session ends.
+pub fn part_path(final_path: &Path, index: u32) -> PathBuf {
+    let parent = final_path.parent().unwrap_or_else(|| Path::new("."));
+    let stem = final_path
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "output".into());
+    let ext = final_path
+        .extension()
+        .map(|ext| ext.to_string_lossy().into_owned())
+        .filter(|ext| !ext.is_empty())
+        .unwrap_or_else(|| "flv".into());
+    parent.join(format!("{stem}_PART{index:03}.{ext}"))
+}
+
+/// Part ordinal parsed from a path produced by [`part_path`]. Accepts the
+/// engine's minimum three-digit rendering and larger numeric indices.
+pub fn part_index(final_path: &Path, part: &Path) -> Option<u32> {
+    let stem = final_path.file_stem()?.to_string_lossy();
+    let ext = final_path
+        .extension()
+        .map(|ext| ext.to_string_lossy().into_owned())
+        .filter(|ext| !ext.is_empty())
+        .unwrap_or_else(|| "flv".into());
+    let name = part.file_name()?.to_str()?;
+    let rest = name
+        .strip_prefix(&format!("{stem}_PART"))?
+        .strip_suffix(&format!(".{ext}"))?;
+    if rest.len() < 3 || !rest.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    rest.parse().ok()
+}
+
 /// Collision-safe intended path. Both the final file and leftover `_PARTnnn`
 /// files reserve a name because the engine opens parts with `FileMode.Create`.
 pub fn unique_output_path(candidate: &Path) -> PathBuf {
@@ -675,86 +744,42 @@ pub fn unique_output_path(candidate: &Path) -> PathBuf {
     candidate.to_path_buf()
 }
 
-fn rename_with_retry(from: &Path, to: &Path) -> Result<(), String> {
-    let mut last = String::new();
-    for attempt in 0..20 {
-        match fs::rename(from, to) {
-            Ok(()) => return Ok(()),
-            Err(err) => {
-                last = err.to_string();
-                if attempt < 19 {
-                    thread::sleep(Duration::from_millis(100));
-                }
-            }
-        }
-    }
-    Err(format!(
-        "重命名 {} -> {} 失败：{last}",
-        from.display(),
-        to.display()
-    ))
-}
-
-fn same_file(left: &Path, right: &Path) -> bool {
-    left == right
-        || match (fs::canonicalize(left), fs::canonicalize(right)) {
-            (Ok(left), Ok(right)) => left == right,
-            _ => false,
-        }
-}
-
-fn free_suffix(final_path: &Path) -> Option<PathBuf> {
-    for index in 2..=9999u32 {
-        let candidate = suffixed(final_path, index);
-        if !candidate.exists() && part_paths(&candidate).is_empty() {
-            return Some(candidate);
-        }
-    }
-    None
-}
-
 #[derive(Debug, Default, Clone)]
-pub struct FinalizedParts {
-    /// Final paths in part order. The first valid part becomes `final_path`.
-    pub targets: Vec<PathBuf>,
-    /// Parts explicitly flagged `hasMedia: false` or left empty.
+pub struct PartCollection {
+    /// Valid final part paths in part order. Embedded part names are already
+    /// final; nothing is renamed.
+    pub valid: Vec<NativePartRecord>,
+    /// Parts explicitly flagged `hasMedia: false` or left zero-byte.
     pub ignored_empty: usize,
     /// Closed parts reported by the engine but already missing on disk.
     pub missing: usize,
     pub warnings: Vec<String>,
 }
 
-/// Finalize engine parts using the ordered `PartClosed`/`hasMedia` facts,
+/// Collect valid embedded parts using the ordered `PartClosed`/`hasMedia` facts,
 /// augmented by a filesystem scan so a missing callback cannot silently leave
-/// data behind. `hasMedia == false` and zero-byte files are removed and never
-/// become media rows; valid parts are renamed to `final_path` and collision-safe
-/// `(2)`, `(3)`, ... names so no data is dropped.
-pub fn finalize_parts(
+/// data behind. Part paths are final and are never renamed. `hasMedia == false`
+/// and zero-byte files are removed and never become media rows; valid parts are
+/// returned in part order.
+pub fn collect_valid_parts(
     final_path: &Path,
     closed: &[NativePartRecord],
-) -> Result<FinalizedParts, String> {
+) -> PartCollection {
     let mut merged: Vec<NativePartRecord> = Vec::new();
     for record in closed {
-        if !merged
-            .iter()
-            .any(|known| same_file(&known.path, &record.path))
-        {
+        if !merged.iter().any(|known| known.path == record.path) {
             merged.push(record.clone());
         }
     }
     for scanned in part_paths(final_path) {
-        if !merged
-            .iter()
-            .any(|known| same_file(&known.path, &scanned))
-        {
+        if !merged.iter().any(|known| known.path == scanned) {
             merged.push(NativePartRecord {
                 path: scanned,
                 has_media: None,
             });
         }
     }
-    let mut result = FinalizedParts::default();
-    let mut valid: Vec<PathBuf> = Vec::new();
+    let mut result = PartCollection::default();
     for record in merged {
         if record.has_media == Some(false) {
             match fs::remove_file(&record.path) {
@@ -768,7 +793,9 @@ pub fn finalize_parts(
             continue;
         }
         match fs::metadata(&record.path) {
-            Ok(metadata) if metadata.is_file() && metadata.len() > 0 => valid.push(record.path),
+            Ok(metadata) if metadata.is_file() && metadata.len() > 0 => {
+                result.valid.push(record)
+            }
             Ok(_) => {
                 match fs::remove_file(&record.path) {
                     Ok(()) => {}
@@ -785,23 +812,16 @@ pub fn finalize_parts(
                 .push(format!("无法读取分段 {}：{err}", record.path.display())),
         }
     }
-    for (position, part) in valid.into_iter().enumerate() {
-        let target = if position == 0 && !final_path.exists() {
-            final_path.to_path_buf()
-        } else {
-            free_suffix(final_path).ok_or_else(|| "没有可用的分段输出文件名".to_string())?
-        };
-        rename_with_retry(&part, &target)?;
-        result.targets.push(target);
-    }
-    Ok(result)
+    result
 }
 
 /// Result of a bounded crash-recovery scan.
 #[derive(Debug, Default, Clone)]
 pub struct RecoveryReport {
-    /// Final paths produced from leftover `_PARTnnn` files.
-    pub finalized: Vec<PathBuf>,
+    /// Valid final part paths left untouched for the user to keep.
+    pub preserved: Vec<PathBuf>,
+    /// Zero-byte leftover parts removed by the recovery pass.
+    pub removed_empty: usize,
     pub failures: Vec<String>,
     /// True when the scan hit its entry/depth limit.
     pub truncated: bool,
@@ -826,18 +846,17 @@ fn intended_final_path(part: &Path) -> Option<PathBuf> {
     )
 }
 
-/// Rename leftover engine part files found under `root` to their intended
-/// final names. Used before a supervisor starts rooms, so a crashed previous
-/// session's files do not stay hidden behind `_PARTnnn`. The walk is bounded
-/// (50k entries, depth 8). Leftovers have no `hasMedia` fact, so zero-byte
-/// parts are discarded and non-empty parts are preserved.
+/// Inspect leftover engine part files found under `root`. Embedded part names
+/// are final, so recovery must not rename them: non-empty parts are preserved
+/// in place and zero-byte parts (which can carry no media) are removed. The walk
+/// is bounded (50k entries, depth 8) and runs at first supervisor start only,
+/// after shutdown has drained every runtime.
 pub fn recover_leftover_parts(root: &Path) -> RecoveryReport {
     let mut report = RecoveryReport::default();
     if !root.is_dir() {
         return report;
     }
     let mut pending = vec![(root.to_path_buf(), 0u32)];
-    let mut groups: BTreeMap<PathBuf, u32> = BTreeMap::new();
     let mut seen = 0usize;
     while let Some((dir, depth)) = pending.pop() {
         let Ok(entries) = fs::read_dir(&dir) else {
@@ -862,18 +881,26 @@ pub fn recover_leftover_parts(root: &Path) -> RecoveryReport {
             if !file_type.is_file() {
                 continue;
             }
-            if let Some(intended) = intended_final_path(&path) {
-                *groups.entry(intended).or_insert(0) += 1;
+            if intended_final_path(&path).is_none() {
+                continue;
+            }
+            match fs::metadata(&path) {
+                Ok(metadata) if metadata.len() == 0 => match fs::remove_file(&path) {
+                    Ok(()) => report.removed_empty += 1,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => report
+                        .failures
+                        .push(format!("无法移除空分段 {}：{err}", path.display())),
+                },
+                Ok(_) => report.preserved.push(path),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => report
+                    .failures
+                    .push(format!("无法读取分段 {}：{err}", path.display())),
             }
         }
         if report.truncated {
             break;
-        }
-    }
-    for intended in groups.keys() {
-        match finalize_parts(intended, &[]) {
-            Ok(parts) => report.finalized.extend(parts.targets),
-            Err(err) => report.failures.push(err),
         }
     }
     report
@@ -1087,7 +1114,7 @@ mod tests {
     }
 
     #[test]
-    fn closed_parts_are_finalized_by_has_media_and_empty_parts_are_removed() {
+    fn valid_embedded_parts_keep_final_names_and_empty_parts_are_removed() {
         let dir = temp_dir("parts");
         let output = dir.join("主播 20261228.flv");
         let part = |index: u32| dir.join(format!("主播 20261228_PART{index:03}.flv"));
@@ -1104,17 +1131,19 @@ mod tests {
             NativePartRecord { path: part(2), has_media: None },
             NativePartRecord { path: part(3), has_media: Some(true) },
         ];
-        let result = finalize_parts(&output, &closed).unwrap();
-        let second = dir.join("主播 20261228 (2).flv");
-        assert_eq!(result.targets, vec![output.clone(), second.clone()]);
+        let result = collect_valid_parts(&output, &closed);
+        let paths: Vec<_> = result.valid.iter().map(|part| part.path.clone()).collect();
+        assert_eq!(paths, vec![part(0), part(2)]);
         assert_eq!(result.ignored_empty, 2);
         assert_eq!(result.missing, 0);
         assert!(result.warnings.is_empty(), "{:?}", result.warnings);
-        assert_eq!(fs::read(&output).unwrap(), b"first");
-        assert_eq!(fs::read(&second).unwrap(), b"second");
-        assert!(!part(0).exists() && !part(1).exists() && !part(2).exists() && !part(3).exists());
+        assert_eq!(fs::read(part(0)).unwrap(), b"first");
+        assert_eq!(fs::read(part(2)).unwrap(), b"second");
+        assert!(!part(1).exists() && !part(3).exists());
+        assert!(!output.exists(), "parts are final and must not be renamed");
         assert!(dir.join("主播 20261228_PART004.backup.flv").is_file());
-        assert!(part_paths(&output).is_empty());
+        assert_eq!(part_paths(&output).len(), 2);
+        assert_eq!(part_index(&output, &part(0)), Some(0));
         fs::remove_dir_all(&dir).ok();
     }
 
@@ -1132,13 +1161,16 @@ mod tests {
         assert_eq!(unique_output_path(&intended).file_name().unwrap(), "直播 (2).flv");
         let report = recover_leftover_parts(&dir);
         assert!(report.failures.is_empty(), "{:?}", report.failures);
-        assert_eq!(report.finalized.len(), 2);
-        assert_eq!(fs::read(nested.join("直播.flv")).unwrap(), b"part0");
-        assert_eq!(fs::read(nested.join("直播 (2).flv")).unwrap(), b"part1");
+        assert_eq!(report.preserved.len(), 2);
+        assert_eq!(report.removed_empty, 1);
+        assert_eq!(fs::read(nested.join("直播_PART000.flv")).unwrap(), b"part0");
+        assert_eq!(fs::read(nested.join("直播_PART001.flv")).unwrap(), b"part1");
         assert_eq!(fs::read(nested.join("说明.flv")).unwrap(), b"main");
         assert!(!nested.join("直播_PART002.flv").exists());
         assert!(nested.join("直播_PART000.backup.flv").is_file());
-        assert!(part_paths(&nested.join("直播.flv")).is_empty());
+        assert!(!nested.join("直播.flv").exists());
+        assert!(!nested.join("直播 (2).flv").exists());
+        assert_eq!(part_paths(&nested.join("直播.flv")).len(), 2);
         fs::remove_dir_all(&dir).ok();
     }
 
@@ -1148,11 +1180,13 @@ mod tests {
         fs::write(dir.join("long_PART1000.flv"), b"part1000").unwrap();
         fs::write(dir.join("long_PART999.flv"), b"part999").unwrap();
         assert_eq!(part_paths(&dir.join("long.flv")).len(), 2);
+        assert_eq!(part_index(&dir.join("long.flv"), &dir.join("long_PART1000.flv")), Some(1000));
         let report = recover_leftover_parts(&dir);
         assert!(report.failures.is_empty(), "{:?}", report.failures);
-        assert_eq!(report.finalized.len(), 2);
-        assert_eq!(fs::read(dir.join("long.flv")).unwrap(), b"part999");
-        assert_eq!(fs::read(dir.join("long (2).flv")).unwrap(), b"part1000");
+        assert_eq!(report.preserved.len(), 2);
+        assert!(dir.join("long_PART999.flv").is_file());
+        assert!(dir.join("long_PART1000.flv").is_file());
+        assert!(!dir.join("long.flv").exists());
         fs::remove_dir_all(&dir).ok();
     }
 
@@ -1178,7 +1212,7 @@ mod tests {
             &report,
             event(
                 EVENT_PART_OPENED,
-                r#"{"type":2,"path":"C:/rec/主播_PART000.flv"}"#,
+                r#"{"type":2,"path":"C:/rec/主播_PART000.flv","sessionId":"upstream-1","fileOpenTime":"2026-12-28T12:00:00+00:00"}"#,
             ),
         );
         apply_event(
@@ -1201,6 +1235,10 @@ mod tests {
             assert_eq!(snapshot.total_output_bytes, 1024);
             assert_eq!(snapshot.closed_parts.len(), 1);
             assert_eq!(snapshot.closed_parts[0].has_media, Some(false));
+            assert_eq!(snapshot.opened_parts.len(), 1);
+            assert_eq!(snapshot.opened_parts[0].path, PathBuf::from("C:/rec/主播_PART000.flv"));
+            assert_eq!(snapshot.opened_parts[0].session_id.as_deref(), Some("upstream-1"));
+            assert!(snapshot.opened_parts[0].opened_at.is_some());
             assert!(snapshot.fatal_error.is_none());
         }
         // Missing `fatal` metadata fails closed as a fatal engine error.

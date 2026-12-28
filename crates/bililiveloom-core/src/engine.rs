@@ -10,7 +10,7 @@
 //! engine.
 
 use crate::models::{
-    RecorderEngine, RecorderOutputFormat,
+    RecorderEngine, RecorderOutputFormat, RecorderSegmentMode,
 };
 
 /// Containers an engine can produce when the user asked for an explicit target.
@@ -37,6 +37,22 @@ pub struct EngineCapabilities {
     pub flv_repair: bool,
     /// The engine runs inside this process (no separate executable).
     pub in_process: bool,
+    /// The engine can split an active recording on demand.
+    pub manual_cut: bool,
+    /// The engine can rotate outputs by elapsed time.
+    pub time_segmentation: bool,
+    /// The engine can rotate outputs by file size.
+    pub size_segmentation: bool,
+}
+
+impl EngineCapabilities {
+    pub fn supports_segment_mode(self, mode: RecorderSegmentMode) -> bool {
+        match mode {
+            RecorderSegmentMode::Off => true,
+            RecorderSegmentMode::Time => self.time_segmentation,
+            RecorderSegmentMode::Size => self.size_segmentation,
+        }
+    }
 }
 
 pub fn capabilities(engine: RecorderEngine) -> EngineCapabilities {
@@ -47,6 +63,10 @@ pub fn capabilities(engine: RecorderEngine) -> EngineCapabilities {
             flv_source_only: false,
             flv_repair: false,
             in_process: false,
+            manual_cut: false,
+            time_segmentation: true,
+            // The host FLV-pipe size splitter is a later workstream.
+            size_segmentation: false,
         },
         RecorderEngine::Mesio => EngineCapabilities {
             output_formats: FLV_FORMATS,
@@ -54,6 +74,9 @@ pub fn capabilities(engine: RecorderEngine) -> EngineCapabilities {
             flv_source_only: true,
             flv_repair: true,
             in_process: false,
+            manual_cut: false,
+            time_segmentation: true,
+            size_segmentation: false,
         },
         RecorderEngine::BililiveFlv => EngineCapabilities {
             output_formats: FLV_FORMATS,
@@ -63,6 +86,9 @@ pub fn capabilities(engine: RecorderEngine) -> EngineCapabilities {
             flv_repair: true,
             // The BililiveRecorder FLV engine is loaded and hosted in-process.
             in_process: true,
+            manual_cut: true,
+            time_segmentation: true,
+            size_segmentation: true,
         },
     }
 }
@@ -222,16 +248,26 @@ mod tests {
         }
         assert!(ffmpeg.only_audio);
         assert!(!ffmpeg.flv_source_only);
+        assert!(!ffmpeg.manual_cut);
+        assert!(ffmpeg.time_segmentation);
+        assert!(!ffmpeg.size_segmentation);
 
         let mesio = capabilities(RecorderEngine::Mesio);
         assert_eq!(mesio.output_formats, FLV_FORMATS);
         assert!(!mesio.only_audio);
         assert!(mesio.flv_source_only);
+        assert!(!mesio.manual_cut);
+        assert!(mesio.time_segmentation);
+        assert!(!mesio.size_segmentation);
 
         let bililive = capabilities(RecorderEngine::BililiveFlv);
         assert_eq!(bililive.output_formats, FLV_FORMATS);
         assert!(bililive.only_audio);
         assert!(bililive.flv_source_only);
+        assert!(bililive.manual_cut);
+        assert!(bililive.time_segmentation);
+        assert!(bililive.size_segmentation);
+        assert!(bililive.supports_segment_mode(RecorderSegmentMode::Size));
     }
 
     #[test]

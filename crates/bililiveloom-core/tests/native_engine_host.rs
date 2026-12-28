@@ -292,6 +292,134 @@ fn embedded_engine_worker_pumps_events_and_stops_on_request() {
 }
 
 #[test]
+fn embedded_engine_manual_cut_closes_a_part_and_opens_the_next() {
+    let Some(dir) = engine_dir() else {
+        eprintln!("skipped: native engine artifacts not built");
+        return;
+    };
+    let engine = native_engine::load(&dir, runtime_root().as_deref()).unwrap();
+    let scratch = scratch("cut");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let fixture_path = fixture("sample20s.flv");
+    let (release_server, wait_release) = mpsc::channel::<()>();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = [0u8; 2048];
+        let _ = stream.read(&mut request);
+        let data = std::fs::read(&fixture_path).unwrap();
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: video/x-flv\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            data.len()
+        );
+        let _ = stream.write_all(head.as_bytes());
+        // Stream slowly enough that the session is still receiving media when
+        // the test asks for a manual cut.
+        for chunk in data.chunks(2048) {
+            if stream.write_all(chunk).is_err() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        let _ = stream.flush();
+        let _ = wait_release.recv_timeout(Duration::from_secs(20));
+        drop(stream);
+    });
+    let output_base = scratch.join("live");
+    let (event_tx, event_rx) = mpsc::channel();
+    let (finished_tx, finished_rx) = mpsc::channel();
+    let handle = NativeRecording::spawn(
+        engine,
+        RecordingOptions {
+            url: format!("http://127.0.0.1:{port}/live.flv"),
+            output_base_path: output_base.to_string_lossy().into_owned(),
+            connect_timeout_ms: 5_000,
+            timeout_watchdog_ms: 5_000,
+            ..RecordingOptions::default()
+        },
+        move |event| {
+            let _ = event_tx.send(event);
+        },
+        move || {
+            let _ = finished_tx.send(());
+        },
+    )
+    .unwrap();
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let mut events = Vec::new();
+    let mut saw_part = false;
+    while std::time::Instant::now() < deadline {
+        if let Ok(event) = event_rx.recv_timeout(Duration::from_millis(50)) {
+            if event.kind == native_engine::EVENT_PART_OPENED {
+                saw_part = true;
+                events.push(event);
+                break;
+            }
+            events.push(event);
+        }
+        if handle.is_finished() {
+            break;
+        }
+    }
+    assert!(saw_part, "no part opened before manual cut");
+
+    handle.cut();
+    let mut saw_closed_after_cut = false;
+    let mut saw_new_open_after_cut = false;
+    while std::time::Instant::now() < deadline {
+        if let Ok(event) = event_rx.recv_timeout(Duration::from_millis(50)) {
+            if event.kind == native_engine::EVENT_PART_CLOSED {
+                saw_closed_after_cut = true;
+            }
+            if saw_closed_after_cut && event.kind == native_engine::EVENT_PART_OPENED {
+                saw_new_open_after_cut = true;
+                events.push(event);
+                break;
+            }
+            events.push(event);
+        }
+        if handle.is_finished() {
+            break;
+        }
+    }
+    assert!(saw_closed_after_cut, "manual cut did not close the current part");
+    assert!(saw_new_open_after_cut, "manual cut did not open a new part");
+    handle.stop();
+    finished_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("worker did not finish after stop");
+    while let Ok(event) = event_rx.try_recv() {
+        events.push(event);
+    }
+    let _error = handle.join();
+    drop(release_server);
+    server.join().unwrap();
+
+    let mut closed_media: Vec<String> = events
+        .iter()
+        .filter(|event| {
+            event.kind == native_engine::EVENT_PART_CLOSED && event.has_media() == Some(true)
+        })
+        .filter_map(|event| event.path().map(str::to_string))
+        .collect();
+    closed_media.sort();
+    closed_media.dedup();
+    assert!(
+        closed_media.len() >= 2,
+        "cut plus final stop must yield at least two distinct media parts: {closed_media:?}"
+    );
+    assert!(
+        closed_media
+            .iter()
+            .all(|path| path.contains("_PART") && path.ends_with(".flv")),
+        "part paths must stay in engine final naming: {closed_media:?}"
+    );
+    assert!(!events.iter().any(|event| event.is_fatal_error()));
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+#[test]
 fn worker_callback_panic_is_contained_and_still_completes() {
     let Some(dir) = engine_dir() else {
         eprintln!("skipped: native engine artifacts not built");
@@ -411,12 +539,14 @@ fn product_embedded_adapter_records_and_finalizes_parts() {
         .expect("worker did not join");
     assert!(worker_error.is_none(), "{worker_error:?}");
 
-    let finalized = embedded_engine::finalize_parts(&output, &snapshot.closed_parts).unwrap();
-    assert!(!finalized.targets.is_empty(), "no valid native part finalized");
-    assert!(finalized.warnings.is_empty(), "{:?}", finalized.warnings);
-    let first = &finalized.targets[0];
+    let collected = embedded_engine::collect_valid_parts(&output, &snapshot.closed_parts);
+    assert!(!collected.valid.is_empty(), "no valid native part collected");
+    assert!(collected.warnings.is_empty(), "{:?}", collected.warnings);
+    let first = &collected.valid[0].path;
     assert!(first.exists());
-    assert_eq!(first, &output);
+    assert_ne!(first, &output, "part names are final and must not be renamed to the base");
+    assert!(embedded_engine::part_index(&output, first).is_some());
+    assert!(!output.exists(), "the base name is not a recording file");
     assert!(std::fs::metadata(first).unwrap().len() > 0);
     let _ = std::fs::remove_dir_all(&scratch);
 }

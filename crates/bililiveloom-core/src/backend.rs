@@ -22,6 +22,7 @@ use crate::webhook_events::{normalize_blrec_webhook, normalize_custom_webhook, n
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -53,6 +54,13 @@ struct FfmpegActive {
     runtime: ActiveRuntime,
     room_id: u32,
     output: PathBuf,
+    /// Effective segmentation mode actually used by this runtime. A Size
+    /// request from an embedded-preferred room falls back to FFmpeg with
+    /// `Off` plus an attempt warning because FFmpeg has no size splitter yet.
+    segment_mode: RecorderSegmentMode,
+    /// Resolved output container for FFmpeg/mesio segment discovery. The
+    /// embedded engine is always FLV.
+    output_container: ffmpeg_recorder::OutputContainer,
     engine: RecorderEngine,
     /// Engine the room/global configuration asked for. Differs from `engine`
     /// only on a one-time FFmpeg fallback.
@@ -79,6 +87,73 @@ struct FfmpegActive {
     /// A native session that did not finish within the bounded stop window.
     /// Its files must not be finalized/renamed while it may still write.
     stop_incomplete: bool,
+}
+
+/// Read-only slice of `FfmpegActive` needed to discover, register and emit
+/// per-part output rows/events without holding the active map lock.
+#[derive(Clone)]
+struct PartContext {
+    room_id: u32,
+    engine: RecorderEngine,
+    segment_mode: RecorderSegmentMode,
+    output: PathBuf,
+    output_container: ffmpeg_recorder::OutputContainer,
+    session_id: String,
+    attempt_id: String,
+    records_root: PathBuf,
+    started_at: chrono::DateTime<chrono::Utc>,
+    native_report: Option<embedded_engine::NativeReportHandle>,
+}
+
+impl FfmpegActive {
+    fn part_context(&self) -> PartContext {
+        PartContext {
+            room_id: self.room_id,
+            engine: self.engine,
+            segment_mode: self.segment_mode,
+            output: self.output.clone(),
+            output_container: self.output_container,
+            session_id: self.session_id.clone(),
+            attempt_id: self.attempt_id.clone(),
+            records_root: self.records_root.clone(),
+            started_at: self.started_at,
+            native_report: self.native_report.clone(),
+        }
+    }
+
+    /// True when runtime output is a set of part files rather than
+    /// `FfmpegActive::output`. The embedded writer always names parts
+    /// `<base>_PARTnnn.flv`; FFmpeg/mesio use `<base>_partNNN.<ext>` in Time
+    /// mode.
+    fn uses_part_files(&self) -> bool {
+        self.engine == RecorderEngine::BililiveFlv
+            || self.segment_mode == RecorderSegmentMode::Time
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PartObservation {
+    path: PathBuf,
+    index: Option<u32>,
+    opened_at: chrono::DateTime<chrono::Utc>,
+    /// Whether the runtime has finished writing this part (still the current
+    /// part for an external segmenter is open until superseded or exit).
+    close: bool,
+    size: u64,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct PartSummary {
+    valid_count: usize,
+    total_bytes: u64,
+}
+
+#[derive(Debug, Default, Clone)]
+struct PartReconcile {
+    created: bool,
+    closed_now: bool,
+    media_id: String,
+    closed_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 enum ActiveRuntime {
@@ -574,17 +649,24 @@ fn managed_engine_log_prefix(engine: RecorderEngine) -> &'static str {
     }
 }
 
-/// Bytes written so far for an active recording. The embedded writer emits
-/// `{stem}_PARTnnn.flv` files instead of `output` until we finalize it; its
-/// progress counter covers bytes that may not yet be visible in the directory
-/// listing, so use the larger value for started/output-size decisions.
+fn existing_part_files(proc: &FfmpegActive) -> Vec<PathBuf> {
+    match proc.engine {
+        RecorderEngine::BililiveFlv => embedded_engine::part_paths(&proc.output),
+        RecorderEngine::Mesio => crate::mesio::existing_segment_outputs(&proc.output),
+        RecorderEngine::Ffmpeg => {
+            ffmpeg_recorder::existing_segment_outputs(&proc.output, proc.output_container)
+        }
+    }
+}
+
+/// Bytes written so far for an active recording, across every final part.
+/// Embedded part paths are final; its progress counter covers bytes that may
+/// not yet be visible in the directory listing, so use the larger value for
+/// started/output-size decisions.
 fn active_output_size(proc: &FfmpegActive) -> Option<u64> {
     let direct = fs::metadata(&proc.output).ok().map(|meta| meta.len());
-    if direct.unwrap_or(0) > 0 {
-        return direct;
-    }
-    if proc.engine == RecorderEngine::BililiveFlv {
-        let mut bytes: u64 = embedded_engine::part_paths(&proc.output)
+    if proc.uses_part_files() {
+        let mut bytes: u64 = existing_part_files(proc)
             .iter()
             .filter_map(|part| fs::metadata(part).ok().map(|meta| meta.len()))
             .sum();
@@ -594,6 +676,9 @@ fn active_output_size(proc: &FfmpegActive) -> Option<u64> {
         if bytes > 0 {
             return Some(bytes);
         }
+    }
+    if direct.unwrap_or(0) > 0 {
+        return direct;
     }
     direct
 }
@@ -2021,6 +2106,30 @@ impl Backend {
         duration: Option<f64>,
         size: Option<u64>,
     ) {
+        self.ffmpeg_emit_event_with_id(
+            room_id,
+            event_type,
+            session_id,
+            records_root,
+            output,
+            duration,
+            size,
+            None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ffmpeg_emit_event_with_id(
+        &self,
+        room_id: u32,
+        event_type: &str,
+        session_id: &str,
+        records_root: &Path,
+        output: Option<&Path>,
+        duration: Option<f64>,
+        size: Option<u64>,
+        event_id: Option<&str>,
+    ) {
         let info = lock(&self.inner.room_cache).get(&room_id).cloned();
         let managed = lock(&self.inner.ffmpeg_rooms).iter().find(|r| r.room_id == room_id).cloned().unwrap_or_default();
         let name = info.as_ref().map(|i| i.uname.clone()).filter(|s| !s.trim().is_empty()).unwrap_or(managed.name);
@@ -2038,7 +2147,7 @@ impl Backend {
         let payload = json!({
             "version": 3,
             "type": event_type,
-            "id": uuid::Uuid::new_v4().to_string(),
+            "id": event_id.map(str::to_string).unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
             "occurredAt": now().to_rfc3339(),
             "room": {"number": room_id, "name": name, "title": title},
             "data": Value::Object(data),
@@ -2049,16 +2158,52 @@ impl Backend {
         let _ = self.inner.clone().ingest_webhook("/webhook/internal-ffmpeg", payload);
     }
 
-    /// Before the embedded engine starts rooms, rename leftover `_PARTnnn`
-    /// files from a crashed previous session so they are not hidden behind the
-    /// writer's part suffix. Checks the global and every room's effective
-    /// records directory.
+    /// Deterministic internal event id for a per-part transition so a repeated
+    /// reconcile (tick racing a stop/finalize) cannot double-emit the same
+    /// opening or closing event.
+    fn ffmpeg_emit_part_event(
+        &self,
+        ctx: &PartContext,
+        event_type: &str,
+        path: &Path,
+        duration: Option<f64>,
+        size: Option<u64>,
+    ) {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        path.to_string_lossy().to_lowercase().hash(&mut hasher);
+        let kind = if event_type.ends_with("opened") {
+            "opened"
+        } else {
+            "closed"
+        };
+        let id = format!(
+            "loom-part-{}-{}-{:016x}",
+            ctx.session_id,
+            kind,
+            hasher.finish()
+        );
+        self.ffmpeg_emit_event_with_id(
+            ctx.room_id,
+            event_type,
+            &ctx.session_id,
+            &ctx.records_root,
+            Some(path),
+            duration,
+            size,
+            Some(&id),
+        );
+    }
+
+    /// Before the embedded engine starts rooms, inspect leftover `_PARTnnn`
+    /// files. Embedded part names are final: recovery preserves valid parts in
+    /// place and removes zero-byte (media-less) parts. It never renames files.
+    /// Checks the global and every room's effective records directory and runs
+    /// at most once per process, before any supervisor/start.
     fn recover_embedded_parts(&self, settings: &Settings) {
         // Only scan while the supervisor is not running. Scanning during a
-        // live supervisor could rename `_PARTnnn` files that an active
-        // embedded session is still writing (upstream opens parts with
-        // FILE_SHARE_DELETE, so Windows allows the rename). Such a rename
-        // would leave callbacks/finalization looking for missing paths and
+        // live supervisor could inspect/delete `_PARTnnn` files that an active
+        // embedded session is still writing. Such a race
+        // could leave callbacks/finalization looking for missing paths and
         // corrupt attribution of the recording. Leftovers from an active-session
         // crash are recovered at the next supervisor start, after shutdown has
         // drained every runtime.
@@ -2092,16 +2237,18 @@ impl Backend {
         let mut report = embedded_engine::RecoveryReport::default();
         for root in roots {
             let part = embedded_engine::recover_leftover_parts(&root);
-            report.finalized.extend(part.finalized);
+            report.preserved.extend(part.preserved);
+            report.removed_empty += part.removed_empty;
             report.failures.extend(part.failures);
             report.truncated |= part.truncated;
         }
-        if !report.finalized.is_empty() {
+        if !report.preserved.is_empty() || report.removed_empty > 0 {
             self.inner.push_notification(
-                "已恢复内嵌录播姬遗留分段文件",
+                "已检查内嵌录播姬遗留分段文件",
                 &format!(
-                    "启动前检查发现并改名保留了 {} 个上次异常退出遗留的分段文件；它们未关联到录制尝试。",
-                    report.finalized.len()
+                    "启动前检查保留了 {} 个上次异常退出遗留的有效分段文件（保持引擎最终文件名，不改名），清理了 {} 个零字节空分段；它们未关联到录制尝试。",
+                    report.preserved.len(),
+                    report.removed_empty
                 ),
                 "warning",
             );
@@ -2115,120 +2262,437 @@ impl Backend {
         }
     }
 
-    /// Additional split parts become their own media rows under the same
-    /// session/attempt, so the unified history and UI see every file.
-    fn recording_register_extra_parts(&self, proc: &FfmpegActive, parts: &[PathBuf]) -> Result<(), String> {
-        if proc.attempt_id.is_empty() || parts.is_empty() {
-            return Ok(());
+    fn part_ordinal(base: &Path, part: &Path, marker: &str) -> Option<u32> {
+        let stem = base.file_stem()?.to_string_lossy();
+        let ext = base.extension().and_then(|ext| ext.to_str()).unwrap_or("flv");
+        let name = part.file_name()?.to_str()?;
+        let rest = name
+            .strip_prefix(&format!("{stem}{marker}"))?
+            .strip_suffix(&format!(".{ext}"))?;
+        if rest.len() < 3 || !rest.chars().all(|c| c.is_ascii_digit()) {
+            return None;
         }
-        let mut guard = lock(&self.inner.recording_store);
-        let Some(store) = guard.as_mut() else { return Ok(()) };
-        let mut next = store.clone();
-        let stamp = now();
-        let mut changed = false;
+        rest.parse().ok()
+    }
+
+    fn part_opened_at(path: &Path, fallback: chrono::DateTime<chrono::Utc>) -> chrono::DateTime<chrono::Utc> {
+        fs::metadata(path)
+            .and_then(|meta| meta.created())
+            .map(chrono::DateTime::<chrono::Utc>::from)
+            .unwrap_or(fallback)
+    }
+
+    fn remove_empty_part(&self, path: &Path) {
+        match fs::remove_file(path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => self
+                .inner
+                .note_error(format!("无法移除空分段 {}：{err}", path.display())),
+        }
+    }
+
+    /// Discover parts that are known to be closed (embedded) or currently
+    /// visible (FFmpeg/mesio Time). Empty/`hasMedia: false` parts are removed
+    /// here and never reach media rows or events.
+    fn observe_parts(&self, ctx: &PartContext, finished: bool) -> Vec<PartObservation> {
+        if ctx.engine == RecorderEngine::BililiveFlv {
+            let Some(report) = &ctx.native_report else {
+                return Vec::new();
+            };
+            let snapshot = report.snapshot();
+            let mut open_times: HashMap<PathBuf, chrono::DateTime<chrono::Utc>> = snapshot
+                .opened_parts
+                .iter()
+                .map(|open| {
+                    (
+                        open.path.clone(),
+                        open.opened_at.unwrap_or(ctx.started_at),
+                    )
+                })
+                .collect();
+            let mut reported_closed: HashSet<PathBuf> = HashSet::new();
+            let mut observations = Vec::new();
+            for record in &snapshot.closed_parts {
+                reported_closed.insert(record.path.clone());
+                let metadata = fs::metadata(&record.path);
+                let size = metadata.as_ref().map(|meta| meta.len()).unwrap_or(0);
+                if record.has_media == Some(false) || size == 0 {
+                    if metadata.is_ok() {
+                        self.remove_empty_part(&record.path);
+                    }
+                    continue;
+                }
+                if !metadata.as_ref().is_ok_and(|meta| meta.is_file()) {
+                    continue;
+                }
+                let opened_at = open_times
+                    .remove(&record.path)
+                    .unwrap_or_else(|| Self::part_opened_at(&record.path, ctx.started_at));
+                observations.push(PartObservation {
+                    path: record.path.clone(),
+                    index: embedded_engine::part_index(&ctx.output, &record.path),
+                    opened_at,
+                    close: true,
+                    size,
+                });
+            }
+            // A missing PartClosed callback (for example after an abnormal
+            // engine exit) still leaves its part on disk. Only trust the
+            // filesystem once the runtime has finished; an active part may
+            // still be empty.
+            if finished {
+                for scanned in embedded_engine::part_paths(&ctx.output) {
+                    if reported_closed.contains(&scanned) {
+                        continue;
+                    }
+                    let size = fs::metadata(&scanned).map(|meta| meta.len()).unwrap_or(0);
+                    if size == 0 {
+                        if scanned.exists() {
+                            self.remove_empty_part(&scanned);
+                        }
+                        continue;
+                    }
+                    let opened_at = open_times
+                        .remove(&scanned)
+                        .unwrap_or_else(|| Self::part_opened_at(&scanned, ctx.started_at));
+                    observations.push(PartObservation {
+                        path: scanned.clone(),
+                        index: embedded_engine::part_index(&ctx.output, &scanned),
+                        opened_at,
+                        close: true,
+                        size,
+                    });
+                }
+            }
+            observations.sort_by_key(|part| {
+                (part.index.unwrap_or(u32::MAX), part.path.clone())
+            });
+            return observations;
+        }
+        if ctx.segment_mode != RecorderSegmentMode::Time {
+            return Vec::new();
+        }
+        let parts = match ctx.engine {
+            RecorderEngine::Mesio => crate::mesio::existing_segment_outputs(&ctx.output),
+            RecorderEngine::Ffmpeg => {
+                ffmpeg_recorder::existing_segment_outputs(&ctx.output, ctx.output_container)
+            }
+            RecorderEngine::BililiveFlv => Vec::new(),
+        };
+        let max_index = parts
+            .iter()
+            .filter_map(|part| Self::part_ordinal(&ctx.output, part, "_part"))
+            .max();
+        let mut observations = Vec::new();
         for part in parts {
-            let size = fs::metadata(part).map(|meta| meta.len()).unwrap_or(0);
-            if size == 0 { continue; }
-            let path = part.to_string_lossy().into_owned();
-            let owner = recording::MediaFileOwner::attempt(proc.attempt_id.clone());
-            if next.media_files.iter().any(|media| media.owner == owner && media.path == path) {
+            let metadata = fs::metadata(&part);
+            let size = metadata.as_ref().map(|meta| meta.len()).unwrap_or(0);
+            if size == 0 {
+                if finished && metadata.is_ok() {
+                    self.remove_empty_part(&part);
+                }
                 continue;
             }
-            let media_id = uuid::Uuid::new_v4().to_string();
-            let relative = part
-                .strip_prefix(&proc.records_root)
-                .unwrap_or(part)
-                .to_string_lossy()
-                .replace('\\', "/");
-            let mut media = recording::MediaFile::new(
-                media_id.clone(),
-                proc.session_id.clone(),
-                owner,
-                recording::MediaFileKind::Video,
-                path,
-                relative,
-                proc.started_at,
-            );
-            media.mark_writing().map_err(|err| err.to_string())?;
-            media.begin_finalizing().map_err(|err| err.to_string())?;
-            media.close(stamp, size, None).map_err(|err| err.to_string())?;
-            next.media_files.push(media);
-            let Some(session) = next.sessions.iter_mut().find(|session| session.id == proc.session_id) else {
-                return Err("额外分段所属的录制会话不存在".into());
-            };
-            session.media_files.push(media_id);
-            changed = true;
+            if !metadata.as_ref().is_ok_and(|meta| meta.is_file()) {
+                continue;
+            }
+            let index = Self::part_ordinal(&ctx.output, &part, "_part");
+            let close = finished
+                || index
+                    .zip(max_index)
+                    .is_some_and(|(index, latest)| index < latest);
+            observations.push(PartObservation {
+                path: part.clone(),
+                index,
+                opened_at: Self::part_opened_at(&part, ctx.started_at),
+                close,
+                size,
+            });
         }
+        observations.sort_by_key(|part| (part.index.unwrap_or(u32::MAX), part.path.clone()));
+        observations
+    }
+
+    /// Idempotently create/open/close one domain media row for a valid part and
+    /// report which transitions happened so the caller can emit exactly one
+    /// opening/closing WebHook event. Part names are never changed.
+    #[allow(clippy::too_many_arguments)]
+    fn recording_reconcile_part(
+        &self,
+        ctx: &PartContext,
+        path: &Path,
+        segment_index: Option<u32>,
+        opened_at: chrono::DateTime<chrono::Utc>,
+        close: bool,
+        size: u64,
+    ) -> Result<PartReconcile, String> {
+        let stamp = now();
+        let mut result = PartReconcile {
+            created: false,
+            closed_now: false,
+            closed_at: None,
+            ..Default::default()
+        };
+        if ctx.attempt_id.is_empty() {
+            // Degraded-store mode: the supervisor still runs and emits
+            // events; deterministic event ids keep repeated ticks idempotent.
+            result.created = true;
+            result.closed_now = close && size > 0;
+            result.closed_at = (close && size > 0).then_some(stamp);
+            return Ok(result);
+        }
+        let mut guard = lock(&self.inner.recording_store);
+        let Some(store) = guard.as_mut() else {
+            result.created = true;
+            result.closed_now = close && size > 0;
+            result.closed_at = (close && size > 0).then_some(stamp);
+            return Ok(result);
+        };
+        let mut next = store.clone();
+        let owner = recording::MediaFileOwner::attempt(ctx.attempt_id.clone());
+        let relative = path
+            .strip_prefix(&ctx.records_root)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let existing = next
+            .media_files
+            .iter()
+            .position(|media| media.owner == owner && media.path == path.to_string_lossy());
+        let mut changed = false;
+        let media_id;
+        if let Some(index) = existing {
+            media_id = next.media_files[index].id.clone();
+            let media = &mut next.media_files[index];
+            if media.segment_index.is_none() && segment_index.is_some() {
+                media.segment_index = segment_index;
+                changed = true;
+            }
+            if !media.state.is_terminal() {
+                if media.state == recording::MediaFileState::Opening {
+                    media.mark_writing().map_err(|err| err.to_string())?;
+                    changed = true;
+                }
+                if close {
+                    if matches!(
+                        media.state,
+                        recording::MediaFileState::Opening | recording::MediaFileState::Writing
+                    ) {
+                        media.begin_finalizing().map_err(|err| err.to_string())?;
+                        changed = true;
+                    }
+                    if media.state == recording::MediaFileState::Finalizing {
+                        let duration = (stamp - media.opened_at).num_milliseconds().max(0) as f64 / 1000.0;
+                        if size > 0 {
+                            media
+                                .close(stamp, size, Some(duration))
+                                .map_err(|err| err.to_string())?;
+                            result.closed_now = true;
+                            result.closed_at = Some(stamp);
+                        } else {
+                            media
+                                .fail(stamp, "录制分段为空，未登记为有效媒体")
+                                .map_err(|err| err.to_string())?;
+                        }
+                        changed = true;
+                    }
+                }
+            }
+        } else {
+            // A tick that raced a finalizer must not add a new part row to an
+            // already-ended local session.
+            let session_terminal = next
+                .sessions
+                .iter()
+                .find(|session| session.id == ctx.session_id)
+                .is_some_and(|session| session.state.is_terminal());
+            if session_terminal {
+                return Ok(PartReconcile::default());
+            }
+            let id = uuid::Uuid::new_v4().to_string();
+            let mut media = recording::MediaFile::new(
+                id.clone(),
+                ctx.session_id.clone(),
+                owner.clone(),
+                recording::MediaFileKind::Video,
+                path.to_string_lossy().into_owned(),
+                relative,
+                opened_at,
+            );
+            media.segment_index = segment_index;
+            media.mark_writing().map_err(|err| err.to_string())?;
+            if close {
+                media.begin_finalizing().map_err(|err| err.to_string())?;
+                if size > 0 {
+                    let duration = (stamp - opened_at).num_milliseconds().max(0) as f64 / 1000.0;
+                    media
+                        .close(stamp, size, Some(duration))
+                        .map_err(|err| err.to_string())?;
+                    result.closed_at = Some(stamp);
+                } else {
+                    media
+                        .fail(stamp, "录制分段为空，未登记为有效媒体")
+                        .map_err(|err| err.to_string())?;
+                }
+            }
+            next.media_files.push(media);
+            changed = true;
+            media_id = id;
+            result.created = true;
+            result.closed_now = close && size > 0;
+        }
+        // The attempt and session both link every registered part.
+        if let Some(attempt) = next
+            .attempts
+            .iter_mut()
+            .find(|attempt| attempt.id == ctx.attempt_id)
+        {
+            if !attempt.media_files.contains(&media_id) {
+                attempt.media_files.push(media_id.clone());
+                changed = true;
+            }
+        }
+        if let Some(session) = next
+            .sessions
+            .iter_mut()
+            .find(|session| session.id == ctx.session_id)
+        {
+            if !session.media_files.contains(&media_id) {
+                session.media_files.push(media_id.clone());
+                changed = true;
+            }
+            if changed {
+                session.updated_at = stamp;
+            }
+        }
+        result.media_id = media_id;
         if changed {
             next.save(&self.inner.data_dir).map_err(|err| err.to_string())?;
             *store = next;
             drop(guard);
             self.inner.bump();
         }
-        Ok(())
+        Ok(result)
     }
 
-    /// The embedded writer emits `_PARTnnn.flv` files; rename the valid ones to
-    /// the intended output path when the session ends or is stopped, before the
-    /// domain store records the final size/path. `PartClosed.hasMedia` decides
-    /// which parts are media; empty parts never become media rows or WebHook
-    /// events. If the native thread could not be joined within the stop grace,
-    /// leave its files untouched for next-start recovery.
-    fn finalize_embedded_parts(&self, proc: &FfmpegActive) {
-        if proc.engine != RecorderEngine::BililiveFlv || proc.stop_incomplete {
-            return;
-        }
-        let closed = proc
-            .native_report
-            .as_ref()
-            .map(|report| report.snapshot().closed_parts)
-            .unwrap_or_default();
-        match embedded_engine::finalize_parts(&proc.output, &closed) {
-            Ok(result) => {
-                for warning in result.warnings {
-                    self.inner
-                        .note_error(format!("内嵌录播姬分段文件处理警告：{warning}"));
-                }
-                let targets = result.targets;
-                if targets.len() <= 1 {
-                    return;
-                }
-                let extras = &targets[1..];
-                if let Err(err) = self.recording_register_extra_parts(proc, extras) {
-                    self.inner.note_error(format!("登记内嵌录播姬额外分段失败：{err}"));
-                }
-                let extra_names = extras.iter().map(|path| path.to_string_lossy().into_owned()).collect::<Vec<_>>().join("、");
-                self.inner.push_notification(
-                    "内嵌录播姬多分段",
-                    &format!(
-                        "本次会话产生了 {} 个分段文件，已全部保留并登记为同一尝试的媒体文件；其余：{extra_names}",
-                        targets.len()
-                    ),
-                    "info",
-                );
-                self.inner.bump();
-                // Let legacy WebHook consumers and automation see the extra
-                // files too. Shutdown paths must not start new work.
-                if !self.inner.shutting_down.load(Ordering::SeqCst) {
-                    let duration = (now() - proc.started_at).num_milliseconds().max(0) as f64 / 1000.0;
-                    for target in extras {
-                        let size = fs::metadata(target).ok().map(|meta| meta.len());
-                        self.ffmpeg_emit_event(
-                            proc.room_id,
+    /// Register and (when requested) emit per-part events for every valid part
+    /// of a segmented runtime. Safe to call repeatedly while the runtime is
+    /// active: rows are deduplicated by owner/path and events are only emitted
+    /// for row transitions.
+    fn reconcile_recording_parts(
+        &self,
+        ctx: &PartContext,
+        finished: bool,
+        emit_events: bool,
+    ) -> PartSummary {
+        let mut summary = PartSummary::default();
+        for observation in self.observe_parts(ctx, finished) {
+            let close = observation.close || finished;
+            match self.recording_reconcile_part(
+                ctx,
+                &observation.path,
+                observation.index,
+                observation.opened_at,
+                close,
+                observation.size,
+            ) {
+                Ok(result) => {
+                    if emit_events && result.created {
+                        self.ffmpeg_emit_part_event(
+                            ctx,
+                            "recording.output.opened",
+                            &observation.path,
+                            None,
+                            None,
+                        );
+                    }
+                    if emit_events && result.closed_now {
+                        let duration = result.closed_at.map(|closed| {
+                            (closed - observation.opened_at).num_milliseconds().max(0) as f64
+                                / 1000.0
+                        });
+                        self.ffmpeg_emit_part_event(
+                            ctx,
                             "recording.output.closed",
-                            &proc.session_id,
-                            &proc.records_root,
-                            Some(target),
-                            Some(duration),
-                            size,
+                            &observation.path,
+                            duration,
+                            Some(observation.size),
                         );
                     }
                 }
+                Err(err) => self.inner.note_error(format!(
+                    "登记录制分段 {} 失败：{err}",
+                    observation.path.display()
+                )),
             }
-            Err(err) => self
-                .inner
-                .note_error(format!("内嵌录播姬分段文件收尾失败：{err}")),
+            if observation.size > 0 {
+                summary.valid_count += 1;
+                summary.total_bytes += observation.size;
+            }
         }
+        summary
+    }
+
+    /// Reconcile all currently running segmented runtimes. Called from the
+    /// supervisor tick so embedded PartClosed events and newly visible FFmpeg/
+    /// mesio segment files become media rows/events while recording continues.
+    fn reconcile_active_parts(&self, emit_events: bool) {
+        let contexts: Vec<PartContext> = {
+            let active = lock(&self.inner.ffmpeg_active);
+            active
+                .values()
+                .filter(|proc| proc.uses_part_files() && !proc.stop_incomplete)
+                .map(FfmpegActive::part_context)
+                .collect()
+        };
+        for ctx in contexts {
+            self.reconcile_recording_parts(&ctx, false, emit_events);
+        }
+    }
+
+    /// Final part registration for a finished/stopped runtime: discover every
+    /// valid part, close its row, and emit any still-missing per-part events.
+    fn finalize_recording_parts(&self, proc: &FfmpegActive, emit_events: bool) -> PartSummary {
+        if proc.stop_incomplete {
+            return PartSummary::default();
+        }
+        if proc.uses_part_files() {
+            let ctx = proc.part_context();
+            self.reconcile_recording_parts(&ctx, true, emit_events)
+        } else {
+            let bytes = fs::metadata(&proc.output).map(|meta| meta.len()).unwrap_or(0);
+            PartSummary {
+                valid_count: usize::from(bytes > 0),
+                total_bytes: bytes,
+            }
+        }
+    }
+
+    /// Persist a non-fatal warning on an attempt (for example size
+    /// segmentation disabled by an FFmpeg fallback). Idempotent.
+    fn recording_add_attempt_warning(&self, attempt_id: &str, warning: &str) {
+        if attempt_id.is_empty() {
+            return;
+        }
+        let mut guard = lock(&self.inner.recording_store);
+        let Some(store) = guard.as_mut() else { return };
+        let mut next = store.clone();
+        let Some(attempt) = next.attempts.iter_mut().find(|attempt| attempt.id == attempt_id) else {
+            return;
+        };
+        if attempt.warnings.iter().any(|existing| existing == warning) {
+            return;
+        }
+        attempt.warnings.push(warning.to_string());
+        if let Err(err) = next.save(&self.inner.data_dir) {
+            self.inner
+                .note_error(format!("保存录制尝试警告失败：{err}"));
+            return;
+        }
+        *store = next;
+        drop(guard);
+        self.inner.bump();
     }
 
     /// Decide whether a finished preferred engine process gets the single
@@ -2362,10 +2826,14 @@ impl Backend {
                 }
                 runtime_error.get_or_insert(join_error);
             }
-            self.finalize_embedded_parts(&proc);
+            let part_layout = proc.uses_part_files();
+            let part_summary = self.finalize_recording_parts(
+                &proc,
+                !self.inner.shutting_down.load(Ordering::SeqCst),
+            );
             let duration = (now() - proc.started_at).num_milliseconds().max(0) as f64 / 1000.0;
-            let size = fs::metadata(&proc.output).ok().map(|m| m.len());
-            let bytes = size.unwrap_or(0);
+            let bytes = part_summary.total_bytes;
+            let size = (bytes > 0).then_some(bytes);
             if let Some((reason, mut guard)) =
                 self.runtime_fallback_reason_for(&proc, bytes, success)
             {
@@ -2374,7 +2842,7 @@ impl Backend {
                 // preferred attempt ends normally and no fallback starts.
                 if guard.is_cancelled() {
                     self.recording_finish_ffmpeg_attempt(&proc, false, true);
-                    if bytes > 0 {
+                    if !part_layout && bytes > 0 {
                         self.ffmpeg_emit_event(
                             id,
                             "recording.output.closed",
@@ -2391,7 +2859,7 @@ impl Backend {
                 // for the fallback attempt. A valid output file is still
                 // announced once via its normal closed event.
                 self.recording_finish_ffmpeg_attempt(&proc, false, false);
-                if bytes > 0 {
+                if !part_layout && bytes > 0 {
                     self.ffmpeg_emit_event(
                         id,
                         "recording.output.closed",
@@ -2477,7 +2945,12 @@ impl Backend {
                 continue;
             }
             closed_ids.push(id);
-            self.ffmpeg_emit_event(id, "recording.output.closed", &proc.session_id, &proc.records_root, Some(&proc.output), Some(duration), size);
+            if !part_layout
+                && bytes > 0
+                && !self.inner.shutting_down.load(Ordering::SeqCst)
+            {
+                self.ffmpeg_emit_event(id, "recording.output.closed", &proc.session_id, &proc.records_root, Some(&proc.output), Some(duration), size);
+            }
         }
         for (id, proc) in retry_ids {
             // HTTPS -> HTTP retry keeps the actual engine (FFmpeg) and the
@@ -2590,7 +3063,9 @@ impl Backend {
             }
             drop(active);
             for (id, session_id, output, media_id, records_root) in ready {
-                self.recording_mark_ffmpeg_writing(&media_id);
+                if !media_id.is_empty() {
+                    self.recording_mark_ffmpeg_writing(&media_id);
+                }
                 self.ffmpeg_emit_event(id, "recording.started", &session_id, &records_root, None, None, None);
                 let save_cover = recording::EffectiveConfig::resolve(
                     &settings,
@@ -2608,6 +3083,10 @@ impl Backend {
                 }
             }
         }
+        // Surface per-part rows/events while segmented sessions are still
+        // running (embedded PartClosed, FFmpeg/mesio segment files appearing
+        // or being superseded). This is idempotent with reap/finalize.
+        self.reconcile_active_parts(!self.inner.shutting_down.load(Ordering::SeqCst));
         if !lock(&self.inner.recorder).cached.running {
             return Ok(());
         }
@@ -2869,7 +3348,7 @@ impl Backend {
                     "取消录制启动时停止运行时失败：直播间 {room_id}：{err}"
                 ));
             }
-            self.finalize_embedded_parts(&active);
+            let _ = self.finalize_recording_parts(&active, false);
             let user_stopped = lock(&self.inner.ffmpeg_manual_stop).contains_key(&room_id);
             self.recording_finish_ffmpeg_attempt(&active, user_stopped, true);
             guard.release();
@@ -2915,6 +3394,17 @@ impl Backend {
         let settings = lock(&self.inner.settings).clone();
         let effective = self.room_effective_config(&settings, room_id)?;
         let preferred = effective.engine.value;
+        // Size rotation currently exists only in the embedded engine. Reject an
+        // explicit FFmpeg/mesio Size request before any spawn or fallback
+        // consumption; the host FLV-pipe splitter is a later workstream.
+        if effective.segment_mode.value == RecorderSegmentMode::Size
+            && preferred != RecorderEngine::BililiveFlv
+        {
+            return Err(
+                "按大小分段目前仅内嵌录播姬引擎支持；FFmpeg/mesio 请改用按时间分段，或把房间引擎切换到内嵌录播姬"
+                    .into(),
+            );
+        }
         let route = AttemptRoute {
             engine: preferred,
             requested_engine: preferred,
@@ -3120,6 +3610,32 @@ impl Backend {
         {
             return Err(StartAttemptError::Fallback(reason));
         }
+        // Size rotation is only available in the embedded engine today. An
+        // embedded-preferred room may fall back to FFmpeg: keep Time and Off
+        // semantics, but turn Size into Off and attach a visible warning to the
+        // fallback attempt. Explicit FFmpeg/mesio Size was already rejected in
+        // start_room_attempt; keep this guard here as defense in depth.
+        let (segment_mode, degraded_segmentation) = match effective.segment_mode.value {
+            RecorderSegmentMode::Size if engine != RecorderEngine::BililiveFlv => {
+                if route.trigger == recording::AttemptTrigger::Fallback
+                    && route.requested_engine == RecorderEngine::BililiveFlv
+                {
+                    (
+                        RecorderSegmentMode::Off,
+                        Some(
+                            "按大小分段仅内嵌录播姬支持；本次回退到 FFmpeg 后已关闭分段，输出为单个文件。"
+                                .to_string(),
+                        ),
+                    )
+                } else {
+                    return Err(StartAttemptError::Fatal(
+                        "按大小分段目前仅内嵌录播姬引擎支持；FFmpeg/mesio 请改用按时间分段，或把房间引擎切换到内嵌录播姬"
+                            .into(),
+                    ));
+                }
+            }
+            other => (other, None),
+        };
         if route.session_id.is_some() && engine != RecorderEngine::Ffmpeg {
             return Err(StartAttemptError::Fatal(
                 "只有 FFmpeg 可以接续同一录制会话进行回退".into(),
@@ -3181,6 +3697,11 @@ impl Backend {
                 choice.url = format!("http://{rest}");
             }
         }
+        let output_container = if is_embedded {
+            ffmpeg_recorder::OutputContainer::Flv
+        } else {
+            ffmpeg_recorder::resolve_output_container(&choice, effective.output_format.value)
+        };
         let ext = crate::engine::output_extension(engine, effective.output_format.value, &choice.format)
             .map_err(|incompat| StartAttemptError::fallback(incompat.reason.as_str(), incompat.message()))?;
         let ctx = RecordingNameContext {
@@ -3192,12 +3713,19 @@ impl Backend {
         let configured_base = PathBuf::from(&effective.records_dir.value);
         let records_root = std::path::absolute(&configured_base).unwrap_or(configured_base);
         let candidate = ffmpeg_recorder::recording_output_path(&records_root, &effective.name_rule.value, &ctx, chrono::Local::now(), ext);
-        // mesio re-sanitizes and byte-caps the final stem inside its writer;
-        // mirror that now so the stored media path is the file it will open.
+        // Time segmentation reserves a collision-free *base*; predicted part
+        // paths then carry `_partNNN`. Off keeps the single-file uniqueness.
+        // Embedded always emits PART files, and those names are final.
         let output = if is_mesio {
-            crate::mesio::unique_final_output_path(&candidate)
+            if segment_mode == RecorderSegmentMode::Time {
+                crate::mesio::unique_segment_output_path(&candidate)
+            } else {
+                crate::mesio::unique_final_output_path(&candidate)
+            }
         } else if is_embedded {
             embedded_engine::unique_output_path(&candidate)
+        } else if segment_mode == RecorderSegmentMode::Time {
+            ffmpeg_recorder::unique_segment_output_path(&candidate, output_container)
         } else {
             crate::fsutil::unique_path(&candidate)
         };
@@ -3239,13 +3767,22 @@ impl Backend {
                 return Err(StartAttemptError::Fatal("录制器可执行文件未解析".into()));
             };
             let args = match engine {
-                RecorderEngine::Mesio => crate::mesio::record_args(&choice, &output),
-                RecorderEngine::Ffmpeg => ffmpeg_recorder::build_record_args_for_output(
+                RecorderEngine::Mesio => crate::mesio::record_args_with_options(
                     &choice,
                     &output,
                     effective.only_audio.value,
                     effective.output_format.value,
-                    None,
+                    segment_mode,
+                    effective.segment_minutes.value,
+                )
+                .map_err(StartAttemptError::Fatal)?,
+                RecorderEngine::Ffmpeg => ffmpeg_recorder::build_record_args_for_request(
+                    &choice,
+                    &output,
+                    effective.only_audio.value,
+                    effective.output_format.value,
+                    segment_mode,
+                    effective.segment_minutes.value,
                 )
                 .map_err(StartAttemptError::Fatal)?,
                 RecorderEngine::BililiveFlv => unreachable!("embedded branch handled above"),
@@ -3265,11 +3802,20 @@ impl Backend {
                 .map_err(|err| StartAttemptError::fallback("spawn_failed", format!("无法启动 {engine_label} 录制进程：{err}")))?;
             (ActiveRuntime::Process(child), None)
         };
+        // Segmented runtimes create rows only when a part is known to contain
+        // media (size > 0 / hasMedia). Off FFmpeg/mesio keeps the eager
+        // single-file row at `output`.
+        let initial_media = if is_embedded || segment_mode == RecorderSegmentMode::Time {
+            None
+        } else {
+            Some(output.as_path())
+        };
         let begin = if let Some(existing) = route.session_id.as_deref() {
             self.recording_begin_fallback_attempt(
                 room_id,
                 existing,
                 &output,
+                initial_media,
                 &records_root,
                 &room_name,
                 &title,
@@ -3282,6 +3828,7 @@ impl Backend {
                 room_id,
                 &session_id,
                 &output,
+                initial_media,
                 &records_root,
                 &room_name,
                 &title,
@@ -3305,10 +3852,20 @@ impl Backend {
                 )));
             }
         };
+        if let Some(warning) = degraded_segmentation {
+            self.recording_add_attempt_warning(&attempt_id, &warning);
+            self.inner.push_notification(
+                "分段模式已降级",
+                &format!("直播间 {room_id}：{warning}"),
+                "warning",
+            );
+        }
         let active = FfmpegActive {
                 runtime,
                 room_id,
                 output: output.clone(),
+                segment_mode,
+                output_container,
                 engine,
                 requested_engine: route.requested_engine,
                 fallback_reason: route.fallback_reason.clone(),
@@ -3348,9 +3905,10 @@ impl Backend {
             self.inner.note_error(error);
         }
         for (id, proc) in ids.into_iter().zip(procs.into_iter()) {
-            self.finalize_embedded_parts(&proc);
+            let part_layout = proc.uses_part_files();
+            let _ = self.finalize_recording_parts(&proc, true);
             self.recording_finish_ffmpeg_attempt(&proc, true, true);
-            if proc.stop_incomplete {
+            if proc.stop_incomplete || part_layout {
                 continue;
             }
             let duration = (now() - proc.started_at).num_milliseconds().max(0) as f64 / 1000.0;
@@ -3471,7 +4029,7 @@ impl Backend {
                 self.inner.note_error(error);
             }
             for proc in &entries {
-                self.finalize_embedded_parts(proc);
+                let _ = self.finalize_recording_parts(proc, false);
                 self.recording_finish_ffmpeg_attempt(proc, true, true);
             }
         }
@@ -3678,7 +4236,8 @@ impl Backend {
         &self,
         room_id: u32,
         session_id: &str,
-        output: &Path,
+        _output: &Path,
+        initial_media: Option<&Path>,
         records_root: &Path,
         room_name: &str,
         title: &str,
@@ -3704,7 +4263,9 @@ impl Backend {
         }
         let mut next = store.clone();
         let attempt_id = uuid::Uuid::new_v4().to_string();
-        let media_id = uuid::Uuid::new_v4().to_string();
+        let media_id = initial_media
+            .map(|_| uuid::Uuid::new_v4().to_string())
+            .unwrap_or_default();
         let seq = next
             .attempts
             .iter()
@@ -3726,25 +4287,33 @@ impl Backend {
         attempt.requested_engine = Some(recording::EngineKind::from(requested_engine));
         attempt.fallback_reason = fallback_reason;
         attempt.mark_running(started_at).map_err(|err| err.to_string())?;
-        let relative = output
-            .strip_prefix(records_root)
-            .unwrap_or(output)
-            .to_string_lossy()
-            .replace('\\', "/");
-        let media = recording::MediaFile::new(
-            media_id.clone(),
-            session_id,
-            recording::MediaFileOwner::attempt(attempt_id.clone()),
-            recording::MediaFileKind::Video,
-            output.to_string_lossy().into_owned(),
-            relative,
-            started_at,
-        );
+        let mut media = None;
+        if let Some(path) = initial_media {
+            let relative = path
+                .strip_prefix(records_root)
+                .unwrap_or(path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            media = Some(recording::MediaFile::new(
+                media_id.clone(),
+                session_id,
+                recording::MediaFileOwner::attempt(attempt_id.clone()),
+                recording::MediaFileKind::Video,
+                path.to_string_lossy().into_owned(),
+                relative,
+                started_at,
+            ));
+        }
         session.attempts.push(attempt_id.clone());
-        session.media_files.push(media_id.clone());
+        if media.is_some() {
+            session.media_files.push(media_id.clone());
+            attempt.media_files.push(media_id.clone());
+        }
         next.sessions.push(session);
         next.attempts.push(attempt);
-        next.media_files.push(media);
+        if let Some(media) = media {
+            next.media_files.push(media);
+        }
         next.prune_finished_sessions(recording::store::FINISHED_SESSION_HISTORY_LIMIT);
         next.save(&self.inner.data_dir).map_err(|err| err.to_string())?;
         *store = next;
@@ -3758,7 +4327,8 @@ impl Backend {
         &self,
         room_id: u32,
         session_id: &str,
-        output: &Path,
+        _output: &Path,
+        initial_media: Option<&Path>,
         records_root: &Path,
         room_name: &str,
         title: &str,
@@ -3788,7 +4358,9 @@ impl Backend {
             return Err(format!("直播间 {room_id} 的本次录制会话已使用过 FFmpeg 回退"));
         }
         let attempt_id = uuid::Uuid::new_v4().to_string();
-        let media_id = uuid::Uuid::new_v4().to_string();
+        let media_id = initial_media
+            .map(|_| uuid::Uuid::new_v4().to_string())
+            .unwrap_or_default();
         let seq = next
             .attempts
             .iter()
@@ -3807,20 +4379,23 @@ impl Backend {
         attempt.requested_engine = Some(recording::EngineKind::from(requested_engine));
         attempt.fallback_reason = Some(fallback_reason);
         attempt.mark_running(started_at).map_err(|err| err.to_string())?;
-        let relative = output
-            .strip_prefix(records_root)
-            .unwrap_or(output)
-            .to_string_lossy()
-            .replace('\\', "/");
-        let media = recording::MediaFile::new(
-            media_id.clone(),
-            session_id,
-            recording::MediaFileOwner::attempt(attempt_id.clone()),
-            recording::MediaFileKind::Video,
-            output.to_string_lossy().into_owned(),
-            relative,
-            started_at,
-        );
+        let mut media = None;
+        if let Some(path) = initial_media {
+            let relative = path
+                .strip_prefix(records_root)
+                .unwrap_or(path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            media = Some(recording::MediaFile::new(
+                media_id.clone(),
+                session_id,
+                recording::MediaFileOwner::attempt(attempt_id.clone()),
+                recording::MediaFileKind::Video,
+                path.to_string_lossy().into_owned(),
+                relative,
+                started_at,
+            ));
+        }
         {
             let session = &mut next.sessions[session_idx];
             if session.room_name.trim().is_empty() {
@@ -3830,11 +4405,16 @@ impl Backend {
                 session.title = title.to_string();
             }
             session.attempts.push(attempt_id.clone());
-            session.media_files.push(media_id.clone());
+            if media.is_some() {
+                session.media_files.push(media_id.clone());
+                attempt.media_files.push(media_id.clone());
+            }
             session.updated_at = started_at;
         }
         next.attempts.push(attempt);
-        next.media_files.push(media);
+        if let Some(media) = media {
+            next.media_files.push(media);
+        }
         next.prune_finished_sessions(recording::store::FINISHED_SESSION_HISTORY_LIMIT);
         next.save(&self.inner.data_dir).map_err(|err| err.to_string())?;
         *store = next;
@@ -4031,7 +4611,7 @@ impl Backend {
     /// `end_session` is false only when the caller is about to start an FFmpeg
     /// fallback attempt in the same LiveSession.
     fn recording_finish_ffmpeg_attempt(&self, proc: &FfmpegActive, user_stopped: bool, end_session: bool) {
-        if proc.attempt_id.is_empty() || proc.media_id.is_empty() {
+        if proc.attempt_id.is_empty() {
             return;
         }
         if end_session {
@@ -4044,40 +4624,71 @@ impl Backend {
             lock(&self.inner.fallback_pre_start).finish(&format!("room:{}", proc.room_id));
         }
         let stamp = now();
-        let size = fs::metadata(&proc.output).ok().map(|meta| meta.len()).unwrap_or(0);
-        let duration = (stamp - proc.started_at).num_milliseconds().max(0) as f64 / 1000.0;
         let interrupted = self.inner.shutting_down.load(Ordering::SeqCst);
         let mut guard = lock(&self.inner.recording_store);
         let Some(store) = guard.as_mut() else { return };
         let mut next = store.clone();
         let mut problems: Vec<String> = Vec::new();
-        if let Some(media) = next.media_files.iter_mut().find(|media| media.id == proc.media_id) {
+        let owner = recording::MediaFileOwner::attempt(proc.attempt_id.clone());
+        // Close every non-terminal media row owned by this attempt from the
+        // files that actually exist. Off has the eager single-file row;
+        // segmented attempts have one row per valid part. Rows whose file is
+        // empty/missing are failed and never count as valid output.
+        for media in next.media_files.iter_mut().filter(|media| media.owner == owner) {
             if !media.state.is_terminal() {
-                if matches!(
-                    media.state,
-                    recording::MediaFileState::Opening | recording::MediaFileState::Writing
-                ) {
-                    if let Err(err) = media.begin_finalizing() {
-                        problems.push(format!("媒体文件无法进入校验阶段：{err}"));
-                    }
-                }
+                let size = fs::metadata(&media.path)
+                    .ok()
+                    .filter(|meta| meta.is_file())
+                    .map(|meta| meta.len())
+                    .unwrap_or(0);
                 if size > 0 {
-                    if let Err(err) = media.close(stamp, size, Some(duration)) {
-                        problems.push(format!("媒体文件无法关闭：{err}"));
+                    if matches!(
+                        media.state,
+                        recording::MediaFileState::Opening | recording::MediaFileState::Writing
+                    ) {
+                        if let Err(err) = media.begin_finalizing() {
+                            problems.push(format!("媒体文件无法进入校验阶段：{err}"));
+                            continue;
+                        }
+                    }
+                    if media.state == recording::MediaFileState::Finalizing {
+                        let duration =
+                            (stamp - media.opened_at).num_milliseconds().max(0) as f64 / 1000.0;
+                        if let Err(err) = media.close(stamp, size, Some(duration)) {
+                            problems.push(format!("媒体文件无法关闭：{err}"));
+                        }
                     }
                 } else if let Err(err) = media.fail(stamp, "录制引擎退出时没有生成有效文件") {
                     problems.push(format!("空媒体文件无法标记失败：{err}"));
                 }
             }
-        } else {
-            problems.push("找不到本次尝试的媒体文件记录".into());
         }
+        let owned_ids: Vec<String> = next
+            .media_files
+            .iter()
+            .filter(|media| media.owner == owner)
+            .map(|media| media.id.clone())
+            .collect();
+        let valid_count = next
+            .media_files
+            .iter()
+            .filter(|media| {
+                media.owner == owner
+                    && media.state == recording::MediaFileState::Closed
+                    && media.size_bytes > 0
+            })
+            .count();
         if let Some(attempt) = next.attempts.iter_mut().find(|attempt| attempt.id == proc.attempt_id) {
+            for id in owned_ids {
+                if !attempt.media_files.contains(&id) {
+                    attempt.media_files.push(id);
+                }
+            }
             let cause = if interrupted {
                 recording::AttemptEndCause::Interrupted
             } else if user_stopped {
                 recording::AttemptEndCause::UserStopped
-            } else if size > 0 {
+            } else if valid_count > 0 {
                 recording::AttemptEndCause::EngineExited
             } else {
                 recording::AttemptEndCause::NoMedia
@@ -4093,8 +4704,8 @@ impl Backend {
                     attempt.begin_finalizing(cause, stamp)?;
                 }
                 if attempt.state == recording::AttemptState::Finalizing {
-                    if size > 0 {
-                        attempt.complete(1, stamp)?;
+                    if valid_count > 0 {
+                        attempt.complete(valid_count, stamp)?;
                     } else {
                         attempt.fail(
                             cause,
@@ -4116,10 +4727,10 @@ impl Backend {
                 if !session.state.is_terminal() {
                     let reason = if interrupted {
                         recording::LiveEndReason::Interrupted
-                    } else if user_stopped {
-                        recording::LiveEndReason::UserStopped
-                    } else if size > 0 {
-                        recording::LiveEndReason::Offline
+            } else if user_stopped {
+                recording::LiveEndReason::UserStopped
+            } else if valid_count > 0 {
+                recording::LiveEndReason::Offline
                     } else {
                         recording::LiveEndReason::Interrupted
                     };
@@ -4925,6 +5536,31 @@ impl Backend {
         // A manual start is a fresh user intent: allow one fallback again.
         self.clear_pre_start_fallback(room_id);
         self.ffmpeg_start_recording(room_id, recording::AttemptTrigger::Manual)
+    }
+
+    /// Cut the active embedded recording at the next safe point. The engine
+    /// closes the current part and opens the next one; the supervisor's normal
+    /// part reconciliation emits both parts as their own media rows/events.
+    /// FFmpeg and mesio have no live cut command in this product.
+    pub fn cut_recording(&self, room_id: u32) -> Result<(), String> {
+        let active = lock(&self.inner.ffmpeg_active);
+        let Some(proc) = active.get(&room_id) else {
+            return Err(format!("直播间 {room_id} 当前没有在录制"));
+        };
+        if !crate::engine::capabilities(proc.engine).manual_cut {
+            return Err(format!(
+                "{} 不支持在录制中手动切割；只有内嵌录播姬引擎支持此操作",
+                managed_engine_label(proc.engine)
+            ));
+        }
+        let ActiveRuntime::Embedded(recorder) = &proc.runtime else {
+            return Err("当前录制运行时不支持手动切割".into());
+        };
+        if recorder.is_finished() {
+            return Err("录制已经结束，无法手动切割".into());
+        }
+        recorder.cut();
+        Ok(())
     }
 
     pub fn stop_room_recording(&self, room_id: u32) -> Result<(), String> {
@@ -7615,6 +8251,7 @@ mod tests {
                 5440,
                 &session_id,
                 &output,
+                Some(&output),
                 &records,
                 "主播",
                 "标题",
@@ -7632,6 +8269,8 @@ mod tests {
                 Command::new("cmd").args(["/C", "exit", "0"]).spawn().unwrap(),
             ),
             output: output.clone(),
+            segment_mode: RecorderSegmentMode::Off,
+            output_container: ffmpeg_recorder::OutputContainer::Mp4,
             room_id: 5440,
             engine: RecorderEngine::Ffmpeg,
             requested_engine: RecorderEngine::Ffmpeg,
@@ -7677,6 +8316,7 @@ mod tests {
                 5440,
                 &failed_session,
                 &empty_output,
+                Some(&empty_output),
                 &records,
                 "主播",
                 "标题",
@@ -7692,6 +8332,8 @@ mod tests {
                 Command::new("cmd").args(["/C", "exit", "0"]).spawn().unwrap(),
             ),
             output: empty_output,
+            segment_mode: RecorderSegmentMode::Off,
+            output_container: ffmpeg_recorder::OutputContainer::Mp4,
             room_id: 5440,
             engine: RecorderEngine::Ffmpeg,
             requested_engine: RecorderEngine::Ffmpeg,
@@ -7733,6 +8375,7 @@ mod tests {
                 5440,
                 "legacy-only-session",
                 &dir.join("legacy.mp4"),
+                Some(&dir.join("legacy.mp4")),
                 &dir,
                 "主播",
                 "标题",
@@ -7782,6 +8425,7 @@ mod tests {
                 7440,
                 "mesio-session",
                 &output,
+                Some(&output),
                 &records,
                 "主播",
                 "标题",
@@ -7804,6 +8448,7 @@ mod tests {
                 7441,
                 "bililive-flv-session",
                 &flv_output,
+                None,
                 &records,
                 "主播",
                 "标题",
@@ -7817,8 +8462,8 @@ mod tests {
         let snap = b.snapshot();
         let flv_attempt = snap.recording.attempts.iter().find(|attempt| attempt.id == flv_attempt_id).unwrap();
         assert_eq!(flv_attempt.engine, recording::EngineKind::BililiveFlv);
-        let flv_media = snap.recording.media_files.iter().find(|media| media.owner == recording::MediaFileOwner::attempt(flv_attempt_id.clone())).unwrap();
-        assert_eq!(flv_media.path, flv_output.to_string_lossy());
+        assert!(flv_attempt.media_files.is_empty());
+        assert!(snap.recording.media_files.iter().all(|media| media.owner != recording::MediaFileOwner::attempt(flv_attempt_id.clone())));
         b.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -8483,6 +9128,8 @@ mod tests {
                 runtime: ActiveRuntime::Process(child),
                 room_id,
                 output,
+                segment_mode: RecorderSegmentMode::Off,
+                output_container: ffmpeg_recorder::OutputContainer::Flv,
                 engine: RecorderEngine::Ffmpeg,
                 requested_engine: RecorderEngine::Ffmpeg,
                 fallback_reason: None,
@@ -8872,6 +9519,7 @@ mod tests {
         std::fs::write(room_dir.join("标题_PART000.flv"), vec![1u8; 32]).unwrap();
         std::fs::write(room_dir.join("标题_PART001.flv"), Vec::<u8>::new()).unwrap();
         std::fs::write(room_dir.join("标题_PART002.flv"), vec![2u8; 48]).unwrap();
+        std::fs::write(room_dir.join("标题_PART003.flv"), Vec::<u8>::new()).unwrap();
         let part = |index: u32| room_dir.join(format!("标题_PART{index:03}.flv"));
         let started = now();
         let (attempt_id, media_id) = b
@@ -8879,6 +9527,7 @@ mod tests {
                 5440,
                 "split-session",
                 &output,
+                None,
                 &records,
                 "主播",
                 "标题",
@@ -8893,6 +9542,8 @@ mod tests {
             runtime: ActiveRuntime::Reaped,
             room_id: 5440,
             output: output.clone(),
+            segment_mode: RecorderSegmentMode::Size,
+            output_container: ffmpeg_recorder::OutputContainer::Flv,
             engine: RecorderEngine::BililiveFlv,
             requested_engine: RecorderEngine::BililiveFlv,
             fallback_reason: None,
@@ -8911,6 +9562,7 @@ mod tests {
                         embedded_engine::NativePartRecord { path: part(0), has_media: Some(true) },
                         embedded_engine::NativePartRecord { path: part(1), has_media: Some(false) },
                         embedded_engine::NativePartRecord { path: part(2), has_media: None },
+                        embedded_engine::NativePartRecord { path: part(3), has_media: Some(true) },
                     ],
                     ..Default::default()
                 },
@@ -8918,11 +9570,14 @@ mod tests {
             stop_incomplete: false,
         };
         assert_eq!(active_output_size(&proc), Some(80));
-        b.finalize_embedded_parts(&proc);
+        let summary = b.finalize_recording_parts(&proc, true);
+        assert_eq!(summary.valid_count, 2);
+        assert_eq!(summary.total_bytes, 80);
         assert!(!room_dir.join("标题_PART001.flv").exists(), "flagged empty part is removed");
-        assert!(output.is_file());
-        let second = room_dir.join("标题 (2).flv");
-        assert!(second.is_file());
+        assert!(!room_dir.join("标题_PART003.flv").exists(), "zero-byte part is removed too");
+        assert!(part(0).is_file() && part(2).is_file());
+        assert!(!output.exists(), "parts are final and must not be renamed to the base name");
+        assert!(!room_dir.join("标题 (2).flv").exists());
         let snap = b.snapshot();
         let media: Vec<_> = snap
             .recording
@@ -8930,24 +9585,468 @@ mod tests {
             .iter()
             .filter(|media| matches!(&media.owner, recording::MediaFileOwner::Attempt(owner) if owner == &attempt_id))
             .collect();
-        assert_eq!(media.len(), 2, "first media plus the extra split part; empty part is ignored");
-        let extra = media.iter().find(|media| media.id != media_id).unwrap();
-        assert_eq!(extra.state, recording::MediaFileState::Closed);
-        assert_eq!(extra.size_bytes, 48);
-        assert_eq!(extra.relative_path, "5440/标题 (2).flv");
+        assert_eq!(media.len(), 2, "one row per valid part; the empty part is ignored");
+        let first = media
+            .iter()
+            .find(|media| media.segment_index == Some(0))
+            .unwrap();
+        let second = media
+            .iter()
+            .find(|media| media.segment_index == Some(2))
+            .unwrap();
+        assert_eq!(first.state, recording::MediaFileState::Closed);
+        assert_eq!(first.size_bytes, 32);
+        assert_eq!(first.relative_path, "5440/标题_PART000.flv");
+        assert_eq!(second.state, recording::MediaFileState::Closed);
+        assert_eq!(second.size_bytes, 48);
+        assert_eq!(second.relative_path, "5440/标题_PART002.flv");
+        let attempt = snap.recording.attempts.iter().find(|attempt| attempt.id == attempt_id).unwrap();
+        assert_eq!(attempt.media_files.len(), 2, "the attempt links every part row");
+        assert!(media_id.is_empty(), "segmented attempts create rows only for valid parts");
         let session = snap.recording.sessions.iter().find(|session| session.id == "split-session").unwrap();
         assert_eq!(session.media_files.len(), 2);
-        assert!(snap.live.events.iter().any(|event| {
-            event.relative_path.as_deref() == Some("5440/标题 (2).flv")
-                && event.event_type == "FileClosed"
-        }), "legacy live consumers and automation should see the extra file event");
+        for path in ["5440/标题_PART000.flv", "5440/标题_PART002.flv"] {
+            assert!(snap.live.events.iter().any(|event| {
+                event.relative_path.as_deref() == Some(path) && event.event_type == "FileClosed"
+            }), "every valid part must emit a closed event: {path}");
+            assert!(snap.live.events.iter().any(|event| {
+                event.relative_path.as_deref() == Some(path) && event.event_type == "FileOpening"
+            }), "every valid part should emit an opening event: {path}");
+        }
+        assert!(snap.live.events.iter().all(|event| {
+            !event.relative_path.as_deref().is_some_and(|path| path.contains("PART001"))
+                && !event.relative_path
+                    .as_deref()
+                    .is_some_and(|path| path.contains("PART003"))
+        }), "the empty part must not produce rows or events");
+        let closed_before = snap
+            .live
+            .events
+            .iter()
+            .filter(|event| event.event_type == "FileClosed")
+            .count();
+        let repeated = b.finalize_recording_parts(&proc, true);
+        assert_eq!(repeated.valid_count, 2);
+        let snap_again = b.snapshot();
+        assert_eq!(
+            snap_again
+                .live
+                .events
+                .iter()
+                .filter(|event| event.event_type == "FileClosed")
+                .count(),
+            closed_before,
+            "a repeated reconcile must not double-emit closed events"
+        );
         b.recording_finish_ffmpeg_attempt(&proc, false, true);
         let snap = b.snapshot();
         let attempt = snap.recording.attempts.iter().find(|attempt| attempt.id == attempt_id).unwrap();
         assert_eq!(attempt.state, recording::AttemptState::Completed);
-        let first = snap.recording.media_files.iter().find(|media| media.id == media_id).unwrap();
+        let first = snap.recording.media_files.iter().find(|media| media.id == first.id).unwrap();
         assert_eq!(first.size_bytes, 32);
         assert_eq!(first.state, recording::MediaFileState::Closed);
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn embedded_off_single_part_keeps_the_part000_final_name() {
+        let (b, dir) = backend();
+        let records = dir.join("embedded-off");
+        let room_dir = records.join("5440");
+        std::fs::create_dir_all(&room_dir).unwrap();
+        let output = room_dir.join("标题.flv");
+        let part = room_dir.join("标题_PART000.flv");
+        std::fs::write(&part, vec![9u8; 24]).unwrap();
+        let started = now();
+        let (attempt_id, media_id) = b
+            .recording_begin_ffmpeg_attempt(
+                5440,
+                "embedded-off-session",
+                &output,
+                None,
+                &records,
+                "主播",
+                "标题",
+                recording::AttemptTrigger::Auto,
+                started,
+                RecorderEngine::BililiveFlv,
+                RecorderEngine::BililiveFlv,
+                None,
+            )
+            .unwrap();
+        assert!(media_id.is_empty());
+        let proc = FfmpegActive {
+            runtime: ActiveRuntime::Reaped,
+            room_id: 5440,
+            output: output.clone(),
+            segment_mode: RecorderSegmentMode::Off,
+            output_container: ffmpeg_recorder::OutputContainer::Flv,
+            engine: RecorderEngine::BililiveFlv,
+            requested_engine: RecorderEngine::BililiveFlv,
+            fallback_reason: None,
+            trigger: recording::AttemptTrigger::Auto,
+            session_id: "embedded-off-session".into(),
+            started_at: started,
+            http_fallback: false,
+            started_emitted: true,
+            attempt_id: attempt_id.clone(),
+            media_id,
+            records_root: records.clone(),
+            native_report: Some(embedded_engine::NativeReportHandle::new(
+                embedded_engine::NativeReport {
+                    started: true,
+                    opened_parts: vec![embedded_engine::NativeOpenPart {
+                        path: part.clone(),
+                        session_id: Some("upstream-session".into()),
+                        opened_at: Some(started),
+                    }],
+                    closed_parts: vec![embedded_engine::NativePartRecord {
+                        path: part.clone(),
+                        has_media: Some(true),
+                    }],
+                    ..Default::default()
+                },
+            )),
+            stop_incomplete: false,
+        };
+        let summary = b.finalize_recording_parts(&proc, false);
+        assert_eq!(summary.valid_count, 1);
+        assert_eq!(summary.total_bytes, 24);
+        assert!(part.exists(), "the engine's final part name must be preserved");
+        assert!(!output.exists(), "Off must not rename PART000 to the base name");
+        let snap = b.snapshot();
+        let row = snap
+            .recording
+            .media_files
+            .iter()
+            .find(|media| media.owner == recording::MediaFileOwner::attempt(attempt_id.clone()))
+            .unwrap();
+        assert_eq!(row.path, part.to_string_lossy());
+        assert_eq!(row.segment_index, Some(0));
+        assert_eq!(row.opened_at, started, "the PartOpened timestamp is retained");
+        assert_eq!(row.state, recording::MediaFileState::Closed);
+        b.recording_finish_ffmpeg_attempt(&proc, false, true);
+        let snap = b.snapshot();
+        let attempt = snap.recording.attempts.iter().find(|attempt| attempt.id == attempt_id).unwrap();
+        assert_eq!(attempt.state, recording::AttemptState::Completed);
+        assert_eq!(attempt.media_files.len(), 1);
+        assert_eq!(snap.recording.sessions[0].media_files.len(), 1);
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ffmpeg_time_segments_become_final_media_rows_and_events() {
+        let (b, dir) = backend();
+        let mut settings = b.snapshot().settings;
+        settings.ffmpeg_path = fake_recorder_binary().to_string_lossy().into_owned();
+        b.save_settings(settings).unwrap();
+        add_live_room(&b, 7700, Some(RecorderEngine::Ffmpeg), false);
+        let mut overrides = b.room_overrides(7700).unwrap();
+        overrides.segment_mode = Some(RecorderSegmentMode::Time);
+        overrides.segment_minutes = Some(30);
+        b.set_room_overrides(7700, overrides).unwrap();
+        install_play_info_seam(&b);
+
+        b.ffmpeg_start_recording(7700, recording::AttemptTrigger::Manual)
+            .unwrap();
+        let (base, container, records_root) = {
+            let active = lock(&b.inner.ffmpeg_active);
+            let proc = active.get(&7700).expect("FFmpeg Time runtime is active");
+            assert_eq!(proc.segment_mode, RecorderSegmentMode::Time);
+            assert!(proc.media_id.is_empty(), "segmented attempts create rows per part");
+            (
+                proc.output.clone(),
+                proc.output_container,
+                proc.records_root.clone(),
+            )
+        };
+        let part0 = ffmpeg_recorder::segment_output_path(&base, container, 0);
+        let part1 = ffmpeg_recorder::segment_output_path(&base, container, 1);
+        assert!(part0.to_string_lossy().contains("_part000."));
+        assert!(part1.to_string_lossy().contains("_part001."));
+        std::fs::write(&part0, vec![1u8; 40]).unwrap();
+        std::fs::write(&part1, vec![2u8; 60]).unwrap();
+        wait_until_child_exited(&b, 7700);
+        assert_eq!(b.ffmpeg_reap_finished(), 1);
+
+        let snap = b.snapshot();
+        let attempt = snap
+            .recording
+            .attempts
+            .iter()
+            .find(|attempt| attempt.room_id == 7700)
+            .unwrap();
+        assert_eq!(attempt.engine, recording::EngineKind::Ffmpeg);
+        assert_eq!(attempt.state, recording::AttemptState::Completed);
+        assert_eq!(attempt.media_files.len(), 2);
+        let rows: Vec<_> = snap
+            .recording
+            .media_files
+            .iter()
+            .filter(|media| media.owner == recording::MediaFileOwner::attempt(attempt.id.clone()))
+            .collect();
+        assert_eq!(rows.len(), 2);
+        let first = rows.iter().find(|media| media.segment_index == Some(0)).unwrap();
+        let second = rows.iter().find(|media| media.segment_index == Some(1)).unwrap();
+        assert_eq!(first.path, part0.to_string_lossy());
+        assert_eq!(second.path, part1.to_string_lossy());
+        assert_eq!(first.size_bytes, 40);
+        assert_eq!(second.size_bytes, 60);
+        assert!(!base.exists(), "the reserved segment base must not be written");
+        for part in [&part0, &part1] {
+            let relative = part
+                .strip_prefix(&records_root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            assert_eq!(
+                snap.live
+                    .events
+                    .iter()
+                    .filter(|event| {
+                        event.relative_path.as_deref() == Some(relative.as_str())
+                            && event.event_type == "FileClosed"
+                    })
+                    .count(),
+                1,
+                "exactly one close event for {relative}"
+            );
+            assert_eq!(
+                snap.live
+                    .events
+                    .iter()
+                    .filter(|event| {
+                        event.relative_path.as_deref() == Some(relative.as_str())
+                            && event.event_type == "FileOpening"
+                    })
+                    .count(),
+                1,
+                "exactly one open event for {relative}"
+            );
+        }
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn mesio_time_segments_are_discovered_without_renaming() {
+        let (b, dir) = backend();
+        let mut settings = b.snapshot().settings;
+        settings.mesio_path = fake_recorder_binary().to_string_lossy().into_owned();
+        b.save_settings(settings).unwrap();
+        add_live_room(&b, 7701, Some(RecorderEngine::Mesio), false);
+        let mut overrides = b.room_overrides(7701).unwrap();
+        overrides.segment_mode = Some(RecorderSegmentMode::Time);
+        overrides.segment_minutes = Some(45);
+        b.set_room_overrides(7701, overrides).unwrap();
+        install_play_info_seam(&b);
+
+        // Auto trigger + auto_record=false keeps the runtime fallback gate
+        // closed, so the fake process can exit without starting FFmpeg.
+        b.ffmpeg_start_recording(7701, recording::AttemptTrigger::Auto)
+            .unwrap();
+        let base = {
+            let active = lock(&b.inner.ffmpeg_active);
+            let proc = active.get(&7701).expect("mesio Time runtime is active");
+            assert_eq!(proc.segment_mode, RecorderSegmentMode::Time);
+            assert!(proc.media_id.is_empty());
+            proc.output.clone()
+        };
+        let part0 = crate::mesio::segment_output_path(&base, 0);
+        let part1 = crate::mesio::segment_output_path(&base, 1);
+        assert!(part0.to_string_lossy().ends_with("_part000.flv"));
+        assert!(part1.to_string_lossy().ends_with("_part001.flv"));
+        std::fs::write(&part0, vec![3u8; 25]).unwrap();
+        std::fs::write(&part1, vec![4u8; 35]).unwrap();
+        wait_until_child_exited(&b, 7701);
+        assert_eq!(b.ffmpeg_reap_finished(), 1);
+
+        let snap = b.snapshot();
+        let attempt = snap
+            .recording
+            .attempts
+            .iter()
+            .find(|attempt| attempt.room_id == 7701)
+            .unwrap();
+        assert_eq!(attempt.engine, recording::EngineKind::Mesio);
+        assert_eq!(attempt.state, recording::AttemptState::Completed);
+        let rows: Vec<_> = snap
+            .recording
+            .media_files
+            .iter()
+            .filter(|media| media.owner == recording::MediaFileOwner::attempt(attempt.id.clone()))
+            .collect();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().any(|media| media.path == part0.to_string_lossy()
+            && media.segment_index == Some(0)
+            && media.size_bytes == 25));
+        assert!(rows.iter().any(|media| media.path == part1.to_string_lossy()
+            && media.segment_index == Some(1)
+            && media.size_bytes == 35));
+        assert!(part0.is_file() && part1.is_file());
+        assert!(!base.exists(), "mesio segment files are final under the part names");
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn embedded_time_fallback_preserves_time_segmentation() {
+        let (b, dir) = backend();
+        let mut settings = b.snapshot().settings;
+        settings.ffmpeg_path = fake_recorder_binary().to_string_lossy().into_owned();
+        settings.bililive_engine_dir = dir.join("missing-engine").to_string_lossy().into_owned();
+        b.save_settings(settings).unwrap();
+        add_live_room(&b, 7702, Some(RecorderEngine::BililiveFlv), false);
+        let mut overrides = b.room_overrides(7702).unwrap();
+        overrides.segment_mode = Some(RecorderSegmentMode::Time);
+        overrides.segment_minutes = Some(20);
+        b.set_room_overrides(7702, overrides).unwrap();
+        install_play_info_seam(&b);
+
+        b.ffmpeg_start_recording(7702, recording::AttemptTrigger::Manual)
+            .unwrap();
+        let (base, container) = {
+            let active = lock(&b.inner.ffmpeg_active);
+            let proc = active.get(&7702).expect("FFmpeg fallback is active");
+            assert_eq!(proc.engine, RecorderEngine::Ffmpeg);
+            assert_eq!(proc.requested_engine, RecorderEngine::BililiveFlv);
+            assert_eq!(proc.segment_mode, RecorderSegmentMode::Time);
+            assert!(proc.media_id.is_empty());
+            (proc.output.clone(), proc.output_container)
+        };
+        let part0 = ffmpeg_recorder::segment_output_path(&base, container, 0);
+        std::fs::write(&part0, vec![5u8; 64]).unwrap();
+        wait_until_child_exited(&b, 7702);
+        assert_eq!(b.ffmpeg_reap_finished(), 1);
+        let snap = b.snapshot();
+        let attempt = snap
+            .recording
+            .attempts
+            .iter()
+            .find(|attempt| attempt.room_id == 7702)
+            .unwrap();
+        assert_eq!(attempt.engine, recording::EngineKind::Ffmpeg);
+        assert_eq!(attempt.requested_engine, Some(recording::EngineKind::BililiveFlv));
+        assert_eq!(attempt.trigger, recording::AttemptTrigger::Fallback);
+        assert!(attempt
+            .fallback_reason
+            .as_deref()
+            .is_some_and(|reason| reason.starts_with("engine_unavailable:")));
+        assert_eq!(attempt.state, recording::AttemptState::Completed);
+        let row = snap
+            .recording
+            .media_files
+            .iter()
+            .find(|media| media.owner == recording::MediaFileOwner::attempt(attempt.id.clone()))
+            .unwrap();
+        assert_eq!(row.path, part0.to_string_lossy());
+        assert_eq!(row.segment_index, Some(0));
+        assert_eq!(row.size_bytes, 64);
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn explicit_ffmpeg_and_mesio_size_requests_are_rejected_before_spawn() {
+        for engine in [RecorderEngine::Ffmpeg, RecorderEngine::Mesio] {
+            let (b, dir) = backend();
+            let mut settings = b.snapshot().settings;
+            settings.ffmpeg_path = fake_recorder_binary().to_string_lossy().into_owned();
+            settings.mesio_path = fake_recorder_binary().to_string_lossy().into_owned();
+            b.save_settings(settings).unwrap();
+            add_live_room(&b, 7703, Some(engine), false);
+            let mut overrides = b.room_overrides(7703).unwrap();
+            overrides.segment_mode = Some(RecorderSegmentMode::Size);
+            overrides.segment_size_mb = Some(128);
+            b.set_room_overrides(7703, overrides).unwrap();
+            install_play_info_seam(&b);
+            let err = b
+                .ffmpeg_start_recording(7703, recording::AttemptTrigger::Manual)
+                .unwrap_err();
+            assert!(err.contains("按大小分段"), "{err}");
+            assert!(err.contains("内嵌录播姬"), "{err}");
+            assert!(lock(&b.inner.ffmpeg_active).is_empty());
+            assert!(b.snapshot().recording.attempts.is_empty());
+            b.shutdown();
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn embedded_size_fallback_to_ffmpeg_degrades_with_an_attempt_warning() {
+        let (b, dir) = backend();
+        let mut settings = b.snapshot().settings;
+        settings.ffmpeg_path = fake_recorder_binary().to_string_lossy().into_owned();
+        settings.bililive_engine_dir = dir.join("missing-engine").to_string_lossy().into_owned();
+        b.save_settings(settings).unwrap();
+        add_live_room(&b, 7704, Some(RecorderEngine::BililiveFlv), false);
+        let mut overrides = b.room_overrides(7704).unwrap();
+        overrides.segment_mode = Some(RecorderSegmentMode::Size);
+        overrides.segment_size_mb = Some(256);
+        b.set_room_overrides(7704, overrides).unwrap();
+        install_play_info_seam(&b);
+
+        b.ffmpeg_start_recording(7704, recording::AttemptTrigger::Manual)
+            .unwrap();
+        {
+            let active = lock(&b.inner.ffmpeg_active);
+            let proc = active.get(&7704).expect("FFmpeg fallback is active");
+            assert_eq!(proc.engine, RecorderEngine::Ffmpeg);
+            assert_eq!(proc.requested_engine, RecorderEngine::BililiveFlv);
+            assert_eq!(
+                proc.segment_mode,
+                RecorderSegmentMode::Off,
+                "FFmpeg has no size splitter; fallback must not pretend it segments"
+            );
+        }
+        let snap = b.snapshot();
+        let attempt = snap
+            .recording
+            .attempts
+            .iter()
+            .find(|attempt| attempt.room_id == 7704)
+            .unwrap();
+        assert_eq!(attempt.trigger, recording::AttemptTrigger::Fallback);
+        assert!(attempt
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("按大小分段") && warning.contains("关闭分段")),
+            "warnings: {:?}",
+            attempt.warnings
+        );
+        assert!(snap
+            .inbox
+            .items
+            .iter()
+            .any(|item| item.title == "分段模式已降级"));
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn manual_cut_is_rejected_for_process_engines_and_missing_rooms() {
+        let (b, dir) = backend();
+        assert!(b.cut_recording(7705).unwrap_err().contains("当前没有在录制"));
+        let mut settings = b.snapshot().settings;
+        settings.ffmpeg_path = fake_recorder_binary().to_string_lossy().into_owned();
+        settings.mesio_path = fake_recorder_binary().to_string_lossy().into_owned();
+        b.save_settings(settings).unwrap();
+        add_live_room(&b, 7705, Some(RecorderEngine::Ffmpeg), false);
+        install_play_info_seam(&b);
+        b.ffmpeg_start_recording(7705, recording::AttemptTrigger::Manual)
+            .unwrap();
+        let err = b.cut_recording(7705).unwrap_err();
+        assert!(err.contains("手动切割"), "{err}");
+        assert!(err.contains("不支持"), "{err}");
+        assert!(err.contains("内嵌录播姬"), "{err}");
         b.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -8987,13 +10086,16 @@ mod tests {
         let fresh_records = fresh_dir.join("embedded-recovery-fresh");
         std::fs::create_dir_all(&fresh_records).unwrap();
         let fresh_part = fresh_records.join("live_PART000.flv");
+        let fresh_empty = fresh_records.join("live_PART001.flv");
         let fresh_final = fresh_records.join("live.flv");
         std::fs::write(&fresh_part, vec![4u8; 64]).unwrap();
+        std::fs::write(&fresh_empty, Vec::<u8>::new()).unwrap();
         let mut fresh_settings = fresh.snapshot().settings;
         fresh_settings.records_dir = fresh_records.to_string_lossy().into_owned();
         fresh.recover_embedded_parts(&fresh_settings);
-        assert!(!fresh_part.exists(), "first-start recovery did not finalize the part");
-        assert!(fresh_final.exists(), "first-start recovery did not promote the part");
+        assert!(fresh_part.exists(), "first-start recovery must preserve final part names");
+        assert!(!fresh_empty.exists(), "recovery should remove zero-byte empty parts");
+        assert!(!fresh_final.exists(), "recovery must not rename parts to the old base name");
         fresh.shutdown();
         let _ = std::fs::remove_dir_all(&fresh_dir);
     }

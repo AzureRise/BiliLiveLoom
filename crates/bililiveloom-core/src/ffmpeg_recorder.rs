@@ -314,6 +314,35 @@ pub fn segment_output_paths(output: &Path, container: OutputContainer, count: u3
     (0..count).map(|index| segment_output_path(output, container, index)).collect()
 }
 
+/// Existing segment files for `output`'s segment base, ordered by part index.
+/// Matches exactly the `{index:03}` rendering of the segment muxer (`000`,
+/// `001`, ..., `999`, `1000`, ...) with the resolved container extension.
+pub fn existing_segment_outputs(output: &Path, container: OutputContainer) -> Vec<PathBuf> {
+    let base = segment_base_name(output);
+    let prefix = format!("{base}_part");
+    let ext = container.extension();
+    let dir = output.parent().unwrap_or_else(|| Path::new("."));
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut found: Vec<(u32, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Some(rest) = name.strip_prefix(&prefix) else { continue };
+        let Some(digits) = rest.strip_suffix(&format!(".{ext}")) else { continue };
+        let Ok(index) = digits.parse::<u32>() else { continue };
+        if format!("{index:03}") != digits {
+            continue;
+        }
+        if entry.path().is_file() {
+            found.push((index, entry.path()));
+        }
+    }
+    found.sort_by_key(|(index, _)| *index);
+    found.into_iter().map(|(_, path)| path).collect()
+}
+
 /// Whether any directory entry looks like a part of `base` (`<base>_part*`).
 /// The comparison is case-insensitive (Windows naming semantics; conservative
 /// on case-sensitive filesystems).
@@ -953,5 +982,35 @@ mod tests {
         // same validation as the non-segmented request.
         let err = build_record_args_for_request(&choice, output, true, RecorderOutputFormat::Mp4, RecorderSegmentMode::Time, 90).unwrap_err();
         assert!(err.contains("仅录制音频"), "{err}");
+    }
+
+    #[test]
+    fn existing_time_segments_sort_numerically_and_ignore_foreign_names() {
+        let dir = std::env::temp_dir().join(format!(
+            "blt-ffmpeg-segment-scan-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let base = dir.join("主播 标题.ts");
+        for index in [0u32, 1, 999, 1000] {
+            std::fs::write(dir.join(format!("主播 标题_part{index:03}.ts")), b"x").unwrap();
+        }
+        std::fs::write(dir.join("主播 标题_part000.flv"), b"x").unwrap();
+        std::fs::write(dir.join("主播 标题_part001.backup.ts"), b"x").unwrap();
+        let found = existing_segment_outputs(&base, OutputContainer::Ts);
+        let names: Vec<_> = found
+            .iter()
+            .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "主播 标题_part000.ts",
+                "主播 标题_part001.ts",
+                "主播 标题_part999.ts",
+                "主播 标题_part1000.ts",
+            ]
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
