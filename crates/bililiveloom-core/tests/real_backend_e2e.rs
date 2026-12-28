@@ -1,14 +1,19 @@
 //! Opt-in real-network end-to-end test of the recording backend.
 //!
-//! One live public Bilibili room is recorded by the FFmpeg engine with the
-//! session-bound anonymous danmaku capture enabled, driven only through the
-//! public `Backend` API (the same calls the desktop worker makes):
+//! One live public Bilibili room is recorded with the session-bound anonymous
+//! danmaku capture enabled, driven only through the public `Backend` API (the
+//! same calls the desktop worker makes). The recording engine is selected with
+//! `BLT_REAL_BACKEND_ENGINE=ffmpeg|mesio|embedded` (default `ffmpeg`):
+//! FFmpeg, the mesio CLI (FLV live streams), or the embedded BililiveRecorder
+//! FLV engine loaded in-process.
 //!
 //! * `start_recorder` + `add_room(<live>, auto)` starts the supervisor chain;
 //! * the room is recorded for a few tens of seconds, then stopped manually;
 //! * the unified recording store must hold one ended session, one completed
-//!   FFmpeg attempt, a Closed video row, a Stopped danmaku session with
-//!   accepted rows, and a Sealed binding whose XML sidecar is next to the video;
+//!   attempt of the requested engine (`engine`/`requested_engine` equal to it,
+//!   no `fallback_reason`, and no FFmpeg fallback attempt for the non-FFmpeg
+//!   engines), Closed video row(s), a Stopped danmaku session with accepted
+//!   rows, and a Sealed binding whose XML sidecar is next to the video;
 //! * the produced XML must be well-formed at the root (`<i ...>` ... `</i>`),
 //!   carry `room_id`/`session_id`, and the sealed binding's row count must match
 //!   the `<d p="...">` rows in the file;
@@ -18,9 +23,16 @@
 //!
 //! Run with:
 //! `$env:BLT_E2E_NETWORK='1'`
+//! `$env:BLT_REAL_BACKEND_ENGINE='ffmpeg' | 'mesio' | 'embedded'` (default ffmpeg),
 //! optional: `BILILIVELOOM_REAL_BACKEND_ROOM` (real room id, not the short id),
 //! `BLT_REAL_BACKEND_RECORD_SECS` (default 35), `BLT_FFMPEG`, `BLT_FFPROBE`,
 //! `BLT_DANMAKU_FACTORY`, `BLT_KEEP_REAL_BACKEND_E2E=1` (keep the temp dir).
+//! `mesio` requires `BLT_MESIO` to point at an existing mesio CLI; `embedded`
+//! takes `BILILIVELOOM_NATIVE_ENGINE_DIR` as `settings.bililive_engine_dir`
+//! when set (otherwise the embedded engine's normal asset resolution applies).
+//! Both non-FFmpeg engines record FLV (`recorder_output_format = Auto`). A
+//! missing mesio CLI or embedded engine asset skips with a clear message; a
+//! backend fallback to FFmpeg fails the test with the attempt evidence.
 //! `cargo test -p bililiveloom-core --test real_backend_e2e -- --nocapture --test-threads=1`
 //!
 //! Without `BLT_E2E_NETWORK=1` the test returns early, so the regular workspace
@@ -35,13 +47,55 @@ use bililiveloom_core::recording::{
     AttemptState, DanmakuAuthMode, DanmakuBindingState, DanmakuSessionState, EngineKind,
     MediaFileKind, MediaFileState,
 };
-use bililiveloom_core::{media, tools, Backend};
+use bililiveloom_core::{embedded_engine, media, tools, Backend};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
 fn enabled() -> bool {
     std::env::var("BLT_E2E_NETWORK").ok().as_deref() == Some("1")
+}
+
+/// Recording engine under test, selected with `BLT_REAL_BACKEND_ENGINE`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TestEngine {
+    Ffmpeg,
+    Mesio,
+    Embedded,
+}
+
+impl TestEngine {
+    fn from_env() -> Result<Self, String> {
+        let raw = std::env::var("BLT_REAL_BACKEND_ENGINE").unwrap_or_default();
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "ffmpeg" => Ok(Self::Ffmpeg),
+            "mesio" => Ok(Self::Mesio),
+            "embedded" | "bililive_flv" | "bililiveflv" => Ok(Self::Embedded),
+            other => Err(format!(
+                "BLT_REAL_BACKEND_ENGINE must be ffmpeg, mesio or embedded, got {other:?}"
+            )),
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Ffmpeg => "ffmpeg",
+            Self::Mesio => "mesio",
+            Self::Embedded => "embedded",
+        }
+    }
+
+    fn requested(self) -> RecorderEngine {
+        match self {
+            Self::Ffmpeg => RecorderEngine::Ffmpeg,
+            Self::Mesio => RecorderEngine::Mesio,
+            Self::Embedded => RecorderEngine::BililiveFlv,
+        }
+    }
+
+    fn kind(self) -> EngineKind {
+        EngineKind::from(self.requested())
+    }
 }
 
 fn wait_until(timeout: Duration, mut check: impl FnMut() -> bool) -> bool {
@@ -129,11 +183,16 @@ fn real_backend_records_live_room_with_anonymous_danmaku_and_danmaku_factory_con
         );
         return;
     }
+    let engine = TestEngine::from_env().unwrap_or_else(|err| panic!("{err}"));
+    println!(
+        "real backend E2E engine={} (BLT_REAL_BACKEND_ENGINE, default ffmpeg)",
+        engine.label()
+    );
     let dir = std::env::temp_dir().join(format!("blt-real-backend-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let mut settings = Settings::for_dir(&dir);
     settings.auto_start_webhook = false;
-    settings.recorder_engine = RecorderEngine::Ffmpeg;
+    settings.recorder_engine = engine.requested();
     settings.recorder_output_format = RecorderOutputFormat::Auto;
     settings.recorder_segment_mode = RecorderSegmentMode::Off;
     // Session-bound anonymous danmaku capture: enabled, no account lease.
@@ -152,12 +211,69 @@ fn real_backend_records_live_room_with_anonymous_danmaku_and_danmaku_factory_con
             }
         }
     }
+    let mut embedded_assets = None;
+    match engine {
+        TestEngine::Ffmpeg => {}
+        TestEngine::Mesio => {
+            // mesio is not bundled: require an explicit, existing CLI.
+            let mesio = std::env::var("BLT_MESIO").unwrap_or_default();
+            let mesio_path = PathBuf::from(mesio.trim());
+            if mesio.trim().is_empty() || !mesio_path.is_file() {
+                println!(
+                    "skip: BLT_REAL_BACKEND_ENGINE=mesio requires BLT_MESIO to point at an existing mesio CLI (got {mesio:?})"
+                );
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
+            println!("mesio CLI: {}", mesio_path.display());
+            settings.mesio_path = mesio.trim().to_string();
+        }
+        TestEngine::Embedded => {
+            // An explicit engine dir from the environment is written into the
+            // settings (same directory the embedded resolver would pick from
+            // the environment); a bad explicit dir is reported, not silently
+            // replaced. With no env var the normal asset resolution applies.
+            if let Ok(value) = std::env::var("BILILIVELOOM_NATIVE_ENGINE_DIR") {
+                if !value.trim().is_empty() {
+                    settings.bililive_engine_dir = value.trim().to_string();
+                }
+            }
+            match embedded_engine::resolve(&settings) {
+                Ok(assets) => {
+                    println!(
+                        "embedded engine dir: {} (layout={}, source={})",
+                        assets.engine_dir.display(),
+                        assets.layout.label(),
+                        assets.source.label()
+                    );
+                    embedded_assets = Some(assets);
+                }
+                Err(err) => {
+                    println!("skip: embedded engine assets unavailable: {err}");
+                    let _ = std::fs::remove_dir_all(&dir);
+                    return;
+                }
+            }
+        }
+    }
     let resolved = tools::resolve(&settings);
-    if resolved.ffmpeg.is_none() {
+    if engine == TestEngine::Ffmpeg && resolved.ffmpeg.is_none() {
         println!("skip: no FFmpeg found (set BLT_FFMPEG or configure the toolchain)");
         let _ = std::fs::remove_dir_all(&dir);
         return;
     }
+    println!(
+        "settings: recorder_engine={:?} output_format={:?} segment_mode={:?} mesio_path={:?} bililive_engine_dir={:?} embedded_assets={:?} ffmpeg={:?} ffprobe={:?} danmaku_factory={:?}",
+        settings.recorder_engine,
+        settings.recorder_output_format,
+        settings.recorder_segment_mode,
+        settings.mesio_path,
+        settings.bililive_engine_dir,
+        embedded_assets.as_ref().map(|assets| assets.engine_dir.display().to_string()),
+        resolved.ffmpeg.as_ref().map(|path| path.display().to_string()),
+        resolved.ffprobe.as_ref().map(|path| path.display().to_string()),
+        resolved.danmaku_factory.as_ref().map(|path| path.display().to_string()),
+    );
     std::fs::write(
         dir.join("settings.json"),
         serde_json::to_vec_pretty(&settings).unwrap(),
@@ -174,7 +290,7 @@ fn real_backend_records_live_room_with_anonymous_danmaku_and_danmaku_factory_con
         .and_then(|value| value.parse().ok())
         .unwrap_or(35);
     let backend = Backend::open(&dir).expect("open backend");
-    let cached = backend.start_recorder().expect("start ffmpeg engine");
+    let cached = backend.start_recorder().expect("start recorder supervisor");
     println!(
         "engine running={} version={}",
         cached.running, cached.version
@@ -291,23 +407,67 @@ fn real_backend_records_live_room_with_anonymous_danmaku_and_danmaku_factory_con
         "session must be terminal after stop, got {:?}",
         session.state
     );
-    let attempt = session
+    let engine_attempts: Vec<_> = session
         .attempts
         .iter()
         .filter_map(|id| store.attempts.iter().find(|attempt| &attempt.id == id))
-        .find(|attempt| attempt.engine == EngineKind::Ffmpeg && attempt.state == AttemptState::Completed)
+        .collect();
+    println!(
+        "attempts: {:?}",
+        engine_attempts
+            .iter()
+            .map(|a| (
+                a.id.clone(),
+                a.engine,
+                a.requested_engine,
+                a.fallback_reason.clone(),
+                a.state,
+                a.error.clone()
+            ))
+            .collect::<Vec<_>>()
+    );
+    let attempt = engine_attempts
+        .iter()
+        .find(|attempt| attempt.engine == engine.kind() && attempt.state == AttemptState::Completed)
         .unwrap_or_else(|| {
             panic!(
-                "no completed FFmpeg attempt in session {}; attempts={:?}",
+                "no completed {} ({:?}) attempt in session {}; attempts={:?}",
+                engine.label(),
+                engine.kind(),
                 session.id,
-                session
-                    .attempts
+                engine_attempts
                     .iter()
-                    .filter_map(|id| store.attempts.iter().find(|a| &a.id == id))
-                    .map(|a| (a.id.clone(), a.state, a.error.clone()))
+                    .map(|a| (a.id.clone(), a.engine, a.requested_engine, a.fallback_reason.clone(), a.state, a.error.clone()))
                     .collect::<Vec<_>>()
             )
         });
+    // The requested engine did the recording itself: no silent FFmpeg fallback.
+    assert_eq!(attempt.engine, engine.kind());
+    assert_eq!(
+        attempt.requested_engine,
+        Some(engine.kind()),
+        "completed attempt must have been requested as {}",
+        engine.label()
+    );
+    assert_eq!(
+        attempt.fallback_reason, None,
+        "completed {} attempt carries an FFmpeg fallback reason",
+        engine.label()
+    );
+    if engine != TestEngine::Ffmpeg {
+        let fallbacks: Vec<_> = engine_attempts
+            .iter()
+            .filter(|a| a.engine != engine.kind() || a.fallback_reason.is_some())
+            .map(|a| (a.id.clone(), a.engine, a.requested_engine, a.fallback_reason.clone(), a.state))
+            .collect();
+        assert!(
+            fallbacks.is_empty(),
+            "session {} fell back to FFmpeg instead of recording with {}: {:?}",
+            session.id,
+            engine.label(),
+            fallbacks
+        );
+    }
 
     // 1) Closed video rows, each with a sealed same-base XML sidecar.
     let videos: Vec<_> = store
@@ -352,7 +512,7 @@ fn real_backend_records_live_room_with_anonymous_danmaku_and_danmaku_factory_con
         );
         assert_eq!(binding.session_id, session.id);
         assert_eq!(binding.attempt_id, attempt.id);
-        assert_eq!(binding.engine, EngineKind::Ffmpeg);
+        assert_eq!(binding.engine, engine.kind());
         assert_eq!(
             binding.rows, xml_rows,
             "sealed binding row count must match rows in the XML"

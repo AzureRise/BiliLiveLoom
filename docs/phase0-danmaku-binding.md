@@ -1845,8 +1845,15 @@ untouched.
   same-base XML and the sealed binding, and DanmakuFactory 2.1.2 converted the
   XML to an ASS with 21 dialogue lines. The crate-level opt-in real-room smoke
   (`tests/live_session_public_room.rs`, also passed against room 47867 on
-  2026-12-28) remains a separate check. A real logged-in account run is still
-  not verified.
+  2026-12-28) remains a separate check. On 2026-12-29 the same test was
+  parameterized by `BLT_REAL_BACKEND_ENGINE` and passed against room 47867
+  for FFmpeg, mesio and the embedded BililiveRecorder engine (15 s each:
+  FFmpeg 16.5 s, 8 rows/8 dialogue lines; mesio 15.0 s, 8 rows/8 dialogue
+  lines; embedded hostfxr layout 15.0 s, one `<base>_PART000.flv` part,
+  25 rows/25 dialogue lines). Each completed attempt reported the requested
+  engine with no `fallback_reason` and no FFmpeg fallback attempt; mesio
+  remains experimental and unbundled, and a real logged-in account run is
+  still not verified.
 * History tab shows recording-domain video rows only; Danmaku sidecars/binding
   state are shown in Attempts but not yet in History.
 * `LoomEvent::Danmaku` still has no ledger/rules; upload/automation/subscription

@@ -320,7 +320,8 @@ At the time of this document:
 * Rust embedded-engine host — implemented and tested via hostfxr (eight host
   tests including the product embedded adapter, embedded FLV repair task and
   manual cut); NativeAOT build/CI is wired but its first linked run remains
-  pending;
+  pending; a real live-room recording through the hostfxr layout is verified
+  by the opt-in `real_backend_e2e` (2026-12-29, room 47867);
 * supervisor per-room selection, one-shot fallback, embedded runtime transport,
   native final-part registration/events (no rename), crash recovery,
   per-segment MediaFile rows, manual cut and start hand-off reservations —
@@ -337,8 +338,11 @@ At the time of this document:
   schema-1 files by dropping legacy standalone capture rows while preserving
   video history. The legacy standalone `Recorder`/`DanmakuCapture` code, manual
   APIs and UI are removed. Real-network backend E2E pairing is verified by the
-  opt-in `tests/real_backend_e2e.rs` (one live room, anonymous danmaku,
-  2026-12-28); a real logged-in account run was not verified here;
+  opt-in `tests/real_backend_e2e.rs` (one live room, anonymous danmaku) for
+  all three recording engines, selected with `BLT_REAL_BACKEND_ENGINE`:
+  FFmpeg (2026-12-28), then FFmpeg, mesio and the embedded BililiveRecorder
+  engine against room 47867 on 2026-12-29 (15 s runs, no FFmpeg fallback);
+  a real logged-in account run was not verified here;
 * FLV repair aligned with BiliLive-Tools — FLV-only input/output, selectable
   embedded BililiveRecorder fixer or mesio `--fix`, per-run UUID workspace,
   full structural FLV validation, primary-only overwrite with secondary-first /
@@ -396,10 +400,19 @@ At the time of this document:
   mode field, no dedicated HTTPS→HTTP snapshot test, screenshots to be
   regenerated. Design record: `docs/plans/monitor-modes.md`;
 * real-network backend E2E (supervisor + recording store + live anonymous
-  danmaku rows + sealed same-base XML) — implemented as the opt-in
-  `crates/bililiveloom-core/tests/real_backend_e2e.rs` (`BLT_E2E_NETWORK=1`).
-  Passed against room 47867 on 2026-12-28: 35.7 s H.264/AAC recording,
-  21 danmaku rows in a 2,432-byte XML, FFprobe ok. The same test runs
-  DanmakuFactory 2.1.2 over the produced XML and requires dialogue events
-  (21 produced). The real logged-in account path and the crate-level
-  real-room smoke remain separate opt-in checks.
+  danmaku rows + sealed same-base XML + no FFmpeg fallback) — implemented as
+  the opt-in `crates/bililiveloom-core/tests/real_backend_e2e.rs`
+  (`BLT_E2E_NETWORK=1`, engine chosen with `BLT_REAL_BACKEND_ENGINE`).
+  FFmpeg passed against room 47867 on 2026-12-28: 35.7 s H.264/AAC recording,
+  21 danmaku rows in a 2,432-byte XML, FFprobe ok; DanmakuFactory 2.1.2
+  converted it to 21 dialogue events. On 2026-12-29 the same test passed for
+  all three engines against room 47867 (15 s recording each): FFmpeg 16.5 s
+  H.264/AAC 1280x720, 8 rows / 8 dialogue lines; mesio 15.0 s H.264/AAC,
+  8 rows / 8 dialogue lines; embedded BililiveRecorder (hostfxr layout)
+  15.0 s H.264/AAC, one `<base>_PART000.flv` part, 25 rows / 25 dialogue
+  lines. Each completed attempt reported the requested engine
+  (`engine`/`requested_engine` equal, no `fallback_reason`, no FFmpeg
+  fallback attempt). mesio is still not bundled and remains experimental;
+  NativeAOT embedded layout real-room recording is not verified. The real
+  logged-in account path and the crate-level real-room smoke remain separate
+  opt-in checks.
