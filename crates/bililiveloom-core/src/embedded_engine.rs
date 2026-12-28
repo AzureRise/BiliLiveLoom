@@ -587,26 +587,31 @@ pub fn part_paths(final_path: &Path) -> Vec<PathBuf> {
     let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
     };
-    let mut parts: Vec<PathBuf> = entries
+    let mut parts: Vec<(u64, PathBuf)> = entries
         .filter_map(Result::ok)
         .map(|entry| entry.path())
-        .filter(|path| {
+        .filter_map(|path| {
             let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-                return false;
+                return None;
             };
             let Some(index) = name
                 .strip_prefix(&prefix)
                 .and_then(|rest| rest.strip_suffix(&suffix))
             else {
-                return false;
+                return None;
             };
-            // Upstream formats the part index with D3 (`_PART000`); stay
-            // strict so unrelated `{stem}_PART1.flv` files are not adopted.
-            index.len() == 3 && index.chars().all(|c| c.is_ascii_digit())
+            // Upstream formats with D3 (`_PART000`, `_PART999`) and keeps
+            // counting (`_PART1000`) for long sessions. Accept at least three
+            // digits; this still rejects unrelated `{stem}_PART1.flv` files.
+            if index.len() < 3 || !index.chars().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            index.parse::<u64>().ok().map(|index| (index, path))
         })
         .collect();
-    parts.sort();
-    parts
+    // Numeric order, not lexicographic: "PART999" must precede "PART1000".
+    parts.sort_by_key(|(index, _)| *index);
+    parts.into_iter().map(|(_, path)| path).collect()
 }
 
 fn suffixed(path: &Path, index: u32) -> PathBuf {
@@ -774,7 +779,7 @@ fn intended_final_path(part: &Path) -> Option<PathBuf> {
     let full_stem = name.strip_suffix(".flv")?;
     let index = full_stem.rfind("_PART")?;
     let digits = &full_stem[index + 5..];
-    if digits.len() != 3 || !digits.chars().all(|c| c.is_ascii_digit()) {
+    if digits.len() < 3 || !digits.chars().all(|c| c.is_ascii_digit()) {
         return None;
     }
     let base = &full_stem[..index];
@@ -1101,6 +1106,20 @@ mod tests {
         assert!(!nested.join("直播_PART002.flv").exists());
         assert!(nested.join("直播_PART000.backup.flv").is_file());
         assert!(part_paths(&nested.join("直播.flv")).is_empty());
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn four_digit_part_indices_are_adopted_and_recovered() {
+        let dir = temp_dir("four-digit");
+        fs::write(dir.join("long_PART1000.flv"), b"part1000").unwrap();
+        fs::write(dir.join("long_PART999.flv"), b"part999").unwrap();
+        assert_eq!(part_paths(&dir.join("long.flv")).len(), 2);
+        let report = recover_leftover_parts(&dir);
+        assert!(report.failures.is_empty(), "{:?}", report.failures);
+        assert_eq!(report.finalized.len(), 2);
+        assert_eq!(fs::read(dir.join("long.flv")).unwrap(), b"part999");
+        assert_eq!(fs::read(dir.join("long (2).flv")).unwrap(), b"part1000");
         fs::remove_dir_all(&dir).ok();
     }
 
