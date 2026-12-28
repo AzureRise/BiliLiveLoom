@@ -7,6 +7,7 @@ use cpui::{IconName, Ui};
 
 pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
     let accounts = app.snapshot.accounts.accounts.clone();
+    let danmaku_account_id = app.snapshot.settings.recorder_danmaku_account_id.clone();
     let legacy_default = app.snapshot.accounts.legacy_default_cookie;
     let biliup_ready = app.snapshot.tools.available("biliup");
     let refreshing = app.async_rt.is_pending("accounts.refresh");
@@ -89,7 +90,13 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
         } else {
             ui.grid(340.0).w_fill().gap(12).children(|ui| {
                 for account in &accounts {
-                    account_card(ui, account, &mut delete_account, deleting);
+                    account_card(
+                        ui,
+                        account,
+                        &danmaku_account_id,
+                        &mut delete_account,
+                        deleting,
+                    );
                 }
             });
         }
@@ -106,11 +113,22 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
     }
 }
 
-fn account_card(ui: &mut Ui<'_>, account: &Account, delete: &mut Option<String>, deleting: bool) {
+fn account_card(
+    ui: &mut Ui<'_>,
+    account: &Account,
+    danmaku_account_id: &str,
+    delete: &mut Option<String>,
+    deleting: bool,
+) {
     widgets::card(ui, |ui| {
         ui.row().w_fill().gap(10).items_center().children(|ui| {
             ui.avatar(account.display_name()).size(38.0);
             ui.column().w_fill().gap(2).children(|ui| {
+                let danmaku_selected =
+                    !danmaku_account_id.trim().is_empty() && danmaku_account_id == account.id;
+                if danmaku_selected {
+                    widgets::badge(ui, "弹幕采集账户", Tone::Accent);
+                }
                 ui.text(account.display_name()).font_semibold().truncate();
                 ui.text(format!(
                     "{} · {} · biliup:{}",

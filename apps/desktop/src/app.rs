@@ -1597,14 +1597,21 @@ impl DesktopApp {
                 if !ui.is_dialog_open("confirm.account_delete") {
                     ui.open_dialog("confirm.account_delete");
                 }
+                let danmaku_selected =
+                    self.snapshot.settings.recorder_danmaku_account_id.trim() == id;
+                let danmaku_warning = if danmaku_selected {
+                    " 注意：该账户正被选作“弹幕采集账户”。删除后，正在进行的直播会话仍使用会话开始时读入的凭据直到结束；下一次直播会话将改用匿名采集并显示“已降级为匿名”。选择会保留而不会自动切换到其他账户，请到设置中重新选择弹幕采集账户。"
+                } else {
+                    ""
+                };
                 let confirmed = ui
                     .alert_dialog(
                         "confirm.account_delete",
                         format!("删除 B 站账户「{}」？", account.display_name()),
                     )
                     .description(format!(
-                        "将从 biliup 中移除命名账户「{}」的本地凭据。不会删除直播文件、任务记录或仅保留在本机的其他数据；之后需要重新扫码登录。",
-                        account.backend_key
+                        "将从 biliup 中移除命名账户「{}」的本地凭据。不会删除直播文件、任务记录或仅保留在本机的其他数据；之后需要重新扫码登录。{}",
+                        account.backend_key, danmaku_warning
                     ))
                     .cancel("保留账户")
                     .confirm("删除账户")
@@ -2005,6 +2012,10 @@ mod lifecycle_tests {
         assert!(defaults.recorder_danmaku_room_change);
         assert!(defaults.recorder_danmaku_server_timestamp);
         assert!(!defaults.recorder_danmaku_raw);
+        assert_eq!(
+            defaults.recorder_danmaku_account_id, "",
+            "danmaku capture is anonymous by default; no account is selected implicitly"
+        );
 
         // An older settings.json without any recorder_danmaku* field loads with
         // the documented defaults (no migration step needed in the UI).
@@ -2019,6 +2030,10 @@ mod lifecycle_tests {
             defaults.recorder_danmaku_server_timestamp
         );
         assert_eq!(from_old_json.recorder_danmaku_raw, defaults.recorder_danmaku_raw);
+        assert_eq!(
+            from_old_json.recorder_danmaku_account_id, "",
+            "old settings load with the anonymous default, never the upload account"
+        );
 
         // Every switch in the form writes its own field and survives a draft
         // save/reload round trip.
@@ -2030,9 +2045,11 @@ mod lifecycle_tests {
         changed.recorder_danmaku_room_change = false;
         changed.recorder_danmaku_server_timestamp = false;
         changed.recorder_danmaku_raw = true;
+        changed.recorder_danmaku_account_id = "acct-1".into();
         let round: Settings = serde_json::from_str(&serde_json::to_string(&changed).unwrap()).unwrap();
         assert_eq!(round, changed);
         let value = serde_json::to_value(&changed).unwrap();
+        assert_eq!(value["recorder_danmaku_account_id"], "acct-1");
         assert_eq!(value["recorder_danmaku"], true);
         assert_eq!(value["recorder_danmaku_gift"], false);
         assert_eq!(value["recorder_danmaku_superchat"], false);

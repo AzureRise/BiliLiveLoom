@@ -1123,6 +1123,63 @@ pub struct DanmakuSessionCounters {
     pub dropped_transport_overflow_events: u64,
 }
 
+/// Authentication mode of one session-bound danmaku capture, persisted on the
+/// `DanmakuSession` row.
+///
+/// `Anonymous` is the default and the legacy value: older stores persisted the
+/// plain string `"anonymous"` in the `auth` field, which deserializes into this
+/// variant. `Degraded` means the session started (or fell back) anonymous
+/// because the explicitly selected account's credentials were unavailable or
+/// rejected; once degraded a session never reports authenticated again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DanmakuAuthMode {
+    #[default]
+    Anonymous,
+    Authenticated,
+    Degraded,
+}
+
+impl DanmakuAuthMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Anonymous => "anonymous",
+            Self::Authenticated => "authenticated",
+            Self::Degraded => "degraded",
+        }
+    }
+}
+
+/// Fixed, non-secret reason persisted when the selected account could not be
+/// resolved or its credential file could not be loaded at session start
+/// (unknown/unusable account, missing/oversized/malformed/UID-mismatched file,
+/// unavailable config directory, ...). The session runs anonymous.
+pub const DANMAKU_AUTH_DEGRADED_CREDENTIAL_UNAVAILABLE: &str = "credential_unavailable";
+
+/// Fixed, non-secret reason persisted when the transport fell back from an
+/// authenticated attempt to anonymous after a token fetch or auth failure.
+pub const DANMAKU_AUTH_DEGRADED_AUTH_FAILED: &str = "auth_failed";
+
+/// Non-secret authentication metadata for one `DanmakuSession`: what gets
+/// copied from the session-start credential lease onto the persisted row.
+/// Credential material is never part of this type.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DanmakuAuthSnapshot {
+    pub mode: DanmakuAuthMode,
+    /// Application-side account id (never the cookie or the provider key).
+    pub account_id: Option<String>,
+    /// Display label captured at session start.
+    pub account_label: Option<String>,
+    /// First degrade reason; never cleared once set.
+    pub degraded_reason: Option<String>,
+}
+
+impl DanmakuAuthSnapshot {
+    pub fn anonymous() -> Self {
+        Self::default()
+    }
+}
+
 /// One danmaku transport/coordinator session, a 1:1 child of a `LiveSession`.
 /// It exists for the whole live session across all attempts and only its
 /// transport reconnects on failure (R1).
@@ -1137,8 +1194,20 @@ pub struct DanmakuSession {
     pub state: DanmakuSessionState,
     /// Frozen content switches for this LiveSession.
     pub options: DanmakuCaptureOptions,
-    /// Non-secret auth descriptor. Phase 1 is anonymous only (R8).
-    pub auth: String,
+    /// Authentication mode of this session's transport, mirrored from the
+    /// crate status and kept `Degraded` forever after the first degrade. Older
+    /// stores stored the string `"anonymous"` here.
+    pub auth: DanmakuAuthMode,
+    /// Application-side id of the explicitly selected account, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_account_id: Option<String>,
+    /// Display snapshot of the selected account at session start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_account_label: Option<String>,
+    /// Fixed safe degrade reason (`credential_unavailable` / `auth_failed`),
+    /// persisted on the first degrade and never cleared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_degraded_reason: Option<String>,
     pub started_at: DateTime<Utc>,
     pub ended_at: Option<DateTime<Utc>>,
     pub stop_reason: Option<DanmakuSessionStopReason>,
@@ -1159,7 +1228,10 @@ impl Default for DanmakuSession {
             room_id: 0,
             state: DanmakuSessionState::Connecting,
             options: DanmakuCaptureOptions::default(),
-            auth: "anonymous".into(),
+            auth: DanmakuAuthMode::Anonymous,
+            auth_account_id: None,
+            auth_account_label: None,
+            auth_degraded_reason: None,
             started_at: utc_now(),
             ended_at: None,
             stop_reason: None,
@@ -1188,6 +1260,16 @@ impl DanmakuSession {
             started_at,
             ..Self::default()
         }
+    }
+
+    /// Copy the non-secret session-start auth snapshot onto this row. Called
+    /// once when the row is created from an explicit account lease; credential
+    /// material does not exist on the snapshot.
+    pub fn apply_auth_snapshot(&mut self, snapshot: &DanmakuAuthSnapshot) {
+        self.auth = snapshot.mode;
+        self.auth_account_id = snapshot.account_id.clone();
+        self.auth_account_label = snapshot.account_label.clone();
+        self.auth_degraded_reason = snapshot.degraded_reason.clone();
     }
 
     pub fn stop(
@@ -1724,5 +1806,83 @@ mod tests {
         let parsed: RecordingAttempt = serde_json::from_value(value).unwrap();
         assert_eq!(parsed.warnings.len(), 1);
         assert!(parsed.warnings[0].contains("关闭分段"));
+    }
+
+    #[test]
+    fn danmaku_auth_mode_serde_keeps_old_anonymous_strings_valid() {
+        assert_eq!(DanmakuAuthMode::default(), DanmakuAuthMode::Anonymous);
+        assert_eq!(
+            serde_json::to_value(DanmakuAuthMode::Anonymous).unwrap(),
+            serde_json::json!("anonymous")
+        );
+        assert_eq!(
+            serde_json::to_value(DanmakuAuthMode::Authenticated).unwrap(),
+            serde_json::json!("authenticated")
+        );
+        assert_eq!(
+            serde_json::to_value(DanmakuAuthMode::Degraded).unwrap(),
+            serde_json::json!("degraded")
+        );
+        for mode in [
+            DanmakuAuthMode::Anonymous,
+            DanmakuAuthMode::Authenticated,
+            DanmakuAuthMode::Degraded,
+        ] {
+            let json = serde_json::to_string(&mode).unwrap();
+            let parsed: DanmakuAuthMode = serde_json::from_str(&json).unwrap();
+            assert_eq!(parsed, mode);
+            assert_eq!(mode.as_str(), json.trim_matches('"'));
+        }
+        // The pre-enum store value was the string "anonymous".
+        let legacy: DanmakuAuthMode = serde_json::from_str("\"anonymous\"").unwrap();
+        assert_eq!(legacy, DanmakuAuthMode::Anonymous);
+        // Unknown values are rejected rather than silently treated as anonymous.
+        assert!(serde_json::from_str::<DanmakuAuthMode>("\"token\"").is_err());
+    }
+
+    #[test]
+    fn old_danmaku_session_rows_load_as_anonymous_and_new_auth_fields_are_additive() {
+        // A row serialized before this feature: string auth, no new fields.
+        let legacy = r#"{
+            "id":"dm-old","session_id":"live-old","room_id":5440,
+            "state":"receiving","auth":"anonymous","started_at":"2026-01-01T00:00:00Z"
+        }"#;
+        let row: DanmakuSession = serde_json::from_str(legacy).unwrap();
+        assert_eq!(row.auth, DanmakuAuthMode::Anonymous);
+        assert_eq!(row.auth_account_id, None);
+        assert_eq!(row.auth_account_label, None);
+        assert_eq!(row.auth_degraded_reason, None);
+        // Anonymous rows do not grow absent auth fields on re-serialization.
+        let value = serde_json::to_value(&row).unwrap();
+        assert_eq!(value["auth"], "anonymous");
+        assert!(value.get("auth_account_id").is_none());
+        assert!(value.get("auth_account_label").is_none());
+        assert!(value.get("auth_degraded_reason").is_none());
+
+        // A missing auth field falls back to the default Anonymous.
+        let legacy_without_auth: DanmakuSession = serde_json::from_str(
+            r#"{"id":"dm-x","session_id":"live-x","room_id":1,"started_at":"2026-01-01T00:00:00Z"}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy_without_auth.auth, DanmakuAuthMode::Anonymous);
+
+        let snapshot = DanmakuAuthSnapshot {
+            mode: DanmakuAuthMode::Degraded,
+            account_id: Some("acct-1".into()),
+            account_label: Some("小号".into()),
+            degraded_reason: Some(DANMAKU_AUTH_DEGRADED_CREDENTIAL_UNAVAILABLE.into()),
+        };
+        let mut row = row;
+        row.apply_auth_snapshot(&snapshot);
+        let value = serde_json::to_value(&row).unwrap();
+        assert_eq!(value["auth"], "degraded");
+        assert_eq!(value["auth_account_id"], "acct-1");
+        assert_eq!(value["auth_account_label"], "小号");
+        assert_eq!(value["auth_degraded_reason"], "credential_unavailable");
+        let parsed: DanmakuSession = serde_json::from_value(value).unwrap();
+        assert_eq!(parsed, row);
+        // The snapshot itself is non-secret plain data; no cookie fields exist.
+        let snapshot_json = serde_json::to_string(&row).unwrap();
+        assert!(!snapshot_json.contains("SESSDATA") && !snapshot_json.contains("cookie"));
     }
 }

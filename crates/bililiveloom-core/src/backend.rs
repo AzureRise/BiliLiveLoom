@@ -885,6 +885,11 @@ pub fn validate_settings(settings: &Settings) -> Result<(), String> {
     if settings.recorder_quality_retry > 10 {
         return Err("流匹配重试次数需在 0–10 之间".into());
     }
+    if settings.recorder_danmaku_account_id.chars().count() > 128
+        || settings.recorder_danmaku_account_id.chars().any(char::is_control)
+    {
+        return Err("弹幕采集账户引用无效（不能含控制字符且不超过 128 个字符）".into());
+    }
     if !(1..=1440).contains(&settings.recorder_segment_minutes) {
         return Err("录制分段的时长阈值需在 1–1440 分钟之间".into());
     }
@@ -4462,6 +4467,34 @@ impl Backend {
         Ok(())
     }
 
+    /// Resolve and read the explicit danmaku account lease for a `LiveSession`
+    /// that is about to start.
+    ///
+    /// Runs on the worker before the recording-store lock is taken and outside
+    /// every UI/snapshot path. It locks settings and the account metadata only
+    /// long enough to copy the selector/accounts, then does at most one local
+    /// read-only file read (no network, no caching). An empty selector returns
+    /// anonymous without touching the provider. The returned lease owns the
+    /// only in-memory cookie copy; the persisted row receives only its
+    /// non-secret `DanmakuAuthSnapshot`.
+    fn danmaku_credential_lease(&self) -> crate::recording_credentials::DanmakuCredentialLease {
+        use crate::recording_credentials::{
+            BiliupAccountFileProvider, DanmakuCredentialLease, RecordingCredentialProvider,
+            resolve_danmaku_credential_lease,
+        };
+        let selected = lock(&self.inner.settings)
+            .recorder_danmaku_account_id
+            .clone();
+        if selected.trim().is_empty() {
+            return DanmakuCredentialLease::anonymous();
+        }
+        let accounts = lock(&self.inner.accounts).accounts.clone();
+        let provider = BiliupAccountFileProvider::from_env().ok();
+        let provider: Option<&dyn RecordingCredentialProvider> =
+            provider.as_ref().map(|provider| provider as &dyn RecordingCredentialProvider);
+        resolve_danmaku_credential_lease(&selected, &accounts, provider)
+    }
+
     /// Start a recording-domain attempt for a freshly spawned FFmpeg process.
     /// The legacy supervisor still owns scheduling/events; these entities give
     /// sessions, attempts and media a durable, validated representation.
@@ -4485,6 +4518,14 @@ impl Backend {
         // (R11/R12): resolve the room's effective enable flag and the global
         // content switches now, before any row is committed.
         let danmaku_content = crate::danmaku_binding::capture_options_for_room(&self.inner, room_id);
+        // Explicit opt-in credential lease: resolved once per LiveSession,
+        // before the recording-store lock, and only when capture is enabled.
+        // Empty selection (the default) is anonymous and never reads a file.
+        let danmaku_lease = if danmaku_content.is_some() {
+            self.danmaku_credential_lease()
+        } else {
+            crate::recording_credentials::DanmakuCredentialLease::anonymous()
+        };
         let mut guard = lock(&self.inner.recording_store);
         let Some(store) = guard.as_mut() else {
             // The domain store is an additive durability layer. If it could
@@ -4515,13 +4556,17 @@ impl Backend {
         session.title = title.to_string();
         let danmaku_session_id = danmaku_content.map(|content| {
             let id = uuid::Uuid::new_v4().to_string();
-            next.danmaku_sessions.push(recording::DanmakuSession::new(
+            let mut row = recording::DanmakuSession::new(
                 id.clone(),
                 session_id,
                 room_id,
                 content,
                 started_at,
-            ));
+            );
+            // Persist only the non-secret session-start snapshot (mode, account
+            // id/label, fixed degraded reason). The cookie stays in the lease.
+            row.apply_auth_snapshot(danmaku_lease.auth());
+            next.danmaku_sessions.push(row);
             session.danmaku_session = Some(id.clone());
             id
         });
@@ -4575,6 +4620,7 @@ impl Backend {
                 &danmaku_session_id,
                 room_id,
                 content,
+                danmaku_lease,
             );
         }
         // H4: Off/single-file attempts own an eager video media row from the
@@ -7622,6 +7668,38 @@ mod tests {
             has_access_token: true,
             last_synced_at: None,
         });
+    }
+
+    /// Scoped `BILIUP_CONFIG_DIR` override for the danmaku credential tests.
+    /// Restores the previous value on drop. These are the only tests that set
+    /// it, and only they use a non-empty `recorder_danmaku_account_id`; every
+    /// other test's empty selection returns anonymous before the provider
+    /// reads the environment.
+    struct BiliupConfigDirGuard {
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl BiliupConfigDirGuard {
+        fn set(path: &Path) -> Self {
+            let previous = std::env::var_os("BILIUP_CONFIG_DIR");
+            // SAFETY: `BILIUP_CONFIG_DIR` is process-global. Only this test
+            // module mutates it, and only the non-empty-selection tests read
+            // it; the guard restores the original value on drop.
+            unsafe { std::env::set_var("BILIUP_CONFIG_DIR", path) };
+            Self { previous }
+        }
+    }
+
+    impl Drop for BiliupConfigDirGuard {
+        fn drop(&mut self) {
+            // SAFETY: restores the value saved by `set`.
+            unsafe {
+                match &self.previous {
+                    Some(value) => std::env::set_var("BILIUP_CONFIG_DIR", value),
+                    None => std::env::remove_var("BILIUP_CONFIG_DIR"),
+                }
+            }
+        }
     }
 
     /// Harmless real Windows executable used as a fake recorder binary in
@@ -11998,7 +12076,13 @@ mod tests {
         let danmaku = snap.recording.danmaku_sessions.first().unwrap().clone();
         assert!(!danmaku.options.gift && danmaku.options.guard);
         assert!(!danmaku.options.room_changes && !danmaku.options.server_timestamp);
-        assert_eq!(danmaku.auth, "anonymous", "anonymous only (R8)");
+        assert_eq!(
+            danmaku.auth,
+            recording::DanmakuAuthMode::Anonymous,
+            "the default selection is anonymous"
+        );
+        assert_eq!(danmaku.auth_account_id, None);
+        assert_eq!(danmaku.auth_degraded_reason, None);
         // Change settings mid-session: the frozen session keeps its options and
         // the XML root flags of the current segment come from the frozen copy.
         let mut settings = b.snapshot().settings;
@@ -12041,6 +12125,152 @@ mod tests {
         let next = snap.recording.sessions.iter().find(|s| s.id == "dm-next").unwrap();
         assert!(next.danmaku_session.is_none(), "disabled settings start no danmaku session");
         assert_eq!(snap.recording.danmaku_sessions.len(), 1);
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn explicit_danmaku_account_leases_the_named_biliup_file_once_per_session() {
+        const SESSDATA: &str = "FIXTURE_DM_SESSDATA_SECRET_5a7c";
+        const REFRESH: &str = "FIXTURE_DM_REFRESH_SECRET_8e2b";
+        const ACCESS: &str = "FIXTURE_DM_ACCESS_SECRET_3f9d";
+        const UID: u64 = 12_345_678;
+        let (b, dir) = backend();
+        let config = dir.join("biliup-config");
+        let accounts_dir = config.join("accounts");
+        std::fs::create_dir_all(&accounts_dir).unwrap();
+        std::fs::write(
+            accounts_dir.join("main.json"),
+            format!(
+                r#"{{
+                  "cookie_info": {{"cookies": [
+                    {{"name":"SESSDATA","value":"{SESSDATA}"}},
+                    {{"name":"DedeUserID","value":"{UID}"}},
+                    {{"name":"bili_jct","value":"FIXTURE_DM_JCT"}}
+                  ]}},
+                  "sso": [],
+                  "token_info": {{"access_token":"{ACCESS}","refresh_token":"{REFRESH}","mid":{UID}}}
+                }}"#
+            ),
+        )
+        .unwrap();
+        // A legacy default file with different (sentinel) cookies at the config
+        // root must never be read, even though it is valid.
+        std::fs::write(
+            config.join("cookies.json"),
+            r#"{"cookie_info":{"cookies":[{"name":"SESSDATA","value":"FIXTURE_DM_LEGACY_SECRET"},{"name":"DedeUserID","value":"12345678"}]}}"#,
+        )
+        .unwrap();
+        let _env = BiliupConfigDirGuard::set(&config);
+        lock(&b.inner.accounts).accounts.push(Account {
+            id: "acct-dm".into(),
+            platform: AccountPlatform::Bilibili,
+            provider: AccountProvider::Biliup,
+            backend_key: "main".into(),
+            uid: Some(UID),
+            nickname: "弹幕小号".into(),
+            avatar: String::new(),
+            status: "valid".into(),
+            expires_at: None,
+            expires_at_iso: None,
+            active: false,
+            has_access_token: true,
+            last_synced_at: None,
+        });
+        enable_danmaku(&b, |settings| {
+            settings.recorder_danmaku_account_id = "acct-dm".into();
+            // Upload default is unrelated and must not influence danmaku auth.
+            settings.biliup_account = "upload-only".into();
+        });
+        let started = now();
+        let (attempt_id, media_id, _video, _records) =
+            begin_danmaku_attempt(&b, &dir, 5445, "dm-auth", RecorderEngine::Ffmpeg);
+        let snap = b.snapshot();
+        let row = snap.recording.danmaku_sessions.first().unwrap().clone();
+        assert_eq!(row.auth, recording::DanmakuAuthMode::Authenticated);
+        assert_eq!(row.auth_account_id.as_deref(), Some("acct-dm"));
+        assert_eq!(row.auth_account_label.as_deref(), Some("弹幕小号"));
+        assert_eq!(row.auth_degraded_reason, None);
+        assert!(snap.recording.validate().is_empty(), "{:?}", snap.recording.validate());
+        // The cookie lived only in the lease: nothing persisted or exposed
+        // through the snapshot/settings/recording store carries it.
+        let snap_json = serde_json::to_string(&snap).unwrap();
+        for secret in [SESSDATA, REFRESH, ACCESS, "FIXTURE_DM_JCT", "FIXTURE_DM_LEGACY_SECRET"] {
+            assert!(!snap_json.contains(secret), "AppSnapshot leaked {secret}");
+        }
+        let store_text =
+            std::fs::read_to_string(recording::store_path(&b.inner.data_dir)).unwrap();
+        let settings_text =
+            std::fs::read_to_string(b.inner.data_dir.join("settings.json")).unwrap();
+        for secret in [SESSDATA, REFRESH, ACCESS, "FIXTURE_DM_JCT", "FIXTURE_DM_LEGACY_SECRET"] {
+            assert!(!store_text.contains(secret), "recording store leaked {secret}");
+            assert!(!settings_text.contains(secret), "settings leaked {secret}");
+        }
+        // Upload default stays untouched and is not reused as the selection.
+        assert_eq!(snap.settings.biliup_account, "upload-only");
+        assert_eq!(snap.settings.recorder_danmaku_account_id, "acct-dm");
+        // Mid-session settings changes apply to the next LiveSession only; the
+        // current row keeps the auth snapshot it started with.
+        let mut changed = snap.settings.clone();
+        changed.recorder_danmaku_account_id.clear();
+        b.save_settings(changed).unwrap();
+        let snap = b.snapshot();
+        let row_after = snap.recording.danmaku_sessions.first().unwrap();
+        assert_eq!(row_after.auth, recording::DanmakuAuthMode::Authenticated);
+        assert_eq!(row_after.auth_account_id.as_deref(), Some("acct-dm"));
+        let proc = danmaku_proc(
+            &attempt_id, "dm-auth", 5445, &_records, &_video, &media_id,
+            RecorderEngine::Ffmpeg, RecorderSegmentMode::Off, started, None,
+        );
+        b.recording_finish_ffmpeg_attempt(&proc, false, true);
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn selected_danmaku_account_load_failure_starts_anonymous_degraded() {
+        let (b, dir) = backend();
+        let config = dir.join("biliup-config");
+        std::fs::create_dir_all(config.join("accounts")).unwrap();
+        let _env = BiliupConfigDirGuard::set(&config);
+        // Metadata says usable, but the managed credential file is missing.
+        lock(&b.inner.accounts).accounts.push(Account {
+            id: "acct-missing".into(),
+            platform: AccountPlatform::Bilibili,
+            provider: AccountProvider::Biliup,
+            backend_key: "missing".into(),
+            uid: Some(12_345_678),
+            nickname: "已删除凭据".into(),
+            avatar: String::new(),
+            status: "valid".into(),
+            expires_at: None,
+            expires_at_iso: None,
+            active: false,
+            has_access_token: true,
+            last_synced_at: None,
+        });
+        enable_danmaku(&b, |settings| {
+            settings.recorder_danmaku_account_id = "acct-missing".into();
+            settings.biliup_account = "main".into();
+        });
+        let (_attempt, _media, _video, _records) =
+            begin_danmaku_attempt(&b, &dir, 5446, "dm-degraded", RecorderEngine::Ffmpeg);
+        let snap = b.snapshot();
+        let row = snap.recording.danmaku_sessions.first().unwrap().clone();
+        assert_eq!(row.auth, recording::DanmakuAuthMode::Degraded);
+        assert_eq!(row.auth_account_id.as_deref(), Some("acct-missing"));
+        assert_eq!(row.auth_account_label.as_deref(), Some("已删除凭据"));
+        assert_eq!(
+            row.auth_degraded_reason.as_deref(),
+            Some(recording::DANMAKU_AUTH_DEGRADED_CREDENTIAL_UNAVAILABLE)
+        );
+        assert!(snap.recording.validate().is_empty(), "{:?}", snap.recording.validate());
+        // Never auto-switches to the configured upload account ("main") or any
+        // other account: the row is degraded and holds no account credentials.
+        assert_eq!(snap.settings.biliup_account, "main");
+        let store_text =
+            std::fs::read_to_string(recording::store_path(&b.inner.data_dir)).unwrap();
+        assert!(!store_text.contains("SESSDATA"));
         b.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }

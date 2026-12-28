@@ -3,8 +3,10 @@
 //! One [`DanmakuLiveSession`] transport and one ordered
 //! [`DanmakuSegmentActor`] exist per recording `LiveSession` while the
 //! effective `danmaku_enabled` flag is on. The transport owns the WebSocket
-//! (anonymous only, R8) and never reconnects because a video segment, attempt
-//! or engine fallback changed (R1).
+//! (anonymous by default; an explicitly selected account's in-memory
+//! credentials may be leased once at session start via
+//! [`crate::recording_credentials`]) and never reconnects because a video
+//! segment, attempt or engine fallback changed (R1).
 //!
 //! # One ordered dispatcher
 //!
@@ -43,15 +45,18 @@
 use crate::backend::Inner;
 use crate::events::{DanmakuFileClosed, LoomEvent};
 use crate::recording::{
-    self, DanmakuAnchorQuality, DanmakuBinding, DanmakuBindingState, DanmakuCaptureOptions,
-    DanmakuKindCounts, DanmakuSessionCounters, DanmakuSessionState, DanmakuSessionStopReason,
-    MediaFile, MediaFileKind, MediaFileOwner, MediaFileState,
+    self, DANMAKU_AUTH_DEGRADED_AUTH_FAILED, DanmakuAnchorQuality, DanmakuAuthMode,
+    DanmakuBinding, DanmakuBindingState, DanmakuCaptureOptions, DanmakuKindCounts,
+    DanmakuSessionCounters, DanmakuSessionState, DanmakuSessionStopReason, MediaFile,
+    MediaFileKind, MediaFileOwner, MediaFileState,
 };
+use crate::recording_credentials::DanmakuCredentialLease;
 use bililiveloom_danmaku::{
-    CoordinatorError, DanmakuCaptureOptions as CrateCaptureOptions, DanmakuEvent,
-    DanmakuLiveSession, DanmakuSegmentActor, KindCounts, SegmentMediaProbe, SegmentOpen,
-    SegmentOpened, SegmentXmlFailure, SegmentXmlRecord, SegmentXmlState, SessionCaptureOptions,
-    SessionStats, SessionSummary, host_tick_ms, temp_xml_path_for, xml_path_for_video,
+    CoordinatorError, DanmakuCaptureOptions as CrateCaptureOptions, DanmakuCredentials,
+    DanmakuEvent, DanmakuLiveSession, DanmakuSegmentActor, KindCounts, LiveAuthMode,
+    LiveSessionConfig, SegmentMediaProbe, SegmentOpen, SegmentOpened, SegmentXmlFailure,
+    SegmentXmlRecord, SegmentXmlState, SessionCaptureOptions, SessionStats, SessionSummary,
+    host_tick_ms, temp_xml_path_for, xml_path_for_video,
 };
 use chrono::{DateTime, TimeZone, Utc};
 use std::collections::VecDeque;
@@ -238,6 +243,9 @@ struct LastPersist {
     connections: u32,
     reconnect_count: u32,
     stats: Option<DanmakuSessionCounters>,
+    /// Last auth mode mirrored from the crate status (or requested by a
+    /// core-side transition such as a start failure). `None` before the first.
+    auth_mode: Option<DanmakuAuthMode>,
     at: Option<Instant>,
 }
 
@@ -443,6 +451,11 @@ impl DanmakuRuntime {
             bililiveloom_danmaku::LiveSessionState::Stopped => DanmakuSessionState::Stopped,
         };
         let last_error = status.last_error.as_ref().map(|err| err.to_string());
+        let reported_auth = match status.auth_mode {
+            LiveAuthMode::Anonymous => DanmakuAuthMode::Anonymous,
+            LiveAuthMode::Authenticated => DanmakuAuthMode::Authenticated,
+            LiveAuthMode::Degraded => DanmakuAuthMode::Degraded,
+        };
         // A transport that ended by itself stopped because retries were
         // exhausted (or the worker panicked); the explicit stop path sets its
         // own reason directly.
@@ -463,8 +476,24 @@ impl DanmakuRuntime {
             status.stats.successful_connections,
             status.stats.reconnects,
             None,
+            Some(reported_auth),
             force,
         );
+    }
+
+    /// Merge a crate-reported auth mode into the persisted row.
+    ///
+    /// `Degraded` is sticky for the whole `DanmakuSession`: a core-side load
+    /// failure starts the row as degraded while the crate (correctly) reports
+    /// the anonymous transport it actually runs, and that must never hide the
+    /// degrade. A crate-side degrade likewise never returns to authenticated.
+    fn merge_auth_mode(persisted: DanmakuAuthMode, reported: DanmakuAuthMode) -> DanmakuAuthMode {
+        match (persisted, reported) {
+            (DanmakuAuthMode::Degraded, _) | (_, DanmakuAuthMode::Degraded) => {
+                DanmakuAuthMode::Degraded
+            }
+            (_, reported) => reported,
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -477,15 +506,18 @@ impl DanmakuRuntime {
         connections: u32,
         reconnect_count: u32,
         stats: Option<DanmakuSessionCounters>,
+        auth_mode: Option<DanmakuAuthMode>,
         force: bool,
     ) {
         let mut last = lock(&self.last_persist);
         let persisted_error = last_error.clone();
+        let auth_changed = auth_mode.is_some_and(|mode| last.auth_mode != Some(mode));
         let critical = state != last.state
             || stop_reason != last.stop_reason
             || last_error != last.last_error
             || connections != last.connections
-            || reconnect_count != last.reconnect_count;
+            || reconnect_count != last.reconnect_count
+            || auth_changed;
         let stats_changed = stats.is_some() && stats != last.stats;
         let due = last
             .at
@@ -519,6 +551,19 @@ impl DanmakuRuntime {
         if let Some(error) = last_error {
             session.last_error = Some(error);
         }
+        if let Some(reported) = auth_mode {
+            let merged = Self::merge_auth_mode(session.auth, reported);
+            if merged != session.auth {
+                session.auth = merged;
+            }
+            if merged == DanmakuAuthMode::Degraded && session.auth_degraded_reason.is_none() {
+                // First degrade wins: a core-side load failure already stored
+                // `credential_unavailable`; a crate-side fallback gets the
+                // fixed `auth_failed` code. The reason is never cleared.
+                session.auth_degraded_reason =
+                    Some(DANMAKU_AUTH_DEGRADED_AUTH_FAILED.to_string());
+            }
+        }
         session.connections = session.connections.max(connections);
         session.reconnect_count = session.reconnect_count.max(reconnect_count);
         if let Some(stats) = &stats {
@@ -531,6 +576,7 @@ impl DanmakuRuntime {
             .is_none_or(|original| original != session);
         if !changed {
             last.at = Some(Instant::now());
+            last.auth_mode = auth_mode.or(last.auth_mode);
             return;
         }
         if let Err(err) = next.save(&inner.data_dir) {
@@ -548,6 +594,7 @@ impl DanmakuRuntime {
             connections,
             reconnect_count,
             stats,
+            auth_mode: auth_mode.or(last.auth_mode),
             at: Some(Instant::now()),
         };
         drop(last);
@@ -572,6 +619,7 @@ pub(crate) fn start_session(
     danmaku_session_id: &str,
     room_id: u32,
     content: DanmakuCaptureOptions,
+    lease: DanmakuCredentialLease,
 ) {
     let options = SessionCaptureOptions::new(room_id as u64, live_session_id, crate_options(&content));
     let actor = match DanmakuSegmentActor::spawn(options.clone()) {
@@ -615,7 +663,10 @@ pub(crate) fn start_session(
         .ok();
     *lock(&runtime.dispatch) = handle;
     lock(&inner.danmaku_runtimes).insert(live_session_id.to_string(), Arc::clone(&runtime));
-    if let Err(err) = start_transport(&runtime) {
+    // The credentials (if any) move into the transport configuration here.
+    // Nothing else keeps a copy: no cache, no store, no snapshot.
+    let (credentials, _auth) = lease.into_parts();
+    if let Err(err) = start_transport(&runtime, credentials) {
         let message = format!("弹幕连接未能启动：{err}");
         runtime.persist_session(
             inner,
@@ -625,6 +676,7 @@ pub(crate) fn start_session(
             0,
             0,
             None,
+            None,
             true,
         );
         inner.note_error(format!("直播间 {room_id}：{message}"));
@@ -632,26 +684,44 @@ pub(crate) fn start_session(
     inner.bump();
 }
 
+/// Build the transport configuration for one LiveSession.
+///
+/// Credentials are attached only when the explicitly selected account produced
+/// a usable in-memory lease at session start. The one-time anonymous fallback
+/// is always enabled and not configurable; caller-supplied identities are
+/// never used on this path.
+fn transport_config(
+    options: &SessionCaptureOptions,
+    credentials: Option<DanmakuCredentials>,
+) -> LiveSessionConfig {
+    let config = LiveSessionConfig::new(options.clone()).with_anonymous_fallback(true);
+    match credentials {
+        Some(credentials) => config.with_credentials(credentials),
+        None => config,
+    }
+}
+
 /// Start the real WebSocket transport. In unit tests of this crate the
 /// transport is deliberately not started, so supervisor tests stay offline and
 /// deterministic; the crate's own mock-transport tests cover the real
 /// transport-to-actor bridge. The sink only pushes into the bounded ingress
 /// ring (never blocks on disk I/O).
-fn start_transport(runtime: &Arc<DanmakuRuntime>) -> Result<(), String> {
+fn start_transport(
+    runtime: &Arc<DanmakuRuntime>,
+    credentials: Option<DanmakuCredentials>,
+) -> Result<(), String> {
     #[cfg(test)]
     {
-        let _ = runtime;
+        let _ = (runtime, credentials);
         Ok(())
     }
     #[cfg(not(test))]
     {
         let ingress = Arc::clone(&runtime.ingress);
-        let transport = DanmakuLiveSession::start(
-            bililiveloom_danmaku::LiveSessionConfig::new(runtime.options.clone()),
-            move |event| {
-                let _ = ingress.push(event);
-            },
-        )
+        let config = transport_config(&runtime.options, credentials);
+        let transport = DanmakuLiveSession::start(config, move |event| {
+            let _ = ingress.push(event);
+        })
         .map_err(|err| err.to_string())?;
         *lock(&runtime.transport) = Some(transport);
         Ok(())
@@ -2040,5 +2110,49 @@ mod tests {
         assert_eq!(ingress.pending(), 5, "rows after the target stay queued for the next batch");
         let target2 = ingress.enqueued_total();
         assert_eq!(ingress.pop_batch_until(target2, 10).len(), 5);
+    }
+
+    #[test]
+    fn transport_config_attaches_credentials_only_when_leased_and_keeps_fallback() {
+        let capture = SessionCaptureOptions::new(5440, "live-1", CrateCaptureOptions::default());
+        // Anonymous session: no credentials, fallback still on, no caller identity.
+        let anonymous = transport_config(&capture, None);
+        assert!(anonymous.credentials.is_none());
+        assert!(anonymous.anonymous_fallback, "one-time anonymous fallback is always enabled");
+        assert!(anonymous.identity.token.is_empty(), "the core never supplies a pre-fetched token");
+
+        // Authenticated lease: credentials are attached to the transport config,
+        // the fallback remains enabled, and Debug stays redacted.
+        let credentials = DanmakuCredentials::from_cookie(
+            "SESSDATA=FIXTURE_SESSDATA_VALUE; DedeUserID=42; buvid3=FIXTURE-BUVID3-infoc",
+        )
+        .unwrap();
+        let authenticated = transport_config(&capture, Some(credentials));
+        let attached = authenticated
+            .credentials
+            .as_ref()
+            .expect("a usable lease must attach credentials to the transport config");
+        assert_eq!(attached.uid(), 42);
+        assert!(authenticated.anonymous_fallback, "fallback is not configurable");
+        assert!(authenticated.identity.token.is_empty());
+        let debug = format!("{authenticated:?}");
+        assert!(!debug.contains("FIXTURE_SESSDATA_VALUE"), "{debug}");
+        assert!(!debug.contains("FIXTURE-BUVID3-infoc"), "{debug}");
+    }
+
+    #[test]
+    fn merged_auth_mode_is_downgrade_only_and_degrade_is_sticky() {
+        use DanmakuAuthMode::{Anonymous, Authenticated, Degraded};
+        let merge = DanmakuRuntime::merge_auth_mode;
+        assert_eq!(merge(Anonymous, Anonymous), Anonymous);
+        assert_eq!(merge(Authenticated, Authenticated), Authenticated);
+        // A crate-side fallback degrades the persisted row permanently.
+        assert_eq!(merge(Authenticated, Degraded), Degraded);
+        // A core-side load failure is persisted as Degraded while the crate
+        // (correctly) reports the anonymous transport it actually runs: the
+        // crate's Anonymous status must not overwrite that degrade.
+        assert_eq!(merge(Degraded, Anonymous), Degraded);
+        assert_eq!(merge(Degraded, Authenticated), Degraded);
+        assert_eq!(merge(Degraded, Degraded), Degraded);
     }
 }

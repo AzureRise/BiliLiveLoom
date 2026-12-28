@@ -26,6 +26,7 @@ pub mod notifications;
 pub mod process;
 pub mod preview;
 pub mod recording;
+mod recording_credentials;
 pub mod subscription;
 pub mod sync;
 pub mod tasks;

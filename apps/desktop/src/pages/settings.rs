@@ -245,13 +245,65 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
 
                         widgets::card(ui, |ui| {
                             widgets::section_header(ui, "弹幕（随录制会话采集）", "无录制会话就不采集");
+                            // Explicit capture-account picker: anonymous default plus
+                            // usable named biliup accounts from the saved account
+                            // metadata. The upload default (`biliup_account`) and
+                            // biliup's active account are never offered or used here.
+                            let mut account_options: Vec<(String, String)> =
+                                vec![(String::new(), "匿名（默认）".to_string())];
+                            for account in app
+                                .snapshot
+                                .accounts
+                                .accounts
+                                .iter()
+                                .filter(|account| account.is_usable())
+                            {
+                                let uid = account
+                                    .uid
+                                    .map(|uid| format!(" · UID {uid}"))
+                                    .unwrap_or_default();
+                                account_options.push((
+                                    account.id.clone(),
+                                    format!("{}{}", account.display_name(), uid),
+                                ));
+                            }
+                            let selected_account_id =
+                                app.settings.draft.recorder_danmaku_account_id.clone();
+                            let selected_unusable = !selected_account_id.trim().is_empty()
+                                && !account_options
+                                    .iter()
+                                    .any(|(id, _)| id == &selected_account_id);
+                            if selected_unusable {
+                                // Keep the explicit selection visible even after the
+                                // account was deleted/expired; never auto-switch.
+                                let label = app
+                                    .snapshot
+                                    .accounts
+                                    .accounts
+                                    .iter()
+                                    .find(|account| account.id == selected_account_id)
+                                    .map(|account| format!("{}（当前不可用）", account.display_name()))
+                                    .unwrap_or_else(|| "已删除的账户".to_string());
+                                account_options.push((selected_account_id.clone(), label));
+                            }
                             let d = &mut app.settings.draft;
                             ui.column().w_fill().gap(8).children(|ui| {
                                 recorder_field(ui, "启用弹幕采集", |ui| {
-                                    ui.switch(&mut d.recorder_danmaku, "随录制会话采集弹幕（匿名）；没有录制会话就不采集");
+                                    ui.switch(&mut d.recorder_danmaku, "随录制会话采集弹幕（默认匿名）；没有录制会话就不采集");
                                 });
                                 widgets::hint(ui, "这是全局开关，并被没有在房间配置中覆盖“随录像保存弹幕”的直播间继承；房间可单独设为启用或停用。采集随直播录制会话启动/结束，没有录制会话就不采集，不能单独手动启停。");
-                                widgets::hint(ui, "一个直播会话只建立一条弹幕 WebSocket（当前仅匿名），分段、重试与引擎回退都不会新开连接；只有被接受的有效视频分段才生成同名 .xml，空分段/无媒体尾部不生成。");
+                                recorder_field(ui, "弹幕采集账户", |ui| {
+                                    ui.select(&mut d.recorder_danmaku_account_id, &account_options).w(300);
+                                });
+                                if selected_unusable {
+                                    widgets::hint(ui, "当前选择的弹幕账户已不可用或已删除：下一次直播会话将改用匿名采集并标记为“已降级为匿名”，不会自动切换到其他账户；请重新选择或刷新账户。");
+                                }
+                                widgets::hint(ui, "选择“匿名（默认）”时不读取任何登录 Cookie。选择某个账户即明确同意：仅用该 biliup 命名账户的登录 Cookie 请求弹幕 token；Cookie 只在直播会话开始时读入内存，不写入录制数据、设置、日志或快照，会话结束即释放。");
+                                widgets::hint(ui, "弹幕账户与上传账户（biliup 的默认账户 / “biliup_account”）完全无关，不会读取或修改上传账户。账户过期、被删除或登录失效时，下一次直播会话将改用匿名采集并显示“已降级为匿名”；会话中修改或删除账户从下一次直播会话起生效，当前会话仍使用开始时读入的凭据直到结束。");
+                                if account_options.len() == 1 {
+                                    widgets::hint(ui, "还没有可用的 biliup 账户：请先到“账户”页面登录并刷新，再回到这里选择；现在保持匿名采集即可。");
+                                }
+                                widgets::hint(ui, "一个直播会话只建立一条弹幕 WebSocket（匿名或所选账户），分段、重试与引擎回退都不会新开连接；只有被接受的有效视频分段才生成同名 .xml，空分段/无媒体尾部不生成。");
                                 widgets::hint(ui, "以下内容开关是全局的：修改后从下一次直播会话起生效（采集配置在会话开始时冻结；逐房间只有启用/停用可覆盖）。");
                                 ui.flow().w_fill().gap(16).items_center().children(|ui| {
                                     ui.switch(&mut d.recorder_danmaku_gift, "礼物（默认开）");

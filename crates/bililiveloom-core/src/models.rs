@@ -318,6 +318,13 @@ pub struct Settings {
     pub recorder_danmaku_server_timestamp: bool,
     #[serde(default)]
     pub recorder_danmaku_raw: bool,
+    /// Explicit danmaku capture account, stored as an application-side
+    /// `Account.id` (never an alias, cookie, `biliup_account` or biliup's active
+    /// account). Empty means anonymous capture, the default. Resolved once at
+    /// `LiveSession` start; an unusable selection falls back to anonymous and
+    /// marks the session degraded, never to another account.
+    #[serde(default)]
+    pub recorder_danmaku_account_id: String,
     #[serde(default)]
     pub recorder_only_audio: bool,
     #[serde(default)]
@@ -556,6 +563,7 @@ impl Default for Settings {
             recorder_danmaku_room_change: true,
             recorder_danmaku_server_timestamp: true,
             recorder_danmaku_raw: false,
+            recorder_danmaku_account_id: String::new(),
             recorder_only_audio: false,
             recorder_custom_host: String::new(),
             recorder_title_keywords: String::new(),

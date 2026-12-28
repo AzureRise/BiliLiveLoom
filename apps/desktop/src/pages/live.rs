@@ -142,6 +142,31 @@ fn room_info<'a>(infos: &'a [(u32, LiveRoomInfo)], room_id: u32) -> Option<&'a L
     infos.iter().find(|(id, _)| *id == room_id).map(|(_, info)| info)
 }
 
+/// Passive danmaku state for one room card: transport health plus the
+/// non-secret persisted auth descriptor (mode, account label, degraded reason).
+type DanmakuRoomStatus = (
+    u32,
+    bililiveloom_core::recording::DanmakuSessionState,
+    bililiveloom_core::recording::DanmakuAuthMode,
+    Option<String>,
+    Option<String>,
+);
+
+/// Human-readable explanation for a persisted degraded auth reason. Unknown
+/// values fall back to a generic text; nothing here is credential material.
+fn danmaku_degraded_reason_label(reason: Option<&str>) -> &'static str {
+    use bililiveloom_core::recording::{
+        DANMAKU_AUTH_DEGRADED_AUTH_FAILED, DANMAKU_AUTH_DEGRADED_CREDENTIAL_UNAVAILABLE,
+    };
+    if reason == Some(DANMAKU_AUTH_DEGRADED_CREDENTIAL_UNAVAILABLE) {
+        "所选账户凭据不可用/账户已失效，已改用匿名采集"
+    } else if reason == Some(DANMAKU_AUTH_DEGRADED_AUTH_FAILED) {
+        "账户认证失败，已回退到匿名采集"
+    } else {
+        "已回退到匿名采集"
+    }
+}
+
 fn rooms_tab(
     ui: &mut Ui<'_>,
     app: &mut DesktopApp,
@@ -215,7 +240,7 @@ fn rooms_tab(
     rooms.sort_by_key(|r| r.room_id);
     // Passive session-bound danmaku status: transport health of the room's
     // current LiveSession capture, if one exists. There is no manual start/stop.
-    let danmaku_by_room: Vec<(u32, bililiveloom_core::recording::DanmakuSessionState)> = app
+    let danmaku_by_room: Vec<DanmakuRoomStatus> = app
         .snapshot
         .recording
         .sessions
@@ -228,7 +253,15 @@ fn rooms_tab(
                 .danmaku_sessions
                 .iter()
                 .find(|danmaku| danmaku.id == danmaku_id)
-                .map(|danmaku| (session.room_id, danmaku.state))
+                .map(|danmaku| {
+                    (
+                        session.room_id,
+                        danmaku.state,
+                        danmaku.auth,
+                        danmaku.auth_account_label.clone(),
+                        danmaku.auth_degraded_reason.clone(),
+                    )
+                })
         })
         .collect();
 
@@ -268,10 +301,12 @@ fn rooms_tab(
             let last_record = history::latest_session_for_room(store, room.room_id)
                 .map(|s| format!("上次录制：{}", widgets::ago(s.updated_at)))
                 .unwrap_or_else(|| "上次录制：暂无".into());
-            let danmaku_state = danmaku_by_room
+            let danmaku_status = danmaku_by_room
                 .iter()
-                .find(|(id, _)| *id == room.room_id)
-                .map(|(_, state)| *state);
+                .find(|(id, ..)| *id == room.room_id)
+                .map(|(_, state, auth, label, reason)| {
+                    (*state, *auth, label.clone(), reason.clone())
+                });
             let cover_bg = if room.is_recording {
                 theme::live_bg(&t)
             } else if live_now {
@@ -311,7 +346,7 @@ fn rooms_tab(
                         if room.auto_record {
                             widgets::badge(ui, "自动", widgets::Tone::Success);
                         }
-                        if let Some(state) = danmaku_state {
+                        if let Some((state, auth, account_label, _)) = &danmaku_status {
                             let (label, tone) = match state {
                                 bililiveloom_core::recording::DanmakuSessionState::Connecting => {
                                     ("弹幕连接中", widgets::Tone::Accent)
@@ -327,6 +362,26 @@ fn rooms_tab(
                                 }
                             };
                             widgets::badge(ui, label, tone);
+                            match auth {
+                                bililiveloom_core::recording::DanmakuAuthMode::Anonymous => {}
+                                bililiveloom_core::recording::DanmakuAuthMode::Authenticated => {
+                                    let label = account_label
+                                        .clone()
+                                        .unwrap_or_else(|| "已选账户".into());
+                                    widgets::badge(
+                                        ui,
+                                        format!("弹幕账户「{label}」"),
+                                        widgets::Tone::Accent,
+                                    );
+                                }
+                                bililiveloom_core::recording::DanmakuAuthMode::Degraded => {
+                                    widgets::badge(
+                                        ui,
+                                        "弹幕已降级为匿名",
+                                        widgets::Tone::Warning,
+                                    );
+                                }
+                            }
                         }
                     });
                     ui.spacer();
@@ -341,6 +396,21 @@ fn rooms_tab(
                         }
                     });
                 });
+                if let Some((
+                    _,
+                    bililiveloom_core::recording::DanmakuAuthMode::Degraded,
+                    _,
+                    reason,
+                )) = &danmaku_status
+                {
+                    widgets::hint(
+                        ui,
+                        format!(
+                            "弹幕已降级为匿名：{}",
+                            danmaku_degraded_reason_label(reason.as_deref())
+                        ),
+                    );
+                }
                 widgets::hint(ui, last_record);
                 ui.row().w_fill().gap(7).items_center().children(|ui| {
                     ui.avatar(&name).size(24.0).bg(theme::accent_soft(&t)).text_color(t.accent);
@@ -1004,7 +1074,7 @@ fn room_config_sheet(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                     );
                     widgets::hint(
                         ui,
-                        "随录制会话采集弹幕：FFmpeg、mesio 与内嵌录播姬都支持；没有录制会话就不采集，当前 API 仅支持匿名采集。一个直播会话只建立一条弹幕 WebSocket，分段、重试与引擎回退都不会新开连接；只有被接受的有效视频分段才生成同名 .xml，空分段/无媒体尾部不生成。保存后从下一次直播会话起生效；只有这里的启用/停用是逐房间的，礼物/SuperChat/舰长/房间变化/服务器时间戳/raw 开关在全局录制设置中。",
+                        "随录制会话采集弹幕：FFmpeg、mesio 与内嵌录播姬都支持；没有录制会话就不采集，默认匿名采集（弹幕使用哪个账户在全局录制设置中选择，逐房间不覆盖）。一个直播会话只建立一条弹幕 WebSocket，分段、重试与引擎回退都不会新开连接；只有被接受的有效视频分段才生成同名 .xml，空分段/无媒体尾部不生成。保存后从下一次直播会话起生效；只有这里的启用/停用是逐房间的，礼物/SuperChat/舰长/房间变化/服务器时间戳/raw 开关在全局录制设置中。",
                     );
                     if selected_engine == RecorderEngine::Mesio {
                         widgets::hint(ui, "mesio 当前仅录制 FLV 视频，不支持仅音频；不满足时会尝试一次 FFmpeg 回退。");
@@ -1130,7 +1200,7 @@ fn room_add_sheet(app: &mut DesktopApp, ui: &mut Ui<'_>) {
     let mut cancel = false;
     ui.sheet("room.add")
         .title("添加 B 站直播间")
-        .description("添加后会在当前引擎的常驻录制池中登记；弹幕随录制会话自动采集（匿名），没有录制会话就不采集。逐房间的引擎、画质、目录与“随录像保存弹幕”等配置在房间卡片的“更多 → 房间录制配置”中。")
+        .description("添加后会在当前引擎的常驻录制池中登记；弹幕随录制会话自动采集（默认匿名，可在全局录制设置中明确选择账户），没有录制会话就不采集。逐房间的引擎、画质、目录与“随录像保存弹幕”等配置在房间卡片的“更多 → 房间录制配置”中。")
         .size(520.0)
         .children(|ui| {
             ui.scroll().fill().children(|ui| {

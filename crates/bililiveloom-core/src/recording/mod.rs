@@ -23,11 +23,12 @@ pub use config::{
     ConfigError, ConfigSource, EffectiveConfig, Resolved, RoomOverrides, resolve_effective_config,
 };
 pub use model::{
-    AttemptEndCause, AttemptError, AttemptState, AttemptTrigger, DanmakuAnchorQuality,
-    DanmakuBinding, DanmakuBindingState, DanmakuCaptureOptions, DanmakuKindCounts, DanmakuSession,
-    DanmakuSessionCounters, DanmakuSessionState, DanmakuSessionStopReason, EngineKind,
-    LiveEndReason, LiveSession, LiveSessionState, MediaFile, MediaFileKind, MediaFileOwner,
-    MediaFileState, RecordingAttempt, Room, TransitionError,
+    AttemptEndCause, AttemptError, AttemptState, AttemptTrigger, DANMAKU_AUTH_DEGRADED_AUTH_FAILED,
+    DANMAKU_AUTH_DEGRADED_CREDENTIAL_UNAVAILABLE, DanmakuAnchorQuality, DanmakuAuthMode,
+    DanmakuAuthSnapshot, DanmakuBinding, DanmakuBindingState, DanmakuCaptureOptions,
+    DanmakuKindCounts, DanmakuSession, DanmakuSessionCounters, DanmakuSessionState,
+    DanmakuSessionStopReason, EngineKind, LiveEndReason, LiveSession, LiveSessionState, MediaFile,
+    MediaFileKind, MediaFileOwner, MediaFileState, RecordingAttempt, Room, TransitionError,
 };
 pub use store::{
     FFMPEG_ROOMS_FILE, FileObservation, ImportReport, LegacyManagedRoom, LoadOutcome, OpenOutcome,
