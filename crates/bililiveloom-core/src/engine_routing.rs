@@ -16,7 +16,7 @@ pub(crate) fn short_label(engine: RecorderEngine) -> &'static str {
     match engine {
         RecorderEngine::Ffmpeg => "FFmpeg",
         RecorderEngine::Mesio => "mesio",
-        RecorderEngine::BililiveFlv => "录播姬 FLV",
+        RecorderEngine::BililiveFlv => "内嵌录播姬",
     }
 }
 
@@ -60,16 +60,6 @@ pub(crate) fn capability_reason(
     if let Err(incompat) = engine::check_compatibility(engine, output_format, "flv", only_audio) {
         return Some(FallbackReason::new(incompat.reason.as_str(), incompat.message()));
     }
-    // Transitional process CLI nuance: engine.rs advertises audio-only for the
-    // future embedded Bililive library, but the renmu123 fork `downloader` CLI
-    // has no audio-only mode. Keep the CLI honest until the embedded engine
-    // replaces it.
-    if only_audio && engine == RecorderEngine::BililiveFlv {
-        return Some(FallbackReason::new(
-            "only_audio",
-            format!("{} 进程 CLI 当前不支持仅录制音频", short_label(engine)),
-        ));
-    }
     None
 }
 
@@ -84,12 +74,6 @@ pub(crate) fn source_reason(
         engine::check_compatibility(engine, output_format, source_format, only_audio)
     {
         return Some(FallbackReason::new(incompat.reason.as_str(), incompat.message()));
-    }
-    if only_audio && engine == RecorderEngine::BililiveFlv {
-        return Some(FallbackReason::new(
-            "only_audio",
-            format!("{} 进程 CLI 当前不支持仅录制音频", short_label(engine)),
-        ));
     }
     None
 }
@@ -141,7 +125,7 @@ mod tests {
     use crate::recording::ConfigSource;
 
     #[test]
-    fn capability_reasons_cover_format_audio_and_transitional_cli() {
+    fn capability_reasons_cover_format_audio_and_embedded_scope() {
         assert_eq!(
             capability_reason(RecorderEngine::Mesio, RecorderOutputFormat::Mp4, false)
                 .unwrap()
@@ -154,13 +138,9 @@ mod tests {
                 .code,
             "only_audio"
         );
-        assert_eq!(
-            capability_reason(RecorderEngine::BililiveFlv, RecorderOutputFormat::Flv, true)
-                .unwrap()
-                .code,
-            "only_audio"
-        );
+        // The embedded engine applies upstream's audio-only rule.
         assert!(capability_reason(RecorderEngine::BililiveFlv, RecorderOutputFormat::Flv, false).is_none());
+        assert!(capability_reason(RecorderEngine::BililiveFlv, RecorderOutputFormat::Flv, true).is_none());
         assert!(capability_reason(RecorderEngine::Ffmpeg, RecorderOutputFormat::Mp4, true).is_none());
     }
 
@@ -179,6 +159,7 @@ mod tests {
             "source_format"
         );
         assert!(source_reason(RecorderEngine::BililiveFlv, RecorderOutputFormat::Auto, "flv", false).is_none());
+        assert!(source_reason(RecorderEngine::BililiveFlv, RecorderOutputFormat::Flv, "flv", true).is_none());
         assert!(source_reason(RecorderEngine::Ffmpeg, RecorderOutputFormat::Mp4, "fmp4", true).is_none());
     }
 

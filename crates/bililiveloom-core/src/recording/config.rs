@@ -398,6 +398,16 @@ impl EffectiveConfig {
                 "流匹配重试次数需在 0–10 之间",
             ));
         }
+        // FFmpeg's recorder builder (and any future remuxing engine) can only
+        // follow the source container for an audio-only request. Reject the
+        // combination during resolution so it cannot consume a one-time
+        // fallback or surface as a late, unexpected FFmpeg failure.
+        if self.only_audio.value && self.output_format.value != RecorderOutputFormat::Auto {
+            errors.push(ConfigError::new(
+                "only_audio_output_format",
+                "仅录制音频只支持“自动（跟随源容器）”输出，不能同时指定输出容器；请把输出格式改为自动，或关闭仅录制音频",
+            ));
+        }
         if !(1..=1440).contains(&self.segment_minutes.value) {
             errors.push(ConfigError::new(
                 "segment_minutes",
@@ -532,6 +542,28 @@ mod tests {
 
     fn fields(errors: &[ConfigError]) -> Vec<&'static str> {
         errors.iter().map(|error| error.field).collect()
+    }
+
+    #[test]
+    fn audio_only_rejects_an_explicit_output_container() {
+        let mut settings = sample_settings();
+        settings.recorder_output_format = RecorderOutputFormat::Mp4;
+        let errors = errors_for(&settings, |_| {});
+        assert!(
+            fields(&errors).contains(&"only_audio_output_format"),
+            "{errors:?}"
+        );
+
+        // The same combination through a room override is rejected before it
+        // could consume a fallback or surface as a late FFmpeg argument error.
+        let settings = sample_settings();
+        let errors = errors_for(&settings, |overrides| {
+            overrides.output_format = Some(RecorderOutputFormat::Ts);
+        });
+        assert!(
+            fields(&errors).contains(&"only_audio_output_format"),
+            "{errors:?}"
+        );
     }
 
     #[test]
@@ -904,6 +936,7 @@ mod tests {
     #[test]
     fn output_format_and_segment_fields_resolve_per_field() {
         let mut settings = sample_settings();
+        settings.recorder_only_audio = false;
         settings.recorder_output_format = RecorderOutputFormat::Mkv;
         settings.recorder_segment_mode = RecorderSegmentMode::Time;
         settings.recorder_segment_minutes = 120;

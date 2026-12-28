@@ -89,8 +89,9 @@ pub enum RecorderEngine {
     Ffmpeg,
     /// mesio CLI (rust-srec): recorded as FLV by the in-process supervisor.
     Mesio,
-    /// 录播姬 FLV CLI (renmu123 fork) `downloader` command; the official
-    /// BililiveRecorder v2 release does not provide this command.
+    /// Embedded BililiveRecorder FLV engine loaded in-process from the native
+    /// engine library. The historical variant name is kept for serialized
+    /// settings and recording-domain compatibility.
     BililiveFlv,
 }
 
@@ -98,7 +99,7 @@ impl RecorderEngine {
     pub const ALL: [(RecorderEngine, &'static str); 3] = [
         (RecorderEngine::Ffmpeg, "FFmpeg 内置录制器"),
         (RecorderEngine::Mesio, "mesio CLI（FLV，需配置可执行文件）"),
-        (RecorderEngine::BililiveFlv, "录播姬 FLV CLI（renmu123 fork，需配置可执行文件）"),
+        (RecorderEngine::BililiveFlv, "录播姬（内嵌引擎，FLV）"),
     ];
     pub fn label(self) -> &'static str {
         Self::ALL.iter().find(|(v, _)| *v == self).map(|(_, l)| *l).unwrap_or("FFmpeg 内置录制器")
@@ -316,9 +317,12 @@ pub struct Settings {
     /// mesio CLI (rust-srec) executable for the FLV recorder engine.
     #[serde(default)]
     pub mesio_path: String,
-    /// renmu123 fork of BililiveRecorder CLI providing `downloader` (FLV).
+    /// Directory containing the embedded BililiveRecorder FLV engine
+    /// (`BililiveFlvEngine.dll`, plus `runtime/` for the hostfxr layout).
+    /// Empty means auto: packaged `tools/bililive-engine`, then known
+    /// development outputs. An explicitly configured directory is authoritative.
     #[serde(default)]
-    pub bililive_flv_path: String,
+    pub bililive_engine_dir: String,
     pub biliup_path: String,
     pub biliup_account: String,
     pub max_concurrent: usize,
@@ -534,7 +538,7 @@ impl Default for Settings {
             recorder_notify_start: false,
             recorder_notify_end: false,
             mesio_path: String::new(),
-            bililive_flv_path: String::new(),
+            bililive_engine_dir: String::new(),
             biliup_path: String::new(),
             biliup_account: String::new(),
             max_concurrent: 2,

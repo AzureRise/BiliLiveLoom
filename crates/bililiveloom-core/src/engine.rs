@@ -30,8 +30,8 @@ pub struct EngineCapabilities {
     pub output_formats: &'static [RecorderOutputFormat],
     /// The engine can produce audio-only output.
     pub only_audio: bool,
-    /// The engine only accepts an FLV source stream. This is the current mesio
-    /// and embedded/Fork Bililive scope; FFmpeg accepts FLV/HLS/fMP4 sources.
+    /// The engine only accepts an FLV source stream (mesio and the embedded
+    /// BililiveRecorder engine); FFmpeg accepts FLV/HLS/fMP4 sources.
     pub flv_source_only: bool,
     /// FLV repair can run through this engine.
     pub flv_repair: bool,
@@ -57,13 +57,11 @@ pub fn capabilities(engine: RecorderEngine) -> EngineCapabilities {
         },
         RecorderEngine::BililiveFlv => EngineCapabilities {
             output_formats: FLV_FORMATS,
-            // The embedded downloader applies an audio-only FLV processing rule.
+            // The embedded engine applies upstream's audio-only FLV rule.
             only_audio: true,
             flv_source_only: true,
             flv_repair: true,
-            // The production implementation embeds the BililiveRecorder FLV
-            // engine; the process-based fork CLI is transitional and is being
-            // removed in the supervisor integration.
+            // The BililiveRecorder FLV engine is loaded and hosted in-process.
             in_process: true,
         },
     }

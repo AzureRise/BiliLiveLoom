@@ -211,7 +211,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                             widgets::section_header(ui, "弹幕与内容", "");
                             let d = &mut app.settings.draft;
                             ui.column().w_fill().gap(8).children(|ui| {
-                                ui.switch(&mut d.recorder_only_audio, "仅录制音频（FFmpeg）");
+                                ui.switch(&mut d.recorder_only_audio, "仅录制音频（FFmpeg / 内嵌录播姬）");
                             });
                             recorder_field(ui, "禁止自动录制的标题关键词", |ui| {
                                 ui.text_input(&mut d.recorder_title_keywords).w_fill().placeholder("例如：回放,录播,重播，或 /回放|录播/i");
@@ -228,7 +228,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                                     ui.text_input(&mut d.recorder_handle_time_end).w_fill().placeholder("例如 01:00，支持跨夜");
                                 });
                             });
-                            recorder_field(ui, "自定义 CDN Host（FFmpeg / mesio / 录播姬 FLV）", |ui| {
+                            recorder_field(ui, "自定义 CDN Host（FFmpeg / mesio / 内嵌录播姬）", |ui| {
                                 ui.text_input(&mut d.recorder_custom_host).w_fill().placeholder("例如：cn-jsyz-ct-03-32.bilivideo.com");
                             });
                         });
@@ -300,7 +300,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                     ("ffprobe", "FFprobe", "settings.ffprobe", "读取时长、编码、分辨率等媒体信息"),
                     ("danmaku", "DanmakuFactory", "settings.danmaku", "XML 弹幕转 ASS 与压制前转换"),
                     ("mesio", "mesio CLI", "settings.mesio", "直播 FLV 录制（实验性引擎）；需配置 mesio 0.9.x 可执行文件"),
-                    ("bililive_flv", "录播姬 FLV CLI", "settings.bililive_flv", "直播 FLV 录制；必须是含 downloader 命令的 renmu123 fork，官方 v2 构建不适用"),
+                    ("bililive_engine", "内嵌录播姬引擎", "settings.bililive_engine", "直播 FLV 录制（进程内嵌）；NativeAOT 优先，hostfxr + 随附运行时回退"),
                     ("biliup", "biliup CLI", "settings.biliup", "B 站账户登录、上传、下载"),
                 ];
                 for (key, label, dialog_key, purpose) in tool_keys {
@@ -310,7 +310,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                         "ffprobe" => &mut app.settings.draft.ffprobe_path,
                         "danmaku" => &mut app.settings.draft.danmaku_factory_path,
                         "mesio" => &mut app.settings.draft.mesio_path,
-                        "bililive_flv" => &mut app.settings.draft.bililive_flv_path,
+                        "bililive_engine" => &mut app.settings.draft.bililive_engine_dir,
                         _ => &mut app.settings.draft.biliup_path,
                     };
                     widgets::card(ui, |ui| {
@@ -323,14 +323,25 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                             ui.spacer();
                             ui.text(purpose).text_sm().muted();
                         });
-                        widgets::path_picker(
-                            ui,
-                            draft_path,
-                            "留空自动查找，或填写完整的 .exe 路径",
-                            dialog_key,
-                            FileDialog::open_file().title(format!("选择 {label}")).filter("可执行文件", &["exe"]),
-                            "选择可执行文件",
-                        );
+                        if key == "bililive_engine" {
+                            widgets::path_picker(
+                                ui,
+                                draft_path,
+                                "留空自动查找，或填写引擎目录（含 BililiveFlvEngine.dll）",
+                                dialog_key,
+                                FileDialog::open_folder().title(format!("选择 {label} 目录")),
+                                "选择引擎目录",
+                            );
+                        } else {
+                            widgets::path_picker(
+                                ui,
+                                draft_path,
+                                "留空自动查找，或填写完整的 .exe 路径",
+                                dialog_key,
+                                FileDialog::open_file().title(format!("选择 {label}")).filter("可执行文件", &["exe"]),
+                                "选择可执行文件",
+                            );
+                        }
                         if !info.available {
                             widgets::inline_error(ui, &format!("{}：{}", label, info.detail));
                         } else if !info.path.is_empty() {

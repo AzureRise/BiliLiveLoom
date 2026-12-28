@@ -6,7 +6,7 @@
 
 - Windows 10/11 x64
 - Rust 1.89+（已验证 1.101.0；GNU 或 MSVC 工具链均可）
-- 可选：FFmpeg/FFprobe、DanmakuFactory、biliup、mesio CLI 或 renmu123 录播姬 FLV CLI，用于真实集成测试和手动录制
+- 可选：FFmpeg/FFprobe、DanmakuFactory、biliup、mesio CLI；内嵌录播姬引擎由 `native/` 的构建脚本生成，用于宿主/真实录制测试（普通单元测试不需要）
 
 ## 本地检查
 
@@ -29,7 +29,7 @@ cargo test -p bililiveloom-core --test ffmpeg_engine_probe -- --nocapture
 说明：
 
 - 单元测试默认不依赖外部程序；需要真实工具/联网的测试仅在 `BLT_E2E` / `BLT_E2E_NETWORK` 显式开启时运行。
-- 录播姬 FLV CLI（renmu123 fork）是完整的 .NET 目录（`bililive-flv/`），不要只保留 exe。
+- 内嵌录播姬引擎由 `native/` 单独构建（`native/scripts/build-engine.ps1`），发布时把 NativeAOT（优先）或 hostfxr + 自带 `runtime/` 布局放到 `tools/bililive-engine`；不要打包或恢复旧的 `BililiveRecorder.Cli.exe`。`native_engine_host` 测试在本地没有引擎产物时会跳过，native CI 会强制运行它们。
 - 不要在测试、日志或 PR 里提交真实 B 站 Cookie、上传凭据、通知 Token、WebDAV 密码或带个人路径的截图/设置文件。
 - 重新生成截图：`cargo run -p bililiveloom-desktop --bin screenshots`。截图是 CPUI 离屏渲染，不是浏览器截图；提交前请检查图里没有真实账号/路径。
 

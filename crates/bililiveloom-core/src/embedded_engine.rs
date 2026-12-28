@@ -1,0 +1,1177 @@
+//! Embedded BililiveRecorder FLV engine integration.
+//!
+//! The in-process C ABI host lives in `native_engine.rs`. This module owns the
+//! product contract around it:
+//!
+//! * engine asset discovery (NativeAOT preferred, hostfxr as the fallback
+//!   layout), with an explicit directory setting, environment/CI overrides and
+//!   the packaged `tools/bililive-engine` directory;
+//! * mapping Loom's effective recording request onto the engine options;
+//! * the engine's `<base>_PARTnnn.flv` writer layout, including the
+//!   `PartClosed`/`hasMedia` facts needed to finalize valid parts and discard
+//!   empty ones without polluting media history; and
+//! * crash recovery for leftover part files.
+//!
+//! No child CLI or daemon participates in this engine.
+
+use crate::ffmpeg_recorder::{StreamChoice, RECORD_REFERER, RECORD_USER_AGENT};
+use crate::models::{RecorderSegmentMode, Settings};
+use crate::recording::EffectiveConfig;
+use std::collections::BTreeMap;
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+#[cfg(windows)]
+use crate::native_engine::{
+    self, EngineEvent, NativeRecording, RecordingOptions, EVENT_ERROR, EVENT_PART_CLOSED,
+    EVENT_PART_OPENED, EVENT_PROGRESS, EVENT_STATE_CHANGED,
+};
+
+pub const ENGINE_DLL: &str = "BililiveFlvEngine.dll";
+const RUNTIME_CONFIG: &str = "BililiveFlvEngine.runtimeconfig.json";
+pub const PACKAGED_ENGINE_REL: &str = "tools/bililive-engine";
+pub const ENGINE_DIR_ENV: &str = "BILILIVELOOM_NATIVE_ENGINE_DIR";
+pub const RUNTIME_DIR_ENV: &str = "BILILIVELOOM_NATIVE_RUNTIME_DIR";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EngineLayout {
+    /// Self-contained native DLL (no .NET runtime required).
+    NativeAot,
+    /// Managed assembly plus an app-local .NET runtime/hostfxr layout.
+    HostFxr,
+}
+
+impl EngineLayout {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::NativeAot => "NativeAOT",
+            Self::HostFxr => "hostfxr",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssetSource {
+    /// Explicit `Settings::bililive_engine_dir`.
+    Configured,
+    /// `BILILIVELOOM_NATIVE_ENGINE_DIR` (development/CI override).
+    Environment,
+    /// `<exe dir>/tools/bililive-engine` in the packaged application.
+    Packaged,
+    /// Repository `native/dist` or local build outputs, development only.
+    Development,
+}
+
+impl AssetSource {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Configured => "设置指定目录",
+            Self::Environment => "环境变量指定目录",
+            Self::Packaged => "应用 tools 目录",
+            Self::Development => "开发目录",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngineAssets {
+    pub engine_dir: PathBuf,
+    /// Runtime root for the hostfxr layout (`host/fxr` and
+    /// `shared/Microsoft.NETCore.App` live below it). `None` for NativeAOT.
+    pub runtime_root: Option<PathBuf>,
+    pub layout: EngineLayout,
+    pub source: AssetSource,
+}
+
+impl EngineAssets {
+    pub fn dll(&self) -> PathBuf {
+        self.engine_dir.join(ENGINE_DLL)
+    }
+}
+
+/// Resolve the embedded engine directory and layout for this process.
+///
+/// Precedence: explicit setting, `BILILIVELOOM_NATIVE_ENGINE_DIR`, packaged
+/// `tools/bililive-engine` beside the executable, then repository development
+/// outputs (`native/dist/engine/win-x64/aot` preferred over hostfxr). An
+/// explicitly configured value never silently falls through to another
+/// location: a bad directory is reported as a configuration error.
+pub fn resolve(settings: &Settings) -> Result<EngineAssets, String> {
+    let env_engine = env::var_os(ENGINE_DIR_ENV).map(PathBuf::from);
+    let env_runtime = env::var_os(RUNTIME_DIR_ENV).map(PathBuf::from);
+    let exe_dir = crate::tools::exe_dir();
+    let dev_roots = development_roots(&exe_dir);
+    resolve_with(
+        settings,
+        env_engine.as_deref(),
+        env_runtime.as_deref(),
+        &exe_dir,
+        &dev_roots,
+    )
+}
+
+fn resolve_with(
+    settings: &Settings,
+    env_engine: Option<&Path>,
+    env_runtime: Option<&Path>,
+    exe_dir: &Path,
+    dev_roots: &[PathBuf],
+) -> Result<EngineAssets, String> {
+    let configured = settings.bililive_engine_dir.trim();
+    if !configured.is_empty() {
+        let dir = PathBuf::from(configured);
+        return assets_at(&dir, AssetSource::Configured, env_runtime.map(Path::to_path_buf))
+            .map_err(|err| format!("配置的内嵌录播姬引擎目录无效：{err}"));
+    }
+    if let Some(dir) = env_engine {
+        return assets_at(dir, AssetSource::Environment, env_runtime.map(Path::to_path_buf))
+            .map_err(|err| format!("环境变量 {ENGINE_DIR_ENV} 指向的内嵌录播姬引擎目录无效：{err}"));
+    }
+    let packaged = exe_dir.join(PACKAGED_ENGINE_REL);
+    if packaged.join(ENGINE_DLL).is_file() {
+        return assets_at(&packaged, AssetSource::Packaged, env_runtime.map(Path::to_path_buf));
+    }
+    for root in dev_roots {
+        let aot = root.join("dist/engine/win-x64/aot");
+        if aot.join(ENGINE_DLL).is_file() {
+            return assets_at(&aot, AssetSource::Development, env_runtime.map(Path::to_path_buf));
+        }
+        let hostfxr = root.join("dist/engine/win-x64/hostfxr/engine");
+        if hostfxr.join(ENGINE_DLL).is_file() {
+            return assets_at(
+                &hostfxr,
+                AssetSource::Development,
+                env_runtime.map(Path::to_path_buf),
+            );
+        }
+        // Local `dotnet build` output used by native_engine_host tests. The
+        // app-local runtime bundle is optional; without it the engine may
+        // still load a machine-installed runtime.
+        let local_build = root.join("BililiveFlvEngine/bin/Release/net10.0");
+        if local_build.join(ENGINE_DLL).is_file() {
+            let runtime = env_runtime.map(Path::to_path_buf).or_else(|| {
+                let bundle = root.join("artifacts/runtime-bundle");
+                bundle.is_dir().then_some(bundle)
+            });
+            return assets_at(&local_build, AssetSource::Development, runtime);
+        }
+    }
+    Err(format!(
+        "未找到内嵌录播姬引擎（{ENGINE_DLL}）。请将引擎放在程序旁 `{PACKAGED_ENGINE_REL}` 目录，或在“设置 → 工具与引擎”配置引擎目录；开发/CI 可设置 {ENGINE_DIR_ENV}。"
+    ))
+}
+
+fn development_roots(exe_dir: &Path) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let mut push = |start: &Path| {
+        for ancestor in start.ancestors().take(8) {
+            let native = ancestor.join("native");
+            if native.is_dir() && !roots.contains(&native) {
+                roots.push(native);
+            }
+        }
+    };
+    push(exe_dir);
+    if let Ok(cwd) = env::current_dir() {
+        push(&cwd);
+    }
+    if let Ok(manifest) = env::var("CARGO_MANIFEST_DIR") {
+        push(Path::new(&manifest));
+    }
+    roots
+}
+
+fn assets_at(
+    dir: &Path,
+    source: AssetSource,
+    runtime_override: Option<PathBuf>,
+) -> Result<EngineAssets, String> {
+    let dir = std::path::absolute(dir).map_err(|err| {
+        format!("无法解析引擎目录 {}：{err}", dir.display())
+    })?;
+    let dll = dir.join(ENGINE_DLL);
+    if !dll.is_file() {
+        return Err(format!(
+            "目录 {} 中没有 {ENGINE_DLL}",
+            dir.display()
+        ));
+    }
+    let layout = if dir.join(RUNTIME_CONFIG).is_file() {
+        EngineLayout::HostFxr
+    } else {
+        EngineLayout::NativeAot
+    };
+    let runtime_root = if layout == EngineLayout::HostFxr {
+        runtime_override.or_else(|| {
+            let bundled = dir.join("runtime");
+            bundled.is_dir().then_some(bundled)
+        })
+    } else {
+        None
+    };
+    Ok(EngineAssets {
+        engine_dir: dir,
+        runtime_root,
+        layout,
+        source,
+    })
+}
+
+/// A recording request in Loom's terms, before it is mapped to the engine's
+/// `RecordingOptions`. Kept separate from the Windows-only native struct so
+/// tests and the rest of the supervisor do not depend on the loader.
+#[derive(Debug, Clone)]
+pub struct RecordingRequest {
+    pub url: String,
+    pub output_path: PathBuf,
+    pub cookie: Option<String>,
+    pub headers: Vec<String>,
+    pub segment_mode: RecorderSegmentMode,
+    pub segment_minutes: Option<u32>,
+    pub segment_size_mb: Option<u64>,
+    pub only_audio: bool,
+    pub split_on_script_tag: bool,
+    pub disable_split_on_h264_annex_b: bool,
+    pub use_system_proxy: bool,
+    pub proxy: Option<String>,
+    pub timeout_watchdog_ms: Option<u32>,
+    pub connect_timeout_ms: Option<i32>,
+}
+
+impl RecordingRequest {
+    /// Build the request for the chosen Bilibili stream and effective room
+    /// configuration. Bilibili live playback headers match FFmpeg's recording
+    /// path; cookies are not held by the recording settings.
+    pub fn from_effective(choice: &StreamChoice, output: &Path, effective: &EffectiveConfig) -> Self {
+        Self {
+            url: choice.url.clone(),
+            output_path: output.to_path_buf(),
+            cookie: None,
+            headers: vec![
+                format!("User-Agent: {RECORD_USER_AGENT}"),
+                format!("Referer: {RECORD_REFERER}"),
+                "Origin: https://live.bilibili.com".into(),
+            ],
+            segment_mode: effective.segment_mode.value,
+            segment_minutes: Some(effective.segment_minutes.value),
+            segment_size_mb: Some(effective.segment_size_mb.value),
+            only_audio: effective.only_audio.value,
+            // Upstream's default split policy is kept: Loom's explicit segment
+            // settings drive time/size rotation, not these two internal rules.
+            split_on_script_tag: false,
+            disable_split_on_h264_annex_b: false,
+            use_system_proxy: false,
+            proxy: None,
+            timeout_watchdog_ms: Some(10_000),
+            connect_timeout_ms: Some(10_000),
+        }
+    }
+}
+
+#[cfg(windows)]
+fn recording_options(request: &RecordingRequest) -> Result<RecordingOptions, String> {
+    if request.url.trim().is_empty() {
+        return Err("内嵌录播姬缺少直播流 URL".into());
+    }
+    if !request.output_path.is_absolute() {
+        return Err(format!(
+            "内嵌录播姬需要绝对输出路径：{}",
+            request.output_path.display()
+        ));
+    }
+    if !request
+        .output_path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("flv"))
+    {
+        return Err(format!(
+            "内嵌录播姬只输出 FLV，输出路径必须以 .flv 结尾：{}",
+            request.output_path.display()
+        ));
+    }
+    let (max_duration_minutes, max_size_megabytes) = match request.segment_mode {
+        RecorderSegmentMode::Time => (
+            request
+                .segment_minutes
+                .map(|minutes| minutes as f64)
+                .filter(|minutes| *minutes > 0.0),
+            None,
+        ),
+        RecorderSegmentMode::Size => (
+            None,
+            request
+                .segment_size_mb
+                .map(|megabytes| megabytes as f64)
+                .filter(|megabytes| *megabytes > 0.0),
+        ),
+        RecorderSegmentMode::Off => (None, None),
+    };
+    Ok(RecordingOptions {
+        url: request.url.clone(),
+        output_base_path: request.output_path.to_string_lossy().into_owned(),
+        cookie: request
+            .cookie
+            .clone()
+            .map(|cookie| cookie.trim().to_string())
+            .filter(|cookie| !cookie.is_empty()),
+        headers: (!request.headers.is_empty()).then(|| request.headers.clone()),
+        max_duration_minutes,
+        max_size_megabytes,
+        timeout_watchdog_ms: request.timeout_watchdog_ms.unwrap_or(10_000),
+        connect_timeout_ms: request.connect_timeout_ms.unwrap_or(10_000),
+        use_system_proxy: request.use_system_proxy,
+        proxy: request
+            .proxy
+            .clone()
+            .map(|proxy| proxy.trim().to_string())
+            .filter(|proxy| !proxy.is_empty()),
+        split_on_script_tag: request.split_on_script_tag,
+        disable_split_on_h264_annex_b: request.disable_split_on_h264_annex_b,
+        audio_only: request.only_audio,
+    })
+}
+
+/// One closed engine part. `has_media` is the engine's probe result:
+/// `Some(false)` must never become media; `None` means the probe failed and the
+/// file size decides; `Some(true)` is a valid part.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativePartRecord {
+    pub path: PathBuf,
+    pub has_media: Option<bool>,
+}
+
+/// Facts observed from the engine's ordered callback stream. The supervisor
+/// reads this snapshot on its own tick; callbacks never touch backend locks.
+#[derive(Debug, Clone, Default)]
+pub struct NativeReport {
+    pub state: String,
+    pub started: bool,
+    pub total_output_bytes: u64,
+    pub closed_parts: Vec<NativePartRecord>,
+    pub fatal_error: Option<String>,
+    pub end_reason: Option<String>,
+}
+
+impl NativeReport {
+    pub fn started(&self) -> bool {
+        self.started
+            || self.total_output_bytes > 0
+            || self
+                .closed_parts
+                .iter()
+                .any(|part| part.has_media == Some(true))
+    }
+}
+
+/// Shared, callback-safe access to a `NativeReport`.
+#[derive(Clone)]
+pub struct NativeReportHandle(Arc<Mutex<NativeReport>>);
+
+impl NativeReportHandle {
+    #[cfg(test)]
+    pub(crate) fn new(report: NativeReport) -> Self {
+        Self(Arc::new(Mutex::new(report)))
+    }
+
+    pub fn snapshot(&self) -> NativeReport {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    pub fn started(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .started()
+    }
+
+    pub fn total_output_bytes(&self) -> u64 {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .total_output_bytes
+    }
+}
+
+#[cfg(windows)]
+fn apply_event(report: &Mutex<NativeReport>, event: EngineEvent) {
+    let mut report = report
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    match event.kind {
+        EVENT_STATE_CHANGED => {
+            if let Some(state) = event.state() {
+                report.state = state.to_string();
+                if state == "recording" {
+                    report.started = true;
+                }
+            }
+            if let Some(reason) = event.end_reason() {
+                report.end_reason = Some(reason.to_string());
+            }
+        }
+        EVENT_PART_OPENED => {
+            report.started = true;
+        }
+        EVENT_PART_CLOSED => {
+            if let Some(path) = event.path() {
+                let has_media = event.has_media();
+                if has_media == Some(true) {
+                    report.started = true;
+                }
+                report.closed_parts.push(NativePartRecord {
+                    path: PathBuf::from(path),
+                    has_media,
+                });
+            }
+        }
+        EVENT_ERROR => {
+            // Non-fatal diagnostics are upstream warnings; only fatal errors
+            // fail an attempt. `is_fatal_error` fails closed on missing metadata.
+            if event.is_fatal_error() {
+                report.fatal_error = Some(event.summary());
+            }
+        }
+        EVENT_PROGRESS => {
+            report.started = true;
+            if let Some(bytes) = event
+                .value
+                .get("totalOutputBytes")
+                .and_then(serde_json::Value::as_u64)
+            {
+                report.total_output_bytes = report.total_output_bytes.max(bytes);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// A successfully completed session must have no fatal error and a successful
+/// final end reason. `error` and any non-success end reason (including a
+/// fatal `"error"` reason even if no error event was observed) fail the attempt
+/// and feed the one-time FFmpeg fallback.
+pub fn session_succeeded(error: Option<&str>, end_reason: Option<&str>) -> bool {
+    error.is_none()
+        && matches!(
+            end_reason,
+            None | Some("upstream-ended") | Some("user-stop")
+        )
+}
+
+/// Loaded embedded engine ready to start a session.
+#[cfg(windows)]
+pub struct EmbeddedEngine(native_engine::NativeEngine);
+#[cfg(not(windows))]
+pub enum EmbeddedEngine {}
+
+impl EmbeddedEngine {
+    pub fn load(assets: &EngineAssets) -> Result<Self, String> {
+        #[cfg(windows)]
+        {
+            native_engine::load(&assets.engine_dir, assets.runtime_root.as_deref()).map(Self)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = assets;
+            Err("内嵌录播姬引擎当前仅支持 Windows".to_string())
+        }
+    }
+
+    pub fn start(
+        self,
+        request: &RecordingRequest,
+    ) -> Result<(NativeRecorder, NativeReportHandle), String> {
+        #[cfg(windows)]
+        {
+            let options = recording_options(request)?;
+            let report = Arc::new(Mutex::new(NativeReport::default()));
+            let callback_report = report.clone();
+            let recording = NativeRecording::spawn(
+                self.0,
+                options,
+                move |event| apply_event(&callback_report, event),
+                || {},
+            )?;
+            Ok((
+                NativeRecorder { recording },
+                NativeReportHandle(report),
+            ))
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = request;
+            match self {}
+        }
+    }
+}
+
+/// Bound native session handle with a bounded orderly shutdown.
+#[cfg(windows)]
+pub struct NativeRecorder {
+    recording: NativeRecording,
+}
+
+#[cfg(windows)]
+impl NativeRecorder {
+    pub fn stop(&self) {
+        self.recording.stop();
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.recording.is_finished()
+    }
+
+    pub fn error(&self) -> Option<String> {
+        self.recording.error()
+    }
+
+    pub fn end_reason(&self) -> Option<String> {
+        self.recording.end_reason()
+    }
+
+    pub fn join_within(self, timeout: Duration) -> Result<Option<String>, String> {
+        self.recording.join_within(timeout)
+    }
+}
+
+/// Non-Windows placeholder. `EmbeddedEngine::load` always fails there, so no
+/// value can exist; the methods keep the supervisor cross-platform compilable.
+#[cfg(not(windows))]
+pub enum NativeRecorder {}
+
+#[cfg(not(windows))]
+impl NativeRecorder {
+    pub fn stop(&self) {
+        match *self {}
+    }
+
+    pub fn is_finished(&self) -> bool {
+        match *self {}
+    }
+
+    pub fn error(&self) -> Option<String> {
+        match *self {}
+    }
+
+    pub fn end_reason(&self) -> Option<String> {
+        match *self {}
+    }
+
+    pub fn join_within(self, _timeout: Duration) -> Result<Option<String>, String> {
+        match self {}
+    }
+}
+
+/// Existing part files for an intended final path, sorted by part index. The
+/// embedded writer opens `<stem>_PARTnnn<ext>` instead of `final_path`.
+pub fn part_paths(final_path: &Path) -> Vec<PathBuf> {
+    let dir = final_path.parent().unwrap_or_else(|| Path::new("."));
+    let stem = final_path
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    let ext = final_path
+        .extension()
+        .map(|ext| ext.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "flv".into());
+    let prefix = format!("{stem}_PART");
+    let suffix = format!(".{ext}");
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut parts: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                return false;
+            };
+            let Some(index) = name
+                .strip_prefix(&prefix)
+                .and_then(|rest| rest.strip_suffix(&suffix))
+            else {
+                return false;
+            };
+            // Upstream formats the part index with D3 (`_PART000`); stay
+            // strict so unrelated `{stem}_PART1.flv` files are not adopted.
+            index.len() == 3 && index.chars().all(|c| c.is_ascii_digit())
+        })
+        .collect();
+    parts.sort();
+    parts
+}
+
+fn suffixed(path: &Path, index: u32) -> PathBuf {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let stem = path
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "output".into());
+    let ext = path.extension().map(|ext| ext.to_string_lossy().into_owned());
+    match ext {
+        Some(ext) if !ext.is_empty() => parent.join(format!("{stem} ({index}).{ext}")),
+        _ => parent.join(format!("{stem} ({index})")),
+    }
+}
+
+/// Collision-safe intended path. Both the final file and leftover `_PARTnnn`
+/// files reserve a name because the engine opens parts with `FileMode.Create`.
+pub fn unique_output_path(candidate: &Path) -> PathBuf {
+    if !candidate.exists() && part_paths(candidate).is_empty() {
+        return candidate.to_path_buf();
+    }
+    for index in 2..=9999u32 {
+        let next = suffixed(candidate, index);
+        if !next.exists() && part_paths(&next).is_empty() {
+            return next;
+        }
+    }
+    candidate.to_path_buf()
+}
+
+fn rename_with_retry(from: &Path, to: &Path) -> Result<(), String> {
+    let mut last = String::new();
+    for attempt in 0..20 {
+        match fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                last = err.to_string();
+                if attempt < 19 {
+                    thread::sleep(Duration::from_millis(100));
+                }
+            }
+        }
+    }
+    Err(format!(
+        "重命名 {} -> {} 失败：{last}",
+        from.display(),
+        to.display()
+    ))
+}
+
+fn same_file(left: &Path, right: &Path) -> bool {
+    left == right
+        || match (fs::canonicalize(left), fs::canonicalize(right)) {
+            (Ok(left), Ok(right)) => left == right,
+            _ => false,
+        }
+}
+
+fn free_suffix(final_path: &Path) -> Option<PathBuf> {
+    for index in 2..=9999u32 {
+        let candidate = suffixed(final_path, index);
+        if !candidate.exists() && part_paths(&candidate).is_empty() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct FinalizedParts {
+    /// Final paths in part order. The first valid part becomes `final_path`.
+    pub targets: Vec<PathBuf>,
+    /// Parts explicitly flagged `hasMedia: false` or left empty.
+    pub ignored_empty: usize,
+    /// Closed parts reported by the engine but already missing on disk.
+    pub missing: usize,
+    pub warnings: Vec<String>,
+}
+
+/// Finalize engine parts using the ordered `PartClosed`/`hasMedia` facts,
+/// augmented by a filesystem scan so a missing callback cannot silently leave
+/// data behind. `hasMedia == false` and zero-byte files are removed and never
+/// become media rows; valid parts are renamed to `final_path` and collision-safe
+/// `(2)`, `(3)`, ... names so no data is dropped.
+pub fn finalize_parts(
+    final_path: &Path,
+    closed: &[NativePartRecord],
+) -> Result<FinalizedParts, String> {
+    let mut merged: Vec<NativePartRecord> = Vec::new();
+    for record in closed {
+        if !merged
+            .iter()
+            .any(|known| same_file(&known.path, &record.path))
+        {
+            merged.push(record.clone());
+        }
+    }
+    for scanned in part_paths(final_path) {
+        if !merged
+            .iter()
+            .any(|known| same_file(&known.path, &scanned))
+        {
+            merged.push(NativePartRecord {
+                path: scanned,
+                has_media: None,
+            });
+        }
+    }
+    let mut result = FinalizedParts::default();
+    let mut valid: Vec<PathBuf> = Vec::new();
+    for record in merged {
+        if record.has_media == Some(false) {
+            match fs::remove_file(&record.path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => result
+                    .warnings
+                    .push(format!("无法移除空分段 {}：{err}", record.path.display())),
+            }
+            result.ignored_empty += 1;
+            continue;
+        }
+        match fs::metadata(&record.path) {
+            Ok(metadata) if metadata.is_file() && metadata.len() > 0 => valid.push(record.path),
+            Ok(_) => {
+                match fs::remove_file(&record.path) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => result
+                        .warnings
+                        .push(format!("无法移除空分段 {}：{err}", record.path.display())),
+                }
+                result.ignored_empty += 1;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => result.missing += 1,
+            Err(err) => result
+                .warnings
+                .push(format!("无法读取分段 {}：{err}", record.path.display())),
+        }
+    }
+    for (position, part) in valid.into_iter().enumerate() {
+        let target = if position == 0 && !final_path.exists() {
+            final_path.to_path_buf()
+        } else {
+            free_suffix(final_path).ok_or_else(|| "没有可用的分段输出文件名".to_string())?
+        };
+        rename_with_retry(&part, &target)?;
+        result.targets.push(target);
+    }
+    Ok(result)
+}
+
+/// Result of a bounded crash-recovery scan.
+#[derive(Debug, Default, Clone)]
+pub struct RecoveryReport {
+    /// Final paths produced from leftover `_PARTnnn` files.
+    pub finalized: Vec<PathBuf>,
+    pub failures: Vec<String>,
+    /// True when the scan hit its entry/depth limit.
+    pub truncated: bool,
+}
+
+fn intended_final_path(part: &Path) -> Option<PathBuf> {
+    let name = part.file_name()?.to_str()?;
+    let full_stem = name.strip_suffix(".flv")?;
+    let index = full_stem.rfind("_PART")?;
+    let digits = &full_stem[index + 5..];
+    if digits.len() != 3 || !digits.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let base = &full_stem[..index];
+    if base.is_empty() {
+        return None;
+    }
+    Some(
+        part.parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(format!("{base}.flv")),
+    )
+}
+
+/// Rename leftover engine part files found under `root` to their intended
+/// final names. Used before a supervisor starts rooms, so a crashed previous
+/// session's files do not stay hidden behind `_PARTnnn`. The walk is bounded
+/// (50k entries, depth 8). Leftovers have no `hasMedia` fact, so zero-byte
+/// parts are discarded and non-empty parts are preserved.
+pub fn recover_leftover_parts(root: &Path) -> RecoveryReport {
+    let mut report = RecoveryReport::default();
+    if !root.is_dir() {
+        return report;
+    }
+    let mut pending = vec![(root.to_path_buf(), 0u32)];
+    let mut groups: BTreeMap<PathBuf, u32> = BTreeMap::new();
+    let mut seen = 0usize;
+    while let Some((dir, depth)) = pending.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            seen += 1;
+            if seen > 50_000 {
+                report.truncated = true;
+                break;
+            }
+            let path = entry.path();
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_dir() {
+                if depth < 8 {
+                    pending.push((path, depth + 1));
+                }
+                continue;
+            }
+            if !file_type.is_file() {
+                continue;
+            }
+            if let Some(intended) = intended_final_path(&path) {
+                *groups.entry(intended).or_insert(0) += 1;
+            }
+        }
+        if report.truncated {
+            break;
+        }
+    }
+    for intended in groups.keys() {
+        match finalize_parts(intended, &[]) {
+            Ok(parts) => report.finalized.extend(parts.targets),
+            Err(err) => report.failures.push(err),
+        }
+    }
+    report
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "blt-embedded-{label}-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_aot(dir: &Path) {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join(ENGINE_DLL), b"fake native engine").unwrap();
+    }
+
+    fn write_hostfxr(dir: &Path) {
+        write_aot(dir);
+        fs::write(dir.join(RUNTIME_CONFIG), b"{}").unwrap();
+        let fxr = dir.join("runtime/host/fxr/10.0.0");
+        fs::create_dir_all(&fxr).unwrap();
+        fs::write(fxr.join("hostfxr.dll"), b"fake hostfxr").unwrap();
+    }
+
+    #[test]
+    fn explicit_environment_packaged_and_development_assets_resolve_in_order() {
+        let base = temp_dir("assets");
+        let explicit = base.join("explicit");
+        write_aot(&explicit);
+        let env_dir = base.join("env-hostfxr");
+        write_hostfxr(&env_dir);
+        let exe_dir = base.join("app");
+        let packaged = exe_dir.join(PACKAGED_ENGINE_REL);
+        write_aot(&packaged);
+
+        let mut settings = Settings::default();
+        settings.bililive_engine_dir = explicit.to_string_lossy().into_owned();
+        let assets = resolve_with(&settings, Some(&env_dir), None, &exe_dir, &[]).unwrap();
+        assert_eq!(assets.engine_dir, std::path::absolute(&explicit).unwrap());
+        assert_eq!(assets.layout, EngineLayout::NativeAot);
+        assert_eq!(assets.source, AssetSource::Configured);
+        assert_eq!(assets.runtime_root, None);
+
+        settings.bililive_engine_dir.clear();
+        let assets = resolve_with(&settings, Some(&env_dir), None, &exe_dir, &[]).unwrap();
+        assert_eq!(assets.engine_dir, std::path::absolute(&env_dir).unwrap());
+        assert_eq!(assets.layout, EngineLayout::HostFxr);
+        assert_eq!(assets.source, AssetSource::Environment);
+        assert_eq!(
+            assets.runtime_root.as_deref(),
+            Some(std::path::absolute(env_dir.join("runtime")).unwrap().as_path())
+        );
+
+        let assets = resolve_with(&settings, None, None, &exe_dir, &[]).unwrap();
+        assert_eq!(assets.engine_dir, std::path::absolute(&packaged).unwrap());
+        assert_eq!(assets.layout, EngineLayout::NativeAot);
+        assert_eq!(assets.source, AssetSource::Packaged);
+
+        // Without any packaged layout, repository development outputs are used;
+        // the NativeAOT dist directory is preferred over the hostfxr layout.
+        let native = base.join("native");
+        let aot = native.join("dist/engine/win-x64/aot");
+        let hostfxr = native.join("dist/engine/win-x64/hostfxr/engine");
+        write_aot(&aot);
+        write_hostfxr(&hostfxr);
+        let assets = resolve_with(&settings, None, None, &base.join("no-app"), &[native.clone()]).unwrap();
+        assert_eq!(assets.engine_dir, std::path::absolute(&aot).unwrap());
+        assert_eq!(assets.layout, EngineLayout::NativeAot);
+        assert_eq!(assets.source, AssetSource::Development);
+
+        fs::remove_file(aot.join(ENGINE_DLL)).unwrap();
+        let assets = resolve_with(&settings, None, None, &base.join("no-app"), &[native]).unwrap();
+        assert_eq!(assets.engine_dir, std::path::absolute(&hostfxr).unwrap());
+        assert_eq!(assets.layout, EngineLayout::HostFxr);
+        assert_eq!(assets.source, AssetSource::Development);
+        fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn invalid_explicit_dir_does_not_fall_back_and_missing_assets_explain_the_contract() {
+        let base = temp_dir("assets-invalid");
+        let mut settings = Settings::default();
+        settings.bililive_engine_dir = base.join("missing").to_string_lossy().into_owned();
+        let err = resolve_with(&settings, None, None, &base.join("app"), &[]).unwrap_err();
+        assert!(err.contains("配置的内嵌录播姬引擎目录无效"), "{err}");
+        assert!(err.contains(ENGINE_DLL), "{err}");
+
+        settings.bililive_engine_dir.clear();
+        let err = resolve_with(&settings, None, None, &base.join("app"), &[]).unwrap_err();
+        assert!(err.contains("未找到内嵌录播姬引擎"), "{err}");
+        assert!(err.contains(PACKAGED_ENGINE_REL), "{err}");
+        fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn session_success_respects_fatal_and_non_success_end_reasons() {
+        assert!(session_succeeded(None, Some("upstream-ended")));
+        assert!(session_succeeded(None, Some("user-stop")));
+        assert!(session_succeeded(None, None));
+        assert!(!session_succeeded(None, Some("error")));
+        assert!(!session_succeeded(None, Some("watchdog")));
+        assert!(!session_succeeded(Some("fatal"), Some("upstream-ended")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn recording_options_map_headers_cookie_audio_split_and_segment_thresholds() {
+        let output = PathBuf::from("C:/ recordings/主播.flv");
+        let mut request = RecordingRequest {
+            url: "https://a.example/live/avc.flv?k=1".into(),
+            output_path: output.clone(),
+            cookie: Some("  SESSDATA=abc  ".into()),
+            headers: vec![
+                format!("User-Agent: {RECORD_USER_AGENT}"),
+                format!("Referer: {RECORD_REFERER}"),
+                "Origin: https://live.bilibili.com".into(),
+            ],
+            segment_mode: RecorderSegmentMode::Time,
+            segment_minutes: Some(90),
+            segment_size_mb: Some(1024),
+            only_audio: true,
+            split_on_script_tag: true,
+            disable_split_on_h264_annex_b: true,
+            use_system_proxy: true,
+            proxy: Some("  http://127.0.0.1:7890  ".into()),
+            timeout_watchdog_ms: Some(5_000),
+            connect_timeout_ms: Some(6_000),
+        };
+        let options = recording_options(&request).unwrap();
+        assert_eq!(options.url, request.url);
+        assert_eq!(
+            options.output_base_path,
+            output.to_string_lossy().into_owned()
+        );
+        assert_eq!(options.cookie.as_deref(), Some("SESSDATA=abc"));
+        let headers = options.headers.as_ref().unwrap();
+        assert_eq!(headers.len(), 3);
+        assert!(headers[0].starts_with("User-Agent: Mozilla/"));
+        assert!(headers[1].starts_with("Referer: https://live.bilibili.com/"));
+        assert_eq!(headers[2], "Origin: https://live.bilibili.com");
+        assert!(options.audio_only);
+        assert_eq!(options.max_duration_minutes, Some(90.0));
+        assert_eq!(options.max_size_megabytes, None);
+        assert!(options.split_on_script_tag);
+        assert!(options.disable_split_on_h264_annex_b);
+        assert!(options.use_system_proxy);
+        assert_eq!(options.proxy.as_deref(), Some("http://127.0.0.1:7890"));
+        assert_eq!(options.timeout_watchdog_ms, 5_000);
+        assert_eq!(options.connect_timeout_ms, 6_000);
+
+        request.segment_mode = RecorderSegmentMode::Size;
+        request.segment_minutes = None;
+        request.segment_size_mb = Some(512);
+        let options = recording_options(&request).unwrap();
+        assert_eq!(options.max_duration_minutes, None);
+        assert_eq!(options.max_size_megabytes, Some(512.0));
+
+        request.segment_mode = RecorderSegmentMode::Off;
+        let options = recording_options(&request).unwrap();
+        assert_eq!(options.max_duration_minutes, None);
+        assert_eq!(options.max_size_megabytes, None);
+
+        // Only FLV output and an absolute path are valid for this writer.
+        request.output_path = PathBuf::from("C:/recordings/out.mp4");
+        assert!(recording_options(&request).is_err());
+        request.output_path = PathBuf::from("relative.flv");
+        assert!(recording_options(&request).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn effective_request_uses_bilibili_headers_and_engine_defaults() {
+        let settings = Settings::for_dir(Path::new("C:/blt-embedded-test"));
+        let effective =
+            EffectiveConfig::resolve(&settings, &crate::recording::RoomOverrides::default())
+                .unwrap();
+        let choice = StreamChoice {
+            url: "https://a.example/live/avc.flv".into(),
+            protocol: "http_stream".into(),
+            format: "flv".into(),
+            codec: "avc".into(),
+            qn: 10000,
+        };
+        let output = PathBuf::from("C:/blt-embedded-test/recordings/主播.flv");
+        let request = RecordingRequest::from_effective(&choice, &output, &effective);
+        assert_eq!(request.url, choice.url);
+        assert_eq!(request.output_path, output);
+        assert_eq!(request.cookie, None);
+        assert_eq!(
+            request.headers,
+            vec![
+                format!("User-Agent: {RECORD_USER_AGENT}"),
+                format!("Referer: {RECORD_REFERER}"),
+                "Origin: https://live.bilibili.com".to_string(),
+            ]
+        );
+        assert!(!request.only_audio);
+        assert!(!request.split_on_script_tag);
+        assert!(!request.disable_split_on_h264_annex_b);
+        assert_eq!(request.segment_mode, RecorderSegmentMode::Off);
+        assert_eq!(request.timeout_watchdog_ms, Some(10_000));
+        assert_eq!(request.connect_timeout_ms, Some(10_000));
+    }
+
+    #[test]
+    fn closed_parts_are_finalized_by_has_media_and_empty_parts_are_removed() {
+        let dir = temp_dir("parts");
+        let output = dir.join("主播 20261228.flv");
+        let part = |index: u32| dir.join(format!("主播 20261228_PART{index:03}.flv"));
+        fs::write(part(0), b"first").unwrap();
+        fs::write(part(1), b"headers-only").unwrap();
+        fs::write(part(2), b"second").unwrap();
+        fs::write(part(3), b"").unwrap();
+        // A stray lookalike that the engine did not report and the scan must
+        // not adopt.
+        fs::write(dir.join("主播 20261228_PART004.backup.flv"), b"x").unwrap();
+        let closed = vec![
+            NativePartRecord { path: part(0), has_media: Some(true) },
+            NativePartRecord { path: part(1), has_media: Some(false) },
+            NativePartRecord { path: part(2), has_media: None },
+            NativePartRecord { path: part(3), has_media: Some(true) },
+        ];
+        let result = finalize_parts(&output, &closed).unwrap();
+        let second = dir.join("主播 20261228 (2).flv");
+        assert_eq!(result.targets, vec![output.clone(), second.clone()]);
+        assert_eq!(result.ignored_empty, 2);
+        assert_eq!(result.missing, 0);
+        assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+        assert_eq!(fs::read(&output).unwrap(), b"first");
+        assert_eq!(fs::read(&second).unwrap(), b"second");
+        assert!(!part(0).exists() && !part(1).exists() && !part(2).exists() && !part(3).exists());
+        assert!(dir.join("主播 20261228_PART004.backup.flv").is_file());
+        assert!(part_paths(&output).is_empty());
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn leftover_parts_reserve_the_stem_and_crash_recovery_preserves_data() {
+        let dir = temp_dir("recover");
+        let nested = dir.join("主播").join("2026");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("直播_PART000.flv"), b"part0").unwrap();
+        fs::write(nested.join("直播_PART001.flv"), b"part1").unwrap();
+        fs::write(nested.join("直播_PART002.flv"), b"").unwrap();
+        fs::write(nested.join("直播_PART000.backup.flv"), b"backup").unwrap();
+        fs::write(nested.join("说明.flv"), b"main").unwrap();
+        let intended = nested.join("直播.flv");
+        assert_eq!(unique_output_path(&intended).file_name().unwrap(), "直播 (2).flv");
+        let report = recover_leftover_parts(&dir);
+        assert!(report.failures.is_empty(), "{:?}", report.failures);
+        assert_eq!(report.finalized.len(), 2);
+        assert_eq!(fs::read(nested.join("直播.flv")).unwrap(), b"part0");
+        assert_eq!(fs::read(nested.join("直播 (2).flv")).unwrap(), b"part1");
+        assert_eq!(fs::read(nested.join("说明.flv")).unwrap(), b"main");
+        assert!(!nested.join("直播_PART002.flv").exists());
+        assert!(nested.join("直播_PART000.backup.flv").is_file());
+        assert!(part_paths(&nested.join("直播.flv")).is_empty());
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(windows)]
+    fn event(kind: i32, json: &str) -> EngineEvent {
+        EngineEvent {
+            kind,
+            value: serde_json::from_str(json).unwrap(),
+            raw: json.to_string(),
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_events_track_started_bytes_parts_fatal_error_and_end_reason() {
+        let report = Mutex::new(NativeReport::default());
+        apply_event(
+            &report,
+            event(EVENT_STATE_CHANGED, r#"{"type":1,"state":"starting"}"#),
+        );
+        assert!(!report.lock().unwrap().started());
+        apply_event(
+            &report,
+            event(
+                EVENT_PART_OPENED,
+                r#"{"type":2,"path":"C:/rec/主播_PART000.flv"}"#,
+            ),
+        );
+        apply_event(
+            &report,
+            event(
+                EVENT_PROGRESS,
+                r#"{"type":5,"totalOutputBytes":1024,"totalInputBytes":2048}"#,
+            ),
+        );
+        apply_event(
+            &report,
+            event(
+                EVENT_PART_CLOSED,
+                r#"{"type":3,"path":"C:/rec/主播_PART000.flv","hasMedia":false}"#,
+            ),
+        );
+        {
+            let snapshot = report.lock().unwrap();
+            assert!(snapshot.started());
+            assert_eq!(snapshot.total_output_bytes, 1024);
+            assert_eq!(snapshot.closed_parts.len(), 1);
+            assert_eq!(snapshot.closed_parts[0].has_media, Some(false));
+            assert!(snapshot.fatal_error.is_none());
+        }
+        // Missing `fatal` metadata fails closed as a fatal engine error.
+        apply_event(
+            &report,
+            event(
+                EVENT_ERROR,
+                r#"{"type":4,"state":"recording-error","message":"boom"}"#,
+            ),
+        );
+        apply_event(
+            &report,
+            event(
+                EVENT_STATE_CHANGED,
+                r#"{"type":1,"state":"stopped","endReason":"error"}"#,
+            ),
+        );
+        let snapshot = report.lock().unwrap();
+        assert_eq!(snapshot.fatal_error.as_deref(), Some("recording-error: boom"));
+        assert_eq!(snapshot.end_reason.as_deref(), Some("error"));
+        assert!(!session_succeeded(
+            snapshot.fatal_error.as_deref(),
+            snapshot.end_reason.as_deref()
+        ));
+    }
+}

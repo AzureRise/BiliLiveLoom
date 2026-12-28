@@ -9,7 +9,7 @@
 | 模块 | 你能做什么 |
 | --- | --- |
 | 概览 | 只读查看任务队列统计（运行中/排队/完成/失败）与直播间状态，不展示执行中任务 |
-| 直播录制 | 选择 **FFmpeg**（默认）、**mesio**（实验性，需自备 mesio CLI）或 **录播姬 FLV CLI**（renmu123 fork，需自备可执行文件）作为全局默认引擎，并可在房间配置中逐房间覆盖或继承默认；筛选条 + 直播间卡片墙、录制尝试视图与房间配置面板；逐字段继承全局设置，可按房间覆盖引擎、输出目录、画质、格式、编码、命名、封面、重试、监控时段/检查间隔等；非 FFmpeg 房间在引擎缺失/不支持请求/直播中失败时自动回退一次 FFmpeg，并记录请求/实际引擎与原因；FFmpeg 房间可独立录制弹幕 XML；统一会话/尝试/媒体存储、自动录制、手动启停、历史、监控室、外部录播姬 WebHook 事件与黑名单 |
+| 直播录制 | 选择 **FFmpeg**（默认）、**mesio**（实验性，需自备 mesio CLI）或 **录播姬（内嵌引擎）** 作为全局默认引擎，并可在房间配置中逐房间覆盖或继承默认；筛选条 + 直播间卡片墙、录制尝试视图与房间配置面板；逐字段继承全局设置，可按房间覆盖引擎、输出目录、画质、格式、编码、命名、封面、重试、监控时段/检查间隔等；非 FFmpeg 房间在引擎缺失/不支持请求/直播中失败时自动回退一次 FFmpeg，并记录请求/实际引擎与原因；FFmpeg 房间可独立录制弹幕 XML；统一会话/尝试/媒体存储、自动录制、手动启停、历史、监控室、外部录播姬 WebHook 事件与黑名单 |
 | 工作台 | 视频 + XML/ASS/SSA/SRT 弹幕压制 MP4；多选文件拖放；基础/上传/弹幕/ffmpeg 四页签；编码与弹幕预设；单帧画面预览；完成后自动创建投稿任务 |
 | 媒体处理 | 切片、转码（CPU / Intel QSV / NVIDIA NVENC / AMD AMF / 仅封装）、视频合并、FLV 修复、弹幕转换（XML→ASS）、音频提取、高能进度 PNG |
 | 工具 | B站上传、视频下载、视频订阅（合集/系列新稿检查，可配置间隔）、文件同步、WebDAV 同步；扫码登录、投稿模板、预检/上传/定时发布/追加分 P |
@@ -31,15 +31,23 @@
      DanmakuFactory.exe
      biliup.exe
      mesio.exe                    ← 可选：mesio CLI（启用 mesio 引擎时）
-     bililive-flv/                ← 可选：含 downloader 命令的 renmu123 fork CLI
-       BililiveRecorder.Cli.exe
+     bililive-engine/             ← 内嵌录播姬 FLV 引擎（进程内加载，随应用分发）
+       BililiveFlvEngine.dll      ← NativeAOT；或 hostfxr 布局（另含 runtimeconfig 与 runtime/）
    ```
 
 3. 双击运行。便携版默认以应用文件夹作为数据目录：`settings.json`、`downloads/`、`output/`、`recordings/`、`logs/` 均在 `BiliLiveLoom.exe` 同目录内（`BLT_DATA_DIR` 可覆盖）；未按便携布局放置（如同目录无 `tools/`）时使用 `%APPDATA%\BiliLiveLoom`。
 
 外部工具也可以不放进 `tools/`，而在设置页指定，或使用环境变量：
-`BLT_FFMPEG`、`BLT_FFPROBE`、`BLT_DANMAKU`、`BLT_BILIUP`、`BLT_MESIO`、`BLT_BILILIVE_FLV`。
+`BLT_FFMPEG`、`BLT_FFPROBE`、`BLT_DANMAKU`、`BLT_BILIUP`、`BLT_MESIO`。
 `BLT_DATA_DIR` 可覆盖数据目录。
+
+内嵌录播姬引擎由“设置 → 工具与引擎 → 内嵌录播姬引擎”配置目录（留空自动查找）。自动解析顺序：
+
+1. `BILILIVELOOM_NATIVE_ENGINE_DIR`（开发/CI 覆盖；其目录下需有 `BililiveFlvEngine.dll`）；
+2. 应用旁的 `tools/bililive-engine`（发布包契约；`BililiveFlvEngine.dll` 直接加载，若存在 `.runtimeconfig.json` 则按 hostfxr 布局加载同目录 `runtime/` 或 `BILILIVELOOM_NATIVE_RUNTIME_DIR`）；
+3. 开发目录 `native/dist/engine/win-x64/aot`（优先），再 `native/dist/engine/win-x64/hostfxr/engine`，最后 `native/BililiveFlvEngine/bin/Release/net10.0`。
+
+NativeAOT 不需要安装 .NET；hostfxr 开发/回退布局自带 `runtime/`。显式配置无效目录时不会静默换到其它位置，而是报错并让该房间回退一次 FFmpeg。旧版 `bililive_flv_path`（CLI 可执行文件）字段已被忽略。
 
 
 ## 从源码构建
@@ -80,11 +88,19 @@ cargo test -p bililiveloom-core --test ffmpeg_engine_probe -- --nocapture
 cargo run -p bililiveloom-desktop --bin screenshots
 ```
 
-制作便携包（需自备 `tools/` 目录或 `-ToolsDir`）：
+构建内嵌录播姬引擎（需本机 .NET 10 SDK；AOT 另需 MSVC C++ 工具链）：
+
+```powershell
+pwsh -File native\scripts\build-engine.ps1 -Mode Auto
+```
+
+制作便携包（需自备 `tools/` 目录或 `-ToolsDir`；默认要求引擎产物，缺产物时明确失败，`-AllowMissingEngine` 可仅用于非发布测试）：
 
 ```powershell
 pwsh -File scripts\package.ps1 -ToolsDir tools
 ```
+
+打包脚本会优先采用 `native/dist/engine/win-x64/aot`，其次 `native/dist/engine/win-x64/hostfxr/engine`，也可用 `-EngineDir` 显式指定；选中布局会复制到 `tools/bililive-engine`，旧 CLI 文件不会进入发布包。
 
 ## 项目结构
 
@@ -102,10 +118,10 @@ scripts/             打包与本地验证脚本
 
 - 目标对齐 BiliLive-Tools，但**尚未实现全部功能**；当前重点在 B 站直播录制与统一录制参数，其它平台的录制器、录制账号/批量查询接口、部分高级后处理/通知模板等未覆盖。
 - FFmpeg 房间可独立录制普通聊天弹幕为 DanmakuFactory 兼容 XML；礼物/SC/上舰等完整弹幕事件需由外部录播姬录制。
-- 内置的录播姬 v2 CLI/daemon 引擎（本地 HTTP/GraphQL 子进程）与配套的录播姬 FLV 修复已移除；默认录制引擎为 FFmpeg。外部运行的录播姬仍可通过本机 WebHook 上报录制事件并进入统一录制存储与自动化。以嵌入式 Bililive 库取代录播姬 FLV CLI 引擎的计划尚未完成。
-- **逐房间引擎与一次性回退**：全局“默认录制引擎”只用于没有房间覆盖的直播间；房间配置可选择“继承全局”或覆盖为 FFmpeg / mesio / 录播姬 FLV CLI。修改默认引擎只影响继承它的房间的下一次录制尝试，不会停止正在录制的房间（全局停止除外）；录制目录等使监听需要重启的全局设置仍可能重启监听的进程。一个常驻 supervisor 可同时运行使用不同引擎的多个房间。非 FFmpeg 房间在引擎缺失、能力不支持（输出格式/仅音频/直播源）、启动失败，或进程在直播仍进行时失败（包括异常退出但已写出有效文件的中途失败）时，会自动回退一次到 FFmpeg，并在同一录制会话中新增回退尝试，保留原尝试与已生成输出；显式 FFmpeg 房间、用户停止、下播、正常结束和修复任务不会触发回退。每个会话/故障链只回退一次，因回退而失败的 FFmpeg 会明确报错。请求引擎、实际引擎、回退原因会写入录制尝试并显示在历史中。
-- **mesio 引擎为实验性**：需自备 mesio CLI（0.9.x）并在“设置 → 工具与引擎”配置路径；当前仅支持 FLV 直播流，不支持“仅音频”；不满足时会尝试一次 FFmpeg 回退。mesio 与 FFmpeg、录播姬 FLV CLI 共用常驻房间池和逐房间配置，因此在这三个引擎之间切换时房间列表保留。本次改动未随附 mesio 可执行文件，未做真实直播间录制验证。
-- **录播姬 FLV CLI 引擎**需要 renmu123 fork 中带 `downloader` 命令的 `BililiveRecorder.Cli.exe`；官方 BililiveRecorder v2 CLI 不含该命令，选择后会在启动前明确报错（并尝试一次 FFmpeg 回退）。该引擎只录制 FLV，不支持“仅音频”与独立弹幕，使用与 FFmpeg 相同的房间配置面板。fork 会先写 `_PART000.flv` 等分段文件，Loom 在进程结束/停止后把它们改名为最终输出路径；若一次会话产生多个分段则全部保留，并登记为同一录制尝试的媒体文件（应用退出过程中产生的额外分段只改名保留，不发送事件）。引擎启动时会有限扫描全局与各房间录制目录，把上次异常退出遗留的 `_PARTnnn` 文件改名恢复并提示，这些文件不关联录制尝试。未随包提供 fork 可执行文件，本轮只对参数、分段文件改名、崩溃恢复与官方 v2 的拒绝路径做了离线验证，未做真实直播间录制验证。
+- 内置的录播姬 v2 CLI/daemon 引擎（本地 HTTP/GraphQL 子进程）与旧版 fork FLV CLI 已移除；默认录制引擎为 FFmpeg。录播姬 FLV 录制由进程内的 BililiveRecorder FLV 引擎库承担（加载自 `tools/bililive-engine` 或配置的引擎目录），不存在录播姬 CLI/守护进程回退。外部运行的录播姬仍可通过本机 WebHook 上报录制事件并进入统一录制存储与自动化。
+- **逐房间引擎与一次性回退**：全局“默认录制引擎”只用于没有房间覆盖的直播间；房间配置可选择“继承全局”或覆盖为 FFmpeg / mesio / 录播姬（内嵌引擎）。修改默认引擎只影响继承它的房间的下一次录制尝试，不会停止正在录制的房间（全局停止除外）；录制目录等使监听需要重启的全局设置仍可能重启监听的进程。一个常驻 supervisor 可同时运行使用不同引擎的多个房间。非 FFmpeg 房间在引擎缺失、加载/启动失败、能力不支持（输出格式/仅音频/直播源），或引擎在直播仍进行时失败（包括异常退出但已写出有效文件的中途失败）时，会自动回退一次到 FFmpeg，并在同一录制会话中新增回退尝试，保留原尝试与已生成输出；显式 FFmpeg 房间、用户停止、下播、正常结束和修复任务不会触发回退。每个会话/故障链只回退一次，因回退而失败的 FFmpeg 会明确报错。请求引擎、实际引擎、回退原因会写入录制尝试并显示在历史中。启动/回退准备期间占用常驻房间槽：停止、移除房间或退出会取消准备并阻止迟到启动；AV1 直播流写入 TS 等 FFmpeg 无法处理的请求会在消耗回退前被拒绝；显式 FFmpeg 的参数失败会留下失败的尝试记录。
+- **mesio 引擎为实验性**：需自备 mesio CLI（0.9.x）并在“设置 → 工具与引擎”配置路径；当前仅支持 FLV 直播流，不支持“仅音频”；不满足时会尝试一次 FFmpeg 回退。mesio 与 FFmpeg、内嵌录播姬共用常驻房间池和逐房间配置，因此在这三个引擎之间切换时房间列表保留。本次改动未随附 mesio 可执行文件，未做真实直播间录制验证。
+- **内嵌录播姬引擎**只录制 FLV，支持“仅音频”和 FLV 修复，不支持独立弹幕采集（独立弹幕仍仅用于 FFmpeg 房间），使用与 FFmpeg 相同的房间配置面板。引擎写出 `<base>_PARTnnn.flv` 分段；supervisor 依据引擎的 `PartClosed.hasMedia`（结合文件大小兜底）忽略/移除空分段，把有效分段改名为最终输出并保留额外分段为同一录制尝试的媒体文件，发送相应事件。应用启动时会有限扫描全局与各房间录制目录，把上次异常退出遗留的 `_PARTnnn` 文件改名恢复并提示（不关联录制尝试）。NativeAOT 为发布首选布局，hostfxr + 应用随附运行时为开发/回退布局；本仓库未随附已构建引擎产物，普通 `cargo test` 中 native-host 测试会在产物缺失时跳过，真实直播间录制未在本次验证中执行。
 - 分段与标题变更分段、录制完成后自动转封装 MP4 已从录制配置移除；转封装类处理请使用自动化规则或媒体处理工具。
 - 仅支持 Windows；同一数据目录使用操作系统独占锁，第二个实例会被拒绝启动。
 - 更多设计与取舍见 [docs/DESIGN.md](docs/DESIGN.md)、[docs/PRODUCT.md](docs/PRODUCT.md)。

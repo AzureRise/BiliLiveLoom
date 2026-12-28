@@ -50,7 +50,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
     let engine_label = match snapshot.settings.recorder_engine {
         RecorderEngine::Ffmpeg => "FFmpeg",
         RecorderEngine::Mesio => "mesio",
-        RecorderEngine::BililiveFlv => "录播姬 FLV",
+        RecorderEngine::BililiveFlv => "录播姬（内嵌引擎）",
     };
 
     pages::page_scroll(ui, |ui| {

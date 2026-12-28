@@ -1186,6 +1186,28 @@ mod platform {
             }
             self.error()
         }
+
+        /// Requests stop and waits at most `timeout` for the pump thread.
+        ///
+        /// Returns the same final error as [`Self::join`] when the worker
+        /// finished in time. If it did not, the handle is dropped (which only
+        /// asks it to stop) and an error is returned; the worker is left to
+        /// finish and release its session in the background, so callers such as
+        /// the UI shutdown path never block indefinitely on a stuck engine.
+        pub fn join_within(self, timeout: Duration) -> Result<Option<String>, String> {
+            self.stop();
+            let deadline = std::time::Instant::now() + timeout;
+            while !self.finished.load(Ordering::SeqCst) {
+                if std::time::Instant::now() >= deadline {
+                    return Err(format!(
+                        "内嵌录播姬未在 {:.1} 秒宽限期内结束；已请求停止并保留后台释放",
+                        timeout.as_secs_f64()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Ok(self.join())
+        }
     }
 
     impl Drop for NativeRecording {
@@ -1207,7 +1229,7 @@ pub use platform::{
 };
 
 /// The embedded engine currently supports Windows x64 only (the native ABI and
-/// vendored downloader target). Other platforms get an explicit error rather
+/// vendored engine sources). Other platforms get an explicit error rather
 /// than a silently missing engine.
 #[cfg(not(windows))]
 pub fn unsupported_platform() -> Result<(), String> {

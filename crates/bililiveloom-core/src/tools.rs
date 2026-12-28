@@ -12,7 +12,6 @@ pub struct ResolvedTools {
     pub ffprobe: Option<PathBuf>,
     pub danmaku_factory: Option<PathBuf>,
     pub mesio: Option<PathBuf>,
-    pub bililive_flv: Option<PathBuf>,
     pub biliup: Option<PathBuf>,
 }
 
@@ -36,11 +35,6 @@ impl ResolvedTools {
         self.mesio
             .as_deref()
             .ok_or_else(|| "未找到 mesio CLI（mesio.exe）。请在“设置 → 工具与引擎”配置路径，或把 mesio 放到程序旁的 tools 目录。".to_string())
-    }
-    pub fn bililive_flv(&self) -> Result<&Path, String> {
-        self.bililive_flv
-            .as_deref()
-            .ok_or_else(|| "未找到录播姬 FLV CLI（renmu123 fork，含 downloader 命令）。请在“设置 → 工具与引擎”配置路径；官方 BililiveRecorder v2 CLI 不提供该命令。".to_string())
     }
     pub fn biliup(&self) -> Result<&Path, String> {
         self.biliup
@@ -122,18 +116,6 @@ fn discover(
                 return Some(p);
             }
         }
-        if dev_rel == "bililive_flv" {
-            // The fork is also a .NET directory app; keep it in its own
-            // subfolder so it cannot be confused with the official CLI.
-            for sub in ["bililive-flv", "bililive_flv"] {
-                for name in names {
-                    let p = dir.join(sub).join(name);
-                    if p.is_file() {
-                        return Some(p);
-                    }
-                }
-            }
-        }
     }
     let roots = dev_roots();
     if !roots.is_empty() {
@@ -144,7 +126,6 @@ fn discover(
             "ffprobe" => vec!["ffmpeg-bundled/ffprobe.exe", "ffmpeg/ffprobe.exe", "ffmpeg/bin/ffprobe.exe"],
             "danmaku" => vec!["danmaku-bundled/DanmakuFactory.exe", "danmaku/DanmakuFactory.exe"],
             "mesio" => vec!["mesio/mesio.exe", "mesio/bin/mesio.exe"],
-            "bililive_flv" => vec!["bililive-flv/BililiveRecorder.Cli.exe", "bililive-flv/cli/BililiveRecorder.Cli.exe"],
             "biliup" => vec![
                 "biliup/cli/biliupR-v1.5.1-x86_64-windows/biliup.exe",
                 "biliup/biliup.exe",
@@ -185,12 +166,6 @@ pub fn resolve(settings: &Settings) -> ResolvedTools {
             "danmaku",
         ),
         mesio: discover(&settings.mesio_path, &["mesio.exe", "mesio"], &["BLT_MESIO"], "mesio"),
-        bililive_flv: discover(
-            &settings.bililive_flv_path,
-            &["BililiveRecorder.Cli.exe", "BililiveRecorder.Cli"],
-            &["BLT_BILILIVE_FLV"],
-            "bililive_flv",
-        ),
         biliup: discover(
             &settings.biliup_path,
             &["biliup.exe", "biliup"],
@@ -291,7 +266,6 @@ pub fn probe(settings: &Settings) -> ToolsStatus {
         ("ffprobe", "FFprobe", "读取媒体元数据与时长", settings.ffprobe_path.as_str(), resolved.ffprobe.as_deref(), &["-version"][..]),
         ("danmaku", "DanmakuFactory", "XML 弹幕转 ASS、弹幕压制", settings.danmaku_factory_path.as_str(), resolved.danmaku_factory.as_deref(), &["--help"][..]),
         ("mesio", "mesio CLI", "B 站直播 FLV 录制（实验性引擎）", settings.mesio_path.as_str(), resolved.mesio.as_deref(), &["--version"][..]),
-        ("bililive_flv", "录播姬 FLV CLI", "B 站直播 FLV 录制（renmu123 fork 的 downloader 命令）", settings.bililive_flv_path.as_str(), resolved.bililive_flv.as_deref(), &["--version"][..]),
         ("biliup", "biliup CLI", "B 站登录、上传与下载", settings.biliup_path.as_str(), resolved.biliup.as_deref(), &["--version"][..]),
     ];
     for (key, label, required_for, configured, path, args) in specs {
@@ -299,27 +273,11 @@ pub fn probe(settings: &Settings) -> ToolsStatus {
         runnable.insert(key, ok);
         tools.push(info);
     }
-    // The official CLI and the fork share an executable name. Only a
-    // binary whose help lists `downloader` can run this engine.
-    if let Some(info) = tools.iter_mut().find(|tool| tool.key == "bililive_flv") {
-        if info.available {
-            if let Some(path) = resolved.bililive_flv.as_deref() {
-                match crate::bililive_flv::supports_downloader(path) {
-                    Ok(true) => {
-                        info.version = format!("{}（含 downloader）", info.version);
-                    }
-                    Ok(false) => {
-                        info.available = false;
-                        info.detail = "该 BililiveRecorder.Cli 不支持 downloader 命令；这是官方或非 fork 构建".into();
-                    }
-                    Err(err) => {
-                        info.available = false;
-                        info.detail = format!("无法探测 downloader 能力：{err}");
-                    }
-                }
-            }
-        }
-    }
+    // The embedded BililiveRecorder engine has no executable to run --version
+    // against. Report the resolved layout and directory; the first actual
+    // start performs the loader/ABI checks and reports failures as a per-room
+    // FFmpeg fallback reason.
+    tools.push(embedded_engine_tool_info(settings));
     let mut ffmpeg_encoders = Vec::new();
     if let Some(ffmpeg) = &resolved.ffmpeg {
         let mut cmd = Command::new(ffmpeg);
@@ -350,6 +308,37 @@ pub fn probe(settings: &Settings) -> ToolsStatus {
         tools,
         ffmpeg_encoders,
         probed_at: Some(chrono::Utc::now()),
+    }
+}
+
+fn embedded_engine_tool_info(settings: &Settings) -> ToolInfo {
+    let label = "内嵌录播姬引擎";
+    let purpose = "B 站直播 FLV 录制（进程内嵌；NativeAOT 优先，hostfxr 回退）";
+    match crate::embedded_engine::resolve(settings) {
+        Ok(assets) => {
+            let mut detail = assets.source.label().to_string();
+            if let Some(runtime) = &assets.runtime_root {
+                detail.push_str(&format!("；运行时 {}", runtime.display()));
+            }
+            ToolInfo {
+                key: "bililive_engine".into(),
+                label: label.into(),
+                path: assets.engine_dir.to_string_lossy().into_owned(),
+                available: true,
+                version: format!("{} 布局", assets.layout.label()),
+                detail,
+                required_for: purpose.into(),
+            }
+        }
+        Err(err) => ToolInfo {
+            key: "bililive_engine".into(),
+            label: label.into(),
+            path: String::new(),
+            available: false,
+            version: String::new(),
+            detail: err,
+            required_for: purpose.into(),
+        },
     }
 }
 

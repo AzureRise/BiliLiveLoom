@@ -25,5 +25,5 @@
 
 - 若分发包含 FFmpeg（所用构建启用了 GPL/version3 组件）的便携包，请按 GPL 兼容方式处理，并保留本说明、根目录 `LICENSE`、FFmpeg 的构建配置/许可证（`ffmpeg -L` 可查看）及各工具上游的许可文本。
 - 内嵌录播姬引擎受 GPL-3.0 约束：分发构建产物时必须随附/提供对应源码、`native/upstream/LICENSE-BililiveRecorder`、`NOTICE.md`、补丁集与第三方声明。NativeAOT 产物静态链接上述 .NET 依赖；hostfxr 产物还包含 .NET 10 运行时，须保留其许可与第三方声明。`scripts/build-engine.ps1` 会把许可文件复制到每个布局的 `licenses/`。
-- 过渡期源码中仍可能存在 fork 的录播姬 FLV CLI 路径（用户自行提供可执行文件，不随包）。最终发布必须由内嵌库完全替换它，不得把 CLI/守护进程作为录制引擎回退。
+- 录播姬 FLV 录制仅由内嵌库承载：发布包把所选布局放在 `tools/bililive-engine`，应用内加载 `BililiveFlvEngine.dll`；旧的 fork `BililiveRecorder.Cli.exe`（`downloader` 命令）与 v2 CLI/daemon 都不是录制引擎，也不得作为回退被打包或启动。FFmpeg 与 mesio 仍是独立外部程序。
 - 各 Release 资产由项目自行构建/打包，使用它们即表示同时遵守随包第三方程序的许可证。

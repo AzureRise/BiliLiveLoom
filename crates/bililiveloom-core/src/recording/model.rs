@@ -27,7 +27,8 @@ pub enum EngineKind {
     #[default]
     Bililive,
     Mesio,
-    /// 录播姬 FLV CLI (renmu123 fork, `downloader` command).
+    /// Embedded BililiveRecorder FLV engine (in-process). The historical name
+    /// is retained for serialized recording history compatibility.
     BililiveFlv,
 }
 

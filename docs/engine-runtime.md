@@ -1,8 +1,8 @@
 # Recording engine runtime and fallback contract
 
-Status: implementation in progress (2026-12-28). This document records the
-runtime contract being built by the reconstruction; it is not a claim that every
-item below is already wired into the desktop application.
+Status: embedded recording engine and supervisor wiring implemented (2026-12-28).
+This document records the runtime contract; remaining per-segment danmaku and
+unified-store items are listed in section 6.
 
 ## 1. Engine family
 
@@ -16,8 +16,8 @@ The product has exactly three recording engines after the v2 removal:
 
 The legacy full BililiveRecorder v2 CLI/HTTP/GraphQL daemon is removed. Its
 WebHook receiver and external-program interoperability remain. The transitional
-fork CLI engine is deleted once the embedded library is wired into every start
-path; it must not remain a fallback or a hidden dependency.
+fork `BililiveRecorder.Cli.exe` (`downloader`) engine is deleted; the embedded
+library is the only 录播姬 recording path and has no CLI/daemon fallback.
 
 Engine capabilities are declared in
 `crates/bililiveloom-core/src/engine.rs`. UI labels, diagnostics and scheduler
@@ -131,17 +131,24 @@ normal shutdown must use `shutdown`/`join`.
 Runtime asset layout expected by the loader:
 
 ```
-tools/bililive/                 # engine directory
+tools/bililive-engine/          # packaged engine directory (setting may point elsewhere)
   BililiveFlvEngine.dll         # NativeAOT library OR managed assembly
   BililiveFlvEngine.runtimeconfig.json  # present only for hostfxr layout
   ...engine dependencies
   runtime/ or host/fxr/<ver>/hostfxr.dll + shared/Microsoft.NETCore.App/<ver>/  # hostfxr
 ```
 
-Packaging must place the chosen layout in a predictable directory and provide
-the engine directory (and runtime root, when needed) to the loader. The single
-engine must be embedded/loaded in the Loom process; no child CLI/daemon is part
-of the production 录播姬 engine.
+Asset resolution order is: explicit `Settings::bililive_engine_dir`;
+`BILILIVELOOM_NATIVE_ENGINE_DIR` (dev/CI); `<exe dir>/tools/bililive-engine`;
+then repository development outputs (`native/dist/engine/win-x64/aot`, then
+`.../hostfxr/engine`, then `native/BililiveFlvEngine/bin/Release/net10.0` with an
+optional `native/artifacts/runtime-bundle`). An explicitly configured invalid
+directory is an error, not a silent fallthrough. hostfxr uses
+`BILILIVELOOM_NATIVE_RUNTIME_DIR` or `<engine dir>/runtime`; NativeAOT ignores a
+runtime root. Packaging copies the selected dist layout to
+`tools/bililive-engine` (AOT preferred) and fails unless `-AllowMissingEngine`.
+The single engine must be embedded/loaded in the Loom process; no child
+CLI/daemon is part of the production 录播姬 engine.
 
 ## 5. Containers, segmentation and repair boundaries
 
@@ -178,10 +185,14 @@ At the time of this document:
 * execution pause gates for upload/automation/subscription — implemented;
 * full v2 CLI engine removal — implemented;
 * engine capability matrix and per-room `engine` override — implemented;
-* FFmpeg/mesio format and time-segment argument helpers — in progress;
+* FFmpeg/mesio format and time-segment argument helpers — helpers implemented;
+  the supervisor currently wires FFmpeg single-file arguments;
 * Rust embedded-engine host — implemented and tested via hostfxr; NativeAOT
-  build/CI and production supervisor wiring are in progress;
-* supervisor per-room selection and one-shot fallback — in progress;
+  build/CI and production supervisor wiring — implemented in this branch (the
+  local checkout has no built engine artifacts, so native-host tests skip);
+* supervisor per-room selection, one-shot fallback, embedded runtime transport,
+  native part finalization/events, crash recovery and start hand-off
+  reservations — implemented;
 * per-segment MediaFile / XML binding and full message-type danmaku — in
   progress (protocol crate expansion and design exist; session binding not yet
   wired);

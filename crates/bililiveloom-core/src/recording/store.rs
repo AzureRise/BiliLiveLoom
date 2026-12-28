@@ -1568,7 +1568,7 @@ mod tests {
         );
         assert!(loaded.store.legacy_rooms_imported);
 
-        // The 录播姬 FLV CLI shares the managed FFmpeg roster too.
+    // The embedded BililiveRecorder engine shares the managed FFmpeg roster too.
         let dir4 = TempDir::new();
         fs::write(dir4.path().join(FFMPEG_ROOMS_FILE), ffmpeg_rooms).unwrap();
         fs::write(dir4.path().join(V2_ROOMS_FILE), v2_rooms).unwrap();

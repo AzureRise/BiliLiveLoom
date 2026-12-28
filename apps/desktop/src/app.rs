@@ -667,6 +667,8 @@ impl DesktopApp {
         if let Some(p) = one("settings.ffmpeg") { d.ffmpeg_path = p.to_string_lossy().into_owned(); }
         if let Some(p) = one("settings.ffprobe") { d.ffprobe_path = p.to_string_lossy().into_owned(); }
         if let Some(p) = one("settings.danmaku") { d.danmaku_factory_path = p.to_string_lossy().into_owned(); }
+        if let Some(p) = one("settings.mesio") { d.mesio_path = p.to_string_lossy().into_owned(); }
+        if let Some(p) = one("settings.bililive_engine") { d.bililive_engine_dir = p.to_string_lossy().into_owned(); }
         if let Some(p) = one("settings.biliup") { d.biliup_path = p.to_string_lossy().into_owned(); }
         if let Some(p) = one("settings.output_dir") { d.output_dir = p.to_string_lossy().into_owned(); }
         if let Some(p) = one("settings.records_dir") { d.records_dir = p.to_string_lossy().into_owned(); }

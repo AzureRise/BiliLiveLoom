@@ -381,7 +381,7 @@ fn rooms_tab(
                             };
                         }
                     }
-                    // FFmpeg, mesio and 录播姬 FLV all use the per-room managed
+            // FFmpeg, mesio and the embedded engine all use the per-room managed
                     // supervisor, so inherited room configuration applies.
                     let more = ui
                         .button("更多")
@@ -612,7 +612,7 @@ fn attempts_tab(ui: &mut Ui<'_>, app: &mut DesktopApp, act: &mut LiveAct) {
                 ui,
                 IconName::Play,
                 "还没有录制尝试",
-                "FFmpeg、mesio 与录播姬 FLV 每次启动录制都会在这里留下会话、尝试与文件记录；外部录播姬通过 WebHook 上报的事件也会汇总到同一份录制存储。",
+                            "FFmpeg、mesio 与内嵌录播姬每次启动录制都会在这里留下会话、尝试与文件记录；外部录播姬通过 WebHook 上报的事件也会汇总到同一份录制存储。",
                 None,
             );
         });
@@ -833,7 +833,7 @@ fn room_config_sheet(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                         settings.recorder_engine,
                         &RecorderEngine::ALL,
                     );
-                    widgets::hint(ui, "引擎是每个房间的首选项：缺失、不支持该房间的输出格式/仅音频/直播源，或进程在直播仍进行时失败，会自动回退一次到 FFmpeg。");
+                    widgets::hint(ui, "引擎是每个房间的首选项：缺失、不支持该房间的输出格式/仅音频/直播源，或引擎在直播仍进行时失败，会自动回退一次到 FFmpeg。");
                     override_text(
                         ui,
                         "录制目录",
@@ -898,21 +898,25 @@ fn room_config_sheet(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                         &mut draft.record_retry_immediately,
                         base.as_ref().map(|c| c.record_retry_immediately.value).unwrap_or(settings.recorder_record_retry_immediately),
                     );
-                    if is_ffmpeg {
+                    if selected_engine != RecorderEngine::Mesio {
                         override_bool(
                             ui,
                             "仅录制音频",
                             &mut draft.only_audio,
                             base.as_ref().map(|c| c.only_audio.value).unwrap_or(settings.recorder_only_audio),
                         );
+                    }
+                    if is_ffmpeg {
                         override_bool(
                             ui,
                             "同时独立录制弹幕（XML）",
                             &mut draft.danmaku_enabled,
                             base.as_ref().map(|c| c.danmaku_enabled.value).unwrap_or(settings.recorder_danmaku),
                         );
-                    } else if is_flv_only {
-                        widgets::hint(ui, "mesio 与录播姬 FLV 引擎当前仅录制 FLV 视频，不支持仅音频与独立弹幕；这些字段只对 FFmpeg 房间生效。");
+                    } else if selected_engine == RecorderEngine::Mesio {
+                        widgets::hint(ui, "mesio 当前仅录制 FLV 视频，不支持仅音频与独立弹幕；不满足时会尝试一次 FFmpeg 回退。");
+                    } else {
+                        widgets::hint(ui, "内嵌录播姬仅录制 FLV，支持仅音频；独立弹幕只对 FFmpeg 房间生效。");
                     }
                     override_text(
                         ui,
@@ -1002,7 +1006,7 @@ fn engine_kind_label(engine: EngineKind) -> &'static str {
         EngineKind::Ffmpeg => "FFmpeg",
         EngineKind::Bililive => "录播姬",
         EngineKind::Mesio => "mesio",
-        EngineKind::BililiveFlv => "录播姬 FLV",
+        EngineKind::BililiveFlv => "录播姬（内嵌引擎）",
     }
 }
 

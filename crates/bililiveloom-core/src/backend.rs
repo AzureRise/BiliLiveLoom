@@ -5,6 +5,7 @@ use crate::accounts;
 use crate::automation::{apply_event_to_live_store, plan_action, rule_matches, RuleEffect};
 use crate::bili_api::{fetch_room_info, parse_room_reference};
 use crate::biliup;
+use crate::embedded_engine;
 use crate::engine_routing;
 use crate::events::{EventHub, EventSource, LoomEvent, RecordingEvent, SubscriptionId};
 use crate::ffmpeg_recorder::{self, RecordingNameContext};
@@ -47,7 +48,9 @@ struct RecorderRuntime {
 }
 
 struct FfmpegActive {
-    child: Child,
+    /// External FFmpeg/mesio child process, or the in-process embedded
+    /// BililiveRecorder session. FFmpeg/mesio never run in-process.
+    runtime: ActiveRuntime,
     room_id: u32,
     output: PathBuf,
     engine: RecorderEngine,
@@ -70,6 +73,54 @@ struct FfmpegActive {
     /// Absolute output root captured when this attempt started. Events for
     /// this attempt must use it even if the room config changes meanwhile.
     records_root: PathBuf,
+    /// Facts observed from the embedded engine's event callback. `None` for
+    /// external processes.
+    native_report: Option<embedded_engine::NativeReportHandle>,
+    /// A native session that did not finish within the bounded stop window.
+    /// Its files must not be finalized/renamed while it may still write.
+    stop_incomplete: bool,
+}
+
+enum ActiveRuntime {
+    /// FFmpeg or mesio external recorder.
+    Process(Child),
+    /// Embedded BililiveRecorder session (in-process).
+    Embedded(embedded_engine::NativeRecorder),
+    /// Native handle already joined or detached; only metadata remains.
+    Reaped,
+}
+
+fn stop_orphan_runtime(runtime: ActiveRuntime) -> Option<String> {
+    match runtime {
+        ActiveRuntime::Process(mut child) => {
+            crate::process::kill_tree(&mut child);
+            let _ = child.wait();
+            None
+        }
+        ActiveRuntime::Embedded(recorder) => match recorder.join_within(Duration::from_secs(2)) {
+            Ok(error) => error,
+            Err(err) => Some(err),
+        },
+        ActiveRuntime::Reaped => None,
+    }
+}
+
+fn join_embedded_runtime(proc: &mut FfmpegActive, timeout: Duration) -> Option<String> {
+    if !matches!(proc.runtime, ActiveRuntime::Embedded(_)) {
+        return None;
+    }
+    let runtime = std::mem::replace(&mut proc.runtime, ActiveRuntime::Reaped);
+    if let ActiveRuntime::Embedded(recorder) = runtime {
+        match recorder.join_within(timeout) {
+            Ok(error) => error,
+            Err(err) => {
+                proc.stop_incomplete = true;
+                Some(err)
+            }
+        }
+    } else {
+        None
+    }
 }
 
 /// One process attempt routed to an explicit engine. `session_id` is set only
@@ -80,6 +131,8 @@ struct AttemptRoute {
     fallback_reason: Option<String>,
     session_id: Option<String>,
     trigger: recording::AttemptTrigger,
+    /// Stream choice already fetched and validated by fallback preflight.
+    prefetched_choice: Option<ffmpeg_recorder::StreamChoice>,
 }
 
 /// A start failure that can be handed to the fallback policy, or a fatal
@@ -87,6 +140,7 @@ struct AttemptRoute {
 enum StartAttemptError {
     Fallback(engine_routing::FallbackReason),
     Fatal(String),
+    Cancelled,
 }
 
 impl StartAttemptError {
@@ -98,7 +152,119 @@ impl StartAttemptError {
         match self {
             Self::Fallback(reason) => &reason.message,
             Self::Fatal(message) => message,
+            Self::Cancelled => "录制启动已取消",
         }
+    }
+}
+
+/// One in-flight start/fallback preparation for a room. The reservation makes
+/// the room visible to stop/remove/shutdown during blocking live-confirm and
+/// play-info work, before any runtime exists. It also counts toward the
+/// concurrency limit so two concurrent starts cannot both spawn.
+struct StartReservation {
+    token: u64,
+    cancelled: std::sync::Arc<AtomicBool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StartAcquireError {
+    /// The room is recording or another start/fallback preparation is in flight.
+    Busy,
+    /// The active + reserved recording count has reached the configured limit.
+    Concurrency(usize),
+}
+
+/// RAII reservation guard. Dropping it releases the reservation unless the
+/// start was committed into `ffmpeg_active` or explicitly released.
+struct StartGuard {
+    backend: Backend,
+    room_id: u32,
+    token: u64,
+    generation: u64,
+    cancelled: std::sync::Arc<AtomicBool>,
+    finished: bool,
+}
+
+impl StartGuard {
+    /// True when intent changed while preparation was in flight: stop marker,
+    /// shutdown, a new engine generation, room removal, or direct cancellation.
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+            || self.backend.inner.shutting_down.load(Ordering::SeqCst)
+            || self.backend.inner.engine_generation.load(Ordering::SeqCst) != self.generation
+            || lock(&self.backend.inner.ffmpeg_manual_stop).contains_key(&self.room_id)
+            || !lock(&self.backend.inner.ffmpeg_rooms)
+                .iter()
+                .any(|room| room.room_id == self.room_id)
+    }
+
+    fn release(&mut self) {
+        if self.finished {
+            return;
+        }
+        let mut reservations = lock(&self.backend.inner.start_reservations);
+        if reservations
+            .get(&self.room_id)
+            .is_some_and(|reservation| reservation.token == self.token)
+        {
+            reservations.remove(&self.room_id);
+        }
+        self.finished = true;
+    }
+}
+
+impl Drop for StartGuard {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// Test seam that pauses start preparation after the reservation is taken:
+/// either before a play-info fetch or, for a runtime fallback, after the
+/// preferred runtime was removed and before the blocking live confirmation.
+/// It lets tests drive stop/remove/shutdown exactly in those hand-off windows.
+#[cfg(test)]
+struct StartProbe {
+    entered: Mutex<bool>,
+    release: Mutex<bool>,
+    entered_cv: Condvar,
+    release_cv: Condvar,
+}
+
+#[cfg(test)]
+impl StartProbe {
+    fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            entered: Mutex::new(false),
+            release: Mutex::new(false),
+            entered_cv: Condvar::new(),
+            release_cv: Condvar::new(),
+        })
+    }
+
+    fn block(&self) {
+        {
+            let mut entered = lock(&self.entered);
+            *entered = true;
+            self.entered_cv.notify_all();
+        }
+        let mut release = lock(&self.release);
+        while !*release {
+            release = self.release_cv.wait(release).unwrap_or_else(|p| p.into_inner());
+        }
+    }
+
+    fn wait_entered(&self) {
+        let mut entered = lock(&self.entered);
+        while !*entered {
+            entered = self.entered_cv.wait(entered).unwrap_or_else(|p| p.into_inner());
+        }
+    }
+
+    fn release(&self) {
+        let mut release = lock(&self.release);
+        *release = true;
+        self.release_cv.notify_all();
     }
 }
 
@@ -197,6 +363,11 @@ pub(crate) struct Inner {
     /// engine is migrated onto the new entity model.
     recording_store: Mutex<Option<recording::RecordingStore>>,
     ffmpeg_active: Mutex<HashMap<u32, FfmpegActive>>,
+    /// Starts/fallbacks in preparation, before they have an active runtime.
+    start_reservations: Mutex<HashMap<u32, StartReservation>>,
+    next_start_token: AtomicU64,
+    #[cfg(test)]
+    test_start_gate: Mutex<Option<std::sync::Arc<StartProbe>>>,
     ffmpeg_manual_stop: Mutex<HashMap<u32, ()>>,
     ffmpeg_retry_at: Mutex<HashMap<u32, chrono::DateTime<chrono::Utc>>>,
     ffmpeg_tick_lock: Mutex<()>,
@@ -336,7 +507,7 @@ fn managed_engine_label(engine: RecorderEngine) -> &'static str {
     match engine {
         RecorderEngine::Ffmpeg => "FFmpeg",
         RecorderEngine::Mesio => "mesio",
-        RecorderEngine::BililiveFlv => "录播姬 FLV",
+        RecorderEngine::BililiveFlv => "录播姬（内嵌引擎）",
     }
 }
 
@@ -379,32 +550,47 @@ fn managed_engine_log_prefix(engine: RecorderEngine) -> &'static str {
     }
 }
 
-/// Bytes written so far for a managed process. Bililive FLV writes
-/// `{stem}_PARTnnn.flv` files instead of `output` until we finalize it.
+/// Bytes written so far for an active recording. The embedded writer emits
+/// `{stem}_PARTnnn.flv` files instead of `output` until we finalize it; its
+/// progress counter covers bytes that may not yet be visible in the directory
+/// listing, so use the larger value for started/output-size decisions.
 fn active_output_size(proc: &FfmpegActive) -> Option<u64> {
     let direct = fs::metadata(&proc.output).ok().map(|meta| meta.len());
     if direct.unwrap_or(0) > 0 {
         return direct;
     }
     if proc.engine == RecorderEngine::BililiveFlv {
-        let parts = crate::bililive_flv::part_paths(&proc.output);
-        if !parts.is_empty() {
-            let bytes: u64 = parts
-                .iter()
-                .filter_map(|part| fs::metadata(part).ok().map(|meta| meta.len()))
-                .sum();
+        let mut bytes: u64 = embedded_engine::part_paths(&proc.output)
+            .iter()
+            .filter_map(|part| fs::metadata(part).ok().map(|meta| meta.len()))
+            .sum();
+        if let Some(report) = &proc.native_report {
+            bytes = bytes.max(report.total_output_bytes());
+        }
+        if bytes > 0 {
             return Some(bytes);
         }
     }
     direct
 }
 
-fn stop_active_gracefully(procs: &mut [FfmpegActive], wait: Duration) {
+/// Ask every active recorder to stop, wait up to one shared deadline, then
+/// kill/reap external children or join embedded sessions with a bounded extra
+/// grace. Native sessions that miss the grace are detached so shutdown cannot
+/// block the UI indefinitely; their files are left for the next startup's
+/// crash recovery instead of being renamed while they may still be written.
+fn stop_active_gracefully(procs: &mut [FfmpegActive], wait: Duration) -> Vec<String> {
     use std::io::Write as _;
     for proc in procs.iter_mut() {
-        if let Some(stdin) = proc.child.stdin.as_mut() {
-            let _ = stdin.write_all(b"q\n");
-            let _ = stdin.flush();
+        match &mut proc.runtime {
+            ActiveRuntime::Process(child) => {
+                if let Some(stdin) = child.stdin.as_mut() {
+                    let _ = stdin.write_all(b"q\n");
+                    let _ = stdin.flush();
+                }
+            }
+            ActiveRuntime::Embedded(recorder) => recorder.stop(),
+            ActiveRuntime::Reaped => {}
         }
     }
     let started = Instant::now();
@@ -413,20 +599,53 @@ fn stop_active_gracefully(procs: &mut [FfmpegActive], wait: Duration) {
         let mut remaining = 0usize;
         for (i, proc) in procs.iter_mut().enumerate() {
             if !alive[i] { continue; }
-            match proc.child.try_wait() {
-                Ok(Some(_)) => alive[i] = false,
-                _ => remaining += 1,
+            match &mut proc.runtime {
+                ActiveRuntime::Process(child) => {
+                    if matches!(child.try_wait(), Ok(Some(_))) {
+                        alive[i] = false;
+                    } else {
+                        remaining += 1;
+                    }
+                }
+                ActiveRuntime::Embedded(recorder) => {
+                    if recorder.is_finished() {
+                        alive[i] = false;
+                    } else {
+                        remaining += 1;
+                    }
+                }
+                ActiveRuntime::Reaped => alive[i] = false,
             }
         }
         if remaining == 0 || started.elapsed() >= wait { break; }
         thread::sleep(Duration::from_millis(50));
     }
+    let mut errors = Vec::new();
     for (i, proc) in procs.iter_mut().enumerate() {
-        if alive[i] {
-            let _ = proc.child.kill();
-            let _ = proc.child.wait();
+        if !alive[i] { continue; }
+        match &mut proc.runtime {
+            ActiveRuntime::Process(child) => {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            ActiveRuntime::Embedded(_) => {}
+            ActiveRuntime::Reaped => {}
         }
     }
+    // Join every embedded session that reached completion during the shared
+    // wait, and bound the extra grace for stragglers. Do this for rooms that
+    // are still alive too, so a slow native stop cannot block shutdown for
+    // more than the shared deadline plus this bounded join.
+    for proc in procs.iter_mut() {
+        if let Some(err) = join_embedded_runtime(proc, Duration::from_secs(2)) {
+            errors.push(if proc.stop_incomplete {
+                format!("直播间 {} 的{}", proc.room_id, err)
+            } else {
+                format!("内嵌录播姬停止直播间 {} 时报告错误：{err}", proc.room_id)
+            });
+        }
+    }
+    errors
 }
 
 /// Match a WebHook event's room against the configured blacklist. Accepts
@@ -583,6 +802,14 @@ pub fn validate_settings(settings: &Settings) -> Result<(), String> {
     }
     if !(16..=1_048_576).contains(&settings.recorder_segment_size_mb) {
         return Err("录制分段的大小阈值需在 16–1048576 MiB 之间".into());
+    }
+    if settings.recorder_only_audio
+        && settings.recorder_output_format != RecorderOutputFormat::Auto
+    {
+        return Err(
+            "仅录制音频只支持“自动（跟随源容器）”输出，不能同时指定输出容器；请把输出格式改为自动，或关闭仅录制音频"
+                .into(),
+        );
     }
     let start = settings.recorder_handle_time_start.trim();
     let end = settings.recorder_handle_time_end.trim();
@@ -891,6 +1118,10 @@ impl Backend {
             ffmpeg_rooms: Mutex::new(ffmpeg_rooms),
             recording_store: Mutex::new(recording_store),
             ffmpeg_active: Mutex::new(HashMap::new()),
+            start_reservations: Mutex::new(HashMap::new()),
+            next_start_token: AtomicU64::new(1),
+            #[cfg(test)]
+            test_start_gate: Mutex::new(None),
             ffmpeg_manual_stop: Mutex::new(HashMap::new()),
             ffmpeg_retry_at: Mutex::new(HashMap::new()),
             ffmpeg_tick_lock: Mutex::new(()),
@@ -1069,7 +1300,6 @@ impl Backend {
             || next.bili_recorder_wait_ms != previous.bili_recorder_wait_ms
             || next.ffmpeg_path != previous.ffmpeg_path
             || next.mesio_path != previous.mesio_path
-            || next.bililive_flv_path != previous.bililive_flv_path
             || next.recorder_quality != previous.recorder_quality
             || next.recorder_stream_format != previous.recorder_stream_format
             || next.recorder_stream_codec != previous.recorder_stream_codec
@@ -1105,7 +1335,7 @@ impl Backend {
             || next.ffprobe_path != previous.ffprobe_path
             || next.danmaku_factory_path != previous.danmaku_factory_path
             || next.mesio_path != previous.mesio_path
-            || next.bililive_flv_path != previous.bililive_flv_path
+            || next.bililive_engine_dir != previous.bililive_engine_dir
             || next.biliup_path != previous.biliup_path;
         *lock(&self.inner.settings) = next.clone();
         {
@@ -1113,7 +1343,7 @@ impl Backend {
             // it is not the source of truth for active rooms.
             let mut rec = lock(&self.inner.recorder);
             rec.cached.engine = next.recorder_engine;
-            rec.cached.version = format!("多引擎进程录制（默认 {}）", managed_engine_label(next.recorder_engine));
+            rec.cached.version = format!("多引擎录制（默认 {}）", managed_engine_label(next.recorder_engine));
         }
         if next.recorder_engine != previous.recorder_engine || tools_changed {
             // A new fault chain starts after the engine or tool paths change.
@@ -1728,7 +1958,7 @@ impl Backend {
                 let changed = rec.cached.engine != engine;
                 rec.cached.engine = engine;
                 if changed {
-                    rec.cached.version = format!("多引擎进程录制（默认 {}）", managed_engine_label(engine));
+            rec.cached.version = format!("多引擎录制（默认 {}）", managed_engine_label(engine));
                 }
                 changed
             };
@@ -1825,10 +2055,11 @@ impl Backend {
         let _ = self.inner.clone().ingest_webhook("/webhook/internal-ffmpeg", payload);
     }
 
-    /// At Bililive FLV engine start, rename leftover `_PARTnnn` files from a
-    /// crashed previous session so they are not hidden behind the fork's part
-    /// suffix. Checks the global and every room's effective records directory.
-    fn recover_bililive_flv_parts(&self, settings: &Settings) {
+    /// Before the embedded engine starts rooms, rename leftover `_PARTnnn`
+    /// files from a crashed previous session so they are not hidden behind the
+    /// writer's part suffix. Checks the global and every room's effective
+    /// records directory.
+    fn recover_embedded_parts(&self, settings: &Settings) {
         let mut roots = vec![PathBuf::from(&settings.records_dir)];
         for room in lock(&self.inner.ffmpeg_rooms).clone() {
             if let Ok(config) = recording::EffectiveConfig::resolve(
@@ -1840,16 +2071,16 @@ impl Backend {
         }
         roots.sort();
         roots.dedup();
-        let mut report = crate::bililive_flv::RecoveryReport::default();
+        let mut report = embedded_engine::RecoveryReport::default();
         for root in roots {
-            let part = crate::bililive_flv::recover_leftover_parts(&root);
+            let part = embedded_engine::recover_leftover_parts(&root);
             report.finalized.extend(part.finalized);
             report.failures.extend(part.failures);
             report.truncated |= part.truncated;
         }
         if !report.finalized.is_empty() {
             self.inner.push_notification(
-                "已恢复录播姬 FLV 分段文件",
+                "已恢复内嵌录播姬遗留分段文件",
                 &format!(
                     "启动前检查发现并改名保留了 {} 个上次异常退出遗留的分段文件；它们未关联到录制尝试。",
                     report.finalized.len()
@@ -1859,10 +2090,10 @@ impl Backend {
             self.inner.bump();
         }
         if report.truncated {
-            self.inner.note_error("录播姬 FLV 遗留分段扫描达到目录上限，部分目录未检查；可在录制目录中手动查找 _PART 文件".into());
+            self.inner.note_error("内嵌录播姬遗留分段扫描达到目录上限，部分目录未检查；可在录制目录中手动查找 _PART 文件".into());
         }
         if !report.failures.is_empty() {
-            self.inner.note_error(format!("恢复录播姬 FLV 遗留分段失败：{}", report.failures.join("；")));
+            self.inner.note_error(format!("恢复内嵌录播姬遗留分段失败：{}", report.failures.join("；")));
         }
     }
 
@@ -1919,22 +2150,38 @@ impl Backend {
         Ok(())
     }
 
-    /// The fork writes `_PARTnnn.flv` files; rename them to the intended
-    /// output path when the process ends or is stopped, before the domain
-    /// store records the final size/path.
-    fn finalize_bililive_flv_parts(&self, proc: &FfmpegActive) {
-        if proc.engine != RecorderEngine::BililiveFlv {
+    /// The embedded writer emits `_PARTnnn.flv` files; rename the valid ones to
+    /// the intended output path when the session ends or is stopped, before the
+    /// domain store records the final size/path. `PartClosed.hasMedia` decides
+    /// which parts are media; empty parts never become media rows or WebHook
+    /// events. If the native thread could not be joined within the stop grace,
+    /// leave its files untouched for next-start recovery.
+    fn finalize_embedded_parts(&self, proc: &FfmpegActive) {
+        if proc.engine != RecorderEngine::BililiveFlv || proc.stop_incomplete {
             return;
         }
-        match crate::bililive_flv::finalize_parts(&proc.output) {
-            Ok(targets) if targets.len() > 1 => {
+        let closed = proc
+            .native_report
+            .as_ref()
+            .map(|report| report.snapshot().closed_parts)
+            .unwrap_or_default();
+        match embedded_engine::finalize_parts(&proc.output, &closed) {
+            Ok(result) => {
+                for warning in result.warnings {
+                    self.inner
+                        .note_error(format!("内嵌录播姬分段文件处理警告：{warning}"));
+                }
+                let targets = result.targets;
+                if targets.len() <= 1 {
+                    return;
+                }
                 let extras = &targets[1..];
                 if let Err(err) = self.recording_register_extra_parts(proc, extras) {
-                    self.inner.note_error(format!("登记录播姬 FLV 额外分段失败：{err}"));
+                    self.inner.note_error(format!("登记内嵌录播姬额外分段失败：{err}"));
                 }
                 let extra_names = extras.iter().map(|path| path.to_string_lossy().into_owned()).collect::<Vec<_>>().join("、");
                 self.inner.push_notification(
-                    "录播姬 FLV 多分段",
+                    "内嵌录播姬多分段",
                     &format!(
                         "本次会话产生了 {} 个分段文件，已全部保留并登记为同一尝试的媒体文件；其余：{extra_names}",
                         targets.len()
@@ -1960,8 +2207,9 @@ impl Backend {
                     }
                 }
             }
-            Ok(_) => {}
-            Err(err) => self.inner.note_error(format!("录播姬 FLV 分段文件收尾失败：{err}")),
+            Err(err) => self
+                .inner
+                .note_error(format!("内嵌录播姬分段文件收尾失败：{err}")),
         }
     }
 
@@ -1974,7 +2222,7 @@ impl Backend {
         proc: &FfmpegActive,
         output_bytes: u64,
         exit_success: bool,
-    ) -> Option<engine_routing::FallbackReason> {
+    ) -> Option<(engine_routing::FallbackReason, StartGuard)> {
         if proc.engine != proc.requested_engine
             || proc.fallback_reason.is_some()
             || proc.requested_engine == RecorderEngine::Ffmpeg
@@ -1994,10 +2242,21 @@ impl Backend {
         if !self.auto_fallback_allowed(&effective, proc.room_id, proc.trigger) {
             return None;
         }
-        // The finished process is already removed from the active map, so this
-        // checks whether its slot can be reused without exceeding the cap.
-        let max_concurrent = resolve_recorder_timing(&settings).max_concurrent.max(1) as usize;
-        if lock(&self.inner.ffmpeg_active).len() >= max_concurrent {
+        // Reserve the room's slot before the blocking live confirmation and
+        // subsequent play-info fetch. Stop/remove/shutdown can now see this
+        // fallback preparation and cancel it; the reservation also counts
+        // toward concurrency.
+        let guard = self.begin_start(proc.room_id).ok()?;
+        #[cfg(test)]
+        {
+            // Drop the lock guard before blocking in the test seam; otherwise
+            // the test could not clear the gate while the reaper is paused.
+            let gate = { lock(&self.inner.test_start_gate).clone() };
+            if let Some(gate) = gate {
+                gate.block();
+            }
+        }
+        if guard.is_cancelled() {
             return None;
         }
         let live = self.confirm_room_live_for_fallback(proc.room_id);
@@ -2011,45 +2270,105 @@ impl Backend {
             self.inner.shutting_down.load(Ordering::SeqCst),
             self.session_has_fallback(&proc.session_id),
         )?;
+        if guard.is_cancelled() {
+            return None;
+        }
         // Atomically consume the per-session allowance; concurrent reaps or a
         // second finalizer must not launch two fallback processes.
         if !lock(&self.inner.fallback_session).consume(proc.session_id.clone()) {
             return None;
         }
-        Some(reason)
+        Some((reason, guard))
     }
 
     fn ffmpeg_reap_finished(&self) -> usize {
-        let mut finished: Vec<(u32, FfmpegActive, bool)> = Vec::new();
-        let mut failed: Vec<(u32, RecorderEngine)> = Vec::new();
+        // (room id, active recording, normal completion, runtime error detail)
+        let mut finished: Vec<(u32, FfmpegActive, bool, Option<String>)> = Vec::new();
+        let mut failed: Vec<(u32, RecorderEngine, Option<String>)> = Vec::new();
         {
             let mut active = lock(&self.inner.ffmpeg_active);
             let ids: Vec<u32> = active.keys().copied().collect();
             for id in ids {
-                let status = match active.get_mut(&id) {
-                    Some(item) => (item.child.try_wait(), item.engine),
-                    None => continue,
+                let Some(item) = active.get_mut(&id) else { continue };
+                let engine = item.engine;
+                enum Exit {
+                    Done(bool, Option<String>),
+                    Running,
+                    Error(String),
+                }
+                let exit = match &mut item.runtime {
+                    ActiveRuntime::Process(child) => match child.try_wait() {
+                        Ok(Some(status)) => Exit::Done(status.success(), None),
+                        Ok(None) => Exit::Running,
+                        Err(err) => Exit::Error(format!("等待录制进程失败：{err}")),
+                    },
+                    ActiveRuntime::Embedded(recorder) if recorder.is_finished() => {
+                        let error = recorder.error();
+                        let success = embedded_engine::session_succeeded(
+                            error.as_deref(),
+                            recorder.end_reason().as_deref(),
+                        );
+                        Exit::Done(success, error)
+                    }
+                    ActiveRuntime::Embedded(_) => Exit::Running,
+                    ActiveRuntime::Reaped => Exit::Done(false, Some("录制运行时已被回收".into())),
                 };
-                match status.0 {
-                    Ok(Some(status)) => {
+                match exit {
+                    Exit::Done(success, error) => {
                         if let Some(proc) = active.remove(&id) {
-                            finished.push((id, proc, status.success()));
+                            finished.push((id, proc, success, error));
                         }
                     }
-                    Ok(None) => {}
-                    Err(_) => { failed.push((id, status.1)); }
+                    Exit::Running => {}
+                    Exit::Error(err) => failed.push((id, engine, Some(err))),
                 }
             }
         }
         let count = finished.len();
         let mut retry_ids: Vec<(u32, FfmpegActive)> = Vec::new();
         let mut closed_ids = Vec::new();
-        for (id, proc, success) in finished {
-            self.finalize_bililive_flv_parts(&proc);
+        for (id, mut proc, mut success, mut runtime_error) in finished {
+            // A finished native worker still owns its thread and release path;
+            // join it before finalizing files or emitting closed events.
+            if let Some(join_error) = join_embedded_runtime(&mut proc, Duration::from_secs(2)) {
+                success = false;
+                if proc.stop_incomplete {
+                    runtime_error.get_or_insert(join_error.clone());
+                    // The files may still be written by the detached worker;
+                    // end the attempt/session without renaming or fallback.
+                    self.recording_finish_ffmpeg_attempt(&proc, false, true);
+                    lock(&self.inner.recorder).cached.error = Some(format!(
+                        "内嵌录播姬未能及时结束：直播间 {id}：{join_error}"
+                    ));
+                    continue;
+                }
+                runtime_error.get_or_insert(join_error);
+            }
+            self.finalize_embedded_parts(&proc);
             let duration = (now() - proc.started_at).num_milliseconds().max(0) as f64 / 1000.0;
             let size = fs::metadata(&proc.output).ok().map(|m| m.len());
             let bytes = size.unwrap_or(0);
-            if let Some(reason) = self.runtime_fallback_reason_for(&proc, bytes, success) {
+            if let Some((reason, mut guard)) =
+                self.runtime_fallback_reason_for(&proc, bytes, success)
+            {
+                // Stop/remove/shutdown may have won the race during the live
+                // confirm or after the allowance was marked; in that case the
+                // preferred attempt ends normally and no fallback starts.
+                if guard.is_cancelled() {
+                    self.recording_finish_ffmpeg_attempt(&proc, false, true);
+                    if bytes > 0 {
+                        self.ffmpeg_emit_event(
+                            id,
+                            "recording.output.closed",
+                            &proc.session_id,
+                            &proc.records_root,
+                            Some(&proc.output),
+                            Some(duration),
+                            size,
+                        );
+                    }
+                    continue;
+                }
                 // Keep the preferred attempt in history and the LiveSession open
                 // for the fallback attempt. A valid output file is still
                 // announced once via its normal closed event.
@@ -2095,12 +2414,16 @@ impl Backend {
                     &settings,
                     &effective,
                     proc.http_fallback,
+                    &mut guard,
+                    None,
                 ) {
-                    lock(&self.inner.recorder).cached.error = Some(format!(
-                        "{} 回退到 FFmpeg 失败：直播间 {id}：{err}（原因：{}）",
-                        managed_engine_label(proc.engine),
-                        reason.text()
-                    ));
+                    if err != "录制启动已取消" {
+                        lock(&self.inner.recorder).cached.error = Some(format!(
+                            "{} 回退到 FFmpeg 失败：直播间 {id}：{err}（原因：{}）",
+                            managed_engine_label(proc.engine),
+                            reason.text()
+                        ));
+                    }
                 }
                 continue;
             }
@@ -2117,10 +2440,22 @@ impl Backend {
                 }
             }
             if !success {
-                failed.push((id, proc.engine));
+                failed.push((id, proc.engine, runtime_error.clone()));
             }
             if bytes == 0 {
-                lock(&self.inner.recorder).cached.error = Some(format!("{engine_label} 未能录制出有效文件：直播间 {id}（详见 logs/{log_prefix}-{id}.log）"));
+                let detail = runtime_error
+                    .as_deref()
+                    .filter(|detail| !detail.trim().is_empty())
+                    .map(|detail| format!("：{detail}"))
+                    .unwrap_or_default();
+                let log_hint = if proc.engine == RecorderEngine::BililiveFlv {
+                    String::new()
+                } else {
+                    format!("（详见 logs/{log_prefix}-{id}.log）")
+                };
+                lock(&self.inner.recorder).cached.error = Some(format!(
+                    "{engine_label} 未能录制出有效文件：直播间 {id}{log_hint}{detail}"
+                ));
                 continue;
             }
             closed_ids.push(id);
@@ -2143,8 +2478,20 @@ impl Backend {
                 fallback_reason: proc.fallback_reason.clone(),
                 session_id: None,
                 trigger: recording::AttemptTrigger::Fallback,
+                prefetched_choice: None,
             };
-            if let Err(err) = self.start_engine_process(id, &settings, &effective, &route, true) {
+            let mut guard = match self.begin_start(id) {
+                Ok(guard) => guard,
+                Err(_) => {
+                    lock(&self.inner.recorder).cached.error = Some(format!(
+                        "HTTPS 直播流失败，HTTP 回退也未成功：直播间 {id}：录制正在启动或已达并发上限"
+                    ));
+                    continue;
+                }
+            };
+            if let Err(err) =
+                self.start_engine_attempt(id, &settings, &effective, &route, true, &mut guard)
+            {
                 lock(&self.inner.recorder).cached.error = Some(format!(
                     "HTTPS 直播流失败，HTTP 回退也未成功：直播间 {id}：{}",
                     err.message()
@@ -2183,10 +2530,15 @@ impl Backend {
         if !failed.is_empty() {
             let labels = failed
                 .iter()
-                .map(|(id, engine)| format!("{id}（{}）", managed_engine_label(*engine)))
+                .map(|(id, engine, detail)| match detail {
+                    Some(detail) if !detail.trim().is_empty() => {
+                        format!("{id}（{}：{detail}）", managed_engine_label(*engine))
+                    }
+                    _ => format!("{id}（{}）", managed_engine_label(*engine)),
+                })
                 .collect::<Vec<_>>()
                 .join(", ");
-            lock(&self.inner.recorder).cached.error = Some(format!("录制进程退出异常：直播间 {labels}"));
+            lock(&self.inner.recorder).cached.error = Some(format!("录制引擎退出异常：直播间 {labels}"));
         }
         count
     }
@@ -2199,7 +2551,16 @@ impl Backend {
             let mut active = lock(&self.inner.ffmpeg_active);
             let mut ready: Vec<(u32, String, std::path::PathBuf, String, std::path::PathBuf)> = Vec::new();
             for (id, proc) in active.iter_mut() {
-                if !proc.started_emitted && active_output_size(proc).unwrap_or(0) > 0 {
+                let started_now = match &proc.runtime {
+                    ActiveRuntime::Embedded(_) => {
+                        proc.native_report
+                            .as_ref()
+                            .is_some_and(|report| report.started())
+                            || active_output_size(proc).unwrap_or(0) > 0
+                    }
+                    _ => active_output_size(proc).unwrap_or(0) > 0,
+                };
+                if !proc.started_emitted && started_now {
                     proc.started_emitted = true;
                     ready.push((*id, proc.session_id.clone(), proc.output.clone(), proc.media_id.clone(), proc.records_root.clone()));
                 }
@@ -2278,7 +2639,17 @@ impl Backend {
         let transitions = live_start_transitions(&previous, &cache);
         if settings.notify_live_start && !transitions.is_empty() { self.notify_live_start(&transitions, &settings); }
         let max_concurrent = timing.max_concurrent.max(1) as usize;
-        let mut active_count = lock(&self.inner.ffmpeg_active).len();
+        let mut active_count = {
+            let active = {
+                let active = lock(&self.inner.ffmpeg_active);
+                active.len()
+            };
+            let reserved = {
+                let reservations = lock(&self.inner.start_reservations);
+                reservations.len()
+            };
+            active + reserved
+        };
         let mut start_errors = Vec::new();
         // Independent danmaku is reconciled per room (FFmpeg rooms only),
         // independent of which engine is the global default.
@@ -2291,7 +2662,11 @@ impl Backend {
                 continue;
             }
             if lock(&self.inner.ffmpeg_manual_stop).contains_key(&room.room_id) { continue; }
-            if lock(&self.inner.ffmpeg_active).contains_key(&room.room_id) { continue; }
+            if lock(&self.inner.ffmpeg_active).contains_key(&room.room_id)
+                || self.start_in_flight(room.room_id)
+            {
+                continue;
+            }
             if active_count >= max_concurrent { start_errors.push(format!("{}：已达到并发录制上限 {max_concurrent}", room.room_id)); continue; }
             let effective = match recording::EffectiveConfig::resolve(
                 &settings,
@@ -2337,7 +2712,7 @@ impl Backend {
                 let mut msg = parts.join(" | ");
                 if msg.chars().count() > 500 { msg = msg.chars().take(500).collect(); }
                 rec.cached.error = Some(msg);
-            } else if rec.cached.error.as_deref().is_some_and(|e| e.starts_with("启动录制失败") || e.starts_with("刷新直播间失败") || e.contains("录制进程退出异常")) {
+            } else if rec.cached.error.as_deref().is_some_and(|e| e.starts_with("启动录制失败") || e.starts_with("刷新直播间失败") || e.contains("录制引擎退出异常")) {
                 rec.cached.error = None;
             }
         }
@@ -2360,29 +2735,180 @@ impl Backend {
         self.start_room_attempt(room_id, trigger, http_fallback)
     }
 
+    /// Reserve the room's recording slot before any blocking start/fallback
+    /// preparation. Stop/remove/shutdown can cancel this reservation and the
+    /// final commit revalidates under the same lock.
+    fn begin_start(&self, room_id: u32) -> Result<StartGuard, StartAcquireError> {
+        let max_concurrent = {
+            let settings = lock(&self.inner.settings).clone();
+            resolve_recorder_timing(&settings).max_concurrent.max(1) as usize
+        };
+        let mut reservations = lock(&self.inner.start_reservations);
+        let active = lock(&self.inner.ffmpeg_active);
+        if active.contains_key(&room_id) || reservations.contains_key(&room_id) {
+            return Err(StartAcquireError::Busy);
+        }
+        if active.len() + reservations.len() >= max_concurrent {
+            return Err(StartAcquireError::Concurrency(max_concurrent));
+        }
+        let token = self.inner.next_start_token.fetch_add(1, Ordering::SeqCst);
+        let generation = self.inner.engine_generation.load(Ordering::SeqCst);
+        let cancelled = std::sync::Arc::new(AtomicBool::new(false));
+        reservations.insert(
+            room_id,
+            StartReservation {
+                token,
+                cancelled: cancelled.clone(),
+            },
+        );
+        Ok(StartGuard {
+            backend: self.clone(),
+            room_id,
+            token,
+            generation,
+            cancelled,
+            finished: false,
+        })
+    }
+
+    /// Cancel an in-flight start/fallback preparation for `room_id`. Returns
+    /// true when a reservation was present.
+    fn cancel_start(&self, room_id: u32) -> bool {
+        let reservations = lock(&self.inner.start_reservations);
+        if let Some(reservation) = reservations.get(&room_id) {
+            reservation.cancelled.store(true, Ordering::SeqCst);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn cancel_all_starts(&self) {
+        let reservations = lock(&self.inner.start_reservations);
+        for reservation in reservations.values() {
+            reservation.cancelled.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn start_in_flight(&self, room_id: u32) -> bool {
+        lock(&self.inner.start_reservations).contains_key(&room_id)
+    }
+
+    fn start_concurrency_exceeded(&self, settings: &Settings) -> bool {
+        let max = resolve_recorder_timing(settings).max_concurrent.max(1) as usize;
+        let reserved = {
+            let reservations = lock(&self.inner.start_reservations);
+            reservations.len()
+        };
+        let active = {
+            let active = lock(&self.inner.ffmpeg_active);
+            active.len()
+        };
+        active + reserved > max
+    }
+
+    /// Atomically verify a finished preparation and promote its runtime to the
+    /// active map. If intent changed while preparing (stop, remove, shutdown,
+    /// generation change, duplicate/concurrency loss), the freshly created
+    /// runtime is stopped, any finalizable parts are handled, and the domain
+    /// attempt is closed instead of being left untracked.
+    fn commit_start(&self, guard: &mut StartGuard, active: FfmpegActive) -> Result<(), String> {
+        let room_id = active.room_id;
+        let mut reservations = lock(&self.inner.start_reservations);
+        let token_matches = reservations
+            .get(&room_id)
+            .is_some_and(|reservation| reservation.token == guard.token);
+        let cancelled = guard.cancelled.load(Ordering::SeqCst)
+            || self.inner.shutting_down.load(Ordering::SeqCst)
+            || self.inner.engine_generation.load(Ordering::SeqCst) != guard.generation
+            || lock(&self.inner.ffmpeg_manual_stop).contains_key(&room_id)
+            || !lock(&self.inner.ffmpeg_rooms)
+                .iter()
+                .any(|room| room.room_id == room_id)
+            || !token_matches;
+        let mut active_map = lock(&self.inner.ffmpeg_active);
+        let duplicate = active_map.contains_key(&room_id);
+        if cancelled || duplicate {
+            drop(active_map);
+            drop(reservations);
+            let mut active = active;
+            let runtime = std::mem::replace(&mut active.runtime, ActiveRuntime::Reaped);
+            let stop_error = stop_orphan_runtime(runtime);
+            if let Some(err) = stop_error {
+                active.stop_incomplete = true;
+                self.inner.note_error(format!(
+                    "取消录制启动时停止运行时失败：直播间 {room_id}：{err}"
+                ));
+            }
+            self.finalize_embedded_parts(&active);
+            let user_stopped = lock(&self.inner.ffmpeg_manual_stop).contains_key(&room_id);
+            self.recording_finish_ffmpeg_attempt(&active, user_stopped, true);
+            guard.release();
+            return Err(if duplicate {
+                "直播间已有活动录制，重复启动已取消".to_string()
+            } else {
+                "录制启动已取消".to_string()
+            });
+        }
+        reservations.remove(&room_id);
+        guard.finished = true;
+        active_map.insert(room_id, active);
+        drop(active_map);
+        drop(reservations);
+        self.ffmpeg_update_cached();
+        self.inner.bump();
+        Ok(())
+    }
+
     fn start_room_attempt(
         &self,
         room_id: u32,
         trigger: recording::AttemptTrigger,
         http_fallback: bool,
     ) -> Result<(), String> {
-        if lock(&self.inner.ffmpeg_active).contains_key(&room_id) { return Ok(()); }
-        let settings = lock(&self.inner.settings).clone();
-        let effective = self.room_effective_config(&settings, room_id)?;
-        let preferred = effective.engine.value;
         if !http_fallback {
             lock(&self.inner.ffmpeg_manual_stop).remove(&room_id);
         }
+        let mut guard = match self.begin_start(room_id) {
+            Ok(guard) => guard,
+            // Idempotent: an active recording or another start/fallback
+            // preparation already owns this room.
+            Err(StartAcquireError::Busy) => return Ok(()),
+            Err(StartAcquireError::Concurrency(limit)) => {
+                return Err(format!("已达到并发录制上限 {limit}"));
+            }
+        };
+        let settings = lock(&self.inner.settings).clone();
+        let effective = self.room_effective_config(&settings, room_id)?;
+        let preferred = effective.engine.value;
         let route = AttemptRoute {
             engine: preferred,
             requested_engine: preferred,
             fallback_reason: None,
             session_id: None,
             trigger,
+            prefetched_choice: None,
         };
-        match self.start_engine_process(room_id, &settings, &effective, &route, http_fallback) {
+        match self.start_engine_attempt(room_id, &settings, &effective, &route, http_fallback, &mut guard) {
             Ok(()) => Ok(()),
-            Err(StartAttemptError::Fatal(message)) => Err(message),
+            Err(StartAttemptError::Fatal(message)) => {
+                if preferred == RecorderEngine::Ffmpeg {
+                    // A provider/argument failure after stream selection (for
+                    // example AV1 -> MPEG-TS) has no process row yet; record
+                    // durable failed-start evidence instead of only a toast.
+                    self.recording_record_failed_attempt(
+                        room_id,
+                        None,
+                        RecorderEngine::Ffmpeg,
+                        RecorderEngine::Ffmpeg,
+                        trigger,
+                        None,
+                        &message,
+                    );
+                }
+                Err(message)
+            }
+            Err(StartAttemptError::Cancelled) => Err("录制启动已取消".into()),
             Err(StartAttemptError::Fallback(reason)) => {
                 if preferred == RecorderEngine::Ffmpeg {
                     return Err(reason.text());
@@ -2396,6 +2922,27 @@ impl Backend {
                 if !self.confirm_room_live_for_fallback(room_id) {
                     return Err(format!("{}（直播间未在直播，未执行 FFmpeg 回退）", reason.message));
                 }
+                // AV1 cannot be muxed into MPEG-TS. Fetch and validate that
+                // fallback target *before* consuming the one-shot allowance, so
+                // an unservable request fails plainly instead of burning the
+                // fallback on FFmpeg argument rejection. Other containers are
+                // preflighted by their runtime argument builder as before.
+                let mut prefetched = None;
+                if effective.output_format.value == RecorderOutputFormat::Ts {
+                    if let Ok(choice) = self.fetch_choice_for_start(room_id, &effective) {
+                        if let Err(err) = ffmpeg_recorder::validate_record_request(
+                            &choice,
+                            effective.only_audio.value,
+                            effective.output_format.value,
+                        ) {
+                            return Err(format!(
+                                "{}；FFmpeg 无法处理该请求，未使用本次 FFmpeg 回退：{err}",
+                                reason.text()
+                            ));
+                        }
+                        prefetched = Some(choice);
+                    }
+                }
                 let key = format!("room:{room_id}");
                 if !lock(&self.inner.fallback_pre_start).consume(key) {
                     return Err(format!("{}（该直播间当前故障链已使用过一次 FFmpeg 回退）", reason.message));
@@ -2408,8 +2955,11 @@ impl Backend {
                     &settings,
                     &effective,
                     http_fallback,
+                    &mut guard,
+                    prefetched,
                 ) {
                     Ok(()) => Ok(()),
+                    Err(err) if err == "录制启动已取消" => Err(err),
                     Err(err) => Err(format!("{}；FFmpeg 回退也失败：{err}", reason.text())),
                 }
             }
@@ -2428,6 +2978,8 @@ impl Backend {
         settings: &Settings,
         effective: &recording::EffectiveConfig,
         http_fallback: bool,
+        guard: &mut StartGuard,
+        prefetched_choice: Option<ffmpeg_recorder::StreamChoice>,
     ) -> Result<(), String> {
         let route = AttemptRoute {
             engine: RecorderEngine::Ffmpeg,
@@ -2435,9 +2987,19 @@ impl Backend {
             fallback_reason: Some(reason.to_string()),
             session_id: session_id.map(str::to_string),
             trigger: recording::AttemptTrigger::Fallback,
+            prefetched_choice,
         };
-        match self.start_engine_process(room_id, settings, effective, &route, http_fallback) {
+        match self.start_engine_attempt(room_id, settings, effective, &route, http_fallback, guard) {
             Ok(()) => Ok(()),
+            Err(StartAttemptError::Cancelled) => {
+                // The preferred attempt was already closed with the session
+                // left open for this fallback. A stop/remove/shutdown that
+                // cancels the fallback must not leave that session open.
+                if let Some(existing) = session_id {
+                    self.recording_end_open_session(room_id, existing);
+                }
+                Err("录制启动已取消".into())
+            }
             Err(err) => {
                 let message = err.message().to_string();
                 self.recording_record_failed_attempt(
@@ -2454,55 +3016,25 @@ impl Backend {
         }
     }
 
-    /// Spawn exactly one engine process for `route.engine`. All engine-specific
-    /// checks (capabilities, binary, downloader support, selected source,
-    /// argv, log prefix, naming) use this explicit engine, never the global
-    /// default.
-    fn start_engine_process(
+    /// Start exactly one engine for `route.engine`: an external FFmpeg/mesio
+    /// child process, or the in-process embedded BililiveRecorder session. All
+    /// engine-specific checks (capabilities, assets/binaries, selected source,
+    /// arguments, naming) use this explicit engine, never the global default.
+    fn fetch_choice_for_start(
         &self,
         room_id: u32,
-        settings: &Settings,
         effective: &recording::EffectiveConfig,
-        route: &AttemptRoute,
-        http_fallback: bool,
-    ) -> Result<(), StartAttemptError> {
-        let engine = route.engine;
-        let engine_label = managed_engine_label(engine);
-        let is_mesio = engine == RecorderEngine::Mesio;
-        if lock(&self.inner.ffmpeg_active).contains_key(&room_id) { return Ok(()); }
-        if let Some(reason) =
-            engine_routing::capability_reason(engine, effective.output_format.value, effective.only_audio.value)
+    ) -> Result<ffmpeg_recorder::StreamChoice, StartAttemptError> {
+        #[cfg(test)]
         {
-            return Err(StartAttemptError::Fallback(reason));
-        }
-        let resolved = tools::resolve(settings);
-        let binary = match engine {
-            RecorderEngine::Mesio => resolved.mesio(),
-            RecorderEngine::BililiveFlv => resolved.bililive_flv(),
-            RecorderEngine::Ffmpeg => resolved.ffmpeg(),
-        }
-        .map_err(|err| StartAttemptError::fallback("missing_tool", err.clone()))?;
-        if engine == RecorderEngine::BililiveFlv {
-            match crate::bililive_flv::supports_downloader(binary) {
-                Ok(true) => {}
-                Ok(false) => {
-                    return Err(StartAttemptError::fallback(
-                        "unsupported_tool",
-                        "所配置的录播姬 CLI 不支持 downloader 命令；请使用 renmu123 fork 的 FLV CLI，而不是官方 v2 构建",
-                    ));
-                }
-                Err(err) => {
-                    return Err(StartAttemptError::fallback(
-                        "unsupported_tool",
-                        format!("无法探测录播姬 FLV CLI 的 downloader 命令：{err}"),
-                    ));
-                }
+            let gate = { lock(&self.inner.test_start_gate).clone() };
+            if let Some(gate) = gate {
+                gate.block();
             }
         }
-        let info = lock(&self.inner.room_cache).get(&room_id).cloned().unwrap_or_default();
-        let managed = lock(&self.inner.ffmpeg_rooms).iter().find(|r| r.room_id == room_id).cloned().unwrap_or(FfmpegManagedRoom { room_id, auto_record: false, name: info.uname.clone(), title: info.title.clone() });
         let retries = effective.quality_retry.value.min(10);
-        let mut choice_result: Result<ffmpeg_recorder::StreamChoice, String> = Err("未尝试获取直播流".into());
+        let mut choice_result: Result<ffmpeg_recorder::StreamChoice, String> =
+            Err("未尝试获取直播流".into());
         for attempt in 0..=retries {
             choice_result = self
                 .fetch_play_info_for_start(room_id, effective.quality.value)
@@ -2514,10 +3046,87 @@ impl Backend {
                         effective.stream_codec.value,
                     )
                 });
-            if choice_result.is_ok() { break; }
-            if attempt < retries { thread::sleep(Duration::from_millis(effective.wait_ms.value.clamp(100, 5000))); }
+            if choice_result.is_ok() {
+                break;
+            }
+            if attempt < retries {
+                thread::sleep(Duration::from_millis(
+                    effective.wait_ms.value.clamp(100, 5000),
+                ));
+            }
         }
-        let mut choice = choice_result.map_err(|err| StartAttemptError::fallback("stream_unavailable", err))?;
+        choice_result.map_err(|err| StartAttemptError::fallback("stream_unavailable", err))
+    }
+
+    fn start_engine_attempt(
+        &self,
+        room_id: u32,
+        settings: &Settings,
+        effective: &recording::EffectiveConfig,
+        route: &AttemptRoute,
+        http_fallback: bool,
+        guard: &mut StartGuard,
+    ) -> Result<(), StartAttemptError> {
+        let engine = route.engine;
+        let engine_label = managed_engine_label(engine);
+        let is_mesio = engine == RecorderEngine::Mesio;
+        let is_embedded = engine == RecorderEngine::BililiveFlv;
+        if guard.is_cancelled() {
+            return Err(StartAttemptError::Cancelled);
+        }
+        if self.start_concurrency_exceeded(settings) {
+            return Err(StartAttemptError::Fatal("已达到并发录制上限".into()));
+        }
+        if let Some(reason) =
+            engine_routing::capability_reason(engine, effective.output_format.value, effective.only_audio.value)
+        {
+            return Err(StartAttemptError::Fallback(reason));
+        }
+        if route.session_id.is_some() && engine != RecorderEngine::Ffmpeg {
+            return Err(StartAttemptError::Fatal(
+                "只有 FFmpeg 可以接续同一录制会话进行回退".into(),
+            ));
+        }
+        // Load the embedded engine before any network work. A missing asset or
+        // loader/ABI failure is a fallback reason for this room; it must never
+        // make the shared supervisor fail.
+        let embedded_engine = if is_embedded {
+            let assets = embedded_engine::resolve(settings)
+                .map_err(|err| StartAttemptError::fallback("engine_unavailable", err))?;
+            Some(
+                embedded_engine::EmbeddedEngine::load(&assets).map_err(|err| {
+                    StartAttemptError::fallback(
+                        "engine_load_failed",
+                        format!(
+                            "无法加载内嵌录播姬引擎（{}，{}）：{err}",
+                            assets.engine_dir.display(),
+                            assets.layout.label()
+                        ),
+                    )
+                })?,
+            )
+        } else {
+            None
+        };
+        let resolved = tools::resolve(settings);
+        let binary = if is_embedded {
+            None
+        } else {
+            let path = match engine {
+                RecorderEngine::Mesio => resolved.mesio(),
+                RecorderEngine::Ffmpeg => resolved.ffmpeg(),
+                RecorderEngine::BililiveFlv => unreachable!("embedded branch handled above"),
+            }
+            .map_err(|err| StartAttemptError::fallback("missing_tool", err.clone()))?;
+            Some(path.to_path_buf())
+        };
+
+        let info = lock(&self.inner.room_cache).get(&room_id).cloned().unwrap_or_default();
+        let managed = lock(&self.inner.ffmpeg_rooms).iter().find(|r| r.room_id == room_id).cloned().unwrap_or(FfmpegManagedRoom { room_id, auto_record: false, name: info.uname.clone(), title: info.title.clone() });
+        let mut choice = match route.prefetched_choice.clone() {
+            Some(choice) => choice,
+            None => self.fetch_choice_for_start(room_id, effective)?,
+        };
         if let Some(reason) = engine_routing::source_reason(
             engine,
             effective.output_format.value,
@@ -2549,38 +3158,14 @@ impl Backend {
         // mirror that now so the stored media path is the file it will open.
         let output = if is_mesio {
             crate::mesio::unique_final_output_path(&candidate)
-        } else if engine == RecorderEngine::BililiveFlv {
-            crate::bililive_flv::unique_output_path(&candidate)
+        } else if is_embedded {
+            embedded_engine::unique_output_path(&candidate)
         } else {
             crate::fsutil::unique_path(&candidate)
         };
         if let Some(parent) = output.parent() {
             ensure_dir(parent).map_err(|err| StartAttemptError::Fatal(format!("无法创建录制子目录：{err}")))?;
         }
-        let args = match engine {
-            RecorderEngine::Mesio => crate::mesio::record_args(&choice, &output),
-            RecorderEngine::BililiveFlv => crate::bililive_flv::record_args(&choice, &output),
-            RecorderEngine::Ffmpeg => ffmpeg_recorder::build_record_args_for_output(
-                &choice,
-                &output,
-                effective.only_audio.value,
-                effective.output_format.value,
-                None,
-            )
-            .map_err(StartAttemptError::Fatal)?,
-        };
-        let log_dir = self.inner.data_dir.join("logs");
-        let _ = fs::create_dir_all(&log_dir);
-        let log_path = log_dir.join(format!("{}-{room_id}.log", managed_engine_log_prefix(engine)));
-        let log = fs::OpenOptions::new().create(true).append(true).open(&log_path)
-            .map_err(|err| StartAttemptError::fallback("start_failed", format!("无法创建 {engine_label} 录制日志：{err}")))?;
-        let log_err = log.try_clone()
-            .map_err(|err| StartAttemptError::fallback("start_failed", format!("无法复制 {engine_label} 日志句柄：{err}")))?;
-        let mut cmd = Command::new(binary);
-        cmd.args(&args).stdin(Stdio::piped()).stdout(Stdio::from(log)).stderr(Stdio::from(log_err));
-        crate::process::hide_console(&mut cmd);
-        let mut child = cmd.spawn()
-            .map_err(|err| StartAttemptError::fallback("spawn_failed", format!("无法启动 {engine_label} 录制进程：{err}")))?;
         let session_id = route
             .session_id
             .clone()
@@ -2588,17 +3173,61 @@ impl Backend {
         let started_at = now();
         let room_name = if info.uname.trim().is_empty() { managed.name.clone() } else { info.uname.clone() };
         let title = if info.title.trim().is_empty() { managed.title.clone() } else { info.title.clone() };
-        if lock(&self.inner.ffmpeg_active).contains_key(&room_id) {
-            crate::process::kill_tree(&mut child);
-            let _ = child.wait();
-            return Ok(());
+
+        // All blocking preparation (live confirm, play-info retries, argument
+        // building) is done. Re-check intent and capacity immediately before
+        // creating the runtime; the reservation is still visible to stop.
+        if guard.is_cancelled() {
+            return Err(StartAttemptError::Cancelled);
         }
+        if self.start_concurrency_exceeded(settings) {
+            return Err(StartAttemptError::Fatal("已达到并发录制上限".into()));
+        }
+        let (runtime, native_report) = if is_embedded {
+            let Some(embedded) = embedded_engine else {
+                return Err(StartAttemptError::Fatal("内嵌录播姬引擎未加载".into()));
+            };
+            let request =
+                embedded_engine::RecordingRequest::from_effective(&choice, &output, effective);
+            let (recorder, report) = embedded.start(&request).map_err(|err| {
+                StartAttemptError::fallback(
+                    "native_start_failed",
+                    format!("内嵌录播姬启动失败：{err}"),
+                )
+            })?;
+            (ActiveRuntime::Embedded(recorder), Some(report))
+        } else {
+            let Some(binary) = binary else {
+                return Err(StartAttemptError::Fatal("录制器可执行文件未解析".into()));
+            };
+            let args = match engine {
+                RecorderEngine::Mesio => crate::mesio::record_args(&choice, &output),
+                RecorderEngine::Ffmpeg => ffmpeg_recorder::build_record_args_for_output(
+                    &choice,
+                    &output,
+                    effective.only_audio.value,
+                    effective.output_format.value,
+                    None,
+                )
+                .map_err(StartAttemptError::Fatal)?,
+                RecorderEngine::BililiveFlv => unreachable!("embedded branch handled above"),
+            };
+            let log_dir = self.inner.data_dir.join("logs");
+            let _ = fs::create_dir_all(&log_dir);
+            let log_path =
+                log_dir.join(format!("{}-{room_id}.log", managed_engine_log_prefix(engine)));
+            let log = fs::OpenOptions::new().create(true).append(true).open(&log_path)
+                .map_err(|err| StartAttemptError::fallback("start_failed", format!("无法创建 {engine_label} 录制日志：{err}")))?;
+            let log_err = log.try_clone()
+                .map_err(|err| StartAttemptError::fallback("start_failed", format!("无法复制 {engine_label} 日志句柄：{err}")))?;
+            let mut cmd = Command::new(binary);
+            cmd.args(&args).stdin(Stdio::piped()).stdout(Stdio::from(log)).stderr(Stdio::from(log_err));
+            crate::process::hide_console(&mut cmd);
+            let child = cmd.spawn()
+                .map_err(|err| StartAttemptError::fallback("spawn_failed", format!("无法启动 {engine_label} 录制进程：{err}")))?;
+            (ActiveRuntime::Process(child), None)
+        };
         let begin = if let Some(existing) = route.session_id.as_deref() {
-            if engine != RecorderEngine::Ffmpeg {
-                crate::process::kill_tree(&mut child);
-                let _ = child.wait();
-                return Err(StartAttemptError::Fatal("只有 FFmpeg 可以接续同一录制会话进行回退".into()));
-            }
             self.recording_begin_fallback_attempt(
                 room_id,
                 existing,
@@ -2628,16 +3257,18 @@ impl Backend {
         let (attempt_id, media_id) = match begin {
             Ok(ids) => ids,
             Err(err) => {
-                crate::process::kill_tree(&mut child);
-                let _ = child.wait();
-                return Err(StartAttemptError::Fatal(format!("无法创建录制领域会话，已停止录制进程：{err}")));
+                if let Some(stop_error) = stop_orphan_runtime(runtime) {
+                    self.inner.note_error(format!(
+                        "停止无法登记录制会话的运行时失败：直播间 {room_id}：{stop_error}"
+                    ));
+                }
+                return Err(StartAttemptError::Fatal(format!(
+                    "无法创建录制领域会话，已停止录制运行时：{err}"
+                )));
             }
         };
-        {
-            let mut active = lock(&self.inner.ffmpeg_active);
-            if active.contains_key(&room_id) { return Ok(()); }
-            active.insert(room_id, FfmpegActive {
-                child,
+        let active = FfmpegActive {
+                runtime,
                 room_id,
                 output: output.clone(),
                 engine,
@@ -2651,11 +3282,16 @@ impl Backend {
                 attempt_id,
                 media_id,
                 records_root,
-            });
-        }
-        self.ffmpeg_update_cached();
-        self.inner.bump();
-        Ok(())
+                native_report,
+                stop_incomplete: false,
+        };
+        self.commit_start(guard, active).map_err(|err| {
+            if err.contains("取消") {
+                StartAttemptError::Cancelled
+            } else {
+                StartAttemptError::Fatal(err)
+            }
+        })
     }
 
     fn ffmpeg_stop_active(&self, only: Option<u32>) -> usize {
@@ -2670,10 +3306,15 @@ impl Backend {
         let mut ids: Vec<u32> = Vec::with_capacity(count);
         let mut procs: Vec<FfmpegActive> = Vec::with_capacity(count);
         for (id, proc) in entries { ids.push(id); procs.push(proc); }
-        stop_active_gracefully(&mut procs, Duration::from_secs(5));
+        for error in stop_active_gracefully(&mut procs, Duration::from_secs(5)) {
+            self.inner.note_error(error);
+        }
         for (id, proc) in ids.into_iter().zip(procs.into_iter()) {
-            self.finalize_bililive_flv_parts(&proc);
+            self.finalize_embedded_parts(&proc);
             self.recording_finish_ffmpeg_attempt(&proc, true, true);
+            if proc.stop_incomplete {
+                continue;
+            }
             let duration = (now() - proc.started_at).num_milliseconds().max(0) as f64 / 1000.0;
             let size = fs::metadata(&proc.output).ok().map(|m| m.len());
             self.ffmpeg_emit_event(id, "recording.output.closed", &proc.session_id, &proc.records_root, Some(&proc.output), Some(duration), size);
@@ -2694,23 +3335,23 @@ impl Backend {
         }
         let settings = lock(&self.inner.settings).clone();
         let rooms = lock(&self.inner.ffmpeg_rooms).clone();
-        // Recover leftover fork part files when at least one room actually
-        // prefers the 录播姬 FLV CLI, whatever the global default is.
+        // Recover leftover embedded-writer part files when at least one room
+        // actually prefers the embedded engine, whatever the global default is.
         if rooms.iter().any(|room| self.room_engine(&settings, room.room_id) == RecorderEngine::BililiveFlv) {
-            self.recover_bililive_flv_parts(&settings);
+            self.recover_embedded_parts(&settings);
         }
         let resolved = tools::resolve(&settings);
-        let binary = match match engine {
-            RecorderEngine::Mesio => resolved.mesio(),
-            RecorderEngine::BililiveFlv => resolved.bililive_flv(),
-            RecorderEngine::Ffmpeg => resolved.ffmpeg(),
-        } {
-            Ok(path) => path.to_path_buf(),
-            // The supervisor is engine-agnostic: a missing default binary is a
-            // per-room problem (fallback to FFmpeg if allowed), never a reason
-            // to refuse to supervise rooms that override the engine.
-            Err(_) => PathBuf::new(),
-        };
+        // The supervisor is engine-agnostic: a missing default binary or
+        // engine asset is a per-room problem (fallback to FFmpeg if allowed),
+        // never a reason to refuse to supervise rooms that override the engine.
+        let binary = match engine {
+            RecorderEngine::Mesio => resolved.mesio().ok().map(Path::to_path_buf),
+            RecorderEngine::Ffmpeg => resolved.ffmpeg().ok().map(Path::to_path_buf),
+            RecorderEngine::BililiveFlv => {
+                embedded_engine::resolve(&settings).ok().map(|assets| assets.engine_dir)
+            }
+        }
+        .unwrap_or_default();
         if settings.auto_start_webhook && lock(&self.inner.webhook).is_none() {
             if let Err(err) = self.start_webhook() { self.inner.note_error(format!("启动 WebHook 失败：{err}")); }
         }
@@ -2718,7 +3359,7 @@ impl Backend {
         let cached = RecorderCached {
             running: true, engine, pid: None,
             binary_path: binary.to_string_lossy().into_owned(),
-            version: format!("多引擎进程录制（默认 {}）", managed_engine_label(engine)),
+            version: format!("多引擎录制（默认 {}）", managed_engine_label(engine)),
             error: None, rooms: Vec::new(), last_sync: Some(now()),
         };
         {
@@ -2760,6 +3401,9 @@ impl Backend {
     }
 
     fn stop_recorder_inner(&self, emit_events: bool, stop_danmaku: bool) -> RecorderCached {
+        // Cancel every start/fallback preparation first; shutdown, settings
+        // restart and explicit stop must not race one into a late spawn.
+        self.cancel_all_starts();
         let generation = self.inner.engine_generation.fetch_add(1, Ordering::SeqCst) + 1;
         let _ = generation;
         *lock(&self.inner.fallback_pre_start) = crate::engine::FallbackTracker::default();
@@ -2770,10 +3414,13 @@ impl Backend {
         } else {
             let mut entries: Vec<FfmpegActive> = { lock(&self.inner.ffmpeg_active).drain().map(|(_, p)| p).collect() };
             // Closing the window must not hang for 5s per room: one shared
-            // deadline for all active FFmpeg children, then kill/reap.
-            stop_active_gracefully(&mut entries, Duration::from_secs(3));
+            // deadline for all active runtimes, then kill external children or
+            // bound-join embedded sessions.
+            for error in stop_active_gracefully(&mut entries, Duration::from_secs(3)) {
+                self.inner.note_error(error);
+            }
             for proc in &entries {
-                self.finalize_bililive_flv_parts(proc);
+                self.finalize_embedded_parts(proc);
                 self.recording_finish_ffmpeg_attempt(proc, true, true);
             }
         }
@@ -2962,7 +3609,7 @@ impl Backend {
             if new_engine == RecorderEngine::BililiveFlv
                 && lock(&self.inner.recorder).cached.running
             {
-                self.recover_bililive_flv_parts(&settings);
+        self.recover_embedded_parts(&settings);
             }
         }
         if reenable_danmaku {
@@ -3143,11 +3790,12 @@ impl Backend {
         Ok((attempt_id, media_id))
     }
 
-    /// Record a failed fallback start when no process attempt row could be
-    /// created (for example the FFmpeg binary is missing too). If a session
-    /// already exists the failed attempt is appended to it and the session is
-    /// ended; otherwise a single-session/single-attempt history is created so
-    /// the requested-vs-actual evidence and fallback reason are never lost.
+    /// Record a failed start when no runtime attempt row could be created (for
+    /// example the FFmpeg binary is missing too). With an explicit
+    /// `session_id` the row is appended to that local chain and the session is
+    /// ended. Without one, a fresh isolated session is created: a pre-start
+    /// failure must never attach to an arbitrary open session (for example an
+    /// external BililiveRecorder WebHook session for the same room).
     #[allow(clippy::too_many_arguments)]
     fn recording_record_failed_attempt(
         &self,
@@ -3195,23 +3843,15 @@ impl Backend {
                 index
             }
             None => {
-                if let Some(index) = next
-                    .sessions
-                    .iter()
-                    .position(|session| session.room_id == room_id && !session.state.is_terminal())
-                {
-                    index
-                } else {
-                    let mut session = recording::LiveSession::start(
-                        uuid::Uuid::new_v4().to_string(),
-                        room_id,
-                        stamp,
-                    );
-                    session.room_name = room_name;
-                    session.title = title;
-                    next.sessions.push(session);
-                    next.sessions.len() - 1
-                }
+                let mut session = recording::LiveSession::start(
+                    uuid::Uuid::new_v4().to_string(),
+                    room_id,
+                    stamp,
+                );
+                session.room_name = room_name;
+                session.title = title;
+                next.sessions.push(session);
+                next.sessions.len() - 1
             }
         };
         let sid = next.sessions[session_idx].id.clone();
@@ -3273,6 +3913,43 @@ impl Backend {
         self.inner.bump();
     }
 
+    /// End a local session that was left open for a fallback attempt which was
+    /// cancelled before it could create its own attempt row (stop/remove/
+    /// shutdown during fallback preparation). No fabricated attempt is added.
+    fn recording_end_open_session(&self, room_id: u32, session_id: &str) {
+        let stamp = now();
+        let mut guard = lock(&self.inner.recording_store);
+        if let Some(store) = guard.as_mut() {
+            let mut next = store.clone();
+            let mut changed = false;
+            if let Some(session) = next
+                .sessions
+                .iter_mut()
+                .find(|session| session.id == session_id && session.room_id == room_id)
+            {
+                if !session.state.is_terminal() {
+                    match session.end(recording::LiveEndReason::Interrupted, stamp) {
+                        Ok(()) => changed = true,
+                        Err(err) => self
+                            .inner
+                            .note_error(format!("取消回退时无法结束录制会话：{err}")),
+                    }
+                }
+            }
+            if changed {
+                if let Err(err) = next.save(&self.inner.data_dir) {
+                    self.inner
+                        .note_error(format!("保存取消回退后的录制会话失败：{err}"));
+                } else {
+                    *store = next;
+                }
+            }
+        }
+        drop(guard);
+        lock(&self.inner.fallback_session).finish(session_id);
+        self.inner.bump();
+    }
+
     fn recording_mark_ffmpeg_writing(&self, media_id: &str) {
         let error = {
             let mut guard = lock(&self.inner.recording_store);
@@ -3331,7 +4008,7 @@ impl Backend {
                     if let Err(err) = media.close(stamp, size, Some(duration)) {
                         problems.push(format!("媒体文件无法关闭：{err}"));
                     }
-                } else if let Err(err) = media.fail(stamp, "录制进程退出时没有生成有效文件") {
+                } else if let Err(err) = media.fail(stamp, "录制引擎退出时没有生成有效文件") {
                     problems.push(format!("空媒体文件无法标记失败：{err}"));
                 }
             }
@@ -3364,7 +4041,7 @@ impl Backend {
                     } else {
                         attempt.fail(
                             cause,
-                            recording::AttemptError::new("录制进程退出时没有生成有效文件", false),
+                            recording::AttemptError::new("录制引擎退出时没有生成有效文件", false),
                             stamp,
                         )?;
                     }
@@ -3477,8 +4154,9 @@ impl Backend {
         }
     }
 
-    /// Public manual start. The room's effective engine must be FFmpeg; mesio and the
-    /// FLV CLI do not support the independent danmaku capture.
+    /// Public manual start. The room's effective engine must be FFmpeg; mesio and
+    /// the embedded BililiveRecorder engine do not support the independent
+    /// danmaku capture.
     pub fn start_danmaku_capture(&self, room_id: u32) -> Result<String, String> {
         let settings = lock(&self.inner.settings).clone();
         if self.room_engine(&settings, room_id) != RecorderEngine::Ffmpeg {
@@ -3783,7 +4461,7 @@ impl Backend {
                 .unwrap_or(settings.recorder_engine);
             if engine != RecorderEngine::Ffmpeg {
                 // The room's effective engine no longer supports independent
-                // danmaku (mesio / 录播姬 FLV CLI); stop only this room.
+                // danmaku (mesio / embedded BililiveRecorder); stop only this room.
                 let _ = self.request_stop_danmaku(room_id, recording::DanmakuStopReason::Disabled);
                 continue;
             }
@@ -4079,7 +4757,7 @@ impl Backend {
         let settings = lock(&self.inner.settings).clone();
         if lock(&self.inner.recorder).cached.running {
             if self.room_engine(&settings, room_id) == RecorderEngine::BililiveFlv {
-                self.recover_bililive_flv_parts(&settings);
+        self.recover_embedded_parts(&settings);
             }
             let _ = self.ffmpeg_tick();
         } else {
@@ -4106,6 +4784,9 @@ impl Backend {
     }
 
     fn ffmpeg_remove_room(&self, room_id: u32) -> Result<(), String> {
+        // Visible to any start/fallback preparation before the blocking room
+        // removal below; its final commit revalidates room membership.
+        self.cancel_start(room_id);
         let removed = {
             let mut rooms = lock(&self.inner.ffmpeg_rooms);
             let before = rooms.len();
@@ -4190,7 +4871,14 @@ impl Backend {
     }
 
     pub fn stop_room_recording(&self, room_id: u32) -> Result<(), String> {
-        if self.ffmpeg_stop_active(Some(room_id)) == 0 { return Err(format!("直播间 {room_id} 当前没有在录制")); }
+        // A start or fallback may be in flight with no active runtime yet. Its
+        // reservation is the room's visible slot; cancel it and remember the
+        // manual stop so no late commit/spawn can succeed.
+        let cancelled_pending = self.cancel_start(room_id);
+        let stopped_active = self.ffmpeg_stop_active(Some(room_id));
+        if stopped_active == 0 && !cancelled_pending {
+            return Err(format!("直播间 {room_id} 当前没有在录制"));
+        }
         // Do not immediately auto-restart while the same stream is still
         // live; clearing happens when it goes offline or the user starts
         // recording / re-enables auto-record.
@@ -6321,6 +7009,13 @@ mod tests {
         *lock(&b.inner.test_play_info) = Some(fake_play_info());
     }
 
+    fn install_play_info_seam_codec(b: &Backend, codec: &str) {
+        let mut info = fake_play_info();
+        info["playurl_info"]["playurl"]["stream"][0]["format"][0]["codec"][0]["codec_name"] =
+            json!(codec);
+        *lock(&b.inner.test_play_info) = Some(info);
+    }
+
     /// Add a live managed room to a backend's pool and, optionally, give it an
     /// explicit engine override (the global default otherwise applies).
     fn add_live_room(b: &Backend, room_id: u32, engine: Option<RecorderEngine>, auto_record: bool) {
@@ -6352,9 +7047,13 @@ mod tests {
                 let mut active = lock(&b.inner.ffmpeg_active);
                 active
                     .get_mut(&room_id)
-                    .and_then(|proc| proc.child.try_wait().ok())
-                    .flatten()
-                    .is_some()
+                    .is_some_and(|proc| match &mut proc.runtime {
+                        ActiveRuntime::Process(child) => {
+                            matches!(child.try_wait(), Ok(Some(_)))
+                        }
+                        ActiveRuntime::Embedded(recorder) => recorder.is_finished(),
+                        ActiveRuntime::Reaped => true,
+                    })
             };
             if exited {
                 return;
@@ -6862,7 +7561,9 @@ mod tests {
         std::fs::write(&output, vec![7u8; 128]).unwrap();
         b.recording_mark_ffmpeg_writing(&media_id);
         let mut proc = FfmpegActive {
-            child: Command::new("cmd").args(["/C", "exit", "0"]).spawn().unwrap(),
+            runtime: ActiveRuntime::Process(
+                Command::new("cmd").args(["/C", "exit", "0"]).spawn().unwrap(),
+            ),
             output: output.clone(),
             room_id: 5440,
             engine: RecorderEngine::Ffmpeg,
@@ -6876,8 +7577,12 @@ mod tests {
             attempt_id: attempt_id.clone(),
             media_id: media_id.clone(),
             records_root: records.clone(),
+            native_report: None,
+            stop_incomplete: false,
         };
-        let _ = proc.child.wait();
+        if let ActiveRuntime::Process(child) = &mut proc.runtime {
+            let _ = child.wait();
+        }
         b.recording_finish_ffmpeg_attempt(&proc, false, true);
         let snap = b.snapshot();
         let session = snap.recording.sessions.iter().find(|session| session.id == session_id).unwrap();
@@ -6916,7 +7621,9 @@ mod tests {
             )
             .unwrap();
         let mut failed_proc = FfmpegActive {
-            child: Command::new("cmd").args(["/C", "exit", "0"]).spawn().unwrap(),
+            runtime: ActiveRuntime::Process(
+                Command::new("cmd").args(["/C", "exit", "0"]).spawn().unwrap(),
+            ),
             output: empty_output,
             room_id: 5440,
             engine: RecorderEngine::Ffmpeg,
@@ -6930,8 +7637,12 @@ mod tests {
             attempt_id: failed_attempt.clone(),
             media_id: failed_media.clone(),
             records_root: records.clone(),
+            native_report: None,
+            stop_incomplete: false,
         };
-        let _ = failed_proc.child.wait();
+        if let ActiveRuntime::Process(child) = &mut failed_proc.runtime {
+            let _ = child.wait();
+        }
         b.recording_finish_ffmpeg_attempt(&failed_proc, false, true);
         let snap = b.snapshot();
         let failed_session_record = snap.recording.sessions.iter().find(|session| session.id == failed_session).unwrap();
@@ -6966,7 +7677,7 @@ mod tests {
             )
             .expect("legacy recorder should continue without the additive store");
         assert!(attempt_id.is_empty() && media_id.is_empty());
-        // FFmpeg, mesio and the 录播姬 FLV CLI share one per-room pool; adopting
+        // FFmpeg, mesio and the embedded engine share one per-room pool; adopting
         // it keeps the recording-domain rooms in sync across engine switches.
         lock(&b.inner.ffmpeg_rooms).push(FfmpegManagedRoom {
             room_id: 7777,
@@ -7229,7 +7940,7 @@ mod tests {
         let mut settings = b.snapshot().settings;
         settings.ffmpeg_path = fake_recorder_binary().to_string_lossy().into_owned();
         settings.mesio_path = fake_recorder_binary().to_string_lossy().into_owned();
-        settings.bililive_flv_path = dir.join("missing-flv.exe").to_string_lossy().into_owned();
+        settings.bililive_engine_dir = dir.join("missing-engine").to_string_lossy().into_owned();
         settings.recorder_engine = RecorderEngine::BililiveFlv;
         b.save_settings(settings).unwrap();
         add_live_room(&b, 7550, Some(RecorderEngine::Mesio), true);
@@ -7257,7 +7968,7 @@ mod tests {
             assert_eq!(active.get(&7551).map(|proc| proc.engine), Some(RecorderEngine::Ffmpeg));
         }
         // Status/identity views follow each room's active/effective engine,
-        // even though the global default indicator is still 录播姬 FLV.
+        // even though the global default indicator is still the embedded engine.
         {
             let mut rec = lock(&b.inner.recorder);
             rec.cached.running = true;
@@ -7452,80 +8163,421 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(windows)]
     #[test]
-    fn bililive_flv_engine_rejects_official_cli_and_records_failed_ffmpeg_fallback() {
-        let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let Some(binary) = manifest
-            .ancestors()
-            .map(|ancestor| ancestor.join(".dev-toolchains/bililive/cli/BililiveRecorder.Cli.exe"))
-            .find(|candidate| candidate.is_file())
-        else {
-            eprintln!("skip: official BililiveRecorder CLI not present in .dev-toolchains");
-            return;
-        };
-        assert_eq!(
-            crate::bililive_flv::supports_downloader(&binary).unwrap(),
-            false,
-            "the official v2 binary is not the fork downloader"
-        );
+    fn missing_embedded_engine_falls_back_to_ffmpeg_once_and_records_evidence() {
         let (b, dir) = backend();
         let mut settings = b.snapshot().settings;
         settings.recorder_engine = RecorderEngine::BililiveFlv;
-        settings.bililive_flv_path = binary.to_string_lossy().into_owned();
-        settings.ffmpeg_path = dir.join("missing-ffmpeg.exe").to_string_lossy().into_owned();
+        settings.bililive_engine_dir = dir.join("missing-engine").to_string_lossy().into_owned();
+        settings.ffmpeg_path = fake_recorder_binary().to_string_lossy().into_owned();
         b.save_settings(settings).unwrap();
         // One supervisor manages every room and engine: a bad/missing default
-        // engine binary must not stop rooms from being supervised (or fall back).
+        // engine asset must not stop rooms from being supervised (or fall back).
         let cached = b.start_recorder().unwrap();
         assert!(cached.running);
         assert_eq!(cached.engine, RecorderEngine::BililiveFlv);
-        // Manual start must not bypass the engine-level capability check: the
-        // official CLI would otherwise be spawned with `downloader` args.
-        lock(&b.inner.ffmpeg_rooms).push(FfmpegManagedRoom {
-            room_id: 7442,
-            auto_record: true,
-            name: "主播".into(),
-            title: "标题".into(),
-        });
-        let mut info = LiveRoomInfo::default();
-        info.room_id = 7442;
-        info.live_status = 1;
-        lock(&b.inner.room_cache).insert(7442, info);
-        let err = b.start_room_recording(7442).unwrap_err();
-        assert!(err.contains("downloader"), "preferred-engine failure must be explained: {err}");
+        b.stop_recorder();
+        add_live_room(&b, 7442, Some(RecorderEngine::BililiveFlv), false);
+        install_play_info_seam(&b);
+
+        // Starting the room resolves the engine lazily: the missing embedded
+        // asset becomes a one-time FFmpeg fallback attempt for this room.
+        b.start_room_recording(7442).unwrap();
+        let snap = b.snapshot();
+        let attempt = snap
+            .recording
+            .attempts
+            .iter()
+            .find(|attempt| attempt.room_id == 7442)
+            .unwrap();
+        assert_eq!(attempt.engine, recording::EngineKind::Ffmpeg);
+        assert_eq!(attempt.requested_engine, Some(recording::EngineKind::BililiveFlv));
+        let reason = attempt.fallback_reason.as_deref().unwrap_or_default();
+        assert!(reason.starts_with("engine_unavailable"), "{reason}");
+        assert_eq!(attempt.trigger, recording::AttemptTrigger::Fallback);
+        assert_eq!(attempt.state, recording::AttemptState::Running);
+        let active = lock(&b.inner.ffmpeg_active);
+        let proc = active.get(&7442).expect("fallback FFmpeg attempt is active");
+        assert_eq!(proc.engine, RecorderEngine::Ffmpeg);
+        assert_eq!(proc.requested_engine, RecorderEngine::BililiveFlv);
+        assert!(proc.fallback_reason.as_deref().is_some_and(|reason| reason.starts_with("engine_unavailable")));
+        drop(active);
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn invalid_embedded_engine_dll_falls_back_and_records_a_failed_ffmpeg_start() {
+        let (b, dir) = backend();
+        let engine_dir = dir.join("bad-engine");
+        std::fs::create_dir_all(&engine_dir).unwrap();
+        // A present DLL that cannot be loaded must be reported as a loader
+        // failure, never crash the supervisor or fall back to a CLI.
+        std::fs::write(engine_dir.join("BililiveFlvEngine.dll"), b"not a windows module").unwrap();
+        let mut settings = b.snapshot().settings;
+        settings.recorder_engine = RecorderEngine::BililiveFlv;
+        settings.bililive_engine_dir = engine_dir.to_string_lossy().into_owned();
+        settings.ffmpeg_path = dir.join("missing-ffmpeg.exe").to_string_lossy().into_owned();
+        b.save_settings(settings).unwrap();
+        add_live_room(&b, 7443, Some(RecorderEngine::BililiveFlv), false);
+        install_play_info_seam(&b);
+
+        let err = b.start_room_recording(7443).unwrap_err();
         assert!(err.contains("FFmpeg 回退也失败"), "{err}");
         assert!(lock(&b.inner.ffmpeg_active).is_empty());
         let snap = b.snapshot();
         assert_eq!(snap.recording.sessions.len(), 1);
-        assert_eq!(snap.recording.attempts.len(), 1, "a failed fallback start still records one attempt");
+        assert_eq!(
+            snap.recording.attempts.len(),
+            1,
+            "a failed fallback start still records exactly one attempt"
+        );
         let attempt = &snap.recording.attempts[0];
         assert_eq!(attempt.engine, recording::EngineKind::Ffmpeg);
         assert_eq!(attempt.requested_engine, Some(recording::EngineKind::BililiveFlv));
         let reason = attempt.fallback_reason.as_deref().unwrap_or_default();
-        assert!(reason.contains("unsupported_tool"), "{reason}");
+        assert!(reason.starts_with("engine_load_failed"), "{reason}");
         assert_eq!(attempt.state, recording::AttemptState::Failed);
         assert_eq!(attempt.end_cause, Some(recording::AttemptEndCause::StartFailed));
         assert_eq!(attempt.trigger, recording::AttemptTrigger::Fallback);
         assert_eq!(snap.recording.sessions[0].state, recording::LiveSessionState::Ended);
-        // The same live chain must not fall back again: the used allowance is
-        // reported instead of starting another fallback loop iteration.
-        let attempts_before = snap.recording.attempts.len();
-        let err = b.ffmpeg_start_recording(7442, recording::AttemptTrigger::Auto).unwrap_err();
-        assert!(err.contains("已使用过一次 FFmpeg 回退"), "{err}");
-        assert_eq!(b.snapshot().recording.attempts.len(), attempts_before);
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Drive the exact hand-off window: the preferred process is finished and
+    /// removed from `ffmpeg_active`, while fallback preparation holds a
+    /// reservation and is blocked before live confirmation.
+    #[cfg(windows)]
+    fn fallback_handoff_case(mode: &str) {
+        let (b, dir) = backend();
+        let mut settings = b.snapshot().settings;
+        settings.ffmpeg_path = fake_recorder_binary().to_string_lossy().into_owned();
+        settings.mesio_path = fake_recorder_binary().to_string_lossy().into_owned();
+        b.save_settings(settings).unwrap();
+        add_live_room(&b, 7600, Some(RecorderEngine::Mesio), false);
+        install_play_info_seam(&b);
+
+        b.ffmpeg_start_recording(7600, recording::AttemptTrigger::Manual)
+            .unwrap();
+        wait_until_child_exited(&b, 7600);
+        let gate = StartProbe::new();
+        *lock(&b.inner.test_start_gate) = Some(gate.clone());
+        let mutating = {
+            let worker = b.clone();
+            thread::spawn(move || worker.ffmpeg_reap_finished())
+        };
+        gate.wait_entered();
+        assert!(lock(&b.inner.ffmpeg_active).is_empty());
+        assert!(b.start_in_flight(7600), "fallback preparation must be visible");
+
+        match mode {
+            "stop" => {
+                b.stop_room_recording(7600).unwrap();
+                assert!(
+                    lock(&b.inner.ffmpeg_manual_stop).contains_key(&7600),
+                    "stop must remember its intent while the start is in flight"
+                );
+            }
+            "remove" => {
+                b.remove_room(7600).unwrap();
+                assert!(!lock(&b.inner.ffmpeg_rooms)
+                    .iter()
+                    .any(|room| room.room_id == 7600));
+            }
+            "shutdown" => b.shutdown(),
+            other => panic!("unknown handoff mode {other}"),
+        }
+        *lock(&b.inner.test_start_gate) = None;
+        gate.release();
+        assert_eq!(mutating.join().unwrap(), 1);
+
+        let snap = b.snapshot();
+        let attempts: Vec<_> = snap
+            .recording
+            .attempts
+            .iter()
+            .filter(|attempt| attempt.room_id == 7600)
+            .collect();
+        assert_eq!(attempts.len(), 1, "no FFmpeg fallback may be spawned: {attempts:?}");
+        assert_eq!(attempts[0].engine, recording::EngineKind::Mesio);
+        assert_eq!(
+            attempts[0].requested_engine,
+            Some(recording::EngineKind::Mesio)
+        );
+        assert!(lock(&b.inner.ffmpeg_active).is_empty());
+        assert!(!b.start_in_flight(7600));
+        assert!(
+            snap.recording
+                .sessions
+                .iter()
+                .filter(|session| session.room_id == 7600)
+                .all(|session| session.state.is_terminal()),
+            "preferred attempt/session must be closed, not left untracked"
+        );
+        if mode != "shutdown" {
+            let _ = b.stop_recorder();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn stop_remove_and_shutdown_win_against_the_fallback_handoff_window() {
+        fallback_handoff_case("stop");
+        fallback_handoff_case("remove");
+        fallback_handoff_case("shutdown");
+    }
+
+    #[test]
+    fn in_flight_start_reservations_block_duplicates_and_count_toward_concurrency() {
+        let (b, dir) = backend();
+        let mut settings = b.snapshot().settings;
+        settings.recorder_max_concurrent = 1;
+        b.save_settings(settings).unwrap();
+
+        let first = b.begin_start(7605).unwrap();
+        assert!(b.start_in_flight(7605));
+        assert_eq!(b.begin_start(7605).err(), Some(StartAcquireError::Busy));
+        assert_eq!(
+            b.begin_start(7606).err(),
+            Some(StartAcquireError::Concurrency(1))
+        );
+        drop(first);
+        assert!(!b.start_in_flight(7605));
+        let second = b.begin_start(7606).unwrap();
+        assert!(b.start_in_flight(7606));
+        drop(second);
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn stop_during_normal_start_cancels_before_any_spawn() {
+        let (b, dir) = backend();
+        let mut settings = b.snapshot().settings;
+        settings.mesio_path = fake_recorder_binary().to_string_lossy().into_owned();
+        b.save_settings(settings).unwrap();
+        add_live_room(&b, 7604, Some(RecorderEngine::Mesio), false);
+        install_play_info_seam(&b);
+
+        let gate = StartProbe::new();
+        *lock(&b.inner.test_start_gate) = Some(gate.clone());
+        let starter = {
+            let worker = b.clone();
+            thread::spawn(move || {
+                worker.ffmpeg_start_recording(7604, recording::AttemptTrigger::Manual)
+            })
+        };
+        gate.wait_entered();
+        assert!(b.start_in_flight(7604));
+        assert!(lock(&b.inner.ffmpeg_active).is_empty());
+        b.stop_room_recording(7604).unwrap();
+        assert!(lock(&b.inner.ffmpeg_manual_stop).contains_key(&7604));
+        *lock(&b.inner.test_start_gate) = None;
+        gate.release();
+
+        let err = starter.join().unwrap().unwrap_err();
+        assert!(err.contains("取消"), "{err}");
+        assert!(!b.start_in_flight(7604));
+        assert!(lock(&b.inner.ffmpeg_active).is_empty());
+        let snap = b.snapshot();
+        assert!(
+            snap.recording
+                .attempts
+                .iter()
+                .all(|attempt| attempt.room_id != 7604),
+            "a start cancelled before spawn must not fabricate an attempt"
+        );
         b.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn bililive_flv_split_parts_are_registered_as_media_and_events() {
+    fn failed_prestart_fallback_does_not_attach_to_an_external_webhook_session() {
+        let (b, dir) = backend();
+        let payload = json!({
+            "version": 3,
+            "id": "external-open-session-start",
+            "type": "recording.started",
+            "room": {"number": 7601, "name": "主播", "title": "标题"},
+            "data": {"SessionId": "external-open-session"},
+        });
+        b.inner
+            .clone()
+            .ingest_webhook(crate::webhook::WEBHOOK_PATH, payload)
+            .unwrap();
+        let before = b.snapshot();
+        let external = before
+            .recording
+            .sessions
+            .iter()
+            .find(|session| {
+                session.room_id == 7601 && !session.state.is_terminal()
+            })
+            .unwrap();
+        let external_id = external.id.clone();
+        assert!(!external.state.is_terminal(), "external session must stay open");
+        let external_attempts = external.attempts.clone();
+
+        let mut settings = b.snapshot().settings;
+        settings.ffmpeg_path = dir.join("missing-ffmpeg.exe").to_string_lossy().into_owned();
+        settings.mesio_path = dir.join("missing-mesio.exe").to_string_lossy().into_owned();
+        b.save_settings(settings).unwrap();
+        add_live_room(&b, 7601, Some(RecorderEngine::Mesio), false);
+        install_play_info_seam(&b);
+
+        let err = b
+            .ffmpeg_start_recording(7601, recording::AttemptTrigger::Manual)
+            .unwrap_err();
+        assert!(err.contains("FFmpeg 回退也失败"), "{err}");
+        let snap = b.snapshot();
+        let external = snap
+            .recording
+            .sessions
+            .iter()
+            .find(|session| session.id == external_id)
+            .unwrap();
+        assert_eq!(
+            external.attempts, external_attempts,
+            "a local failed fallback must not attach to the external session"
+        );
+        let local: Vec<_> = snap
+            .recording
+            .sessions
+            .iter()
+            .filter(|session| session.room_id == 7601 && session.id != external_id)
+            .collect();
+        assert_eq!(local.len(), 1, "the failed fallback gets an isolated local session");
+        assert!(local[0].state.is_terminal());
+        let attempt = snap
+            .recording
+            .attempts
+            .iter()
+            .find(|attempt| attempt.room_id == 7601 && attempt.session_id == local[0].id)
+            .unwrap();
+        assert_eq!(attempt.engine, recording::EngineKind::Ffmpeg);
+        assert_eq!(attempt.requested_engine, Some(recording::EngineKind::Mesio));
+        assert!(attempt
+            .fallback_reason
+            .as_deref()
+            .is_some_and(|reason| reason.starts_with("missing_tool:")));
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn av1_to_ts_fallback_preflight_does_not_consume_the_single_fallback() {
+        let (b, dir) = backend();
+        let mut settings = b.snapshot().settings;
+        settings.ffmpeg_path = fake_recorder_binary().to_string_lossy().into_owned();
+        settings.mesio_path = fake_recorder_binary().to_string_lossy().into_owned();
+        b.save_settings(settings).unwrap();
+        add_live_room(&b, 7602, Some(RecorderEngine::Mesio), false);
+        let mut overrides = b.room_overrides(7602).unwrap();
+        overrides.output_format = Some(RecorderOutputFormat::Ts);
+        b.set_room_overrides(7602, overrides).unwrap();
+        install_play_info_seam_codec(&b, "av1");
+
+        let err = b
+            .ffmpeg_start_recording(7602, recording::AttemptTrigger::Manual)
+            .unwrap_err();
+        assert!(err.contains("AV1") || err.contains("MPEG-TS"), "{err}");
+        assert!(err.contains("未使用本次 FFmpeg 回退"), "{err}");
+        let snap = b.snapshot();
+        assert!(snap
+            .recording
+            .attempts
+            .iter()
+            .all(|attempt| attempt.room_id != 7602));
+        assert!(lock(&b.inner.ffmpeg_active).is_empty());
+
+        // The allowance is still available; a source FFmpeg can serve falls
+        // back once and starts the TS recording.
+        install_play_info_seam_codec(&b, "avc");
+        b.ffmpeg_start_recording(7602, recording::AttemptTrigger::Manual)
+            .unwrap();
+        let snap = b.snapshot();
+        let attempt = snap
+            .recording
+            .attempts
+            .iter()
+            .find(|attempt| attempt.room_id == 7602)
+            .unwrap();
+        assert_eq!(attempt.engine, recording::EngineKind::Ffmpeg);
+        assert_eq!(attempt.requested_engine, Some(recording::EngineKind::Mesio));
+        assert_eq!(attempt.trigger, recording::AttemptTrigger::Fallback);
+        assert!(attempt
+            .fallback_reason
+            .as_deref()
+            .is_some_and(|reason| reason.starts_with("output_format:")));
+        assert!(lock(&b.inner.ffmpeg_active).contains_key(&7602));
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn explicit_ffmpeg_av1_to_ts_records_a_failed_attempt_without_fallback() {
+        let (b, dir) = backend();
+        let mut settings = b.snapshot().settings;
+        settings.ffmpeg_path = fake_recorder_binary().to_string_lossy().into_owned();
+        b.save_settings(settings).unwrap();
+        add_live_room(&b, 7603, Some(RecorderEngine::Ffmpeg), false);
+        let mut overrides = b.room_overrides(7603).unwrap();
+        overrides.output_format = Some(RecorderOutputFormat::Ts);
+        b.set_room_overrides(7603, overrides).unwrap();
+        install_play_info_seam_codec(&b, "av1");
+
+        let err = b
+            .ffmpeg_start_recording(7603, recording::AttemptTrigger::Manual)
+            .unwrap_err();
+        assert!(err.contains("AV1") || err.contains("MPEG-TS"), "{err}");
+        assert!(lock(&b.inner.ffmpeg_active).is_empty());
+        let snap = b.snapshot();
+        let attempts: Vec<_> = snap
+            .recording
+            .attempts
+            .iter()
+            .filter(|attempt| attempt.room_id == 7603)
+            .collect();
+        assert_eq!(attempts.len(), 1, "the argument failure must be durable");
+        let attempt = attempts[0];
+        assert_eq!(attempt.engine, recording::EngineKind::Ffmpeg);
+        assert_eq!(attempt.requested_engine, Some(recording::EngineKind::Ffmpeg));
+        assert_eq!(attempt.trigger, recording::AttemptTrigger::Manual);
+        assert_eq!(attempt.fallback_reason, None);
+        assert_eq!(attempt.state, recording::AttemptState::Failed);
+        assert_eq!(attempt.end_cause, Some(recording::AttemptEndCause::StartFailed));
+        assert!(attempt
+            .error
+            .as_ref()
+            .is_some_and(|error| error.message.contains("AV1") || error.message.contains("MPEG-TS")));
+        assert!(snap.recording.media_files.is_empty());
+        assert!(snap
+            .recording
+            .sessions
+            .iter()
+            .any(|session| session.id == attempt.session_id && session.state.is_terminal()));
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn embedded_split_parts_are_registered_as_media_and_events() {
         let (b, dir) = backend();
         let records = dir.join("flv-split");
         let room_dir = records.join("5440");
         std::fs::create_dir_all(&room_dir).unwrap();
         let output = room_dir.join("标题.flv");
         std::fs::write(room_dir.join("标题_PART000.flv"), vec![1u8; 32]).unwrap();
-        std::fs::write(room_dir.join("标题_PART001.flv"), vec![2u8; 48]).unwrap();
+        std::fs::write(room_dir.join("标题_PART001.flv"), Vec::<u8>::new()).unwrap();
+        std::fs::write(room_dir.join("标题_PART002.flv"), vec![2u8; 48]).unwrap();
+        let part = |index: u32| room_dir.join(format!("标题_PART{index:03}.flv"));
         let started = now();
         let (attempt_id, media_id) = b
             .recording_begin_ffmpeg_attempt(
@@ -7542,8 +8594,8 @@ mod tests {
                 None,
             )
             .unwrap();
-        let mut proc = FfmpegActive {
-            child: Command::new("cmd").args(["/C", "exit", "0"]).spawn().unwrap(),
+        let proc = FfmpegActive {
+            runtime: ActiveRuntime::Reaped,
             room_id: 5440,
             output: output.clone(),
             engine: RecorderEngine::BililiveFlv,
@@ -7557,10 +8609,22 @@ mod tests {
             attempt_id: attempt_id.clone(),
             media_id: media_id.clone(),
             records_root: records.clone(),
+            native_report: Some(embedded_engine::NativeReportHandle::new(
+                embedded_engine::NativeReport {
+                    started: true,
+                    closed_parts: vec![
+                        embedded_engine::NativePartRecord { path: part(0), has_media: Some(true) },
+                        embedded_engine::NativePartRecord { path: part(1), has_media: Some(false) },
+                        embedded_engine::NativePartRecord { path: part(2), has_media: None },
+                    ],
+                    ..Default::default()
+                },
+            )),
+            stop_incomplete: false,
         };
-        let _ = proc.child.wait();
         assert_eq!(active_output_size(&proc), Some(80));
-        b.finalize_bililive_flv_parts(&proc);
+        b.finalize_embedded_parts(&proc);
+        assert!(!room_dir.join("标题_PART001.flv").exists(), "flagged empty part is removed");
         assert!(output.is_file());
         let second = room_dir.join("标题 (2).flv");
         assert!(second.is_file());
@@ -7571,7 +8635,7 @@ mod tests {
             .iter()
             .filter(|media| matches!(&media.owner, recording::MediaFileOwner::Attempt(owner) if owner == &attempt_id))
             .collect();
-        assert_eq!(media.len(), 2, "first media plus the extra split part");
+        assert_eq!(media.len(), 2, "first media plus the extra split part; empty part is ignored");
         let extra = media.iter().find(|media| media.id != media_id).unwrap();
         assert_eq!(extra.state, recording::MediaFileState::Closed);
         assert_eq!(extra.size_bytes, 48);
