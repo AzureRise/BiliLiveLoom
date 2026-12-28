@@ -362,14 +362,20 @@ At the time of this document:
   per-part MediaFile/event/XML binding, fallback preserves Size. Remaining:
   manual cut for FFmpeg/mesio, combined time+size, crash salvage of non-FLV
   intermediates, real-network HLS reconnect long run;
-* recording-account credential bridge — Phase 0+1 implemented: explicit global
-  `recorder_danmaku_account_id` selecting a biliup managed account (never
-  `biliup_account` or biliup's active account), read-only
+* recording-account credential bridge — Phase 0+1+2a implemented: explicit
+  global `recorder_danmaku_account_id` selecting a biliup managed account
+  (never `biliup_account` or biliup's active account), read-only
   `accounts/<name>.json` provider with UID/size/symlink checks, one in-memory
   lease per LiveSession, anonymous fallback, persisted non-secret auth status,
-  settings picker/delete warning/live badges. Remaining: per-room selection,
-  per-attempt re-lease, refresh/revocation, keyring/export, and a real-account
-  authenticated run. Design record: `docs/plans/danmaku-account-bridge.md`;
+  settings picker/delete warning/live badges. Phase 2a adds per-room
+  `danmaku_account` tri-state (inherit global / explicit anonymous / explicit
+  account) with validation, resolved into `AttemptConfigSnapshot` and used for
+  the session-start lease (a room's unknown/unusable account degrades to
+  anonymous for that room only, never falling back to the global account), and
+  the room config sheet control. Remaining: per-attempt re-lease (crate
+  callback), refresh/revocation while a session is live, keyring/export, and a
+  real-account authenticated run. Design record:
+  `docs/plans/danmaku-account-bridge.md`;
 * per-room monitor modes and configuration snapshots — implemented:
   Auto/Manual/Off modes, persisted skip-current-live keyed by Bilibili
   `live_time`, Off keeps the active attempt and its one-shot fallback,

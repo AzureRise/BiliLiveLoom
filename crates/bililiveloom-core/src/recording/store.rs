@@ -2579,6 +2579,60 @@ mod tests {
     }
 
     #[test]
+    fn room_danmaku_account_override_round_trips_and_old_store_without_it_inherits() {
+        let dir = TempDir::new();
+        let mut store = sample_store();
+        store.rooms[0].overrides.danmaku_enabled = Some(false);
+        store.rooms[0].overrides.danmaku_account =
+            Some(crate::recording::DanmakuAccountSelection::Account("acct-dm".into()));
+        assert!(store.validate().is_empty());
+        store.save(dir.path()).unwrap();
+
+        let loaded = RecordingStore::load(dir.path(), EngineKind::Ffmpeg)
+            .unwrap()
+            .store;
+        assert_eq!(loaded, store);
+        let value: Value =
+            serde_json::from_str(&fs::read_to_string(store_path(dir.path())).unwrap()).unwrap();
+        assert_eq!(value["schema_version"], 2, "the per-room account is additive");
+        assert_eq!(
+            value["rooms"][0]["overrides"]["danmaku_account"],
+            serde_json::json!({"account": "acct-dm"})
+        );
+        assert_eq!(value["rooms"][0]["overrides"]["danmaku_enabled"], false);
+
+        // An explicit anonymous override round-trips too.
+        let mut anonymous = store.clone();
+        anonymous.rooms[0].overrides.danmaku_account =
+            Some(crate::recording::DanmakuAccountSelection::Anonymous);
+        anonymous.save(dir.path()).unwrap();
+        let loaded = RecordingStore::load(dir.path(), EngineKind::Ffmpeg)
+            .unwrap()
+            .store;
+        assert_eq!(
+            loaded.rooms[0].overrides.danmaku_account,
+            Some(crate::recording::DanmakuAccountSelection::Anonymous)
+        );
+
+        // A store written before Phase 2a has no danmaku_account field: the
+        // room inherits the global selection (None) and the old JSON loads.
+        let mut old = serde_json::to_value(&store).unwrap();
+        old["rooms"][0]["overrides"]
+            .as_object_mut()
+            .unwrap()
+            .remove("danmaku_account");
+        write_raw_store(dir.path(), &old.to_string());
+        let loaded = RecordingStore::load(dir.path(), EngineKind::Ffmpeg)
+            .unwrap()
+            .store;
+        assert_eq!(loaded.rooms[0].overrides.danmaku_account, None);
+        assert_eq!(loaded.rooms[0].overrides.danmaku_enabled, Some(false));
+        let mut expected = store;
+        expected.rooms[0].overrides.danmaku_account = None;
+        assert_eq!(loaded, expected);
+    }
+
+    #[test]
     fn v1_store_with_legacy_standalone_danmaku_loads_and_drops_only_legacy_rows() {
         let dir = TempDir::new();
         // Realistic schema-1 document: one ended session with a video and a

@@ -6321,13 +6321,15 @@ impl Backend {
     /// merged result is validated with the same rules as global settings.
     ///
     /// Content fields (engine, paths, format, segments, naming, retries,
-    /// cover, only-audio, danmaku enable) are frozen into the recording
-    /// session's `AttemptConfigSnapshot`: they take effect from the next new
-    /// recording session, and a fallback / HTTPS retry / retry inside the same
-    /// session keeps the session's snapshot. Scheduling fields (monitor
-    /// interval, handle-time window, title keywords) continue to gate new auto
-    /// starts as live settings. Danmaku content options additionally stay
-    /// frozen on `DanmakuSession`.
+    /// cover, only-audio, danmaku enable and the danmaku capture account
+    /// selection) are frozen into the recording session's
+    /// `AttemptConfigSnapshot`: they take effect from the next new recording
+    /// session, and a fallback / HTTPS retry / retry inside the same session
+    /// keeps the session's snapshot. A changed danmaku account also leaves the
+    /// credential lease and auth status of the current LiveSession untouched.
+    /// Scheduling fields (monitor interval, handle-time window, title keywords)
+    /// continue to gate new auto starts as live settings. Danmaku content
+    /// options additionally stay frozen on `DanmakuSession`.
     pub fn set_room_overrides(
         &self,
         room_id: u32,
@@ -6402,32 +6404,62 @@ impl Backend {
         Ok(())
     }
 
+    /// Resolve the room's danmaku account selection from the same layers as
+    /// `EffectiveConfig`: an explicit room override wins (including explicit
+    /// anonymous), otherwise the global selector is inherited. Used only for a
+    /// session-start path that has no `AttemptConfigSnapshot` to freeze from.
+    fn room_danmaku_account_selection(&self, room_id: u32) -> String {
+        let settings = lock(&self.inner.settings).clone();
+        let overrides = self.room_overrides(room_id).unwrap_or_default();
+        if let Ok(effective) = recording::EffectiveConfig::resolve(&settings, &overrides) {
+            return effective.danmaku_account.value;
+        }
+        // An invalid room configuration must not silently pick another
+        // account: resolve only the selection layer (room override wins,
+        // otherwise global). An explicit invalid id still reaches the lease,
+        // which fails closed to degraded without reading a file.
+        match &overrides.danmaku_account {
+            Some(recording::DanmakuAccountSelection::Anonymous) => String::new(),
+            Some(recording::DanmakuAccountSelection::Account(account_id)) => {
+                account_id.trim().to_string()
+            }
+            None => settings.recorder_danmaku_account_id.trim().to_string(),
+        }
+    }
+
     /// Resolve and read the explicit danmaku account lease for a `LiveSession`
-    /// that is about to start.
+    /// that is about to start, from the frozen selection of that session.
+    ///
+    /// `selected_account_id` is the session's resolved selection (empty =
+    /// anonymous), taken from its `AttemptConfigSnapshot` when one exists or
+    /// from the room's effective selection at that moment otherwise. Live
+    /// settings are not re-read here: mid-session changes of the global or room
+    /// selection apply to the next new LiveSession only.
     ///
     /// Runs on the worker before the recording-store lock is taken and outside
-    /// every UI/snapshot path. It locks settings and the account metadata only
-    /// long enough to copy the selector/accounts, then does at most one local
-    /// read-only file read (no network, no caching). An empty selector returns
-    /// anonymous without touching the provider. The returned lease owns the
-    /// only in-memory cookie copy; the persisted row receives only its
-    /// non-secret `DanmakuAuthSnapshot`.
-    fn danmaku_credential_lease(&self) -> crate::recording_credentials::DanmakuCredentialLease {
+    /// every UI/snapshot path. It locks the account metadata only long enough
+    /// to copy the accounts, then does at most one local read-only file read
+    /// (no network, no caching). An empty selection returns anonymous without
+    /// touching the provider. The returned lease owns the only in-memory cookie
+    /// copy; the persisted row receives only its non-secret
+    /// `DanmakuAuthSnapshot`.
+    fn danmaku_credential_lease(
+        &self,
+        selected_account_id: &str,
+    ) -> crate::recording_credentials::DanmakuCredentialLease {
         use crate::recording_credentials::{
             BiliupAccountFileProvider, DanmakuCredentialLease, RecordingCredentialProvider,
             resolve_danmaku_credential_lease,
         };
-        let selected = lock(&self.inner.settings)
-            .recorder_danmaku_account_id
-            .clone();
-        if selected.trim().is_empty() {
+        let selected = selected_account_id.trim();
+        if selected.is_empty() {
             return DanmakuCredentialLease::anonymous();
         }
         let accounts = lock(&self.inner.accounts).accounts.clone();
         let provider = BiliupAccountFileProvider::from_env().ok();
         let provider: Option<&dyn RecordingCredentialProvider> =
             provider.as_ref().map(|provider| provider as &dyn RecordingCredentialProvider);
-        resolve_danmaku_credential_lease(&selected, &accounts, provider)
+        resolve_danmaku_credential_lease(selected, &accounts, provider)
     }
 
     /// Start a recording-domain attempt for a freshly spawned FFmpeg process.
@@ -6454,11 +6486,20 @@ impl Backend {
         // (R11/R12): resolve the room's effective enable flag and the global
         // content switches now, before any row is committed.
         let danmaku_content = crate::danmaku_binding::capture_options_for_room(&self.inner, room_id);
+        // The capture account is frozen with the same session start: prefer the
+        // caller's snapshot (the value stored on the attempt), and only for a
+        // caller without a snapshot resolve the room's effective selection at
+        // this moment. Never fall back from an explicit room selection to the
+        // global account.
+        let danmaku_account_id = match &config {
+            Some(snapshot) => snapshot.danmaku_account.trim().to_string(),
+            None => self.room_danmaku_account_selection(room_id),
+        };
         // Explicit opt-in credential lease: resolved once per LiveSession,
         // before the recording-store lock, and only when capture is enabled.
         // Empty selection (the default) is anonymous and never reads a file.
-        let danmaku_lease = if danmaku_content.is_some() {
-            self.danmaku_credential_lease()
+        let danmaku_lease = if danmaku_content.is_some() && !danmaku_account_id.is_empty() {
+            self.danmaku_credential_lease(&danmaku_account_id)
         } else {
             crate::recording_credentials::DanmakuCredentialLease::anonymous()
         };
@@ -10022,6 +10063,58 @@ mod tests {
             has_access_token: true,
             last_synced_at: None,
         });
+    }
+
+    /// Register a usable biliup-backed Bilibili account with a known UID.
+    fn add_danmaku_account(
+        b: &Backend,
+        id: &str,
+        backend_key: &str,
+        uid: u64,
+        nickname: &str,
+    ) {
+        lock(&b.inner.accounts).accounts.push(Account {
+            id: id.into(),
+            platform: AccountPlatform::Bilibili,
+            provider: AccountProvider::Biliup,
+            backend_key: backend_key.into(),
+            uid: Some(uid),
+            nickname: nickname.into(),
+            avatar: String::new(),
+            status: "valid".into(),
+            expires_at: None,
+            expires_at_iso: None,
+            active: false,
+            has_access_token: true,
+            last_synced_at: None,
+        });
+    }
+
+    /// Write a throwaway biliup managed-account credential file under
+    /// `<config>/accounts/<backend_key>.json` (fixture cookies only).
+    fn write_danmaku_account_file(
+        config_dir: &Path,
+        backend_key: &str,
+        uid: u64,
+        sessdata: &str,
+    ) {
+        let accounts = config_dir.join("accounts");
+        std::fs::create_dir_all(&accounts).unwrap();
+        std::fs::write(
+            accounts.join(format!("{backend_key}.json")),
+            format!(
+                r#"{{
+                  "cookie_info": {{"cookies": [
+                    {{"name":"SESSDATA","value":"{sessdata}"}},
+                    {{"name":"DedeUserID","value":"{uid}"}},
+                    {{"name":"bili_jct","value":"FIXTURE_DM_JCT"}}
+                  ]}},
+                  "sso": [],
+                  "token_info": {{"access_token":"FIXTURE_DM_ACCESS","refresh_token":"FIXTURE_DM_REFRESH","mid":{uid}}}
+                }}"#
+            ),
+        )
+        .unwrap();
     }
 
     /// Scoped `BILIUP_CONFIG_DIR` override for the danmaku credential tests.
@@ -14446,6 +14539,29 @@ mod tests {
         (attempt_id, media_id, output, records)
     }
 
+    /// The `DanmakuSession` row bound to one LiveSession in a snapshot.
+    fn danmaku_row_for(
+        snap: &crate::models::AppSnapshot,
+        session_id: &str,
+    ) -> recording::DanmakuSession {
+        let session = snap
+            .recording
+            .sessions
+            .iter()
+            .find(|session| session.id == session_id)
+            .unwrap_or_else(|| panic!("session {session_id} missing"));
+        let danmaku_id = session
+            .danmaku_session
+            .clone()
+            .unwrap_or_else(|| panic!("session {session_id} has no danmaku row"));
+        snap.recording
+            .danmaku_sessions
+            .iter()
+            .find(|row| row.id == danmaku_id)
+            .unwrap_or_else(|| panic!("danmaku row {danmaku_id} missing"))
+            .clone()
+    }
+
     /// Test helper: close a video media row directly (the supervisor does this
     /// right before closing the binding in the real reconcile/finish paths).
     fn close_video_row(b: &Backend, media_id: &str, size: u64) {
@@ -14995,6 +15111,465 @@ mod tests {
         assert_eq!(snap.recording.danmaku_sessions.len(), 1);
         // Exactly one session-bound runtime; no legacy independent capture.
         assert_eq!(crate::danmaku_binding::active_session_ids(&b.inner), vec!["dm-room-on".to_string()]);
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn per_room_danmaku_account_selection_honors_anonymous_account_and_inherit() {
+        let _env_lock = BILIUP_CONFIG_DIR_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        const UID_MAIN: u64 = 11_111_111;
+        const UID_ALT: u64 = 22_222_222;
+        const SESS_MAIN: &str = "FIXTURE_DM_MAIN_SESSDATA_SECRET_a1b2";
+        const SESS_ALT: &str = "FIXTURE_DM_ALT_SESSDATA_SECRET_c3d4";
+        let (b, dir) = backend();
+        let config = dir.join("biliup-config");
+        write_danmaku_account_file(&config, "main", UID_MAIN, SESS_MAIN);
+        write_danmaku_account_file(&config, "alt", UID_ALT, SESS_ALT);
+        let _env = BiliupConfigDirGuard::set(&config);
+        add_danmaku_account(&b, "acct-main", "main", UID_MAIN, "主弹幕号");
+        add_danmaku_account(&b, "acct-alt", "alt", UID_ALT, "备用弹幕号");
+        enable_danmaku(&b, |settings| {
+            settings.recorder_danmaku_account_id = "acct-main".into();
+            settings.biliup_account = "upload-only".into();
+        });
+        for room in [5601u32, 5602, 5603, 5604, 5605] {
+            add_live_room(&b, room, Some(RecorderEngine::Ffmpeg), false);
+        }
+        let mut explicit_anonymous = b.room_overrides(5601).unwrap();
+        explicit_anonymous.danmaku_account =
+            Some(recording::DanmakuAccountSelection::Anonymous);
+        b.set_room_overrides(5601, explicit_anonymous).unwrap();
+        let mut explicit_account = b.room_overrides(5602).unwrap();
+        explicit_account.danmaku_account =
+            Some(recording::DanmakuAccountSelection::Account("acct-alt".into()));
+        b.set_room_overrides(5602, explicit_account).unwrap();
+        let mut unknown_account = b.room_overrides(5603).unwrap();
+        unknown_account.danmaku_account =
+            Some(recording::DanmakuAccountSelection::Account("acct-unknown".into()));
+        b.set_room_overrides(5603, unknown_account).unwrap();
+
+        for (room, session) in [
+            (5601u32, "dm-room-anon"),
+            (5602, "dm-room-acct"),
+            (5603, "dm-room-unknown"),
+        ] {
+            begin_danmaku_attempt(&b, &dir, room, session, RecorderEngine::Ffmpeg);
+        }
+        let snap = b.snapshot();
+        // Explicit room anonymous overrides the usable global account.
+        let anon = danmaku_row_for(&snap, "dm-room-anon");
+        assert_eq!(anon.auth, recording::DanmakuAuthMode::Anonymous);
+        assert_eq!(anon.auth_account_id, None);
+        assert_eq!(anon.auth_account_label, None);
+        assert_eq!(anon.auth_degraded_reason, None);
+        // Explicit room account overrides the global account.
+        let account = danmaku_row_for(&snap, "dm-room-acct");
+        assert_eq!(account.auth, recording::DanmakuAuthMode::Authenticated);
+        assert_eq!(account.auth_account_id.as_deref(), Some("acct-alt"));
+        assert_eq!(account.auth_account_label.as_deref(), Some("备用弹幕号"));
+        assert_eq!(account.auth_degraded_reason, None);
+        // Unknown room account degrades to anonymous for that room only; there
+        // is no fallback to the usable global account or the other account.
+        let unknown = danmaku_row_for(&snap, "dm-room-unknown");
+        assert_eq!(unknown.auth, recording::DanmakuAuthMode::Degraded);
+        assert_eq!(unknown.auth_account_id.as_deref(), Some("acct-unknown"));
+        assert_eq!(unknown.auth_account_label, None);
+        assert_eq!(
+            unknown.auth_degraded_reason.as_deref(),
+            Some(recording::DANMAKU_AUTH_DEGRADED_CREDENTIAL_UNAVAILABLE)
+        );
+
+        // With the global selection cleared, an explicit room account still
+        // wins while an inheriting room is anonymous.
+        let mut settings = snap.settings.clone();
+        settings.recorder_danmaku_account_id.clear();
+        b.save_settings(settings).unwrap();
+        let mut room_account = b.room_overrides(5604).unwrap();
+        room_account.danmaku_account =
+            Some(recording::DanmakuAccountSelection::Account("acct-main".into()));
+        b.set_room_overrides(5604, room_account).unwrap();
+        for (room, session) in [
+            (5604u32, "dm-room-explicit-main"),
+            (5605, "dm-room-inherit"),
+        ] {
+            begin_danmaku_attempt(&b, &dir, room, session, RecorderEngine::Ffmpeg);
+        }
+        let snap = b.snapshot();
+        let main = danmaku_row_for(&snap, "dm-room-explicit-main");
+        assert_eq!(main.auth, recording::DanmakuAuthMode::Authenticated);
+        assert_eq!(main.auth_account_id.as_deref(), Some("acct-main"));
+        assert_eq!(main.auth_account_label.as_deref(), Some("主弹幕号"));
+        let inherit = danmaku_row_for(&snap, "dm-room-inherit");
+        assert_eq!(inherit.auth, recording::DanmakuAuthMode::Anonymous);
+        assert_eq!(inherit.auth_account_id, None);
+
+        // Upload default untouched; nothing secret reached settings/store/snapshot.
+        assert_eq!(snap.settings.biliup_account, "upload-only");
+        let snap_json = serde_json::to_string(&snap).unwrap();
+        let store_text =
+            std::fs::read_to_string(recording::store_path(&b.inner.data_dir)).unwrap();
+        let settings_text =
+            std::fs::read_to_string(b.inner.data_dir.join("settings.json")).unwrap();
+        for secret in [
+            SESS_MAIN,
+            SESS_ALT,
+            "FIXTURE_DM_JCT",
+            "FIXTURE_DM_ACCESS",
+            "FIXTURE_DM_REFRESH",
+        ] {
+            assert!(!snap_json.contains(secret), "AppSnapshot leaked {secret}");
+            assert!(!store_text.contains(secret), "recording store leaked {secret}");
+            assert!(!settings_text.contains(secret), "settings leaked {secret}");
+        }
+        assert!(
+            snap.recording.validate().is_empty(),
+            "{:?}",
+            snap.recording.validate()
+        );
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn danmaku_account_selection_is_frozen_for_the_live_session_and_applies_to_the_next_one() {
+        let _env_lock = BILIUP_CONFIG_DIR_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        const UID_MAIN: u64 = 33_333_333;
+        const UID_ALT: u64 = 44_444_444;
+        let (b, dir) = backend();
+        let config = dir.join("biliup-config");
+        write_danmaku_account_file(
+            &config,
+            "main",
+            UID_MAIN,
+            "FIXTURE_DM_FREEZE_MAIN_SECRET_1111",
+        );
+        write_danmaku_account_file(
+            &config,
+            "alt",
+            UID_ALT,
+            "FIXTURE_DM_FREEZE_ALT_SECRET_2222",
+        );
+        let _env = BiliupConfigDirGuard::set(&config);
+        add_danmaku_account(&b, "acct-main", "main", UID_MAIN, "主弹幕号");
+        add_danmaku_account(&b, "acct-alt", "alt", UID_ALT, "备用弹幕号");
+        enable_danmaku(&b, |settings| {
+            settings.recorder_danmaku_account_id = "acct-main".into();
+        });
+        add_live_room(&b, 5610, Some(RecorderEngine::Ffmpeg), false);
+
+        // Session 1 inherits the global acct-main.
+        let (attempt1, media1, video1, records1) =
+            begin_danmaku_attempt(&b, &dir, 5610, "dm-freeze-1", RecorderEngine::Ffmpeg);
+        let snap = b.snapshot();
+        let first = danmaku_row_for(&snap, "dm-freeze-1");
+        assert_eq!(first.auth, recording::DanmakuAuthMode::Authenticated);
+        assert_eq!(first.auth_account_id.as_deref(), Some("acct-main"));
+
+        // Mid-session changes (global -> acct-alt, room -> explicit anonymous)
+        // must not alter the current session's lease or persisted auth status.
+        let mut settings = snap.settings.clone();
+        settings.recorder_danmaku_account_id = "acct-alt".into();
+        b.save_settings(settings).unwrap();
+        let mut room_anonymous = b.room_overrides(5610).unwrap();
+        room_anonymous.danmaku_account = Some(recording::DanmakuAccountSelection::Anonymous);
+        b.set_room_overrides(5610, room_anonymous).unwrap();
+        let snap = b.snapshot();
+        let first_after = danmaku_row_for(&snap, "dm-freeze-1");
+        assert_eq!(first_after.auth, recording::DanmakuAuthMode::Authenticated);
+        assert_eq!(first_after.auth_account_id.as_deref(), Some("acct-main"));
+        assert_eq!(first_after.auth_account_label.as_deref(), Some("主弹幕号"));
+        assert_eq!(first_after.auth_degraded_reason, None);
+        let proc = danmaku_proc(
+            &attempt1,
+            "dm-freeze-1",
+            5610,
+            &records1,
+            &video1,
+            &media1,
+            RecorderEngine::Ffmpeg,
+            RecorderSegmentMode::Off,
+            now(),
+            None,
+        );
+        assert!(b.recording_finish_ffmpeg_attempt(&proc, false, true));
+
+        // Session 2 (a new LiveSession) uses the explicit room anonymous even
+        // though the global selector now names acct-alt.
+        let (attempt2, media2, video2, records2) =
+            begin_danmaku_attempt(&b, &dir, 5610, "dm-freeze-2", RecorderEngine::Ffmpeg);
+        let snap = b.snapshot();
+        let second = danmaku_row_for(&snap, "dm-freeze-2");
+        assert_eq!(second.auth, recording::DanmakuAuthMode::Anonymous);
+        assert_eq!(second.auth_account_id, None);
+        assert_eq!(second.auth_degraded_reason, None);
+        let proc = danmaku_proc(
+            &attempt2,
+            "dm-freeze-2",
+            5610,
+            &records2,
+            &video2,
+            &media2,
+            RecorderEngine::Ffmpeg,
+            RecorderSegmentMode::Off,
+            now(),
+            None,
+        );
+        assert!(b.recording_finish_ffmpeg_attempt(&proc, false, true));
+
+        // Session 3: a room account overrides a different global account.
+        let mut room_main = b.room_overrides(5610).unwrap();
+        room_main.danmaku_account =
+            Some(recording::DanmakuAccountSelection::Account("acct-main".into()));
+        b.set_room_overrides(5610, room_main).unwrap();
+        begin_danmaku_attempt(&b, &dir, 5610, "dm-freeze-3", RecorderEngine::Ffmpeg);
+        let snap = b.snapshot();
+        let third = danmaku_row_for(&snap, "dm-freeze-3");
+        assert_eq!(third.auth, recording::DanmakuAuthMode::Authenticated);
+        assert_eq!(third.auth_account_id.as_deref(), Some("acct-main"));
+        assert_eq!(snap.settings.recorder_danmaku_account_id, "acct-alt");
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn danmaku_lease_uses_the_frozen_snapshot_selection_not_live_settings() {
+        let _env_lock = BILIUP_CONFIG_DIR_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        const UID_MAIN: u64 = 55_555_555;
+        const UID_ALT: u64 = 66_666_666;
+        let (b, dir) = backend();
+        let config = dir.join("biliup-config");
+        write_danmaku_account_file(
+            &config,
+            "main",
+            UID_MAIN,
+            "FIXTURE_DM_SNAPSHOT_MAIN_SECRET_3333",
+        );
+        write_danmaku_account_file(
+            &config,
+            "alt",
+            UID_ALT,
+            "FIXTURE_DM_SNAPSHOT_ALT_SECRET_4444",
+        );
+        let _env = BiliupConfigDirGuard::set(&config);
+        add_danmaku_account(&b, "acct-main", "main", UID_MAIN, "主弹幕号");
+        add_danmaku_account(&b, "acct-alt", "alt", UID_ALT, "备用弹幕号");
+        enable_danmaku(&b, |settings| {
+            settings.recorder_danmaku_account_id = "acct-main".into();
+        });
+        add_live_room(&b, 5620, Some(RecorderEngine::Ffmpeg), false);
+        // Live room config explicitly selects anonymous, but the session is
+        // started with a frozen snapshot that names acct-alt.
+        let mut anonymous = b.room_overrides(5620).unwrap();
+        anonymous.danmaku_account = Some(recording::DanmakuAccountSelection::Anonymous);
+        b.set_room_overrides(5620, anonymous).unwrap();
+
+        let mut snapshot = recording::AttemptConfigSnapshot::default();
+        snapshot.danmaku_enabled = true;
+        snapshot.danmaku_account = "acct-alt".into();
+        let records = dir.join("records");
+        let room_dir = records.join("5620");
+        std::fs::create_dir_all(&room_dir).unwrap();
+        let output = room_dir.join("dm-snapshot.flv");
+        std::fs::write(&output, vec![5u8; 32]).unwrap();
+        let started = now();
+        let (attempt_id, media_id) = b
+            .recording_begin_ffmpeg_attempt_with_config(
+                5620,
+                "dm-snapshot",
+                &output,
+                Some(&output),
+                &records,
+                "主播",
+                "标题",
+                recording::AttemptTrigger::Manual,
+                started,
+                RecorderEngine::Ffmpeg,
+                RecorderEngine::Ffmpeg,
+                None,
+                Some(snapshot.clone()),
+            )
+            .unwrap();
+        let snap = b.snapshot();
+        let row = danmaku_row_for(&snap, "dm-snapshot");
+        assert_eq!(row.auth, recording::DanmakuAuthMode::Authenticated);
+        assert_eq!(row.auth_account_id.as_deref(), Some("acct-alt"));
+        assert_eq!(row.auth_account_label.as_deref(), Some("备用弹幕号"));
+        assert_eq!(row.auth_degraded_reason, None);
+        let attempt = snap
+            .recording
+            .attempts
+            .iter()
+            .find(|attempt| attempt.id == attempt_id)
+            .unwrap();
+        let stored = attempt
+            .config
+            .as_ref()
+            .expect("attempt stores the frozen snapshot");
+        assert_eq!(stored.danmaku_account, "acct-alt");
+        assert!(stored.danmaku_enabled);
+        assert!(!media_id.is_empty());
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn account_expiry_or_deletion_mid_session_keeps_the_current_lease_and_next_session_degrades() {
+        let _env_lock = BILIUP_CONFIG_DIR_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        const UID_MAIN: u64 = 77_777_777;
+        const UID_ALT: u64 = 88_888_888;
+        let (b, dir) = backend();
+        let config = dir.join("biliup-config");
+        write_danmaku_account_file(
+            &config,
+            "main",
+            UID_MAIN,
+            "FIXTURE_DM_EXPIRY_MAIN_SECRET_5555",
+        );
+        write_danmaku_account_file(
+            &config,
+            "alt",
+            UID_ALT,
+            "FIXTURE_DM_EXPIRY_ALT_SECRET_6666",
+        );
+        let _env = BiliupConfigDirGuard::set(&config);
+        add_danmaku_account(&b, "acct-main", "main", UID_MAIN, "主弹幕号");
+        add_danmaku_account(&b, "acct-alt", "alt", UID_ALT, "备用弹幕号");
+        enable_danmaku(&b, |settings| {
+            settings.recorder_danmaku_account_id = "acct-main".into();
+        });
+        add_live_room(&b, 5611, Some(RecorderEngine::Ffmpeg), false);
+        let mut room_account = b.room_overrides(5611).unwrap();
+        room_account.danmaku_account =
+            Some(recording::DanmakuAccountSelection::Account("acct-alt".into()));
+        b.set_room_overrides(5611, room_account).unwrap();
+
+        let (attempt1, media1, video1, records1) =
+            begin_danmaku_attempt(&b, &dir, 5611, "dm-expiry-1", RecorderEngine::Ffmpeg);
+        let snap = b.snapshot();
+        assert_eq!(
+            danmaku_row_for(&snap, "dm-expiry-1").auth,
+            recording::DanmakuAuthMode::Authenticated
+        );
+        // Expire the selected room account mid-session: the current lease and
+        // persisted auth status stay authenticated until the session ends.
+        {
+            let mut accounts = lock(&b.inner.accounts);
+            let account = accounts
+                .accounts
+                .iter_mut()
+                .find(|account| account.id == "acct-alt")
+                .unwrap();
+            account.status = "expired".into();
+        }
+        let snap = b.snapshot();
+        let current = danmaku_row_for(&snap, "dm-expiry-1");
+        assert_eq!(current.auth, recording::DanmakuAuthMode::Authenticated);
+        assert_eq!(current.auth_account_id.as_deref(), Some("acct-alt"));
+        assert_eq!(current.auth_degraded_reason, None);
+        let proc = danmaku_proc(
+            &attempt1,
+            "dm-expiry-1",
+            5611,
+            &records1,
+            &video1,
+            &media1,
+            RecorderEngine::Ffmpeg,
+            RecorderSegmentMode::Off,
+            now(),
+            None,
+        );
+        assert!(b.recording_finish_ffmpeg_attempt(&proc, false, true));
+
+        // The next LiveSession degrades for that room and does not fall back
+        // to the still-usable global account.
+        let (attempt2, media2, video2, records2) =
+            begin_danmaku_attempt(&b, &dir, 5611, "dm-expiry-2", RecorderEngine::Ffmpeg);
+        let snap = b.snapshot();
+        let expired = danmaku_row_for(&snap, "dm-expiry-2");
+        assert_eq!(expired.auth, recording::DanmakuAuthMode::Degraded);
+        assert_eq!(expired.auth_account_id.as_deref(), Some("acct-alt"));
+        assert_eq!(expired.auth_account_label.as_deref(), Some("备用弹幕号"));
+        assert_eq!(
+            expired.auth_degraded_reason.as_deref(),
+            Some(recording::DANMAKU_AUTH_DEGRADED_CREDENTIAL_UNAVAILABLE)
+        );
+        let proc = danmaku_proc(
+            &attempt2,
+            "dm-expiry-2",
+            5611,
+            &records2,
+            &video2,
+            &media2,
+            RecorderEngine::Ffmpeg,
+            RecorderSegmentMode::Off,
+            now(),
+            None,
+        );
+        assert!(b.recording_finish_ffmpeg_attempt(&proc, false, true));
+
+        // Delete the selected account: the next session keeps the deleted id
+        // for audit with no label and still does not use the global account.
+        lock(&b.inner.accounts)
+            .accounts
+            .retain(|account| account.id != "acct-alt");
+        begin_danmaku_attempt(&b, &dir, 5611, "dm-expiry-3", RecorderEngine::Ffmpeg);
+        let snap = b.snapshot();
+        let deleted = danmaku_row_for(&snap, "dm-expiry-3");
+        assert_eq!(deleted.auth, recording::DanmakuAuthMode::Degraded);
+        assert_eq!(deleted.auth_account_id.as_deref(), Some("acct-alt"));
+        assert_eq!(deleted.auth_account_label, None);
+        assert_eq!(
+            deleted.auth_degraded_reason.as_deref(),
+            Some(recording::DANMAKU_AUTH_DEGRADED_CREDENTIAL_UNAVAILABLE)
+        );
+        assert_eq!(snap.settings.recorder_danmaku_account_id, "acct-main");
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_room_overrides_rejects_invalid_danmaku_account_ids() {
+        let (b, dir) = backend();
+        add_live_room(&b, 5630, Some(RecorderEngine::Ffmpeg), false);
+        let mut valid = b.room_overrides(5630).unwrap();
+        valid.danmaku_account =
+            Some(recording::DanmakuAccountSelection::Account("acct-room".into()));
+        b.set_room_overrides(5630, valid.clone()).unwrap();
+        let invalid_ids = [
+            String::new(),
+            "   ".to_string(),
+            "bad\u{0007}id".to_string(),
+            "x".repeat(129),
+        ];
+        for invalid in invalid_ids {
+            let mut candidate = valid.clone();
+            candidate.danmaku_account =
+                Some(recording::DanmakuAccountSelection::Account(invalid.clone()));
+            let err = b.set_room_overrides(5630, candidate).unwrap_err();
+            assert!(
+                err.contains("danmaku_account") || err.contains("弹幕采集账户"),
+                "{err}"
+            );
+            assert_eq!(
+                b.room_overrides(5630),
+                Some(valid.clone()),
+                "invalid id {invalid:?} must not replace the saved overrides"
+            );
+        }
+        // Explicit anonymous is a valid override and persists.
+        let mut anonymous = valid;
+        anonymous.danmaku_account = Some(recording::DanmakuAccountSelection::Anonymous);
+        b.set_room_overrides(5630, anonymous.clone()).unwrap();
+        assert_eq!(b.room_overrides(5630), Some(anonymous));
         b.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }

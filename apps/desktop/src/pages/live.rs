@@ -6,8 +6,8 @@ use crate::theme;
 use crate::widgets;
 use bililiveloom_core::models::*;
 use bililiveloom_core::recording::{
-    history, AttemptState, EngineKind, LiveSession, MediaFileKind, MediaFileState,
-    MonitorMode, RecordingStore,
+    history, AttemptState, DanmakuAccountSelection, EngineKind, LiveSession, MediaFileKind,
+    MediaFileState, MonitorMode, RecordingStore,
 };
 use cpui::{IconName, Style, Ui};
 
@@ -952,6 +952,7 @@ fn room_config_sheet(app: &mut DesktopApp, ui: &mut Ui<'_>) {
         return;
     };
     let settings = app.snapshot.settings.clone();
+    let accounts = app.snapshot.accounts.accounts.clone();
     let base = bililiveloom_core::recording::resolve_effective_config(
         &settings,
         &bililiveloom_core::recording::RoomOverrides::default(),
@@ -970,7 +971,7 @@ fn room_config_sheet(app: &mut DesktopApp, ui: &mut Ui<'_>) {
     let mut cancel = false;
     ui.sheet("room.config")
         .title(format!("房间配置 · {room_name}"))
-        .description("未覆盖的字段逐项继承全局设置；这里只影响这个直播间。内容与录制选项在下一个新的录制会话开始时冻结并沿用整场（回退、重试不重新读取）；弹幕采集从下一次直播会话起生效；监控时段、标题关键词与检查间隔等调度设置仍即时生效。监控方式不在这里设置。")
+        .description("未覆盖的字段逐项继承全局设置；这里只影响这个直播间。内容与录制选项在下一个新的录制会话开始时冻结并沿用整场（回退、重试不重新读取）；弹幕采集开关与采集账户从下一次直播会话起生效；监控时段、标题关键词与检查间隔等调度设置仍即时生效。监控方式不在这里设置。")
         .size(680.0)
         .children(|ui| {
             ui.scroll().fill().children(|ui| {
@@ -1177,9 +1178,99 @@ fn room_config_sheet(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                         &mut draft.danmaku_enabled,
                         base.as_ref().map(|c| c.danmaku_enabled.value).unwrap_or(settings.recorder_danmaku),
                     );
+                    // Per-room danmaku capture account (tri-state): None inherits
+                    // the global selector, Some(Anonymous) is explicit anonymous,
+                    // Some(Account(id)) is explicit. Only eligible accounts are
+                    // offered, but an explicit selection that has become unusable
+                    // or was deleted stays visible and is never auto-switched.
+                    let (global_account_label, global_account_unusable) =
+                        global_danmaku_account_display(&settings, &accounts);
+                    let mut account_key = match &draft.danmaku_account {
+                        None => "inherit".to_string(),
+                        Some(DanmakuAccountSelection::Anonymous) => "anonymous".to_string(),
+                        Some(DanmakuAccountSelection::Account(id)) => {
+                            format!("account:{}", id.trim())
+                        }
+                    };
+                    let mut account_options: Vec<(String, String)> = vec![
+                        (
+                            "inherit".to_string(),
+                            format!("继承全局（{global_account_label}）"),
+                        ),
+                        (
+                            "anonymous".to_string(),
+                            "匿名（不读取任何 Cookie）".to_string(),
+                        ),
+                    ];
+                    for account in accounts.iter().filter(|account| {
+                        bililiveloom_core::danmaku_capture_account_eligible(account)
+                    }) {
+                        account_options.push((
+                            format!("account:{}", account.id),
+                            danmaku_account_label(account),
+                        ));
+                    }
+                    let selected_room_unusable = match &draft.danmaku_account {
+                        Some(DanmakuAccountSelection::Account(id)) => !accounts.iter().any(
+                            |account| {
+                                account.id == id.trim()
+                                    && bililiveloom_core::danmaku_capture_account_eligible(
+                                        account,
+                                    )
+                            },
+                        ),
+                        _ => false,
+                    };
+                    if selected_room_unusable {
+                        if let Some(DanmakuAccountSelection::Account(id)) = &draft.danmaku_account {
+                            // Keep the unavailable/deleted explicit selection
+                            // visible as the selected value; never auto-switch.
+                            let label = accounts
+                                .iter()
+                                .find(|account| account.id == id.trim())
+                                .map(|account| {
+                                    format!("{}（当前不可用）", danmaku_account_label(account))
+                                })
+                                .unwrap_or_else(|| "已删除的账户（当前不可用）".to_string());
+                            account_options.push((format!("account:{}", id.trim()), label));
+                        }
+                    }
+                    ui.row().w_fill().items_center().gap(8).children(|ui| {
+                        ui.text("弹幕采集账户").text_sm().font_medium();
+                        ui.spacer();
+                        if draft.danmaku_account.is_some()
+                            && ui.button("恢复继承全局").ghost().small().clicked()
+                        {
+                            draft.danmaku_account = None;
+                        }
+                    });
+                    if ui.select(&mut account_key, &account_options).w_fill().changed() {
+                        draft.danmaku_account = match account_key.as_str() {
+                            "inherit" => None,
+                            "anonymous" => Some(DanmakuAccountSelection::Anonymous),
+                            other => other
+                                .strip_prefix("account:")
+                                .map(|id| DanmakuAccountSelection::Account(id.trim().to_string())),
+                        };
+                    }
+                    if selected_room_unusable {
+                        widgets::hint(
+                            ui,
+                            "当前选择的弹幕账户已不可用或已删除：该直播间下一次直播会话将改用匿名采集并标记为“已降级为匿名”（credential_unavailable），不会自动切换到全局账户或其他账户；请重新选择、改为匿名或恢复继承全局。",
+                        );
+                    } else if draft.danmaku_account.is_none() && global_account_unusable {
+                        widgets::hint(
+                            ui,
+                            "继承的全局弹幕账户当前不可用或已删除：该直播间下一次直播会话将改用匿名采集并标记为“已降级为匿名”（credential_unavailable），不会自动切换到其他账户；可到全局设置重新选择，或在此改为匿名/指定账户。",
+                        );
+                    }
                     widgets::hint(
                         ui,
-                        "随录制会话采集弹幕：FFmpeg、mesio 与内嵌录播姬都支持；没有录制会话就不采集，默认匿名采集（弹幕使用哪个账户在全局录制设置中选择，逐房间不覆盖）。一个直播会话只建立一条弹幕 WebSocket，分段、重试与引擎回退都不会新开连接；只有被接受的有效视频分段才生成同名 .xml，空分段/无媒体尾部不生成。保存后从下一次直播会话起生效；只有这里的启用/停用是逐房间的，礼物/SuperChat/舰长/房间变化/服务器时间戳/raw 开关在全局录制设置中。",
+                        "弹幕采集账户：继承全局时跟随全局录制设置中的弹幕采集账户（当前值见上方括号）；也可为本直播间明确选择“匿名”（不读取任何 Cookie）或某个可用账户。所选账户与上传账户（“biliup_account”/biliup 当前 active 账户）完全无关，不会读取或修改上传账户。选择账户即明确同意：仅用该 biliup 命名账户的登录 Cookie 请求弹幕 token；Cookie 只在直播会话开始时读入内存，不写入录制数据、设置、日志或快照，会话结束即释放。采集账户在直播会话开始时冻结：保存后从下一次直播会话起生效，当前会话仍使用开始时读入的凭据直到结束；会话中修改全局/房间选择、删除或过期账户都不会改变当前会话。所选账户未知、不可用、已删除、UID 不符或凭据文件不可读时，下一次直播会话直接以匿名启动并标记“已降级为匿名”，不会回退到全局账户或其他账户。",
+                    );
+                    widgets::hint(
+                        ui,
+                        "随录制会话采集弹幕：FFmpeg、mesio 与内嵌录播姬都支持；没有录制会话就不采集。一个直播会话只建立一条弹幕 WebSocket，分段、重试与引擎回退都不会新开连接；只有被接受的有效视频分段才生成同名 .xml，空分段/无媒体尾部不生成。保存后从下一次直播会话起生效；只有这里的启用/停用与弹幕采集账户是逐房间的，礼物/SuperChat/舰长/房间变化/服务器时间戳/raw 开关在全局录制设置中。",
                     );
                     if selected_engine == RecorderEngine::Mesio {
                         widgets::hint(ui, "mesio 当前仅录制 FLV 视频，不支持仅音频；不满足时会尝试一次 FFmpeg 回退。");
@@ -1260,7 +1351,7 @@ fn room_config_sheet(app: &mut DesktopApp, ui: &mut Ui<'_>) {
             Ok(()) => {
                 app.live.room_config_id = None;
                 app.live.room_config_error = None;
-                app.async_rt.toast("房间配置已保存", "内容配置从下一个新的录制会话起生效；监控时段、标题关键词与检查间隔即时生效；弹幕采集开关从下一次直播会话生效", ToastTone::Success);
+                app.async_rt.toast("房间配置已保存", "内容配置从下一个新的录制会话起生效；监控时段、标题关键词与检查间隔即时生效；弹幕采集开关与采集账户从下一次直播会话生效", ToastTone::Success);
                 ui.close_dialog("room.config");
             }
             Err(err) => {
@@ -1307,7 +1398,7 @@ fn room_add_sheet(app: &mut DesktopApp, ui: &mut Ui<'_>) {
     let mut cancel = false;
     ui.sheet("room.add")
         .title("添加 B 站直播间")
-        .description("添加后会在当前引擎的常驻录制池中登记；弹幕随录制会话自动采集（默认匿名，可在全局录制设置中明确选择账户），没有录制会话就不采集。逐房间的引擎、画质、目录与“随录像保存弹幕”等配置在房间卡片的“更多 → 房间录制配置”中。")
+        .description("添加后会在当前引擎的常驻录制池中登记；弹幕随录制会话自动采集（默认匿名，可在全局录制设置或房间录制配置中明确选择账户），没有录制会话就不采集。逐房间的引擎、画质、目录、“随录像保存弹幕”与弹幕采集账户等配置在房间卡片的“更多 → 房间录制配置”中。")
         .size(520.0)
         .children(|ui| {
             ui.scroll().fill().children(|ui| {
@@ -1364,6 +1455,33 @@ fn room_add_sheet(app: &mut DesktopApp, ui: &mut Ui<'_>) {
     if ui.dialog_dismissed("room.add") {
         app.live.add_open = false;
         app.live.add_pending_request = None;
+    }
+}
+
+/// Non-secret display label for one danmaku account option: label + UID.
+fn danmaku_account_label(account: &Account) -> String {
+    match account.uid {
+        Some(uid) => format!("{} · UID {uid}", account.display_name()),
+        None => account.display_name().to_string(),
+    }
+}
+
+/// Describe the current global danmaku account selection (what a room
+/// inherits). Returns the label and whether the selected account is unusable
+/// or deleted. Only application account metadata is shown; never a cookie.
+fn global_danmaku_account_display(settings: &Settings, accounts: &[Account]) -> (String, bool) {
+    let selected = settings.recorder_danmaku_account_id.trim();
+    if selected.is_empty() {
+        return ("匿名".to_string(), false);
+    }
+    match accounts.iter().find(|account| account.id == selected) {
+        Some(account)
+            if bililiveloom_core::danmaku_capture_account_eligible(account) =>
+        {
+            (danmaku_account_label(account), false)
+        }
+        Some(account) => (format!("{}（当前不可用）", account.display_name()), true),
+        None => ("已删除的账户（当前不可用）".to_string(), true),
     }
 }
 

@@ -21,7 +21,8 @@ pub use bililive::{
     normalize_relative_path,
 };
 pub use config::{
-    AttemptConfigSnapshot, ConfigError, ConfigSource, EffectiveConfig, Resolved, RoomOverrides,
+    AttemptConfigSnapshot, ConfigError, ConfigSource, DanmakuAccountSelection, EffectiveConfig,
+    MAX_DANMAKU_ACCOUNT_ID_CHARS, Resolved, RoomOverrides, danmaku_account_id_is_valid,
     resolve_effective_config,
 };
 pub use model::{

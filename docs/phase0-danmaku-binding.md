@@ -1715,8 +1715,9 @@ scope of this offline environment.
   Reviewer H1 (a credentials-token socket that closes/EOFs/times out or fails
   before any `AUTH_REPLY` not triggering the one-time anonymous degradation) is
   fixed in the crate (commit `f5a35e6`); the account selection/lease bridge
-  landed later as Phase 0+1 in §13 (per-room selection, refresh/revocation and
-  real-account E2E remain future work; see `docs/plans/danmaku-account-bridge.md`).
+  landed later as Phase 0+1 in §13 and per-room selection as Phase 2a
+  (per-attempt re-lease/refresh/revocation and real-account E2E remain future
+  work; see `docs/plans/danmaku-account-bridge.md`).
 * Real-network E2E against a live Bilibili room and a DanmakuFactory
   conversion run were not executed as part of this binding work; coverage is
   deterministic store/filesystem/fake-transport tests plus a real local
@@ -1855,6 +1856,53 @@ untouched.
 Commit `8465a16` implements Phase 0+1 of `docs/plans/danmaku-account-bridge.md`.
 Anonymous remains the default; the bridge is explicit opt-in.
 
+Phase 2a (per-room capture-account selection, branch
+`feat/danmaku-account-phase2`) adds the following on top of Phase 0+1:
+
+* **Per-room selection:** `RoomOverrides.danmaku_account:
+  Option<DanmakuAccountSelection>` with `None` = inherit the global
+  `recorder_danmaku_account_id`, `Some(Anonymous)` = explicit anonymous, and
+  `Some(Account(String))` = explicit application `Account.id`. JSON is
+  `"anonymous"` / `{"account":"<id>"}`; missing/`null` inherits, serialization
+  omits unset, and the store schema version is unchanged. Account ids are
+  trimmed, non-empty, at most 128 chars and control-character free;
+  `EffectiveConfig::resolve` rejects invalid ids (so `set_room_overrides`
+  fails and keeps the previous overrides), and lease resolution never treats
+  an invalid id as usable. Explicit room anonymous overrides a global account;
+  a room pointing at an unknown/unusable account degrades to anonymous for
+  that room only (`credential_unavailable`) and never falls back to the global
+  or another account.
+* **Resolution/snapshot:** `EffectiveConfig.danmaku_account: Resolved<String>`
+  (empty = anonymous, source `Room` when an override is present including
+  explicit anonymous, else `Global`). `AttemptConfigSnapshot.danmaku_account:
+  String` carries the resolved selection; serde default makes old snapshots
+  without the field load as empty = anonymous (the default global semantics),
+  and the snapshot remains historical evidence that never drives a lease.
+  `summary()` appends the account id only for a non-anonymous selection.
+* **Session-start lease:** `recording_begin_ffmpeg_attempt_with_config`
+  resolves the lease from `snapshot.danmaku_account` when the caller supplies
+  a snapshot; without one it resolves the room's effective selection at that
+  moment. The provider is consulted only when capture is enabled and the
+  selection is non-empty. Mid-session changes of the global/room selection or
+  account deletion/expiry leave the current LiveSession's lease and persisted
+  auth status untouched; they apply to the next new LiveSession. The existing
+  `DanmakuAuthMode` persistence rules are unchanged.
+* **Desktop:** the room config sheet has a "弹幕采集账户" tri-state select
+  (继承全局 with the current global label/unusable warning, 匿名, eligible
+  accounts label+UID); unusable/deleted explicit selections stay visible with
+  a warning and are never auto-switched; "恢复继承全局" resets to inherit. The
+  hint now explains inherit/anonymous/account, read-only in-memory Cookie,
+  session-start freeze, degradation to anonymous, and upload-account
+  independence. The global settings picker is unchanged.
+* **Verified by offline tests:** config resolution/source/invalid ids/JSON,
+  snapshot round-trip and old-snapshot JSON, store round-trip and old store
+  JSON, backend lease matrix (room anonymous over global account, room
+  account over global anonymous, unknown room account degrades without
+  fallback), frozen-snapshot precedence, frozen next-session semantics,
+  `set_room_overrides` invalid-id rejection, and desktop tri-state round-trip.
+  **Not verified:** no real logged-in account E2E and no real-network
+  authenticated danmaku run.
+
 * **Selection:** `Settings.recorder_danmaku_account_id` (`""` = anonymous)
   references an application biliup-backed `Account.id`; it is never derived
   from `biliup_account` or biliup's current active account.
@@ -1879,12 +1927,13 @@ Anonymous remains the default; the bridge is explicit opt-in.
   usable accounts with consent/cookie-lifetime hints), account cards show the
   selected-account badge and deleting it warns; live cards show
   匿名/账户/已降级 reasons.
-* **Not implemented:** per-room account selection, per-attempt re-lease,
-  automatic refresh/revocation, biliup export or OS keyring. Real-account
-  authenticated capture (non-zero WS uid, server expiry/fallback) has not been
-  verified end to end; Windows file permissions are inherited ACLs, and the
-  cookie is plaintext in same-user process memory. Upload account handling and
-  all execution pause gates are untouched.
+* **Not implemented (Phase 2b/3):** per-attempt re-lease, automatic
+  refresh/revocation while a session is live, live degraded-status callback,
+  biliup export or OS keyring. Real-account authenticated capture (non-zero WS
+  uid, server expiry/fallback) has not been verified end to end; Windows file
+  permissions are inherited ACLs, and the cookie is plaintext in same-user
+  process memory. Upload account handling and all execution pause gates are
+  untouched.
 
 ## 14. Robustness review follow-up (2026-12-28, branch `fix/review-robustness`)
 

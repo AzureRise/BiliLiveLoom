@@ -88,13 +88,57 @@ impl std::fmt::Display for ConfigError {
 
 impl std::error::Error for ConfigError {}
 
+/// Per-room danmaku capture account selection.
+///
+/// This is the tri-state room layer for the credential bridge:
+///
+/// * a missing field (or explicit `null`) on [`RoomOverrides`] is `None`,
+///   which inherits the global `Settings.recorder_danmaku_account_id`;
+/// * [`Anonymous`](Self::Anonymous) is an explicit anonymous choice for this
+///   room and overrides a global account;
+/// * [`Account`](Self::Account) is an explicit application-side
+///   `Account.id` and overrides the global selector.
+///
+/// The JSON representation is externally tagged and snake_case:
+/// `"anonymous"` for the explicit anonymous choice and
+/// `{"account":"<app account id>"}` for an explicit account. It never stores a
+/// cookie, an alias or the upload/biliup active account. A room that points at
+/// an unknown or unusable account degrades to anonymous capture at session
+/// start (`credential_unavailable`); it never falls back to the global account
+/// or any other account.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DanmakuAccountSelection {
+    Anonymous,
+    Account(String),
+}
+
+/// Maximum app account id length for the global selector and room overrides.
+pub const MAX_DANMAKU_ACCOUNT_ID_CHARS: usize = 128;
+
+/// Validate an explicit danmaku account id (global selector or room layer).
+///
+/// The id is trimmed before use; the raw value must not contain control
+/// characters and the trimmed value must be non-empty and at most
+/// [`MAX_DANMAKU_ACCOUNT_ID_CHARS`] characters. The same rule is shared by
+/// `EffectiveConfig::resolve` (so `set_room_overrides` rejects bad values) and
+/// the session-start lease (so an invalid stored value is never usable).
+pub fn danmaku_account_id_is_valid(account_id: &str) -> bool {
+    let trimmed = account_id.trim();
+    !trimmed.is_empty()
+        && trimmed.chars().count() <= MAX_DANMAKU_ACCOUNT_ID_CHARS
+        && !account_id.chars().any(char::is_control)
+}
+
 /// Per-room overrides for FFmpeg-relevant recording settings.
 ///
 /// Every field is optional and defaults to `None` ("inherit"). The fields map
 /// to the existing `Settings` fields named in their docs. A room may override
 /// the engine; the global `recorder_engine` is the default for rooms that do
 /// not override it. Engine-specific knobs that are not part of the unified
-/// recording contract, and danmaku options, are also intentionally absent.
+/// recording contract, and danmaku content-type options, are intentionally
+/// absent; the per-room danmaku fields are the enable flag and the capture
+/// account selection.
 ///
 /// Unknown fields are rejected instead of silently inheriting: a typo must not
 /// turn an intended override into "use the global value". Serialization skips
@@ -156,6 +200,13 @@ pub struct RoomOverrides {
     /// once at LiveSession start and frozen for that session (R11).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub danmaku_enabled: Option<bool>,
+    /// Danmaku capture account for this room. `None` inherits the global
+    /// `Settings.recorder_danmaku_account_id`; `Some(Anonymous)` is an explicit
+    /// anonymous choice; `Some(Account(id))` is an explicit application
+    /// `Account.id`. Resolved once at LiveSession start into the attempt
+    /// snapshot and frozen for that session.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub danmaku_account: Option<DanmakuAccountSelection>,
     /// Custom CDN host for the resolved stream. Maps to
     /// `Settings::recorder_custom_host`; an explicit empty string disables a
     /// global host.
@@ -204,6 +255,11 @@ pub struct EffectiveConfig {
     pub record_retry_immediately: Resolved<bool>,
     pub only_audio: Resolved<bool>,
     pub danmaku_enabled: Resolved<bool>,
+    /// Resolved danmaku capture account id: empty means anonymous; otherwise an
+    /// application `Account.id` (never an alias, cookie or upload account).
+    /// Source is `Room` when an override is present (including explicit
+    /// anonymous) and `Global` when the room inherits.
+    pub danmaku_account: Resolved<String>,
     pub custom_host: Resolved<String>,
     pub title_keywords: Resolved<String>,
     pub handle_time_start: Resolved<String>,
@@ -248,6 +304,17 @@ impl EffectiveConfig {
         settings: &Settings,
         overrides: &RoomOverrides,
     ) -> Result<Self, Vec<ConfigError>> {
+        // Reject an invalid explicit account id before it can be stored or
+        // used. The global selector is validated by `validate_settings`; the
+        // resolved-value check below also covers a direct `validate()` call.
+        if let Some(DanmakuAccountSelection::Account(account_id)) = &overrides.danmaku_account {
+            if !danmaku_account_id_is_valid(account_id) {
+                return Err(vec![ConfigError::new(
+                    "danmaku_account",
+                    "弹幕采集账户引用无效：账户 ID 不能为空、不能含控制字符，且不超过 128 个字符",
+                )]);
+            }
+        }
         let effective = Self::layer(settings, overrides);
         effective.validate()?;
         Ok(effective)
@@ -321,6 +388,18 @@ impl EffectiveConfig {
             ),
             only_audio: pick(settings.recorder_only_audio, None, overrides.only_audio),
             danmaku_enabled: pick(settings.recorder_danmaku, None, overrides.danmaku_enabled),
+            danmaku_account: match &overrides.danmaku_account {
+                Some(DanmakuAccountSelection::Anonymous) => {
+                    Resolved::new(String::new(), ConfigSource::Room)
+                }
+                Some(DanmakuAccountSelection::Account(account_id)) => {
+                    Resolved::new(account_id.trim().to_string(), ConfigSource::Room)
+                }
+                None => Resolved::new(
+                    settings.recorder_danmaku_account_id.trim().to_string(),
+                    ConfigSource::Global,
+                ),
+            },
             custom_host: pick(
                 settings.recorder_custom_host.trim().to_string(),
                 None,
@@ -417,6 +496,14 @@ impl EffectiveConfig {
                 "录制分段的时长阈值需在 1–1440 分钟之间",
             ));
         }
+        if !self.danmaku_account.value.trim().is_empty()
+            && !danmaku_account_id_is_valid(&self.danmaku_account.value)
+        {
+            errors.push(ConfigError::new(
+                "danmaku_account",
+                "弹幕采集账户引用无效：账户 ID 不能为空、不能含控制字符，且不超过 128 个字符",
+            ));
+        }
         if !(16..=1_048_576).contains(&self.segment_size_mb.value) {
             errors.push(ConfigError::new(
                 "segment_size_mb",
@@ -494,7 +581,9 @@ pub fn resolve_effective_config(
 /// fields (`monitor_interval_secs`, `handle_time_*`, `title_keywords`,
 /// `max_concurrent`, `wait_ms`, fallback allowance, tool paths) are
 /// deliberately absent: they stay live settings. Danmaku content options
-/// remain frozen on `DanmakuSession`; only the enable flag is recorded here.
+/// remain frozen on `DanmakuSession`; the enable flag and the resolved capture
+/// account selection are recorded here so a new LiveSession's credential lease
+/// uses the same frozen value as its attempt snapshot.
 ///
 /// `Default` mirrors `Settings::default()` so an old or hand-edited snapshot
 /// with missing fields degrades to the documented defaults. The snapshot is
@@ -520,6 +609,13 @@ pub struct AttemptConfigSnapshot {
     pub only_audio: bool,
     pub custom_host: String,
     pub danmaku_enabled: bool,
+    /// Resolved danmaku capture account selection at session start (empty =
+    /// anonymous; otherwise an application `Account.id`). An old snapshot
+    /// without this field deserializes to an empty string, i.e. anonymous —
+    /// the same meaning as the default (empty) global selector. Snapshots are
+    /// historical evidence only and never drive a lease; every new session
+    /// builds a fresh snapshot from the effective configuration.
+    pub danmaku_account: String,
 }
 
 impl Default for AttemptConfigSnapshot {
@@ -543,6 +639,7 @@ impl Default for AttemptConfigSnapshot {
             only_audio: settings.recorder_only_audio,
             custom_host: settings.recorder_custom_host.trim().to_string(),
             danmaku_enabled: settings.recorder_danmaku,
+            danmaku_account: settings.recorder_danmaku_account_id.trim().to_string(),
         }
     }
 }
@@ -568,6 +665,7 @@ impl AttemptConfigSnapshot {
             only_audio: effective.only_audio.value,
             custom_host: effective.custom_host.value.clone(),
             danmaku_enabled: effective.danmaku_enabled.value,
+            danmaku_account: effective.danmaku_account.value.clone(),
         }
     }
 
@@ -599,6 +697,9 @@ impl AttemptConfigSnapshot {
         );
         if self.save_cover {
             text.push_str(" · 保存封面");
+        }
+        if !self.danmaku_account.trim().is_empty() {
+            text.push_str(&format!(" · 弹幕账户 {}", self.danmaku_account.trim()));
         }
         if self.quality_retry > 0 {
             text.push_str(&format!(" · 取流重试 {} 次", self.quality_retry));
@@ -1246,5 +1347,183 @@ mod tests {
         assert!(summary.contains("取流重试 3 次"), "{summary}");
         assert!(summary.contains("结束后不立即重试"), "{summary}");
         assert!(summary.contains("自定义 CDN cdn.example"), "{summary}");
+    }
+
+    #[test]
+    fn danmaku_account_tri_state_resolves_global_anonymous_and_account_with_source() {
+        let mut settings = sample_settings();
+        settings.recorder_danmaku_account_id = "  acct-global  ".into();
+
+        // None = inherit the global selector; resolution trims it.
+        let effective = EffectiveConfig::resolve(&settings, &RoomOverrides::default()).unwrap();
+        assert_eq!(
+            effective.danmaku_account,
+            Resolved::new("acct-global".to_string(), ConfigSource::Global)
+        );
+
+        // Explicit anonymous overrides a non-empty global selection.
+        let anonymous = RoomOverrides {
+            danmaku_account: Some(DanmakuAccountSelection::Anonymous),
+            ..RoomOverrides::default()
+        };
+        let effective = EffectiveConfig::resolve(&settings, &anonymous).unwrap();
+        assert_eq!(
+            effective.danmaku_account,
+            Resolved::new(String::new(), ConfigSource::Room)
+        );
+
+        // Explicit account wins and is trimmed; source is the room layer.
+        let account = RoomOverrides {
+            danmaku_account: Some(DanmakuAccountSelection::Account("  acct-room  ".into())),
+            ..RoomOverrides::default()
+        };
+        let effective = EffectiveConfig::resolve(&settings, &account).unwrap();
+        assert_eq!(
+            effective.danmaku_account,
+            Resolved::new("acct-room".to_string(), ConfigSource::Room)
+        );
+
+        // The global anonymous default is inherited when the room has no override.
+        settings.recorder_danmaku_account_id.clear();
+        let effective = EffectiveConfig::resolve(&settings, &RoomOverrides::default()).unwrap();
+        assert_eq!(
+            effective.danmaku_account,
+            Resolved::new(String::new(), ConfigSource::Global)
+        );
+    }
+
+    #[test]
+    fn invalid_room_danmaku_account_ids_are_rejected_by_resolution() {
+        let settings = sample_settings();
+        for invalid in [
+            String::new(),
+            "   ".to_string(),
+            "bad\u{0007}id".to_string(),
+            "line\nbreak".to_string(),
+            "x".repeat(MAX_DANMAKU_ACCOUNT_ID_CHARS + 1),
+        ] {
+            let errors = errors_for(&settings, |overrides| {
+                overrides.danmaku_account =
+                    Some(DanmakuAccountSelection::Account(invalid.clone()));
+            });
+            assert!(
+                fields(&errors).contains(&"danmaku_account"),
+                "id {invalid:?} must be rejected: {errors:?}"
+            );
+        }
+
+        // At the limit (and padded) is accepted and stored trimmed.
+        let at_limit = format!("  {}  ", "x".repeat(MAX_DANMAKU_ACCOUNT_ID_CHARS));
+        let overrides = RoomOverrides {
+            danmaku_account: Some(DanmakuAccountSelection::Account(at_limit)),
+            ..RoomOverrides::default()
+        };
+        let effective = EffectiveConfig::resolve(&settings, &overrides).unwrap();
+        assert_eq!(
+            effective.danmaku_account.value.chars().count(),
+            MAX_DANMAKU_ACCOUNT_ID_CHARS
+        );
+
+        // Reusable validation also rejects an invalid resolved string.
+        let mut effective =
+            EffectiveConfig::resolve(&settings, &RoomOverrides::default()).unwrap();
+        effective.danmaku_account.value = "bad\u{0007}id".into();
+        let errors = effective.validate().unwrap_err();
+        assert!(fields(&errors).contains(&"danmaku_account"), "{errors:?}");
+    }
+
+    #[test]
+    fn danmaku_account_override_json_is_tri_state_and_old_json_inherits() {
+        let inherited: RoomOverrides = serde_json::from_str("{}").unwrap();
+        assert_eq!(inherited.danmaku_account, None);
+        let explicit_null: RoomOverrides =
+            serde_json::from_str(r#"{"danmaku_account":null}"#).unwrap();
+        assert_eq!(explicit_null.danmaku_account, None);
+        let anonymous: RoomOverrides =
+            serde_json::from_str(r#"{"danmaku_account":"anonymous"}"#).unwrap();
+        assert_eq!(
+            anonymous.danmaku_account,
+            Some(DanmakuAccountSelection::Anonymous)
+        );
+        let account: RoomOverrides =
+            serde_json::from_str(r#"{"danmaku_account":{"account":"acct-1"}}"#).unwrap();
+        assert_eq!(
+            account.danmaku_account,
+            Some(DanmakuAccountSelection::Account("acct-1".into()))
+        );
+        // A bare string is not an account; unknown shapes are rejected.
+        assert!(serde_json::from_str::<RoomOverrides>(r#"{"danmaku_account":"acct-1"}"#).is_err());
+        assert!(
+            serde_json::from_str::<RoomOverrides>(r#"{"danmaku_account":{"unknown":"x"}}"#)
+                .is_err()
+        );
+        let round: RoomOverrides =
+            serde_json::from_str(&serde_json::to_string(&account).unwrap()).unwrap();
+        assert_eq!(round, account);
+        assert_eq!(
+            serde_json::to_value(&account).unwrap()["danmaku_account"],
+            serde_json::json!({"account": "acct-1"})
+        );
+        assert_eq!(
+            serde_json::to_value(&anonymous).unwrap()["danmaku_account"],
+            serde_json::json!("anonymous")
+        );
+        let mut explicit = RoomOverrides::default();
+        explicit.danmaku_account = Some(DanmakuAccountSelection::Account("acct-x".into()));
+        assert_eq!(
+            serde_json::to_value(&explicit).unwrap()["danmaku_account"],
+            serde_json::json!({"account": "acct-x"})
+        );
+        // Unset stays omitted (old JSON shape).
+        assert_eq!(
+            serde_json::to_value(&RoomOverrides::default()).unwrap(),
+            serde_json::json!({})
+        );
+    }
+
+    #[test]
+    fn attempt_snapshot_freezes_the_resolved_danmaku_account_and_reads_old_json_as_anonymous() {
+        let mut settings = sample_settings();
+        settings.recorder_danmaku_account_id = "acct-global".into();
+        let overrides = RoomOverrides {
+            danmaku_account: Some(DanmakuAccountSelection::Account("acct-room".into())),
+            ..RoomOverrides::default()
+        };
+        let effective = EffectiveConfig::resolve(&settings, &overrides).unwrap();
+        let snapshot = AttemptConfigSnapshot::from_effective(&effective);
+        assert_eq!(snapshot.danmaku_account, "acct-room");
+        let summary = snapshot.summary();
+        assert!(summary.contains("弹幕账户 acct-room"), "{summary}");
+        // The frozen snapshot does not follow later settings changes.
+        settings.recorder_danmaku_account_id = "acct-other".into();
+        assert_eq!(snapshot.danmaku_account, "acct-room");
+        let round: AttemptConfigSnapshot =
+            serde_json::from_str(&serde_json::to_string(&snapshot).unwrap()).unwrap();
+        assert_eq!(round.danmaku_account, "acct-room");
+
+        // Explicit room anonymous freezes as the empty (anonymous) selection.
+        let anonymous = RoomOverrides {
+            danmaku_account: Some(DanmakuAccountSelection::Anonymous),
+            ..RoomOverrides::default()
+        };
+        let effective = EffectiveConfig::resolve(&settings, &anonymous).unwrap();
+        let anonymous_snapshot = AttemptConfigSnapshot::from_effective(&effective);
+        assert_eq!(anonymous_snapshot.danmaku_account, "");
+        assert!(
+            !anonymous_snapshot.summary().contains("弹幕账户"),
+            "{}",
+            anonymous_snapshot.summary()
+        );
+
+        // Default snapshot mirrors the default (empty) global selector.
+        assert_eq!(AttemptConfigSnapshot::default().danmaku_account, "");
+        // Old snapshots written before Phase 2a lack the field: they load as
+        // the empty (anonymous) selection, the default global semantics.
+        // Snapshots are historical evidence only and never drive a lease.
+        let old: AttemptConfigSnapshot =
+            serde_json::from_str(r#"{"quality":8000,"danmaku_enabled":true}"#).unwrap();
+        assert_eq!(old.danmaku_account, "");
+        assert!(old.summary().contains("弹幕是"));
+        assert!(!old.summary().contains("弹幕账户"));
     }
 }

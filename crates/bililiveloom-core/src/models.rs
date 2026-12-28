@@ -303,9 +303,9 @@ pub struct Settings {
     #[serde(default)]
     pub recorder_danmaku: bool,
     /// Session-bound danmaku content switches (R12/R15). Resolved once per
-    /// LiveSession at start; global only, because the only per-room danmaku
-    /// override is `danmaku_enabled`. Defaults capture full content except raw
-    /// JSON, which stays opt-in.
+    /// LiveSession at start; global only (the per-room danmaku overrides are
+    /// `danmaku_enabled` and the separate account selection). Defaults capture
+    /// full content except raw JSON, which stays opt-in.
     #[serde(default = "default_true")]
     pub recorder_danmaku_gift: bool,
     #[serde(default = "default_true")]
@@ -318,11 +318,13 @@ pub struct Settings {
     pub recorder_danmaku_server_timestamp: bool,
     #[serde(default)]
     pub recorder_danmaku_raw: bool,
-    /// Explicit danmaku capture account, stored as an application-side
+    /// Explicit global danmaku capture account, stored as an application-side
     /// `Account.id` (never an alias, cookie, `biliup_account` or biliup's active
-    /// account). Empty means anonymous capture, the default. Resolved once at
-    /// `LiveSession` start; an unusable selection falls back to anonymous and
-    /// marks the session degraded, never to another account.
+    /// account). Empty means anonymous capture, the default. A room can
+    /// inherit this value, choose anonymous explicitly, or name its own
+    /// account via `RoomOverrides.danmaku_account`; the resolved selection is
+    /// frozen once at `LiveSession` start. An unusable selection falls back to
+    /// anonymous and marks the session degraded, never to another account.
     #[serde(default)]
     pub recorder_danmaku_account_id: String,
     #[serde(default)]

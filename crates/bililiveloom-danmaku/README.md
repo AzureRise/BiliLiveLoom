@@ -328,9 +328,10 @@ credentials. A caller may optionally supply:
 Tokens appear only in auth requests and are redacted from `Debug` output. The
 token/account lease itself (refresh, revocation, account choice) remains the
 host's responsibility. The core backend wires an explicit global biliup
-managed-account selection (Phase 0+1): one lease per LiveSession, anonymous
-fallback, no auto-refresh, no per-room selection or mid-session revocation yet;
-anonymous remains the default.
+managed-account selection plus a per-room tri-state override (Phase 0+1+2a):
+one lease per LiveSession from the session's frozen selection, anonymous
+fallback, no auto-refresh, no per-attempt re-lease or mid-session revocation
+yet; anonymous remains the default.
 
 ## Testing
 
@@ -476,7 +477,10 @@ parser, segment writer and recovery used by that wiring.
   once.
 - Global settings: `recorder_danmaku` is the enable source inherited by the
   per-room `danmaku_enabled` override (inherit/enable/disable in the desktop
-  room config sheet). `recorder_danmaku_gift/superchat/guard/room_change/
+  room config sheet). The global `recorder_danmaku_account_id` is the account
+  source inherited by the per-room `danmaku_account` override
+  (inherit/anonymous/explicit account; invalid ids rejected; resolved into the
+  attempt snapshot and frozen for the session). `recorder_danmaku_gift/superchat/guard/room_change/
   server_timestamp` all default on and `recorder_danmaku_raw` defaults off;
   these content switches are global and frozen at LiveSession start, so changes
   apply to the next session. The desktop settings card and room sheet expose
@@ -484,14 +488,17 @@ parser, segment writer and recovery used by that wiring.
 
 ### Remaining / not done here
 
-- **Auth bridge Phase 2+ pending.** Phase 0+1 provide an explicit global
-  biliup account selection, a read-only credential provider, one lease per
-  LiveSession, anonymous fallback and persisted auth status. Per-room
-  selection, per-attempt re-lease/refresh/revocation and keyring/export remain
-  future work; no real-account authenticated run has been verified. The crate's
-  one-time anonymous degradation covers a credential-token attempt whose socket
-  closes/EOFs/times out/fails before any `AUTH_REPLY`; caller-supplied
-  identities and fallback-disabled sessions keep their normal retry behavior.
+- **Auth bridge Phase 2b/3 pending.** Phase 0+1+2a provide an explicit global
+  biliup account selection, per-room tri-state `danmaku_account` (inherit
+  global / explicit anonymous / explicit account) frozen in the session's
+  attempt snapshot, a read-only credential provider, one lease per
+  LiveSession, anonymous fallback and persisted auth status. Per-attempt
+  re-lease/refresh/revocation, live degraded-status callbacks and
+  keyring/export remain future work; no real-account authenticated run has
+  been verified. The crate's one-time anonymous degradation covers a
+  credential-token attempt whose socket closes/EOFs/times out/fails before any
+  `AUTH_REPLY`; caller-supplied identities and fallback-disabled sessions keep
+  their normal retry behavior.
 - **Real-network backend E2E pending.** A live Bilibili room through the
   recording supervisor and backend store, plus a DanmakuFactory conversion run,
   were not executed here. The crate-level `live_session_public_room` smoke is

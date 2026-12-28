@@ -7,9 +7,11 @@
 //!
 //! # Selection boundary
 //!
-//! * The selector is the application-side `Account.id` stored in
-//!   `Settings.recorder_danmaku_account_id` (empty means anonymous, the
-//!   default). It is never derived from the upload default
+//! * The selector is the application-side `Account.id` resolved per room:
+//!   `RoomOverrides.danmaku_account` (inherit / explicit anonymous / explicit
+//!   account) layered over `Settings.recorder_danmaku_account_id` (empty means
+//!   anonymous, the default) and frozen into the session's
+//!   `AttemptConfigSnapshot`. It is never derived from the upload default
 //!   `Settings.biliup_account` or biliup's active account.
 //! * The selected account must already be in the account metadata store and be
 //!   usable (`uid` known, `status` valid/expiring). A missing, unusable or
@@ -55,6 +57,7 @@ use crate::biliup::validate_account_name;
 use crate::models::{Account, AccountPlatform, AccountProvider};
 use crate::recording::{
     DANMAKU_AUTH_DEGRADED_CREDENTIAL_UNAVAILABLE, DanmakuAuthMode, DanmakuAuthSnapshot,
+    danmaku_account_id_is_valid,
 };
 use bililiveloom_danmaku::DanmakuCredentials;
 use serde::Deserialize;
@@ -478,6 +481,10 @@ impl DanmakuCredentialLease {
 /// Resolve one explicit danmaku account selection into a session-start lease.
 ///
 /// * empty selection → anonymous (the provider is not consulted at all);
+/// * an invalid selection (empty after trimming is anonymous; otherwise a
+///   control character, more than 128 chars or otherwise not a usable id) →
+///   degraded without credentials, never usable for a lease and never echoed
+///   into the persisted snapshot;
 /// * unknown/unusable account → degraded, no credentials, never another account;
 /// * usable account + provider success → authenticated lease;
 /// * provider failure (including no provider) → degraded, no credentials.
@@ -492,6 +499,12 @@ pub(crate) fn resolve_danmaku_credential_lease(
     let selected = selected_account_id.trim();
     if selected.is_empty() {
         return DanmakuCredentialLease::anonymous();
+    }
+    // Defense in depth: `EffectiveConfig::resolve` already rejects invalid room
+    // values, but a hand-edited/old store or snapshot must not be able to turn
+    // an invalid id into an authenticated lease. Do not echo the invalid text.
+    if !danmaku_account_id_is_valid(selected) {
+        return DanmakuCredentialLease::degraded(None, None);
     }
     let Some(account) = accounts.iter().find(|account| account.id == selected) else {
         return DanmakuCredentialLease::degraded(Some(selected.to_string()), None);
@@ -1006,6 +1019,31 @@ mod tests {
         let lease = resolve_danmaku_credential_lease("acct-main", &accounts, None);
         assert_eq!(lease.auth().mode, DanmakuAuthMode::Degraded);
         assert!(lease.into_parts().0.is_none());
+    }
+
+    #[test]
+    fn invalid_selection_is_never_usable_for_a_lease() {
+        for invalid in [
+            "bad\u{0007}id".to_string(),
+            "line\nbreak".to_string(),
+            "x".repeat(129),
+        ] {
+            let provider = FakeProvider::ok(&fixture_cookie());
+            let lease = resolve_danmaku_credential_lease(&invalid, &[], Some(&provider));
+            let snapshot = lease.auth().clone();
+            assert_eq!(snapshot.mode, DanmakuAuthMode::Degraded, "{invalid:?}");
+            assert_eq!(snapshot.account_id, None, "invalid id must not be echoed");
+            assert_eq!(snapshot.account_label, None);
+            assert_eq!(
+                snapshot.degraded_reason.as_deref(),
+                Some(DANMAKU_AUTH_DEGRADED_CREDENTIAL_UNAVAILABLE)
+            );
+            assert!(lease.into_parts().0.is_none());
+            assert!(
+                provider.calls().is_empty(),
+                "invalid selection must not read a credential file"
+            );
+        }
     }
 
     // ---- Persisted shape / redaction ----------------------------------------

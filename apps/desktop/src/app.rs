@@ -2108,6 +2108,48 @@ mod lifecycle_tests {
             assert_eq!(resolve_disabled.danmaku_enabled.source, ConfigSource::Room);
         }
     }
+
+    #[test]
+    fn room_config_danmaku_account_is_tri_state_inherit_anonymous_or_account() {
+        use bililiveloom_core::recording::{
+            ConfigSource, DanmakuAccountSelection, EffectiveConfig, RoomOverrides,
+        };
+        // The room config sheet maps "继承全局" -> None, "匿名" ->
+        // Some(Anonymous) and an account option -> Some(Account(id)).
+        let inherited: RoomOverrides = serde_json::from_str("{}").unwrap();
+        assert_eq!(inherited.danmaku_account, None);
+        let anonymous: RoomOverrides =
+            serde_json::from_str(r#"{"danmaku_account":"anonymous"}"#).unwrap();
+        assert_eq!(
+            anonymous.danmaku_account,
+            Some(DanmakuAccountSelection::Anonymous)
+        );
+        let account: RoomOverrides =
+            serde_json::from_str(r#"{"danmaku_account":{"account":"acct-room"}}"#).unwrap();
+        assert_eq!(
+            account.danmaku_account,
+            Some(DanmakuAccountSelection::Account("acct-room".into()))
+        );
+        for selection in [&anonymous, &account] {
+            let round: RoomOverrides =
+                serde_json::from_str(&serde_json::to_string(selection).unwrap()).unwrap();
+            assert_eq!(&round, selection);
+        }
+
+        let mut settings = Settings::default();
+        settings.records_dir = "D:/rec".into();
+        settings.recorder_danmaku_account_id = "acct-global".into();
+        let effective = EffectiveConfig::resolve(&settings, &inherited).unwrap();
+        assert_eq!(effective.danmaku_account.value, "acct-global");
+        assert_eq!(effective.danmaku_account.source, ConfigSource::Global);
+        let effective = EffectiveConfig::resolve(&settings, &anonymous).unwrap();
+        assert_eq!(effective.danmaku_account.value, "");
+        assert_eq!(effective.danmaku_account.source, ConfigSource::Room);
+        // A room account wins over a different global account.
+        let effective = EffectiveConfig::resolve(&settings, &account).unwrap();
+        assert_eq!(effective.danmaku_account.value, "acct-room");
+        assert_eq!(effective.danmaku_account.source, ConfigSource::Room);
+    }
     #[test]
     fn monitor_mode_projection_round_trips_and_off_hides_cached_live_state() {
         use bililiveloom_core::models::RecorderRoom;
