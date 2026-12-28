@@ -21,11 +21,12 @@ mod platform {
     use super::*;
     use serde::{Deserialize, Serialize};
     use std::ffi::{c_char, c_int, c_void, CString};
+    use std::collections::HashMap;
     use std::path::PathBuf;
     use std::ptr;
     use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Mutex, OnceLock};
     use std::time::Duration;
 
     use windows_sys::Win32::Foundation::HMODULE;
@@ -192,8 +193,40 @@ mod platform {
             self.value.get("hasMedia").and_then(serde_json::Value::as_bool)
         }
 
+        pub fn severity(&self) -> &str {
+            if let Some(severity) = self.value.get("severity").and_then(serde_json::Value::as_str) {
+                return severity;
+            }
+            if self.kind == EVENT_ERROR {
+                "error"
+            } else {
+                "info"
+            }
+        }
+
+        /// True only for an error that ends/fails the operation. The ABI's
+        /// Error event also carries non-fatal upstream diagnostics; older
+        /// engines did not have the `fatal` field, but their upstream-log
+        /// diagnostics were never session failures.
         pub fn is_fatal_error(&self) -> bool {
-            self.kind == EVENT_ERROR
+            if self.kind != EVENT_ERROR {
+                return false;
+            }
+            if let Some(fatal) = self.value.get("fatal").and_then(serde_json::Value::as_bool) {
+                return fatal;
+            }
+            if self.value.get("severity").and_then(serde_json::Value::as_str)
+                == Some("warning")
+            {
+                return false;
+            }
+            self.state() != Some("upstream-log")
+        }
+
+        pub fn end_reason(&self) -> Option<&str> {
+            self.value
+                .get("endReason")
+                .and_then(serde_json::Value::as_str)
         }
 
         pub fn summary(&self) -> String {
@@ -218,6 +251,8 @@ mod platform {
         pub input_path: String,
         #[serde(default)]
         pub output_paths: Vec<String>,
+        #[serde(default)]
+        pub output_has_media: Vec<Option<bool>>,
         #[serde(default)]
         pub input_bytes: i64,
         #[serde(default)]
@@ -259,6 +294,10 @@ mod platform {
     /// `user_data`; it must stay alive until `release` returns OK.
     struct CallbackContext {
         sender: Mutex<Sender<EngineEvent>>,
+        /// Progress is high-frequency telemetry, not a lifecycle event. Keep
+        /// only the latest sample so a stalled consumer cannot grow memory
+        /// without bound; part/state/error events stay ordered on `sender`.
+        progress: Mutex<Option<EngineEvent>>,
     }
 
     unsafe extern "C" fn on_event(
@@ -275,8 +314,13 @@ mod platform {
             }
             let context = unsafe { &*(user_data.cast::<CallbackContext>()) };
             let event = EngineEvent::from_callback(kind, pointer, len);
-            let sender = context.sender.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            let _ = sender.send(event);
+            if event.kind == EVENT_PROGRESS {
+                *context.progress.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                    Some(event);
+            } else {
+                let sender = context.sender.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                let _ = sender.send(event);
+            }
         }));
     }
 
@@ -356,6 +400,7 @@ mod platform {
     ) -> c_int;
     type HostFxrGetDelegateFn =
         unsafe extern "C" fn(*mut c_void, c_int, *mut *mut c_void) -> c_int;
+    type HostFxrCloseFn = unsafe extern "C" fn(*mut c_void) -> c_int;
     type LoadAssemblyFn = unsafe extern "C" fn(
         *const u16,
         *const u16,
@@ -391,7 +436,22 @@ mod platform {
                 .map(|entry| entry.path().join("hostfxr.dll"))
                 .filter(|path| path.is_file())
                 .collect();
-            versions.sort();
+            versions.sort_by_key(|path| {
+                let version = path
+                    .parent()
+                    .and_then(|parent| parent.file_name())
+                    .and_then(|name| name.to_str())
+                    .unwrap_or_default();
+                let mut parts = version
+                    .split(|c: char| !c.is_ascii_digit())
+                    .filter(|part| !part.is_empty())
+                    .map(|part| part.parse::<u64>().unwrap_or(0));
+                (
+                    parts.next().unwrap_or(0),
+                    parts.next().unwrap_or(0),
+                    parts.next().unwrap_or(0),
+                )
+            });
             if let Some(latest) = versions.pop() {
                 return Some((latest, root));
             }
@@ -431,6 +491,7 @@ mod platform {
             "hostfxr_get_runtime_delegate",
             HostFxrGetDelegateFn
         );
+        let close: HostFxrCloseFn = export!(module, "hostfxr_close", HostFxrCloseFn);
 
         let runtimeconfig_wide = wide(&runtimeconfig);
         let dotnet_root_wide = wide(&runtime_root);
@@ -442,6 +503,9 @@ mod platform {
         let mut context: *mut c_void = ptr::null_mut();
         let rc = unsafe { init(runtimeconfig_wide.as_ptr(), &parameters, &mut context) };
         if rc < 0 || context.is_null() {
+            if !context.is_null() {
+                let _ = unsafe { close(context) };
+            }
             return Err(format!(
                 "hostfxr 初始化失败（0x{:08x}）；请检查随附运行时版本与架构是否匹配",
                 rc as u32
@@ -456,6 +520,7 @@ mod platform {
             )
         };
         if rc < 0 || load_assembly.is_null() {
+            let _ = unsafe { close(context) };
             return Err(format!(
                 "hostfxr 未提供程序集加载委托（0x{:08x}）",
                 rc as u32
@@ -488,6 +553,7 @@ mod platform {
                 )
             };
             if rc < 0 || function.is_null() {
+                let _ = unsafe { close(context) };
                 return Err(format!(
                     "hostfxr 解析引擎导出 {name} 失败（0x{:08x}）",
                     rc as u32
@@ -498,6 +564,7 @@ mod platform {
         let version: VersionFn = unsafe { std::mem::transmute(exports[0]) };
         let abi = unsafe { version() };
         if abi != ABI_VERSION {
+            let _ = unsafe { close(context) };
             return Err(format!(
                 "内嵌录播姬库 ABI 版本不匹配：库为 {abi}，宿主需要 {ABI_VERSION}"
             ));
@@ -522,7 +589,10 @@ mod platform {
     /// Loads the engine from a directory. An assembly with a
     /// `.runtimeconfig.json` is treated as the hostfxr layout; a DLL without one
     /// is treated as a fully native (NativeAOT) library.
-    pub fn load(engine_dir: &Path, runtime_root: Option<&Path>) -> Result<NativeEngine, String> {
+    fn load_uncached(
+        engine_dir: &Path,
+        runtime_root: Option<&Path>,
+    ) -> Result<NativeEngine, String> {
         let assembly = engine_dir.join("BililiveFlvEngine.dll");
         if !assembly.is_file() {
             return Err(format!(
@@ -535,6 +605,36 @@ mod platform {
         } else {
             load_aot(&assembly)
         }
+    }
+
+    /// Loads and caches one engine runtime per (engine directory, runtime root).
+    /// hostfxr contexts and the engine's loaded assembly are process-lifetime
+    /// objects, so callers should keep the returned handle and clone it rather
+    /// than forcing repeated initialization.
+    pub fn load(engine_dir: &Path, runtime_root: Option<&Path>) -> Result<NativeEngine, String> {
+        static CACHE: OnceLock<Mutex<HashMap<(PathBuf, Option<PathBuf>), NativeEngine>>> =
+            OnceLock::new();
+        let normalize = |path: &Path| {
+            std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+        };
+        let key = (
+            normalize(engine_dir),
+            runtime_root.map(normalize),
+        );
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Some(engine) = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&key)
+        {
+            return Ok(engine.clone());
+        }
+        let engine = load_uncached(engine_dir, runtime_root)?;
+        cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(key, engine.clone());
+        Ok(engine)
     }
 
     #[derive(Clone)]
@@ -569,6 +669,7 @@ mod platform {
             let (sender, receiver) = mpsc::channel();
             let context = Arc::new(CallbackContext {
                 sender: Mutex::new(sender),
+                progress: Mutex::new(None),
             });
             let mut handle: BlfHandle = 0;
             let status = unsafe {
@@ -602,6 +703,11 @@ mod platform {
                 });
             }
             if handle == 0 {
+                // The ABI says this cannot happen on success. If an engine
+                // nevertheless reports success, assume it may still call back
+                // and keep the context alive rather than freeing it under an
+                // unexpected live session.
+                std::mem::forget(context);
                 return Err("内嵌录播姬启动返回成功但句柄为 0".to_string());
             }
             Ok(NativeSession {
@@ -616,13 +722,20 @@ mod platform {
         /// Runs the synchronous FLV repair. Cancellation is not exposed by the
         /// current ABI; the caller should run this on a worker thread.
         pub fn repair(&self, input: &Path, output_base: &Path) -> Result<RepairOutcome, String> {
-            let input = CString::new(input.to_string_lossy().as_ref())
+            let input = input
+                .to_str()
+                .ok_or_else(|| "修复输入路径不是有效的 Unicode".to_string())?;
+            let input = CString::new(input)
                 .map_err(|_| "修复输入路径包含 NUL".to_string())?;
-            let output = CString::new(output_base.to_string_lossy().as_ref())
+            let output = output_base
+                .to_str()
+                .ok_or_else(|| "修复输出路径不是有效的 Unicode".to_string())?;
+            let output = CString::new(output)
                 .map_err(|_| "修复输出路径包含 NUL".to_string())?;
             let (sender, receiver) = mpsc::channel::<EngineEvent>();
             let context = Arc::new(CallbackContext {
                 sender: Mutex::new(sender),
+                progress: Mutex::new(None),
             });
             let parts = unsafe {
                 (self.api.repair)(
@@ -644,16 +757,21 @@ mod platform {
                     .unwrap_or_else(|| NativeStatus::from_code(parts).to_string());
                 return Err(format!("内嵌录播姬修复失败：{detail}"));
             }
-            let mut result = FixResult::default();
+            let mut result: Option<FixResult> = None;
             for event in &events {
                 if event.kind == EVENT_REPAIR_FINISHED {
                     if let Some(message) = event.message() {
                         if let Ok(parsed) = serde_json::from_str::<FixResult>(message) {
-                            result = parsed;
+                            result = Some(parsed);
                         }
                     }
                 }
             }
+            let result = result.ok_or_else(|| {
+                format!(
+                    "内嵌录播姬修复返回了 {parts} 个输出，但缺少可解析的修复结果事件"
+                )
+            })?;
             Ok(RepairOutcome {
                 output_parts: parts as usize,
                 result,
@@ -677,12 +795,44 @@ mod platform {
             self.handle
         }
 
+        fn take_progress(&self) -> Option<EngineEvent> {
+            self.callback.as_ref().and_then(|context| {
+                context
+                    .progress
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take()
+            })
+        }
+
         pub fn try_recv(&self) -> Option<EngineEvent> {
+            // Deliver the latest coalesced progress before queued lifecycle
+            // events so a final "stopped" event can never be followed by a
+            // stale progress sample.
+            if let Some(progress) = self.take_progress() {
+                return Some(progress);
+            }
             self.events.try_recv().ok()
         }
 
         pub fn recv_timeout(&self, timeout: Duration) -> Result<EngineEvent, RecvTimeoutError> {
-            self.events.recv_timeout(timeout)
+            let deadline = std::time::Instant::now() + timeout;
+            loop {
+                if let Some(progress) = self.take_progress() {
+                    return Ok(progress);
+                }
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(RecvTimeoutError::Timeout);
+                }
+                match self.events.recv_timeout(remaining.min(Duration::from_millis(25))) {
+                    Ok(event) => return Ok(event),
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => {
+                        return Err(RecvTimeoutError::Disconnected);
+                    }
+                }
+            }
         }
 
         pub fn stop(&self) -> NativeStatus {
@@ -721,9 +871,10 @@ mod platform {
         /// On an unexpectedly stuck engine the state and handle are leaked
         /// rather than risking a use-after-free from a late callback.
         pub fn shutdown(mut self, grace: Duration) -> Result<(), String> {
-            let _ = self.stop();
-            let _ = self.wait(grace.as_millis().min(i32::MAX as u128) as i32);
             let deadline = std::time::Instant::now() + grace.max(Duration::from_secs(3));
+            let _ = self.stop();
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            let _ = self.wait(remaining.as_millis().min(i32::MAX as u128) as i32);
             loop {
                 match self.try_release() {
                     Ok(true) => return Ok(()),
@@ -754,14 +905,17 @@ mod platform {
             if self.released {
                 return;
             }
+            // Drop may run on a UI or async thread. Ask the engine to stop,
+            // but never loop on a blocking release. If completion is not
+            // immediate, deliberately leak the handle and callback context:
+            // a late callback must never see freed user_data. Orderly
+            // shutdown goes through `shutdown`/`NativeRecording::join`.
             let _ = self.stop();
-            let _ = self.wait(5_000);
-            for _ in 0..40 {
-                match self.try_release() {
-                    Ok(true) => return,
-                    Ok(false) => std::thread::sleep(Duration::from_millis(25)),
-                    Err(_) => break,
-                }
+            if self.wait(100) == NativeStatus::Ok {
+                let _ = self.try_release();
+            }
+            if self.released {
+                return;
             }
             // Release never confirmed that callbacks stopped. Leaking the
             // context is the only sound choice; freeing it could hand a late
@@ -778,6 +932,79 @@ mod platform {
         Cut,
     }
 
+    fn panic_text(payload: Box<dyn std::any::Any + Send>) -> String {
+        if let Some(text) = payload.downcast_ref::<&str>() {
+            (*text).to_string()
+        } else if let Some(text) = payload.downcast_ref::<String>() {
+            text.clone()
+        } else {
+            "未知 panic".to_string()
+        }
+    }
+
+    fn record_event_meta(
+        event: &EngineEvent,
+        error: &mut Option<String>,
+        end_reason: &mut Option<String>,
+    ) {
+        if event.is_fatal_error() {
+            *error = Some(event.summary());
+        }
+        if let Some(reason) = event.end_reason() {
+            *end_reason = Some(reason.to_string());
+        }
+    }
+
+    /// Delivers one event to a supervisor callback without allowing a caller
+    /// panic to unwind the worker (and strand its completion signal).
+    fn invoke_event(
+        callback: &mut dyn FnMut(EngineEvent),
+        event: EngineEvent,
+    ) -> Result<(), String> {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || callback(event)))
+            .map_err(|payload| format!("事件回调发生 panic：{}", panic_text(payload)))
+    }
+
+    /// Guarantees the worker's completion state and `on_finished` callback run
+    /// even if the pump thread unwinds unexpectedly.
+    struct FinishGuard {
+        finished: Arc<AtomicBool>,
+        last_error: Arc<Mutex<Option<String>>>,
+        end_reason: Arc<Mutex<Option<String>>>,
+        on_finished: Option<Box<dyn FnOnce() + Send>>,
+        completed: bool,
+    }
+
+    impl FinishGuard {
+        fn complete(&mut self, error: Option<String>, end_reason: Option<String>) {
+            if self.completed {
+                return;
+            }
+            self.completed = true;
+            *self.last_error.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = error;
+            *self.end_reason.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                end_reason;
+            self.finished.store(true, Ordering::SeqCst);
+            if let Some(callback) = self.on_finished.take() {
+                // A failing observer must not turn a finished recording into
+                // a hung shutdown. The engine session has already been
+                // released at this point.
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(callback));
+            }
+        }
+    }
+
+    impl Drop for FinishGuard {
+        fn drop(&mut self) {
+            if !self.completed {
+                self.complete(
+                    Some("内嵌录播姬事件线程异常结束".to_string()),
+                    None,
+                );
+            }
+        }
+    }
+
     /// Background event pump for one embedded recording.
     ///
     /// The worker owns the `NativeSession` and is the only place that calls
@@ -788,6 +1015,7 @@ mod platform {
         commands: Sender<RecordingCommand>,
         finished: Arc<AtomicBool>,
         last_error: Arc<Mutex<Option<String>>>,
+        end_reason: Arc<Mutex<Option<String>>>,
         join: Mutex<Option<std::thread::JoinHandle<()>>>,
     }
 
@@ -804,13 +1032,24 @@ mod platform {
             let (commands, command_rx) = mpsc::channel::<RecordingCommand>();
             let finished = Arc::new(AtomicBool::new(false));
             let last_error = Arc::new(Mutex::new(None));
+            let end_reason = Arc::new(Mutex::new(None));
             let worker_finished = finished.clone();
             let worker_error = last_error.clone();
+            let worker_end_reason = end_reason.clone();
             let join = std::thread::Builder::new()
                 .name("blt-bililive-native".into())
                 .spawn(move || {
                     let session = session;
+                    let mut finish = FinishGuard {
+                        finished: worker_finished,
+                        last_error: worker_error,
+                        end_reason: worker_end_reason,
+                        on_finished: Some(Box::new(on_finished)),
+                        completed: false,
+                    };
                     let mut error: Option<String> = None;
+                    let mut end_reason: Option<String> = None;
+                    let mut callbacks_enabled = true;
                     loop {
                         while let Ok(command) = command_rx.try_recv() {
                             match command {
@@ -823,10 +1062,14 @@ mod platform {
                             }
                         }
                         while let Some(event) = session.try_recv() {
-                            if event.kind == EVENT_ERROR {
-                                error = Some(event.summary());
+                            record_event_meta(&event, &mut error, &mut end_reason);
+                            if callbacks_enabled {
+                                if let Err(panic) = invoke_event(&mut on_event, event) {
+                                    error.get_or_insert(panic);
+                                    let _ = session.stop();
+                                    callbacks_enabled = false;
+                                }
                             }
-                            on_event(event);
                         }
                         match session.wait(0) {
                             NativeStatus::Ok => {
@@ -834,10 +1077,13 @@ mod platform {
                                 // event has been delivered; drain the channel
                                 // once more so the host sees it in order.
                                 while let Some(event) = session.try_recv() {
-                                    if event.kind == EVENT_ERROR {
-                                        error = Some(event.summary());
+                                    record_event_meta(&event, &mut error, &mut end_reason);
+                                    if callbacks_enabled {
+                                        if let Err(panic) = invoke_event(&mut on_event, event) {
+                                            error.get_or_insert(panic);
+                                            callbacks_enabled = false;
+                                        }
                                     }
-                                    on_event(event);
                                 }
                                 break;
                             }
@@ -857,14 +1103,21 @@ mod platform {
                         }
                         match session.recv_timeout(Duration::from_millis(50)) {
                             Ok(event) => {
-                                if event.kind == EVENT_ERROR {
-                                    error = Some(event.summary());
+                                record_event_meta(&event, &mut error, &mut end_reason);
+                                if callbacks_enabled {
+                                    if let Err(panic) = invoke_event(&mut on_event, event) {
+                                        error.get_or_insert(panic);
+                                        let _ = session.stop();
+                                        callbacks_enabled = false;
+                                    }
                                 }
-                                on_event(event);
                             }
                             Err(RecvTimeoutError::Timeout) => {}
                             Err(RecvTimeoutError::Disconnected) => break,
                         }
+                    }
+                    if error.is_none() && end_reason.as_deref() == Some("error") {
+                        error = Some("内嵌录播姬以错误状态结束".to_string());
                     }
                     match session.shutdown(Duration::from_secs(5)) {
                         Ok(()) => {}
@@ -872,16 +1125,14 @@ mod platform {
                             error.get_or_insert(release_error);
                         }
                     }
-                    *worker_error.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) =
-                        error;
-                    worker_finished.store(true, Ordering::SeqCst);
-                    on_finished();
+                    finish.complete(error, end_reason);
                 })
                 .map_err(|err| format!("无法创建内嵌录播姬事件线程：{err}"))?;
             Ok(Self {
                 commands,
                 finished,
                 last_error,
+                end_reason,
                 join: Mutex::new(Some(join)),
             })
         }
@@ -898,9 +1149,8 @@ mod platform {
             self.finished.load(Ordering::SeqCst)
         }
 
-        /// The last error/warning event or release failure observed by the
-        /// worker. Some engine errors are recoverable warnings; callers should
-        /// combine this with whether usable output was produced.
+        /// The last fatal error, callback panic, or release failure observed
+        /// by the worker. Non-fatal upstream diagnostics are not errors here.
         pub fn error(&self) -> Option<String> {
             self.last_error
                 .lock()
@@ -908,16 +1158,35 @@ mod platform {
                 .clone()
         }
 
+        /// Final "stopped" end reason ("user-stop", "upstream-ended", "error")
+        /// when the engine reported one.
+        pub fn end_reason(&self) -> Option<String> {
+            self.end_reason
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+        }
+
         /// Requests stop and waits for the worker thread. Consumes the handle.
+        /// A panicking pump thread is reported in the returned error.
         pub fn join(self) -> Option<String> {
             self.stop();
+            let mut panicked = false;
             if let Some(join) = self
                 .join
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .take()
             {
-                let _ = join.join();
+                panicked = join.join().is_err();
+            }
+            if panicked {
+                self.finished.store(true, Ordering::SeqCst);
+                let mut error = self
+                    .last_error
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                error.get_or_insert_with(|| "内嵌录播姬事件线程异常结束".to_string());
             }
             self.error()
         }
@@ -957,4 +1226,55 @@ pub fn load(engine_dir: &Path, runtime_root: Option<&Path>) -> Result<NativeEngi
 #[cfg(not(windows))]
 pub fn load(_engine_dir: &Path, _runtime_root: Option<&Path>) -> Result<NativeEngine, String> {
     Err("内嵌录播姬库当前仅支持 Windows".to_string())
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::platform::{EngineEvent, EVENT_ERROR, EVENT_SESSION_ENDED, EVENT_STATE_CHANGED};
+
+    fn event(kind: i32, json: &str) -> EngineEvent {
+        EngineEvent {
+            kind,
+            value: serde_json::from_str(json).unwrap(),
+            raw: json.to_string(),
+        }
+    }
+
+    #[test]
+    fn fatal_error_classification_uses_abi_metadata() {
+        assert!(event(
+            EVENT_ERROR,
+            r#"{"kind":4,"fatal":true,"severity":"error","state":"engine-start-failed","message":"failed"}"#
+        )
+        .is_fatal_error());
+        assert!(!event(
+            EVENT_ERROR,
+            r#"{"kind":4,"fatal":false,"severity":"warning","state":"upstream-log","message":"warning"}"#
+        )
+        .is_fatal_error());
+        // Older ABI-2 engines had no fatal/severity fields. Their upstream-log
+        // diagnostics were never failures; other Error events are treated as
+        // failures for safety.
+        assert!(!event(
+            EVENT_ERROR,
+            r#"{"kind":4,"state":"upstream-log","message":"warning"}"#
+        )
+        .is_fatal_error());
+        assert!(event(
+            EVENT_ERROR,
+            r#"{"kind":4,"state":"recording-error","message":"failed"}"#
+        )
+        .is_fatal_error());
+    }
+
+    #[test]
+    fn end_reason_and_non_error_events_are_not_fatal() {
+        let final_event = event(
+            EVENT_STATE_CHANGED,
+            r#"{"type":1,"state":"stopped","endReason":"user-stop","severity":"info"}"#,
+        );
+        assert_eq!(final_event.end_reason(), Some("user-stop"));
+        assert!(!final_event.is_fatal_error());
+        assert!(!event(EVENT_SESSION_ENDED, r#"{"type":6}"#).is_fatal_error());
+    }
 }

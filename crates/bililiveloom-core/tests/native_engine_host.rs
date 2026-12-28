@@ -286,3 +286,129 @@ fn embedded_engine_worker_pumps_events_and_stops_on_request() {
     );
     let _ = std::fs::remove_dir_all(&scratch);
 }
+
+#[test]
+fn worker_callback_panic_is_contained_and_still_completes() {
+    let Some(dir) = engine_dir() else {
+        eprintln!("skipped: native engine artifacts not built");
+        return;
+    };
+    let engine = native_engine::load(&dir, runtime_root().as_deref()).unwrap();
+    let scratch = scratch("panic");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let fixture_path = fixture("sample20s.flv");
+    let (release_server, wait_release) = mpsc::channel::<()>();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = [0u8; 2048];
+        let _ = stream.read(&mut request);
+        let data = std::fs::read(&fixture_path).unwrap();
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: video/x-flv\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            data.len()
+        );
+        let _ = stream.write_all(head.as_bytes());
+        let _ = stream.write_all(&data);
+        let _ = stream.flush();
+        let _ = wait_release.recv_timeout(Duration::from_secs(20));
+    });
+    let (finished_tx, finished_rx) = mpsc::channel();
+    let handle = NativeRecording::spawn(
+        engine,
+        RecordingOptions {
+            url: format!("http://127.0.0.1:{port}/live.flv"),
+            output_base_path: scratch.join("panic").to_string_lossy().into_owned(),
+            connect_timeout_ms: 5_000,
+            timeout_watchdog_ms: 5_000,
+            ..RecordingOptions::default()
+        },
+        move |event| {
+            if event.kind == native_engine::EVENT_PART_OPENED {
+                panic!("test callback panic");
+            }
+        },
+        move || {
+            let _ = finished_tx.send(());
+        },
+    )
+    .unwrap();
+    finished_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("callback panic stranded worker completion");
+    let error = handle.join().expect("panic must be reported");
+    assert!(error.contains("panic"), "unexpected worker error: {error}");
+    drop(release_server);
+    server.join().unwrap();
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+#[test]
+fn stop_while_waiting_for_headers_is_not_a_fatal_error() {
+    let Some(dir) = engine_dir() else {
+        eprintln!("skipped: native engine artifacts not built");
+        return;
+    };
+    let engine = native_engine::load(&dir, runtime_root().as_deref()).unwrap();
+    let scratch = scratch("connect-stop");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (release_server, wait_release) = mpsc::channel::<()>();
+    let (request_seen, request_seen_rx) = mpsc::channel::<()>();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = [0u8; 2048];
+        let _ = stream.read(&mut request);
+        let _ = request_seen.send(());
+        // Deliberately send no response headers: the engine is blocked in the
+        // connect/response-header phase when the test requests stop.
+        let _ = wait_release.recv_timeout(Duration::from_secs(20));
+        drop(stream);
+    });
+    let (events_tx, events_rx) = mpsc::channel();
+    let (finished_tx, finished_rx) = mpsc::channel();
+    let handle = NativeRecording::spawn(
+        engine,
+        RecordingOptions {
+            url: format!("http://127.0.0.1:{port}/live.flv"),
+            output_base_path: scratch.join("connect").to_string_lossy().into_owned(),
+            connect_timeout_ms: 10_000,
+            timeout_watchdog_ms: 10_000,
+            ..RecordingOptions::default()
+        },
+        move |event| {
+            let _ = events_tx.send(event);
+        },
+        move || {
+            let _ = finished_tx.send(());
+        },
+    )
+    .unwrap();
+    request_seen_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("engine never started the HTTP request");
+    handle.stop();
+    finished_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("stop during connect did not cancel the recording promptly");
+    let error = handle.join();
+    assert!(error.is_none(), "intentional stop reported an error: {error:?}");
+    drop(release_server);
+    server.join().unwrap();
+
+    let mut events = Vec::new();
+    while let Ok(event) = events_rx.try_recv() {
+        events.push(event);
+    }
+    assert!(
+        !events.iter().any(|event| event.is_fatal_error()),
+        "intentional stop emitted a fatal error"
+    );
+    assert!(
+        events.iter().any(|event| {
+            event.kind == native_engine::EVENT_STATE_CHANGED && event.state() == Some("stopped")
+        }),
+        "no final stopped event"
+    );
+    let _ = std::fs::remove_dir_all(&scratch);
+}

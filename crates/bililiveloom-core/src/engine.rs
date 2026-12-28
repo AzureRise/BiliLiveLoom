@@ -55,12 +55,16 @@ pub fn capabilities(engine: RecorderEngine) -> EngineCapabilities {
             flv_repair: true,
             in_process: false,
         },
-        RecorderEngine::BililiveFlv | RecorderEngine::Bililive => EngineCapabilities {
+        RecorderEngine::BililiveFlv => EngineCapabilities {
             output_formats: FLV_FORMATS,
-            only_audio: false,
+            // The embedded downloader applies an audio-only FLV processing rule.
+            only_audio: true,
             flv_source_only: true,
             flv_repair: true,
-            in_process: false,
+            // The production implementation embeds the BililiveRecorder FLV
+            // engine; the process-based fork CLI is transitional and is being
+            // removed in the supervisor integration.
+            in_process: true,
         },
     }
 }
@@ -226,7 +230,7 @@ mod tests {
 
         let bililive = capabilities(RecorderEngine::BililiveFlv);
         assert_eq!(bililive.output_formats, FLV_FORMATS);
-        assert!(!bililive.only_audio);
+        assert!(bililive.only_audio);
         assert!(bililive.flv_source_only);
     }
 
@@ -247,12 +251,12 @@ mod tests {
             check_compatibility(
                 RecorderEngine::BililiveFlv,
                 RecorderOutputFormat::Flv,
-                "flv",
-                true
+                "ts",
+                false
             )
             .unwrap_err()
             .reason,
-            IncompatibilityReason::OnlyAudio
+            IncompatibilityReason::SourceFormat
         );
         assert_eq!(
             check_compatibility(
