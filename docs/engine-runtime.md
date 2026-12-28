@@ -185,17 +185,19 @@ At the time of this document:
 * execution pause gates for upload/automation/subscription — implemented;
 * full v2 CLI engine removal — implemented;
 * engine capability matrix and per-room `engine` override — implemented;
-* FFmpeg/mesio format and time-segment argument helpers — helpers implemented;
-  the supervisor currently wires FFmpeg single-file arguments;
-* Rust embedded-engine host — implemented and tested via hostfxr; NativeAOT
-  build/CI and production supervisor wiring — implemented in this branch (the
-  local checkout has no built engine artifacts, so native-host tests skip);
+* FFmpeg/mesio output-container and time-segment argument helpers — implemented;
+  the supervisor now wires the explicit FFmpeg output container, while segment
+  policy is still not wired and remains the remaining gap in this group;
+* Rust embedded-engine host — implemented and tested via hostfxr (six host
+  tests including the product embedded adapter); NativeAOT build/CI is wired
+  but its first linked run remains pending;
 * supervisor per-room selection, one-shot fallback, embedded runtime transport,
   native part finalization/events, crash recovery and start hand-off
   reservations — implemented;
-* per-segment MediaFile / XML binding and full message-type danmaku — in
-  progress (protocol crate expansion and design exist; session binding not yet
-  wired);
+* full message-type danmaku protocol, optional auth helpers, and a deterministic
+  segment XML coordinator/writer/actor with crash recovery — implemented in the
+  danmaku crate; per-segment MediaFile / XML backend/store binding is not
+  yet wired;
 * WebHook outbound and DDTV/oneLiveRec inbound adapters — pending;
 * recording-account credential bridge/Provider boundary, per-room monitor modes,
   unified-store legacy removal and complete UI — pending or partially present.
