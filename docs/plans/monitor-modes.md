@@ -1,5 +1,7 @@
 # Per-room monitor modes and attempt configuration snapshots — design
 
+> **Superseded (2026-12-29, 0.1.0-alpha-1229 rebuild):** the Auto/Manual/Off monitor modes, skip-current-live, stop-monitoring, the room-config mode block and the monitor room were removed per user request. Every added room is now always polled; only a boolean auto-record switch remains (in the card's More menu; stopping a recording also turns auto_record off). This document is kept as the historical design record for that removed feature.
+
 Status (2026-12-29): design task `task-13`; **Phase 1 + Phase 2 implemented**
 in commit `9ba8e77` on `feat/monitor-modes` (merged on main); **Phase 3
 hardening items shipped** on `feat/monitor-phase3` (see the Implementation

@@ -396,21 +396,7 @@ At the time of this document:
   (no real-account E2E; refresh/revocation verified only with fixtures and
   mock transport). Design record:
   `docs/plans/danmaku-account-bridge.md`;
-* per-room monitor modes and configuration snapshots — implemented:
-  Auto/Manual/Off modes, persisted skip-current-live keyed by Bilibili
-  `live_time`, Off keeps the active attempt and its one-shot fallback,
-  stop-monitoring without stopping recording, frozen `AttemptConfigSnapshot`
-  per new LiveSession copied to fallback attempts, desktop badges/menu/monitor
-  tab/attempt summaries. Phase 3 adds a "监控方式" block in the room config
-  sheet (saved as a separate `set_room_monitor_mode` call, not a RoomOverride),
-  applied immediately: Off keeps the active recording, Auto clears the
-  current-live skip, Manual still polls and notifies. A dedicated backend test
-  covers the fresh HTTPS→HTTP retry snapshot
-  (`https_http_retry_snapshots_fresh_settings_and_keeps_parent_snapshot`).
-  A global default mode is deliberately not added (design decision 3: mode is
-  explicit per-room intent; changing a default must not silently re-enable
-  recording). Screenshots 34/07 were regenerated for the new block. Design
-  record: `docs/plans/monitor-modes.md`;
+* monitoring and configuration snapshots — **changed in the 2026-12-29 0.1.0-alpha-1229 rebuild**: Auto/Manual/Off modes, skip-current-live, stop-monitoring, the room-config "监控方式" block and the monitor room were removed. Every added room is always polled; only a boolean `auto_record` switch remains (card "更多" menu; off does not stop an active recording; `stop_room_recording` also persists `auto_record=false`). Per-room `RoomOverrides` dropped `records_dir`/`name_rule` and added tri-state danmaku content flags. Frozen `AttemptConfigSnapshot` per new LiveSession, fallback copies the parent, desktop badges/menu/attempt summaries remain; a dedicated backend test covers the fresh HTTPS→HTTP retry snapshot. Design history: `docs/plans/monitor-modes.md` (marked superseded);
 * real-network backend E2E (supervisor + recording store + live anonymous
   danmaku rows + sealed same-base XML + no FFmpeg fallback) — implemented as
   the opt-in `crates/bililiveloom-core/tests/real_backend_e2e.rs`

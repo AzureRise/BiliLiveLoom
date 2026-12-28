@@ -118,7 +118,7 @@ $engineNote
 - 架构、设计取舍、第三方组件与已知边界见 docs/DESIGN.md、docs/PRODUCT.md、docs/THIRD_PARTY.md。
 - 本目录随附第三方程序，各自许可证与来源见 docs\THIRD_PARTY.md；项目自身为 GPL-3.0-or-later。
 
-不要在程序运行时移动或删除 tools/。录制保存目录（默认应用文件夹内的 recordings/）会包含各录制引擎的录制文件与日志。内嵌录播姬引擎目录也可在 设置 -> 工具与引擎 中显式指定。
+不要在程序运行时移动或删除 tools/。录制保存目录（默认应用文件夹内的 recordings/）会包含各录制引擎的录制文件与日志。内嵌录播姬引擎固定从随包 tools/bililive-engine 加载，没有手动目录设置。
 "@
 Set-Content -Path (Join-Path $stage "QUICKSTART.txt") -Value $readme -Encoding UTF8
 
