@@ -770,7 +770,7 @@ could misclassify fatal upstream-log failures was removed. The integration test
 fatal error. The watchdog now has its own `endReason=watchdog`; a fatal failure takes precedence
 over a later cleanup stop; and recoverable file-close warnings carrying exceptions are not marked
 fatal. The watchdog property is structured (`LoomWatchdog`) rather than inferred from localized
- message text. See §16.4/§16.5 for the Rust-host CI gate and local 7/7 result.
+ message text. See §16.4/§16.5 for the Rust-host CI gate and local 8/8 result.
 
 ### 16.3 New tests (managed harness `Program.cs`, ABI harness `AbiTests.cs`)
 
@@ -904,7 +904,7 @@ auto-loader must take the NativeAOT path; for hostfxr the env dir is `<layout>\e
 runtime dir is `<layout>\engine\runtime`. The workflow now also triggers on
 `crates/bililiveloom-core/{src/native_engine.rs,tests/native_engine_host.rs,Cargo.toml}`,
 `Cargo.toml` and `Cargo.lock`, so Rust-host changes re-run this gate. Locally the gate was
- validated against the hostfxr bundle (7/7), with a missing AOT layout (fails clearly) and with a
+ validated against the hostfxr bundle (8/8), with a missing AOT layout (fails clearly) and with a
 stub cargo that prints the skip marker plus a passing summary (the gate exits 1).
 
 CI has **not been executed from this machine** (no push). Both workflow files parse with PyYAML;
@@ -932,7 +932,7 @@ root), final successful run:
 * bundled hostfxr layout: built (`-Mode Auto`, no MSVC) and run via the C host with only the copied
   runtime; ABI lifecycle PASS, 43.6 MiB — see 16.4.
 * Rust in-process host (`crates/bililiveloom-core/tests/native_engine_host.rs`) through
-`scripts/verify-rust-host.ps1 -Mode HostFxr`: **7/7 passed, 0 failed, 0 ignored** against the
+`scripts/verify-rust-host.ps1 -Mode HostFxr`: **8/8 passed, 0 failed, 0 ignored** against the
   bundled hostfxr layout (`cargo test -p bililiveloom-core --test native_engine_host -- --nocapture`,
   0.26 s). Log `artifacts/rust-host-hostfxr.log`; no skip guard fired. The AOT leg of the gate was
   not run locally (no AOT DLL); it is wired into the `engine-aot` CI job.
@@ -965,8 +965,9 @@ No commit was made (lead commits); no Rust or other repository docs were touched
    `Proxy`/`UseSystemProxy` paths are untested. The redirect test is HTTP. Raw DNS-lookup
    interruption timing is still unmeasured.
 3. **Rust host gate.** The Rust host now reads `severity`/`fatal`/`endReason`/`outputHasMedia`
-   (ABI 2) and its 7 integration tests (including the product `embedded_engine` adapter path and
-   the embedded FLV repair task) pass locally against the bundled hostfxr layout (7/7).
+   (ABI 2) and its 8 integration tests (including the product `embedded_engine` adapter path,
+   the embedded FLV repair task and the embedded manual-cut test) pass locally against the bundled
+   hostfxr layout (8/8).
    CI runs the same gate against both layouts and fails on skip guards; the AOT leg cannot run
    locally (no linked AOT DLL) and is pending the first CI run. The host still needs one of the
    new layout env vars in CI, or its existing `bin/Release/net10.0` + `artifacts/runtime-bundle`

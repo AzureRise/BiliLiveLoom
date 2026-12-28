@@ -223,7 +223,7 @@ fn embedded_engine_worker_pumps_events_and_stops_on_request() {
         let _ = wait_release.recv_timeout(Duration::from_secs(20));
         drop(stream);
     });
-    let output_base = scratch.join("live");
+    let output_base = scratch.join("live.flv");
     let (event_tx, event_rx) = mpsc::channel();
     let (finished_tx, finished_rx) = mpsc::channel();
     let handle = NativeRecording::spawn(
@@ -325,7 +325,7 @@ fn embedded_engine_manual_cut_closes_a_part_and_opens_the_next() {
         let _ = wait_release.recv_timeout(Duration::from_secs(20));
         drop(stream);
     });
-    let output_base = scratch.join("live");
+    let output_base = scratch.join("live.flv");
     let (event_tx, event_rx) = mpsc::channel();
     let (finished_tx, finished_rx) = mpsc::channel();
     let handle = NativeRecording::spawn(
