@@ -169,8 +169,21 @@ Phase-0 measurements are in `experiments/phase0-media/REPORT.md`:
   parsing localized logs.
 * FLV repair is a separate task path aligned with BiliLive-Tools: only `.flv`
   input/output, and only the embedded BililiveRecorder fixer or mesio `--fix`.
-  FFmpeg repair is removed. The embedded repair ABI is synchronous (no
+  FFmpeg repair is removed, and old queued Repair specs with `.mp4` input or
+  output fail validation with an explicit message (no silent conversion to FLV
+  and no FFmpeg fallback). The embedded repair ABI is synchronous (no
   cancellation/progress handle yet); mesio repair is a cancellable subprocess.
+  Every run creates its own random-UUID workspace beside the destination with
+  create-new semantics and removes only that workspace on success, error and
+  cancellation; pre-existing directories are never reused or deleted. Each
+  output is structurally validated before publication (9-byte header, version,
+  flag bits, data offset, `PreviousTagSize0`, a full tag walk with matching
+  `PreviousTagSize` values, and at least one plausible audio/video tag; leading
+  script tags are allowed). `overwrite` applies only to the primary output:
+  secondary parts are published first under the next free `(2)`, `(3)`, ...
+  name without replacing any existing file, the primary is published last, and
+  a failure removes only the secondary files created by that run. Embedded runs
+  also log a bounded summary of the library's `FixResult` statistics/comments.
 * The embedded 录播姬 engine has native time/size/manual-cut callbacks. Its
   `<base>_PARTnnn.flv` names are final: the supervisor never renames them (a
   single-part Off recording is therefore `<base>_PART000.flv`). Each valid part
@@ -218,10 +231,14 @@ At the time of this document:
   segment XML coordinator/writer/actor with crash recovery — implemented in the
   danmaku crate; per-segment MediaFile / XML backend/store binding is not
   yet wired;
-* FLV repair aligned with BiliLive-Tools — only FLV input/output, selectable
-  embedded BililiveRecorder fixer or mesio `--fix`, multi-part publication and
-  FLV-header validation are implemented; embedded repair still has no ABI
-  progress/cancellation handle;
+* FLV repair aligned with BiliLive-Tools — FLV-only input/output, selectable
+  embedded BililiveRecorder fixer or mesio `--fix`, per-run UUID workspace,
+  full structural FLV validation, primary-only overwrite with secondary-first /
+  primary-last publication and rollback of newly created secondaries, and
+  `FixResult` summary logging are implemented; old `.mp4` repair tasks fail
+  explicitly; embedded repair still has no ABI progress/cancellation handle.
+  CI fetches the pinned mesio asset from `tools.lock.json` and runs the real
+  mesio repair test with no-skip enforcement;
 * WebHook outbound and DDTV/oneLiveRec inbound adapters — pending;
 * recording-account credential bridge/Provider boundary, per-room monitor modes,
   unified-store legacy removal and complete UI — pending or partially present.

@@ -1,7 +1,10 @@
 //! Real FLV repair checks. The embedded-engine task path is covered by
 //! `native_engine_host`; this file exercises the mesio CLI path when the
-//! development mesio binary is discoverable. Without mesio it skips cleanly,
-//! like the other optional-engine integration tests.
+//! mesio binary is discoverable (`BLT_MESIO`/PATH/tools/dev toolchain). Without
+//! mesio it skips locally, like the other optional-engine integration tests.
+//! CI fetches the pinned mesio via `scripts/fetch-tools.ps1` and sets
+//! `BILILIVELOOM_REQUIRE_MESIO=1`, which turns the skip into a hard failure so
+//! the real mesio repair path can never be silently skipped.
 
 use bililiveloom_core::models::*;
 use bililiveloom_core::{Backend, fsutil, tools};
@@ -35,6 +38,11 @@ fn wait_task(backend: &Backend, id: &str, timeout: Duration) -> TaskSnapshot {
 fn mesio_repair_task_publishes_flv_when_mesio_is_available() {
     let settings = Settings::default();
     if tools::resolve(&settings).mesio.is_none() {
+        assert!(
+            std::env::var_os("BILILIVELOOM_REQUIRE_MESIO").is_none(),
+            "BILILIVELOOM_REQUIRE_MESIO is set but the mesio CLI is not discoverable; \
+             set BLT_MESIO to the fetched mesio.exe (see scripts/fetch-tools.ps1)"
+        );
         eprintln!("skipped: mesio CLI not available");
         return;
     }
@@ -69,6 +77,16 @@ fn mesio_repair_task_publishes_flv_when_mesio_is_available() {
     assert!(bytes.len() > 3);
     assert_eq!(&bytes[..3], b"FLV");
     assert!(!finished.outputs.is_empty());
+    let leftovers: Vec<_> = std::fs::read_dir(&root)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with(".blt-repair-"))
+        .map(|entry| entry.path())
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "the per-run repair workspace must be cleaned up after success: {leftovers:?}"
+    );
     backend.shutdown();
     let _ = std::fs::remove_dir_all(&root);
 }

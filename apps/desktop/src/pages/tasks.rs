@@ -60,6 +60,8 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
     let mut retool: Option<(ToolsTab, String)> = None;
     let mut retool_encode: Option<EncodeOptions> = None;
     let mut retool_clip_copy = false;
+    let mut retool_overwrite = false;
+    let mut retool_repair_engine: Option<RepairEngine> = None;
     let mut copy_logs: Option<String> = None;
     let mut copy_path: Option<String> = None;
     let paused = app.backend.queue_paused();
@@ -278,6 +280,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                                 if ui.button("用相同参数再转码").icon(IconName::Refresh).outline().small().clicked() {
                                     retool = Some((ToolsTab::Transcode, spec.input.clone()));
                                     retool_encode = Some(spec.encode.clone());
+                                    retool_overwrite = spec.overwrite;
                                 }
                             }
                             TaskSpec::AudioExtract(spec) => {
@@ -291,16 +294,20 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                                     retool = Some((ToolsTab::Clip, spec.input.clone()));
                                     retool_clip_copy = spec.encode.is_none();
                                     retool_encode = spec.encode.clone();
+                                    retool_overwrite = spec.overwrite;
                                 }
                             }
                             TaskSpec::DanmakuConvert(spec) => {
                                 if ui.button("继续生成高能进度").icon(IconName::Flame).outline().small().clicked() {
                                     retool = Some((ToolsTab::HotProgress, spec.input.clone()));
+                                    retool_overwrite = spec.overwrite;
                                 }
                             }
                             TaskSpec::Repair(spec) => {
                                 if ui.button("用相同素材再修复").icon(IconName::Wrench).outline().small().clicked() {
                                     retool = Some((ToolsTab::Repair, spec.input.clone()));
+                                    retool_overwrite = spec.overwrite;
+                                    retool_repair_engine = Some(spec.engine);
                                 }
                             }
                             TaskSpec::Download(_) | TaskSpec::Sync(_) => {
@@ -384,6 +391,9 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
     }
     if let Some((tab, input)) = retool {
         app.use_in_tools(tab, &input);
+        // Reopening a tool starts from the finished task's overwrite preference
+        // and, for repair, its engine instead of the form's previous defaults.
+        app.tools.apply_retool_defaults(retool_overwrite, retool_repair_engine);
         if let Some(encode) = retool_encode {
             match tab {
                 ToolsTab::Transcode => app.tools.encode = encode,

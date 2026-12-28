@@ -112,15 +112,26 @@ pub fn resolve(settings: &Settings) -> Result<EngineAssets, String> {
     )
 }
 
+/// Result of one embedded FLV repair.
+#[derive(Debug, Clone, Default)]
+pub struct EmbeddedRepair {
+    /// Produced media-bearing FLV paths in part order.
+    pub outputs: Vec<PathBuf>,
+    /// Concise, human-readable log lines derived from the library's `FixResult`
+    /// (statistics and bounded pipeline comments). Empty when there is nothing
+    /// worth logging.
+    pub log_lines: Vec<String>,
+}
+
 /// Repair an FLV with the embedded engine and return the produced media FLV
-/// paths in part order. Parts explicitly flagged `outputHasMedia=false` are
-/// not returned. This is a synchronous call; cancellation is not exposed by
-/// the current repair ABI.
+/// paths in part order plus log lines summarizing the library's `FixResult`.
+/// Parts explicitly flagged `outputHasMedia=false` are not returned. This is a
+/// synchronous call; cancellation is not exposed by the current repair ABI.
 pub fn repair_flv(
     settings: &Settings,
     input: &Path,
     output_base: &Path,
-) -> Result<Vec<PathBuf>, String> {
+) -> Result<EmbeddedRepair, String> {
     #[cfg(windows)]
     {
         let assets = resolve(settings)?;
@@ -136,13 +147,56 @@ pub fn repair_flv(
         if outputs.is_empty() {
             return Err("内嵌录播姬修复未产生包含媒体的 FLV 输出".to_string());
         }
-        Ok(outputs)
+        Ok(EmbeddedRepair {
+            log_lines: repair_log_lines(&outcome.result, &outputs),
+            outputs,
+        })
     }
     #[cfg(not(windows))]
     {
         let _ = (settings, input, output_base);
         Err("内嵌录播姬引擎当前仅支持 Windows".to_string())
     }
+}
+
+/// Summarize the bounded `FixResult` the engine already reports (statistics
+/// and comments) for the task log. No ABI change is needed: the Rust host
+/// already parses the repair-finished event.
+#[cfg(windows)]
+fn repair_log_lines(result: &native_engine::FixResult, media_outputs: &[PathBuf]) -> Vec<String> {
+    const MAX_LOGGED_COMMENTS: usize = 8;
+    let mut lines = Vec::new();
+    let total = result.total_comment_count.max(0) as usize;
+    let shown = result.comments.len().min(MAX_LOGGED_COMMENTS);
+    let ignored_outputs = result.output_paths.len().saturating_sub(media_outputs.len());
+    let mut summary = format!(
+        "[内嵌录播姬] 修复完成：输入 {} 字节 → 输出 {} 字节，共 {} 个输出（含媒体 {} 个",
+        result.input_bytes,
+        result.output_bytes,
+        result.output_paths.len(),
+        media_outputs.len()
+    );
+    if ignored_outputs > 0 {
+        summary.push_str(&format!("，忽略不含媒体的输出 {ignored_outputs} 个"));
+    }
+    summary.push_str(&format!(
+        "）；修复记录 {total} 条（需人工处理 {}，无法修复 {}，时间戳跳变 {}，重复数据 {}）",
+        result.action_required_comments,
+        result.unrepairable_comments,
+        result.timestamp_jump_comments,
+        result.repeating_data_comments
+    ));
+    lines.push(summary);
+    for comment in result.comments.iter().take(MAX_LOGGED_COMMENTS) {
+        lines.push(format!("[内嵌录播姬] {comment}"));
+    }
+    if total > shown {
+        lines.push(format!(
+            "[内嵌录播姬] 其余 {} 条修复记录未展开（总计 {total} 条）",
+            total - shown
+        ));
+    }
+    lines
 }
 
 fn resolve_with(

@@ -45,6 +45,47 @@ pub fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
+/// Move `from` to `to` only when `to` does not exist yet. Unlike
+/// [`replace_file`], an existing destination is never replaced: the call fails
+/// with [`io::ErrorKind::AlreadyExists`] and leaves both files untouched.
+/// Secondary task outputs use this so a name chosen just before publication
+/// cannot clobber a file that appeared in the meantime.
+pub fn move_file_new(from: &Path, to: &Path) -> io::Result<()> {
+    if !from.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("待发布的文件不存在：{}", from.display()),
+        ));
+    }
+    if let Some(parent) = to.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
+        let wide = |p: &Path| -> Vec<u16> {
+            p.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
+        };
+        let src = wide(from);
+        let dst = wide(to);
+        // No MOVEFILE_REPLACE_EXISTING: MoveFileExW fails when `to` already
+        // exists instead of overwriting it.
+        let ok = unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), MOVEFILE_WRITE_THROUGH) };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        // A hard link is created atomically and fails when `to` exists; remove
+        // the source afterwards to complete the move.
+        fs::hard_link(from, to)?;
+        fs::remove_file(from)
+    }
+}
+
 /// Write a file by creating a sibling temp file and atomically replacing the target.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
@@ -326,6 +367,26 @@ mod tests {
         let value: crate::models::Settings = read_json_or_default(&f);
         assert_eq!(value.max_concurrent, 2);
         assert!(fs::read_dir(&dir).unwrap().filter_map(Result::ok).count() >= 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn move_file_new_never_replaces_an_existing_destination() {
+        let dir = std::env::temp_dir().join(format!("blt-move-new-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let first = dir.join("first.flv");
+        let fresh = dir.join("fresh.flv");
+        fs::write(&first, b"first").unwrap();
+        move_file_new(&first, &fresh).unwrap();
+        assert_eq!(fs::read(&fresh).unwrap(), b"first");
+        assert!(!first.exists(), "the source is moved, not copied");
+
+        let second = dir.join("second.flv");
+        fs::write(&second, b"second").unwrap();
+        let err = move_file_new(&second, &fresh).expect_err("an existing target must not be replaced");
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists, "{err}");
+        assert_eq!(fs::read(&fresh).unwrap(), b"first", "the existing target is untouched");
+        assert_eq!(fs::read(&second).unwrap(), b"second", "the source stays when the move is refused");
         let _ = fs::remove_dir_all(&dir);
     }
 }

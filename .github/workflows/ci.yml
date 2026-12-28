@@ -24,6 +24,18 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
       - name: Core unit tests
         run: cargo test -p bililiveloom-core --lib
+      - name: Fetch pinned mesio CLI
+        shell: pwsh
+        # Downloads tools.lock.json's mesio 0.9.3 asset and verifies its SHA256.
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File ./scripts/fetch-tools.ps1 -DestDir tools
+      - name: Real mesio FLV repair test (no skip)
+        shell: pwsh
+        env:
+          # tools::resolve discovers mesio through BLT_MESIO; the require flag
+          # makes the test fail instead of skipping when mesio is missing.
+          BLT_MESIO: ${{ github.workspace }}\tools\mesio.exe
+          BILILIVELOOM_REQUIRE_MESIO: '1'
+        run: cargo test -p bililiveloom-core --test flv_repair_engines -- --nocapture
       - name: Desktop unit tests
         run: cargo test -p bililiveloom-desktop --bin BiliLiveLoom
       - name: Compile desktop binaries

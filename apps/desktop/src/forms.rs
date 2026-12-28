@@ -343,6 +343,19 @@ impl ToolsForm {
         let _ = backend;
     }
 
+    /// Restore task-specific choices after a task's "reuse the same input"
+    /// action reopened a tools tab. `DesktopApp::use_in_tools` resets the form
+    /// (including the overwrite switch); the overwrite preference and, for FLV
+    /// repair, the engine selected when the task was created are carried over
+    /// so the reopened tool reproduces that task instead of silently falling
+    /// back to defaults.
+    pub fn apply_retool_defaults(&mut self, overwrite: bool, repair_engine: Option<RepairEngine>) {
+        self.overwrite = overwrite;
+        if let Some(engine) = repair_engine {
+            self.repair_engine = engine;
+        }
+    }
+
     pub fn sync_output(&mut self, backend: &Backend) {
         if self.output_edited {
             return;
@@ -1266,5 +1279,32 @@ mod upload_template_tests {
         // No selected files: file tokens stay visible, date tokens still work.
         let no_file = render_upload_template_vars("{{filename}}|{{stem}}|{{yyyy}}", None, now);
         assert_eq!(no_file, format!("{{{{filename}}}}|{{{{stem}}}}|{}", now.format("%Y")));
+    }
+}
+
+#[cfg(test)]
+mod tools_retool_tests {
+    use super::*;
+
+    #[test]
+    fn retooling_restores_overwrite_and_repair_engine() {
+        let mut form = ToolsForm::new(&Settings::default());
+        assert_eq!(form.repair_engine, RepairEngine::Bililive);
+        assert!(!form.overwrite);
+
+        // "用相同素材再修复" on a mesio task with overwrite carries both over.
+        form.apply_retool_defaults(true, Some(RepairEngine::Mesio));
+        assert!(form.overwrite);
+        assert_eq!(form.repair_engine, RepairEngine::Mesio);
+
+        // Other tool tabs restore overwrite but leave the repair engine alone.
+        form.apply_retool_defaults(false, None);
+        assert!(!form.overwrite, "a task created without overwrite must not reopen with it");
+        assert_eq!(form.repair_engine, RepairEngine::Mesio);
+
+        // A repair task created without overwrite resets the switch again.
+        form.apply_retool_defaults(false, Some(RepairEngine::Bililive));
+        assert!(!form.overwrite);
+        assert_eq!(form.repair_engine, RepairEngine::Bililive);
     }
 }

@@ -178,7 +178,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                         ToolsTab::Repair => {
                             widgets::section_header(ui, "修复引擎", "");
                             ui.select(&mut app.tools.repair_engine, &RepairEngine::ALL).w(240);
-                            widgets::hint(ui, "录播姬：使用进程内嵌库修复；mesio：调用 mesio CLI --fix。两种方式都只接受 FLV 并输出 FLV，不做转码。");
+                            widgets::hint(ui, "录播姬：使用进程内嵌库修复；mesio：调用 mesio CLI --fix。两种方式都只接受 FLV 并输出 FLV，不做转码。“覆盖已有输出”只作用于主输出；多段修复的其余分段会用 (2)、(3)… 新名称保存，不会覆盖已有文件。");
                         }
                     }
                 });

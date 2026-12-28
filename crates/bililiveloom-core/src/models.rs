@@ -1498,6 +1498,12 @@ pub struct RepairSpec {
     pub engine: RepairEngine,
 }
 
+/// FLV repair is FLV-only since the FFmpeg repair path was removed. Repair
+/// specs queued under the old MP4-capable UI are rejected with these explicit
+/// messages: they are never converted to FLV or silently routed to FFmpeg.
+pub(crate) const REPAIR_INPUT_NOT_FLV: &str = "FLV 修复仅支持 .flv 输入文件；旧版对 .mp4 等格式的修复任务已停用，不会自动转换格式或回退到 FFmpeg。请改用转码等工具处理非 FLV 素材。";
+pub(crate) const REPAIR_OUTPUT_NOT_FLV: &str = "FLV 修复输出必须使用 .flv 扩展名；旧版 .mp4 修复任务已停用，不会自动更改输出格式。";
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ClipSpec {
     pub input: String,
@@ -2267,10 +2273,10 @@ pub fn validate_spec(spec: &TaskSpec) -> Result<(), String> {
             non_empty("输入 FLV", &s.input)?;
             non_empty("输出文件", &s.output)?;
             if extension_lower(&s.input) != "flv" {
-                return Err("FLV 修复只接受 .flv 输入文件".into());
+                return Err(REPAIR_INPUT_NOT_FLV.into());
             }
             if extension_lower(&s.output) != "flv" {
-                return Err("FLV 修复输出必须使用 .flv 扩展名".into());
+                return Err(REPAIR_OUTPUT_NOT_FLV.into());
             }
         }
         TaskSpec::Clip(s) => {

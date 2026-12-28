@@ -20,9 +20,10 @@ use crate::process::{run_streaming, CancelToken};
 use crate::sync::{execute_plan, plan_sync};
 use crate::tools;
 use serde_json::Value;
+use std::cmp::Ordering;
 use std::collections::VecDeque;
 use std::fs;
-use std::io::Write;
+use std::io::{BufReader, Read as _, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -853,12 +854,44 @@ fn merge_stream_mismatch(infos: &[MediaInfo]) -> Option<String> {
 
 /// Temporary repair workspace beside the destination. Keeping it on the same
 /// volume lets the final move be atomic and avoids cross-device failures.
+///
+/// The directory is created with `create_dir` (create-new semantics) under a
+/// random UUID name, so two repair runs can never share it. Dropping the guard
+/// removes only the directory this run created; a pre-existing directory is
+/// never reused or deleted.
 struct RepairWorkspace(PathBuf);
+
+impl RepairWorkspace {
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
 
 impl Drop for RepairWorkspace {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
+}
+
+/// Create a fresh repair workspace under `parent`. A name collision (the
+/// random directory already exists) only makes us pick another random name;
+/// nothing pre-existing is removed. The returned guard cleans the workspace up
+/// on every exit path (success, error and cancellation).
+fn create_repair_workspace(parent: &Path) -> Result<RepairWorkspace, String> {
+    for _ in 0..16 {
+        let candidate = parent.join(format!(".blt-repair-{}", uuid::Uuid::new_v4().simple()));
+        match fs::create_dir(&candidate) {
+            Ok(()) => return Ok(RepairWorkspace(candidate)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(format!(
+                    "无法创建修复临时目录 {}：{err}",
+                    candidate.display()
+                ))
+            }
+        }
+    }
+    Err("无法创建修复临时目录：随机目录名连续冲突".into())
 }
 
 fn mesio_repair_args(input: &Path, output_dir: &Path) -> Vec<String> {
@@ -886,25 +919,323 @@ fn collect_repair_outputs(dir: &Path) -> Vec<PathBuf> {
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("flv"))
         })
         .collect();
-    files.sort();
+    // Part order decides which repaired output becomes the primary file.
+    // mesio names parts `<name>_p000.flv`, `<name>_p001.flv`, ... (zero-padded
+    // to three digits); plain string order would put `_p1000` before `_p999`
+    // once a repair produces more than 999 parts. Compare digit runs
+    // numerically, with the raw path as a deterministic tie-break.
+    files.sort_by(|a, b| {
+        let a_name = a.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+        let b_name = b.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+        natural_file_name_order(&a_name, &b_name).then_with(|| a.cmp(b))
+    });
     files
 }
 
-/// FLV files start with the three-byte `FLV` signature. This is a lightweight
-/// structural check before publishing; the engine/tool has already parsed and
-/// rewritten the stream.
+/// Compare two file names with embedded digit runs ordered by numeric value.
+fn natural_file_name_order(a: &str, b: &str) -> Ordering {
+    let mut a = a.chars().peekable();
+    let mut b = b.chars().peekable();
+    loop {
+        match (a.peek().copied(), b.peek().copied()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(x), Some(y)) if x.is_ascii_digit() && y.is_ascii_digit() => {
+                let mut a_run = String::new();
+                while let Some(c) = a.peek().copied() {
+                    if c.is_ascii_digit() { a_run.push(c); a.next(); } else { break; }
+                }
+                let mut b_run = String::new();
+                while let Some(c) = b.peek().copied() {
+                    if c.is_ascii_digit() { b_run.push(c); b.next(); } else { break; }
+                }
+                let a_digits = a_run.trim_start_matches('0');
+                let b_digits = b_run.trim_start_matches('0');
+                let ordering = a_digits
+                    .len()
+                    .cmp(&b_digits.len())
+                    .then_with(|| a_digits.cmp(b_digits));
+                if ordering != Ordering::Equal {
+                    return ordering;
+                }
+            }
+            (Some(x), Some(y)) => {
+                if x != y {
+                    return x.cmp(&y);
+                }
+                a.next();
+                b.next();
+            }
+        }
+    }
+}
+
+/// Structural validation of a repaired FLV before it is published, shared by
+/// both repair engines.
+///
+/// Verifies the complete 9-byte header (signature, version 1, only the
+/// audio/video flag bits, a data offset inside the file), the
+/// `PreviousTagSize0` field (at offset 9 for the standard data offset 9,
+/// otherwise in the four bytes immediately before the declared data start),
+/// and walks every tag using its 11-byte header, declared data size and
+/// trailing `PreviousTagSize`. At least one audio or video tag with a plausible
+/// payload is required; leading script/metadata tags are allowed and are not
+/// counted as media. Truncated tags, inconsistent sizes and trailing garbage
+/// are rejected. Payloads are skipped by seeking, so multi-GB recordings are
+/// never loaded into memory.
 fn verify_repair_flv(path: &Path) -> Result<u64, String> {
     let size = verify_output(path)?;
-    use std::io::Read as _;
-    let mut header = [0u8; 3];
-    let mut file = fs::File::open(path)
-        .map_err(|err| format!("无法打开修复输出 {}：{err}", path.display()))?;
-    file.read_exact(&mut header)
-        .map_err(|err| format!("读取修复输出头失败 {}：{err}", path.display()))?;
-    if &header != b"FLV" {
+    let truncated = || format!("修复输出被截断或不是完整的 FLV：{}", path.display());
+    let mut file = BufReader::new(
+        fs::File::open(path).map_err(|err| format!("无法打开修复输出 {}：{err}", path.display()))?,
+    );
+    let mut header = [0u8; 9];
+    file.read_exact(&mut header).map_err(|_| truncated())?;
+    if &header[..3] != b"FLV" {
         return Err(format!("修复输出不是 FLV 文件：{}", path.display()));
     }
+    if header[3] != 1 {
+        return Err(format!(
+            "修复输出的 FLV 版本无效（{}，应为 1）：{}",
+            header[3],
+            path.display()
+        ));
+    }
+    let flags = header[4];
+    if flags & !0x05 != 0 {
+        return Err(format!(
+            "修复输出的 FLV 头标志无效（0x{flags:02X}，只允许音频/视频位）：{}",
+            path.display()
+        ));
+    }
+    let data_offset = u32::from_be_bytes([header[5], header[6], header[7], header[8]]) as u64;
+    if data_offset < 9 || data_offset > size {
+        return Err(format!(
+            "修复输出的 FLV 数据偏移无效（{data_offset}）：{}",
+            path.display()
+        ));
+    }
+    let zero_previous_size = |file: &mut BufReader<fs::File>| -> Result<(), String> {
+        let mut previous_zero = [0u8; 4];
+        file.read_exact(&mut previous_zero).map_err(|_| truncated())?;
+        if previous_zero != [0; 4] {
+            return Err(format!(
+                "修复输出的 FLV PreviousTagSize0 不为 0：{}",
+                path.display()
+            ));
+        }
+        Ok(())
+    };
+    let tag_start = if data_offset == 9 {
+        zero_previous_size(&mut file)?;
+        13
+    } else {
+        // The FLV spec fixes DataOffset at 9. An extended (larger, possibly
+        // odd) offset is accepted conservatively: it must leave room for the
+        // four-byte PreviousTagSize0 field before the declared data start and
+        // those four bytes must be zero.
+        if data_offset < 13 {
+            return Err(format!(
+                "修复输出的 FLV 数据偏移无效（{data_offset}）：{}",
+                path.display()
+            ));
+        }
+        file.seek(SeekFrom::Start(data_offset - 4)).map_err(|_| truncated())?;
+        zero_previous_size(&mut file)?;
+        data_offset
+    };
+    file.seek(SeekFrom::Start(tag_start)).map_err(|_| truncated())?;
+    let mut position = tag_start;
+    let mut has_media = false;
+    while position < size {
+        if size - position < 11 {
+            return Err(truncated());
+        }
+        let mut tag_header = [0u8; 11];
+        file.read_exact(&mut tag_header).map_err(|_| truncated())?;
+        let raw_type = tag_header[0];
+        if raw_type & 0xC0 != 0 {
+            return Err(format!(
+                "修复输出的 FLV 标签类型字节无效（0x{raw_type:02X}）：{}",
+                path.display()
+            ));
+        }
+        let tag_type = raw_type & 0x1F;
+        let data_size = u32::from_be_bytes([0, tag_header[1], tag_header[2], tag_header[3]]) as u64;
+        let data_start = position + 11;
+        let data_end = data_start + data_size;
+        if data_end + 4 > size {
+            return Err(format!("修复输出的 FLV 标签数据被截断：{}", path.display()));
+        }
+        if tag_type == 8 || tag_type == 9 {
+            let mut payload = [0u8; 5];
+            let wanted = data_size.min(payload.len() as u64) as usize;
+            file.read_exact(&mut payload[..wanted]).map_err(|_| truncated())?;
+            if plausible_repair_media_tag(tag_type, data_size, &payload[..wanted]) {
+                has_media = true;
+            }
+        }
+        file.seek(SeekFrom::Start(data_end)).map_err(|_| truncated())?;
+        let mut previous_size = [0u8; 4];
+        file.read_exact(&mut previous_size).map_err(|_| truncated())?;
+        let expected_previous_size = 11 + data_size;
+        let actual_previous_size = u32::from_be_bytes(previous_size) as u64;
+        if actual_previous_size != expected_previous_size {
+            return Err(format!(
+                "修复输出的 FLV 标签 PreviousTagSize 不一致（应为 {expected_previous_size}，实际为 {actual_previous_size}）：{}",
+                path.display()
+            ));
+        }
+        position = data_end + 4;
+    }
+    if !has_media {
+        return Err(format!(
+            "修复输出不包含有效的音频或视频标签：{}",
+            path.display()
+        ));
+    }
     Ok(size)
+}
+
+/// Whether the sampled first bytes of an audio/video tag look like a real FLV
+/// media tag header rather than random garbage. Only the tag header is
+/// inspected (up to 5 payload bytes); codec data is not decoded.
+fn plausible_repair_media_tag(tag_type: u8, data_size: u64, payload: &[u8]) -> bool {
+    let Some(&first) = payload.first() else {
+        return false;
+    };
+    match tag_type {
+        8 => {
+            // SoundFormat (4 bits) | SoundRate (2 bits) | SoundSize | SoundType
+            let format = first >> 4;
+            if !matches!(format, 0..=8 | 10 | 11 | 14) {
+                return false;
+            }
+            if format == 10 {
+                // AAC adds an AACPacketType byte: 0 = sequence header, 1 = raw.
+                data_size >= 2 && payload.get(1).is_some_and(|packet| *packet <= 1)
+            } else {
+                data_size >= 1
+            }
+        }
+        9 => {
+            // FrameType (4 bits) | CodecID (4 bits). In Enhanced FLV the low
+            // nibble is the packet type, where 0 is a sequence start carrying
+            // a FourCC and classic AVC/HEVC tags use codes 7/12.
+            let frame_type = first >> 4;
+            if !(1..=5).contains(&frame_type) {
+                return false;
+            }
+            let codec = first & 0x0F;
+            if !matches!(codec, 0..=7 | 12) {
+                return false;
+            }
+            if matches!(codec, 0 | 7 | 12) {
+                // Sequence starts and AVC/HEVC tags carry AVCPacketType +
+                // CompositionTime (or a FourCC) after the first byte.
+                data_size >= 5
+            } else {
+                data_size >= 1
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Choose the next free `name (2).ext`, `name (3).ext`, ... target for a
+/// secondary repaired part. A suffix is skipped when the file already exists
+/// or when this run has already reserved it, so two parts can never be given
+/// the same target and an existing `(2)` file is never overwritten. Numbering
+/// starts right after the files that actually exist.
+fn next_repair_secondary_path(dest: &Path, reserved: &[PathBuf]) -> PathBuf {
+    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+    let stem = dest
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "output".into());
+    let ext = dest.extension().map(|ext| ext.to_string_lossy().into_owned());
+    for n in 2..=9999u32 {
+        let name = match &ext {
+            Some(ext) if !ext.is_empty() => format!("{stem} ({n}).{ext}"),
+            _ => format!("{stem} ({n})"),
+        };
+        let candidate = parent.join(name);
+        if !candidate.exists() && !reserved.iter().any(|used| used == &candidate) {
+            return candidate;
+        }
+    }
+    // Practically unreachable. Keep a random, non-clobbering fallback instead
+    // of reusing a fixed "(copy)" name that might already exist.
+    let extension = ext.as_deref().map(|ext| format!(".{ext}")).unwrap_or_default();
+    parent.join(format!("{stem} ({}){extension}", uuid::Uuid::new_v4().simple()))
+}
+
+/// Publish one secondary output without ever replacing an existing file.
+fn publish_repair_secondary(temp: &Path, dest: &Path) -> Result<(), String> {
+    verify_output(temp)?;
+    if dest.exists() {
+        return Err(format!(
+            "次级输出目标在发布期间出现：{}，未覆盖它。",
+            dest.display()
+        ));
+    }
+    crate::fsutil::move_file_new(temp, dest).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::AlreadyExists || dest.exists() {
+            format!("次级输出目标在发布期间出现：{}，未覆盖它。", dest.display())
+        } else {
+            format!("发布次级输出失败 {}：{err}", dest.display())
+        }
+    })
+}
+
+/// Publish repaired parts. `overwrite` applies ONLY to the primary output
+/// (`dest`, fed from `outputs[0]`); every secondary part is published first
+/// under the next free `name (2)`, `name (3)`, ... target without replacing
+/// any existing file. The primary is published last, so a failure while
+/// publishing any secondary leaves both the existing primary and existing
+/// `(n)` files untouched. When publishing fails, the secondary files created
+/// by this run are removed again; nothing that existed before the call is
+/// deleted. A single-output run publishes only the primary: it is replaced
+/// when `overwrite` is set and refused otherwise.
+///
+/// Returns the published paths with the primary first, followed by the
+/// secondary parts in part order.
+fn publish_repair_outputs(
+    outputs: &[PathBuf],
+    dest: &Path,
+    overwrite: bool,
+) -> Result<Vec<String>, String> {
+    let Some((primary, secondaries)) = outputs.split_first() else {
+        return Err("修复未产生包含媒体的 FLV 输出".into());
+    };
+    let mut reserved: Vec<PathBuf> = Vec::new();
+    let mut created: Vec<PathBuf> = Vec::new();
+    let rollback = |created: &[PathBuf]| {
+        for path in created {
+            let _ = fs::remove_file(path);
+        }
+    };
+    for source in secondaries {
+        let target = next_repair_secondary_path(dest, &reserved);
+        reserved.push(target.clone());
+        if let Err(err) = publish_repair_secondary(source, &target) {
+            rollback(&created);
+            return Err(err);
+        }
+        created.push(target);
+    }
+    let published_primary = match publish_temp(primary, dest, overwrite) {
+        Ok(path) => path,
+        Err(err) => {
+            rollback(&created);
+            return Err(err);
+        }
+    };
+    let mut published = Vec::with_capacity(created.len() + 1);
+    published.push(published_primary);
+    published.extend(created.iter().map(|path| output_text(path)));
+    Ok(published)
 }
 
 fn run_repair(
@@ -916,14 +1247,10 @@ fn run_repair(
     let input = Path::new(&spec.input);
     check_source(input, "输入 FLV")?;
     if extension_lower(&spec.input) != "flv" {
-        return Err(ExecError::Failed(
-            "FLV 修复只接受 .flv 输入文件".into(),
-        ));
+        return Err(ExecError::Failed(REPAIR_INPUT_NOT_FLV.into()));
     }
     if extension_lower(&spec.output) != "flv" {
-        return Err(ExecError::Failed(
-            "FLV 修复输出必须使用 .flv 扩展名".into(),
-        ));
+        return Err(ExecError::Failed(REPAIR_OUTPUT_NOT_FLV.into()));
     }
     let dest = Path::new(&spec.output);
     check_destination(dest, spec.overwrite)?;
@@ -937,28 +1264,23 @@ fn run_repair(
         .clone();
     let parent = dest.parent().unwrap_or_else(|| Path::new("."));
     ensure_dir(parent)?;
-    let short: String = id
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .take(8)
-        .collect();
-    let workspace = parent.join(format!(".blt-repair-{short}"));
-    if workspace.exists() {
-        let _ = fs::remove_dir_all(&workspace);
-    }
-    ensure_dir(&workspace)?;
-    let _workspace = RepairWorkspace(workspace.clone());
+    // A fresh random workspace per run, beside the destination. The guard
+    // removes only this run's directory on every exit path; existing
+    // directories (including another run's workspace) are never touched.
+    let workspace = create_repair_workspace(parent).map_err(ExecError::Failed)?;
 
     let outputs = match spec.engine {
         RepairEngine::Bililive => {
             inner.progress_task(id, 0.1, "使用内嵌录播姬库修复 FLV");
-            let outputs =
-                embedded_engine::repair_flv(&settings, input, &workspace.join("repair"))
-                    .map_err(ExecError::Failed)?;
+            let repaired = embedded_engine::repair_flv(&settings, input, &workspace.path().join("repair"))
+                .map_err(ExecError::Failed)?;
+            for line in &repaired.log_lines {
+                inner.log_task(id, line);
+            }
             if cancel.is_cancelled() {
                 return Err(cancelled());
             }
-            outputs
+            repaired.outputs
         }
         RepairEngine::Mesio => {
             let resolved = tools::resolve(&settings);
@@ -967,7 +1289,7 @@ fn run_repair(
                 .map_err(ExecError::Failed)?
                 .to_path_buf();
             inner.progress_task(id, 0.1, "使用 mesio --fix 修复 FLV");
-            let args = mesio_repair_args(input, &workspace);
+            let args = mesio_repair_args(input, workspace.path());
             inner.log_task(id, &format!("[命令] {} {}", mesio.display(), args.join(" ")));
             let mut command = Command::new(&mesio);
             command.args(&args);
@@ -993,7 +1315,7 @@ fn run_repair(
                     outcome.code
                 )));
             }
-            collect_repair_outputs(&workspace)
+            collect_repair_outputs(workspace.path())
         }
     };
     if outputs.is_empty() {
@@ -1005,28 +1327,7 @@ fn run_repair(
         verify_repair_flv(path).map_err(ExecError::Failed)?;
     }
     inner.progress_task(id, 0.98, "发布修复结果");
-
-    let mut published = Vec::with_capacity(outputs.len());
-    for (position, source) in outputs.iter().enumerate() {
-        // The first output takes the requested name (respecting overwrite).
-        // Further repaired parts never overwrite unrelated files; they use
-        // the standard " (2)", " (3)" suffixes.
-        let target = if position == 0 {
-            dest.to_path_buf()
-        } else {
-            crate::fsutil::unique_path(dest)
-        };
-        let allow_overwrite = position == 0 && spec.overwrite;
-        match publish_temp(source, &target, allow_overwrite) {
-            Ok(path) => published.push(path),
-            Err(err) => {
-                if published.is_empty() {
-                    return Err(ExecError::Failed(err));
-                }
-                return Err(ExecError::FailedWithOutputs(err, published));
-            }
-        }
-    }
+    let published = publish_repair_outputs(&outputs, dest, spec.overwrite).map_err(ExecError::Failed)?;
     Ok((published, "已完成".into()))
 }
 
@@ -1459,15 +1760,77 @@ mod tests {
             overwrite: false,
             ..Default::default()
         });
-        assert!(validate_spec(&wrong_input).is_err());
+        let wrong_input_error = validate_spec(&wrong_input).unwrap_err();
+        assert!(wrong_input_error.contains("仅支持 .flv 输入"), "{wrong_input_error}");
+        assert!(wrong_input_error.contains("不会自动转换格式或回退到 FFmpeg"), "{wrong_input_error}");
         let wrong_output = TaskSpec::Repair(RepairSpec {
             input: "a.flv".into(),
             output: "b.mp4".into(),
             overwrite: false,
             ..Default::default()
         });
-        assert!(validate_spec(&wrong_output).is_err());
+        let wrong_output_error = validate_spec(&wrong_output).unwrap_err();
+        assert!(wrong_output_error.contains("必须使用 .flv 扩展名"), "{wrong_output_error}");
         let _ = stamp();
+    }
+
+    const VALID_VIDEO_TAG: &[u8] = &[0x17, 0x01, 0x00, 0x00, 0x00, 0xAA, 0xBB];
+    const VALID_AUDIO_TAG: &[u8] = &[0xAF, 0x01, 0xAA];
+    const SCRIPT_TAG: &[u8] = &[0x02, 0x00, 0x0A, b'o', b'n', b'M', b'e', b't', b'a', b'D', b'a', b't', b'a'];
+
+    fn append_flv_tag(bytes: &mut Vec<u8>, tag_type: u8, payload: &[u8]) {
+        bytes.push(tag_type);
+        bytes.extend_from_slice(&(payload.len() as u32).to_be_bytes()[1..]);
+        bytes.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0]); // timestamp(3) + extended(1) + stream id(3)
+        bytes.extend_from_slice(payload);
+        bytes.extend_from_slice(&(11 + payload.len() as u32).to_be_bytes());
+    }
+
+    /// Structurally valid FLV with the standard data offset of 9.
+    fn flv_bytes(flags: u8, tags: &[(u8, &[u8])]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"FLV");
+        bytes.push(1);
+        bytes.push(flags);
+        bytes.extend_from_slice(&9u32.to_be_bytes());
+        bytes.extend_from_slice(&0u32.to_be_bytes());
+        for (tag_type, payload) in tags {
+            append_flv_tag(&mut bytes, *tag_type, payload);
+        }
+        bytes
+    }
+
+    /// FLV with an extended data offset, zero-filling the extended header and
+    /// placing `previous_zero` in the four bytes before the declared data start.
+    fn flv_bytes_with_data_offset(data_offset: u32, previous_zero: u32, tags: &[(u8, &[u8])]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"FLV");
+        bytes.push(1);
+        bytes.push(0x05);
+        bytes.extend_from_slice(&data_offset.to_be_bytes());
+        while bytes.len() < data_offset as usize {
+            if bytes.len() == data_offset as usize - 4 {
+                bytes.extend_from_slice(&previous_zero.to_be_bytes());
+            } else {
+                bytes.push(0);
+            }
+        }
+        for (tag_type, payload) in tags {
+            append_flv_tag(&mut bytes, *tag_type, payload);
+        }
+        bytes
+    }
+
+    fn temp_repair_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("blt-{label}-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn verify_flv_bytes(dir: &Path, name: &str, bytes: &[u8]) -> Result<u64, String> {
+        let path = dir.join(name);
+        fs::write(&path, bytes).unwrap();
+        verify_repair_flv(&path)
     }
 
     #[test]
@@ -1482,9 +1845,8 @@ mod tests {
                 "C:/in.flv".to_string(),
             ]
         );
-        let dir = std::env::temp_dir().join(format!("blt-repair-files-{}", uuid::Uuid::new_v4()));
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("b.flv"), b"FLV\x01\x05\x00\x00\x00\x09").unwrap();
+        let dir = temp_repair_dir("repair-files");
+        fs::write(dir.join("b.flv"), flv_bytes(0x05, &[(9, VALID_VIDEO_TAG)])).unwrap();
         fs::write(dir.join("a.flv"), b"not an flv").unwrap();
         fs::write(dir.join("ignore.txt"), b"FLV").unwrap();
         let files = collect_repair_outputs(&dir);
@@ -1492,7 +1854,236 @@ mod tests {
         assert_eq!(files[0].file_name().unwrap(), "a.flv");
         assert_eq!(files[1].file_name().unwrap(), "b.flv");
         assert!(verify_repair_flv(&files[0]).is_err());
-        assert!(verify_repair_flv(&files[1]).unwrap() > 0);
+        assert_eq!(verify_repair_flv(&files[1]).unwrap(), 13 + (11 + VALID_VIDEO_TAG.len() as u64) + 4);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repair_outputs_are_ordered_by_part_number_not_plain_string_order() {
+        let dir = temp_repair_dir("repair-order");
+        for name in ["clip_p999.flv", "clip_p1000.flv", "clip_p000.flv", "clip_p010.flv", "clip_p2.flv"] {
+            fs::write(dir.join(name), flv_bytes(0x05, &[(9, VALID_VIDEO_TAG)])).unwrap();
+        }
+        fs::write(dir.join("note.txt"), b"FLV").unwrap();
+        let names: Vec<String> = collect_repair_outputs(&dir)
+            .iter()
+            .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["clip_p000.flv", "clip_p2.flv", "clip_p010.flv", "clip_p999.flv", "clip_p1000.flv"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_repair_flv_accepts_well_formed_streams() {
+        let dir = temp_repair_dir("repair-valid");
+        let video_only = flv_bytes(0x01, &[(9, VALID_VIDEO_TAG)]);
+        assert_eq!(verify_flv_bytes(&dir, "video.flv", &video_only).unwrap(), video_only.len() as u64);
+        // Script/metadata tags may precede the media and are not rejected.
+        let with_script = flv_bytes(0x05, &[(18, SCRIPT_TAG), (9, VALID_VIDEO_TAG), (8, VALID_AUDIO_TAG)]);
+        assert_eq!(verify_flv_bytes(&dir, "script.flv", &with_script).unwrap(), with_script.len() as u64);
+        let audio_only = flv_bytes(0x04, &[(8, VALID_AUDIO_TAG)]);
+        assert_eq!(verify_flv_bytes(&dir, "audio.flv", &audio_only).unwrap(), audio_only.len() as u64);
+        // An extended data offset with a zero PreviousTagSize0 just before the
+        // first tag is accepted.
+        let extended = flv_bytes_with_data_offset(17, 0, &[(9, VALID_VIDEO_TAG)]);
+        assert_eq!(verify_flv_bytes(&dir, "extended.flv", &extended).unwrap(), extended.len() as u64);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_repair_flv_accepts_real_recording_fixtures() {
+        // Real FLVs (leading onMetaData script tag, AVC video and AAC audio,
+        // including one split into parts by the engine) must keep passing the
+        // structural validator.
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../native/fixtures");
+        for name in ["tiny.flv", "sample20s.flv"] {
+            let path = fixtures.join(name);
+            let size = verify_repair_flv(&path).unwrap_or_else(|err| panic!("{name} was rejected: {err}"));
+            assert_eq!(size, fs::metadata(&path).unwrap().len(), "{name}");
+        }
+    }
+
+    #[test]
+    fn verify_repair_flv_rejects_invalid_headers() {
+        let dir = temp_repair_dir("repair-headers");
+        // Magic only / truncated header: the old 3-byte check would have passed.
+        assert!(verify_flv_bytes(&dir, "magic.flv", b"FLV").is_err());
+        assert!(verify_flv_bytes(&dir, "short.flv", b"FLV\x01\x05\x00").is_err());
+        assert!(verify_flv_bytes(&dir, "empty.flv", b"").is_err());
+        let valid = flv_bytes(0x05, &[(9, VALID_VIDEO_TAG)]);
+        for (name, mutate) in [
+            ("version", (|bytes: &mut Vec<u8>| bytes[3] = 2) as fn(&mut Vec<u8>)),
+            ("reserved-flag", |bytes: &mut Vec<u8>| bytes[4] = 0x07),
+            ("unknown-flag", |bytes: &mut Vec<u8>| bytes[4] = 0x02),
+            ("reserved-only-flag", |bytes: &mut Vec<u8>| bytes[4] = 0x00 | 0x08),
+            ("previous-tag-size0", |bytes: &mut Vec<u8>| bytes[12] = 1),
+            ("data-offset-too-small", |bytes: &mut Vec<u8>| bytes[5..9].copy_from_slice(&8u32.to_be_bytes())),
+            ("data-offset-beyond-file", |bytes: &mut Vec<u8>| {
+                let beyond = (bytes.len() as u32) + 1;
+                bytes[5..9].copy_from_slice(&beyond.to_be_bytes());
+            }),
+        ] {
+            let mut bytes = valid.clone();
+            mutate(&mut bytes);
+            assert!(verify_flv_bytes(&dir, &format!("{name}.flv"), &bytes).is_err(), "{name} must be rejected");
+        }
+        // Data offsets that fall inside the 4-byte PreviousTagSize0 region but
+        // are not the standard 9 are rejected conservatively.
+        let mut odd = valid.clone();
+        odd[5..9].copy_from_slice(&11u32.to_be_bytes());
+        assert!(verify_flv_bytes(&dir, "odd-offset.flv", &odd).is_err());
+        // Extended offsets still require a zero PreviousTagSize0.
+        let bad_extended = flv_bytes_with_data_offset(17, 1, &[(9, VALID_VIDEO_TAG)]);
+        assert!(verify_flv_bytes(&dir, "bad-extended.flv", &bad_extended).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_repair_flv_rejects_truncated_and_garbage_streams() {
+        let dir = temp_repair_dir("repair-truncated");
+        let valid = flv_bytes(0x05, &[(18, SCRIPT_TAG), (9, VALID_VIDEO_TAG), (8, VALID_AUDIO_TAG)]);
+        assert!(verify_flv_bytes(&dir, "ok.flv", &valid).is_ok());
+        // Truncated tail (inside the last tag's PreviousTagSize).
+        assert!(verify_flv_bytes(&dir, "truncated-tail.flv", &valid[..valid.len() - 3]).is_err());
+        // Truncated right after the media tag header, before its payload.
+        let data_start = 13 + (11 + SCRIPT_TAG.len()) + 4 + 11;
+        assert!(verify_flv_bytes(&dir, "truncated-payload.flv", &valid[..data_start + 2]).is_err());
+        // Truncated inside the declared data size.
+        let cut = 13 + (11 + SCRIPT_TAG.len()) + 4 + (11 + VALID_VIDEO_TAG.len()) - 2;
+        assert!(verify_flv_bytes(&dir, "truncated-tag.flv", &valid[..cut]).is_err());
+        // Trailing garbage after the final tag.
+        let mut trailing = valid.clone();
+        trailing.extend_from_slice(b"garbage");
+        assert!(verify_flv_bytes(&dir, "trailing.flv", &trailing).is_err());
+        // Wrong PreviousTagSize on a tag.
+        let mut wrong_previous = valid.clone();
+        let last = wrong_previous.len() - 4;
+        wrong_previous[last] ^= 0xFF;
+        assert!(verify_flv_bytes(&dir, "wrong-previous.flv", &wrong_previous).is_err());
+        // Script-only stream: structurally fine but no media.
+        let script_only = flv_bytes(0x05, &[(18, SCRIPT_TAG)]);
+        assert!(verify_flv_bytes(&dir, "script-only.flv", &script_only).is_err());
+        // Media tags with empty or implausible payloads do not count as media.
+        let empty_media = flv_bytes(0x05, &[(9, &[])]);
+        assert!(verify_flv_bytes(&dir, "empty-media.flv", &empty_media).is_err());
+        let bad_codec = flv_bytes(0x01, &[(9, &[0x1F, 0x01, 0x00, 0x00, 0x00])]);
+        assert!(verify_flv_bytes(&dir, "bad-codec.flv", &bad_codec).is_err());
+        let short_avc = flv_bytes(0x01, &[(9, &[0x17, 0x01, 0x00])]);
+        assert!(verify_flv_bytes(&dir, "short-avc.flv", &short_avc).is_err());
+        let bad_audio = flv_bytes(0x04, &[(8, &[0xF0, 0xAA, 0xBB])]);
+        assert!(verify_flv_bytes(&dir, "bad-audio.flv", &bad_audio).is_err());
+        // A bogus audio tag does not hide a valid video tag, and vice versa.
+        let mixed = flv_bytes(0x05, &[(8, &[0xF0, 0xAA]), (9, VALID_VIDEO_TAG)]);
+        assert!(verify_flv_bytes(&dir, "mixed.flv", &mixed).is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repair_workspaces_are_unique_and_only_their_own_directories_are_removed() {
+        let dir = temp_repair_dir("repair-workspace");
+        // A directory left behind by an older build (task-id-derived name) and a
+        // sibling run's workspace must never be reused or removed.
+        let legacy = dir.join(".blt-repair-abc12345");
+        fs::create_dir_all(&legacy).unwrap();
+        fs::write(legacy.join("other-run.flv"), b"keep").unwrap();
+        let first = create_repair_workspace(&dir).unwrap();
+        let second = create_repair_workspace(&dir).unwrap();
+        assert_ne!(first.path(), second.path());
+        assert!(first.path().file_name().unwrap().to_string_lossy().starts_with(".blt-repair-"));
+        assert!(first.path().is_dir() && second.path().is_dir());
+        fs::write(first.path().join("repair.fix_p000.flv"), b"in progress").unwrap();
+        let first_path = first.path().to_path_buf();
+        let second_path = second.path().to_path_buf();
+        drop(first);
+        assert!(!first_path.exists(), "the dropped run's workspace is removed");
+        assert!(second_path.is_dir(), "another run's workspace is untouched");
+        assert_eq!(fs::read(legacy.join("other-run.flv")).unwrap(), b"keep");
+        drop(second);
+        assert!(!second_path.exists());
+        assert_eq!(fs::read(legacy.join("other-run.flv")).unwrap(), b"keep");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repair_publication_overwrites_only_the_primary() {
+        let dir = temp_repair_dir("repair-publish");
+        let dest = dir.join("repaired.flv");
+        fs::write(&dest, b"OLD-PRIMARY").unwrap();
+        fs::write(dir.join("repaired (2).flv"), b"OLD-SECOND").unwrap();
+        let primary = dir.join("src-primary.flv");
+        let first = dir.join("src-first.flv");
+        let second = dir.join("src-second.flv");
+        let missing = dir.join("src-missing.flv");
+        fs::write(&primary, b"NEW-PRIMARY").unwrap();
+        fs::write(&first, b"NEW-FIRST").unwrap();
+        fs::write(&second, b"NEW-SECOND").unwrap();
+
+        // A later secondary part fails: secondaries published earlier in this
+        // run are removed again, the pre-existing "(2)" file and the old
+        // primary are untouched, and no "(3)"/"(4)" is left behind.
+        let outputs = vec![primary.clone(), first.clone(), second.clone(), missing.clone()];
+        let err = publish_repair_outputs(&outputs, &dest, true).unwrap_err();
+        assert!(err.contains("未找到任务输出"), "{err}");
+        assert_eq!(fs::read(&dest).unwrap(), b"OLD-PRIMARY");
+        assert_eq!(fs::read(dir.join("repaired (2).flv")).unwrap(), b"OLD-SECOND");
+        assert!(!dir.join("repaired (3).flv").exists(), "newly published secondaries are rolled back");
+        assert!(!dir.join("repaired (4).flv").exists());
+
+        // After a failed run the next run starts from the same free suffix:
+        // failures do not make numbering skip. On success the secondary parts
+        // are published first as (3) and (4), and only the primary is replaced
+        // (overwrite=true); the existing "(2)" file stays intact.
+        fs::write(&first, b"NEW-FIRST").unwrap();
+        fs::write(&second, b"NEW-SECOND").unwrap();
+        let outputs = vec![primary.clone(), first.clone(), second.clone()];
+        let published = publish_repair_outputs(&outputs, &dest, true).unwrap();
+        let expected = vec![
+            dest.to_string_lossy().into_owned(),
+            dir.join("repaired (3).flv").to_string_lossy().into_owned(),
+            dir.join("repaired (4).flv").to_string_lossy().into_owned(),
+        ];
+        assert_eq!(published, expected);
+        assert_eq!(fs::read(&dest).unwrap(), b"NEW-PRIMARY");
+        assert_eq!(fs::read(dir.join("repaired (2).flv")).unwrap(), b"OLD-SECOND");
+        assert_eq!(fs::read(dir.join("repaired (3).flv")).unwrap(), b"NEW-FIRST");
+        assert_eq!(fs::read(dir.join("repaired (4).flv")).unwrap(), b"NEW-SECOND");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repair_publication_without_overwrite_rolls_back_secondaries_when_the_primary_is_taken() {
+        let dir = temp_repair_dir("repair-publish-no-overwrite");
+        let dest = dir.join("repaired.flv");
+        fs::write(&dest, b"OLD-PRIMARY").unwrap();
+        let primary = dir.join("src-primary.flv");
+        let secondary = dir.join("src-secondary.flv");
+        fs::write(&primary, b"NEW-PRIMARY").unwrap();
+        fs::write(&secondary, b"NEW-SECONDARY").unwrap();
+
+        let err = publish_repair_outputs(&[primary.clone(), secondary.clone()], &dest, false).unwrap_err();
+        assert!(err.contains("在任务执行期间出现"), "{err}");
+        assert_eq!(fs::read(&dest).unwrap(), b"OLD-PRIMARY", "an existing primary is never replaced without overwrite");
+        assert!(!dir.join("repaired (2).flv").exists(), "the newly published secondary is rolled back");
+        // Single-output runs follow the same rule: no overwrite, no replacement.
+        let err = publish_repair_outputs(&[primary.clone()], &dest, false).unwrap_err();
+        assert!(err.contains("在任务执行期间出现"), "{err}");
+        assert_eq!(fs::read(&dest).unwrap(), b"OLD-PRIMARY");
+        // With overwrite=true the single primary is replaced.
+        let published = publish_repair_outputs(&[primary], &dest, true).unwrap();
+        assert_eq!(published, vec![dest.to_string_lossy().into_owned()]);
+        assert_eq!(fs::read(&dest).unwrap(), b"NEW-PRIMARY");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repair_publication_single_output_creates_the_requested_name() {
+        let dir = temp_repair_dir("repair-publish-single");
+        let dest = dir.join("repaired.flv");
+        let primary = dir.join("src-primary.flv");
+        fs::write(&primary, b"NEW-PRIMARY").unwrap();
+        let published = publish_repair_outputs(&[primary], &dest, false).unwrap();
+        assert_eq!(published, vec![dest.to_string_lossy().into_owned()]);
+        assert_eq!(fs::read(&dest).unwrap(), b"NEW-PRIMARY");
         let _ = fs::remove_dir_all(&dir);
     }
 
