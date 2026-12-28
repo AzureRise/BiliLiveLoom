@@ -11,9 +11,9 @@
 //! interaction events that are exposed for future session consumers but have no
 //! XML row.
 //!
-//! The legacy [`crate::DanmakuMessage`] parser is kept unchanged for the
-//! standalone recorder. This module is the additive, full-content parser that a
-//! session-bound transport/actor can use:
+//! The chat parser [`crate::DanmakuMessage`] supplies the normalized
+//! `DANMU_MSG` fields; this module builds the full-content parser used by the
+//! live transport and the segment coordinator:
 //!
 //! * [`parse_notification`] accepts raw notification JSON bytes and classifies
 //!   the input as an event, a recognized duplicate/aggregate command, an

@@ -698,13 +698,13 @@ fn synthetic_recorder(base: &RecorderCached) -> RecorderCached {
             id: "01KFR7A2".into(), room_id: 5440, short_id: 5440, uid: 123456, group_id: None,
             name: "阿岚的测试频道".into(), title: "晚安，明天见".into(),
             parent_area_name: Some("生活".into()), area_name: Some("电台".into()),
-            is_streaming: false, is_recording: false, auto_record: true, danmaku_status: "connected".into(),
+            is_streaming: false, is_recording: false, auto_record: true,
         },
         RecorderRoom {
             id: "01KFR7A3".into(), room_id: 223344, short_id: 0, uid: 778899, group_id: None,
             name: "星野记录员".into(), title: "周五夜谈 · 读评论".into(),
             parent_area_name: Some("虚拟主播".into()), area_name: Some("杂谈".into()),
-            is_streaming: true, is_recording: true, auto_record: true, danmaku_status: "connected".into(),
+            is_streaming: true, is_recording: true, auto_record: true,
         },
     ];
     if base.rooms.iter().any(|r| r.room_id == 5440) {

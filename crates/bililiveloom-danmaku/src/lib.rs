@@ -6,26 +6,20 @@
 // No source code is copied verbatim; see docs/THIRD_PARTY.md for attribution.
 // This crate is part of BiliLiveLoom and is licensed GPL-3.0-or-later.
 
-//! Independent Bilibili live danmaku transport, parser and XML data layer.
+//! Independent Bilibili live danmaku transport, parser and segment XML data
+//! layer.
 //!
 //! The crate has four layers:
 //!
-//! 1. **Legacy standalone recorder** ([`Recorder`]) — connects to a public
-//!    Bilibili live room's danmaku WebSocket, records text chat (`DANMU_MSG`)
-//!    as one continuous DanmakuFactory-compatible XML file, reconnects with
-//!    bounded exponential backoff and stops cleanly. This API is kept working
-//!    unchanged for the current backend integration; it still records only
-//!    `<d>` rows and does not use the full-content options below.
-//! 2. **Full-content data layer** — [`parse_notification`] decodes chat, gifts
+//! 1. **Full-content data layer** — [`parse_notification`] decodes chat, gifts
 //!    (`SEND_GIFT`), guards (`GUARD_BUY`), SuperChat (`SUPER_CHAT_MESSAGE`) and
-//!    room changes (`ROOM_CHANGE`) into [`DanmakuEvent`]s. [`DanmakuCaptureOptions`]
-//!    selects which kinds/raw/server timestamps are recorded,
-//!    [`XmlRow::from_event`] converts an event at a host-relative offset into
-//!    an XML row, and [`XmlHeader`]/[`render_document`] render the phase-0
-//!    root flags and row extensions. [`UniqueUidTracker`] and [`KindCounts`]
-//!    provide bounded UID/kind statistics. These APIs are additive and are not
-//!    wired into [`Recorder`]; the live transport below uses this parser.
-//! 3. **Deterministic segment coordinator/writer** — [`DanmakuSegmentCoordinator`]
+//!    room changes (`ROOM_CHANGE`) into [`DanmakuEvent`]s.
+//!    [`DanmakuCaptureOptions`] selects which kinds/raw/server timestamps are
+//!    recorded, [`XmlRow::from_event`] converts an event at a host-relative
+//!    offset into an XML row, and [`XmlHeader`]/[`render_document`] render the
+//!    phase-0 root flags and row extensions. [`UniqueUidTracker`] and
+//!    [`KindCounts`] provide bounded UID/kind statistics.
+//! 2. **Deterministic segment coordinator/writer** — [`DanmakuSegmentCoordinator`]
 //!    owns per-segment streaming temp XML writers, the bounded pre-open FIFO,
 //!    dedup (business-id suppression within an epoch plus a bounded fingerprint
 //!    replay guard across reconnects, skipped when the event has no server
@@ -39,50 +33,22 @@
 //!    pure [`salvage_temp_xml_bytes`] handle crash leftovers; only the explicit
 //!    "verified interrupted accepted video" policy may publish a final `.xml`.
 //!    It performs no network I/O, reads no clock (all ticks are caller supplied)
-//!    and is not yet wired to the backend store or transport.
-//! 4. **Live full-content transport** — [`DanmakuLiveSession`] drives one room's
+//!    and is owned by the core crate's `danmaku_binding` session runtime.
+//! 3. **Live full-content transport** — [`DanmakuLiveSession`] drives one room's
 //!    root WebSocket on a dedicated worker thread: per-attempt token/host
 //!    acquisition with the existing helpers, automatic reconnect with bounded
 //!    backoff and one active socket, and every parsed [`DanmakuEvent`] delivered
 //!    to a sink or channel with host receive ticks and the frozen raw retention.
 //!    [`DanmakuLiveSession::status`] exposes lifecycle, auth mode, errors and
-//!    counters. It is not yet wired to the backend session or store.
+//!    counters.
+//! 4. **Shared helpers** — protocol framing ([`protocol`]), message/token/WBI
+//!    helpers, XML escaping, and bounded UID/kind stats.
 //!
-//! # Standalone recorder lifecycle
-//!
-//! 1. [`RecorderConfig`] selects the room, display name, output target
-//!    (directory or file), optional retry/backoff policy and optional
-//!    caller-supplied identity/token, plus optional in-memory account
-//!    credentials ([`RecorderConfig::with_credentials`]). Anonymous public-room
-//!    mode is the default.
-//! 2. [`Recorder::start`] or [`Recorder::start_with_callback`] reserves a
-//!    unique, never-overwritten XML file, persists the clock origin, and
-//!    spawns one worker thread. [`Recorder::output_path`] and
-//!    [`Recorder::origin_unix_ms`] are available immediately.
-//! 3. The worker emits [`RecorderEvent`]s through the callback: `Connecting`,
-//!    `Connected`, `Disconnected` (with the retry delay, if any) and finally
-//!    `Stopped` (with the final XML path and counters). Events are delivered
-//!    synchronously on the worker thread, so callbacks should be quick and
-//!    must not block. A panicking callback is contained and does not stop the
-//!    recording.
-//! 4. [`Recorder::stop`] requests a stop without blocking; the worker wakes
-//!    immediately, closes the socket, finalizes the XML document and emits
-//!    `Stopped`. [`Recorder::join`] waits for that and returns a
-//!    [`RecorderOutcome`]. Dropping an unjoined handle also stops and joins
-//!    the worker, so the XML document is finalized even without an explicit
-//!    stop. An in-progress OS DNS lookup cannot be interrupted and may delay
-//!    `join`/`Drop`; `timeouts.connect` bounds TCP connects after resolution,
-//!    not DNS resolution itself.
-//!
-//! One recorder owns exactly one capture file for its whole lifetime, across
-//! any number of reconnects. The file is opened with create-new semantics and
-//! an existing file is never truncated or replaced; collisions get `_2`, `_3`
-//! and so on. The root element carries
-//! `recording_start_time_ms="<unix epoch milliseconds>"`, and every `<d>` row
-//! carries `p="elapsed_seconds,mode,size,color,source_timestamp_ms,0,uid,0"`.
-//! `elapsed_seconds` is measured from the clock origin with a monotonic
-//! [`std::time::Instant`], so it is the preferred alignment value when the
-//! caller pairs the XML with a video started at the same origin.
+//! There is no standalone continuous-file recorder in this crate. XML files are
+//! created only through the per-video-segment writer driven by the core session
+//! binding: one transport/actor per recording `LiveSession`, one same-base XML
+//! per accepted video segment. See
+//! `docs/phase0-danmaku-binding.md` for the binding contract.
 //!
 //! # Full-content XML mapping (verified against references)
 //!
@@ -193,13 +159,13 @@
 //! non-recordable ones. Raw retention is derived from the same
 //! [`SessionCaptureOptions`].
 //!
-//! Authentication follows the same rules as the standalone recorder (anonymous
-//! token flow, or account credentials with the Cookie placed only on
-//! `getDanmuInfo` and uid/buvid in the WebSocket auth body). Unlike the legacy
-//! recorder, the live session refreshes the token and advertised hosts for each
-//! attempt, reuses one session-stable buvid, and — when
-//! `anonymous_fallback` is enabled — degrades once to anonymous after a failed
-//! authenticated token acquisition or a WebSocket `AuthRejected` of a
+//! Authentication is anonymous by default (public-room token flow). A caller may
+//! optionally supply account credentials/tokens through [`LiveSessionConfig`]
+//! (`with_credentials`/`with_identity`), which are never read from the
+//! environment by this crate. The live session refreshes the token and
+//! advertised hosts for each attempt, reuses one session-stable buvid, and —
+//! when `anonymous_fallback` is enabled — degrades once to anonymous after a
+//! failed authenticated token acquisition or a WebSocket `AuthRejected` of a
 //! credentials-fetched token, reported as [`LiveAuthMode::Degraded`]. A
 //! caller-supplied token is used unchanged and the caller owns its refresh.
 //! Calling [`DanmakuLiveSession::stop`] is non-blocking and interrupts socket
@@ -229,43 +195,56 @@
 //! data or environment credentials. A caller may supply:
 //!
 //! * a pre-fetched token via [`DanmakuIdentity::authenticated`] and
-//!   [`RecorderConfig::with_identity`] (a non-zero uid must match the token's
-//!   account), optionally with [`DanmakuIdentity::with_buvid`]; or
+//!   [`LiveSessionConfig::with_identity`] (a non-zero uid must match the
+//!   token's account), optionally with [`DanmakuIdentity::with_buvid`]; or
 //! * an in-memory account cookie via [`DanmakuCredentials::from_cookie`] and
-//!   [`RecorderConfig::with_credentials`]. The cookie is validated
+//!   [`LiveSessionConfig::with_credentials`]. The cookie is validated
 //!   (`SESSDATA` + `DedeUserID`), sent only as the `Cookie` header of the
 //!   `getDanmuInfo` request through [`TokenSource::authenticated_danmu_token`],
 //!   never persisted and redacted from `Debug`. If token acquisition fails and
 //!   `anonymous_fallback` is enabled (the default), the attempt falls back to
-//!   the anonymous token flow and [`RecorderOutcome::auth_degraded`] is set.
+//!   the anonymous token flow and [`LiveAuthMode::Degraded`] is reported.
 //!
 //! Tokens are included only in auth requests and are redacted from `Debug`
 //! output. The token/account lease itself (refresh, revocation, choosing the
-//! account) remains the host's responsibility.
+//! account) remains the host's responsibility; the core backend currently
+//! uses anonymous access only.
 //!
 //! # Example
 //!
 //! ```no_run
-//! use bililiveloom_danmaku::{Recorder, RecorderConfig, RecorderEvent};
+//! use bililiveloom_danmaku::{
+//!     DanmakuCaptureOptions, DanmakuLiveSession, LiveSessionConfig, LiveStopReason,
+//!     SessionCaptureOptions,
+//! };
 //! use std::time::Duration;
 //!
 //! fn main() -> Result<(), Box<dyn std::error::Error>> {
-//!     let config = RecorderConfig::new(6, "示例直播间", "recordings");
-//!     let recorder = Recorder::start_with_callback(config, |event| {
-//!         if let RecorderEvent::Stopped { file_path, .. } = event {
-//!             eprintln!("danmaku saved to {}", file_path.display());
-//!         }
-//!     })?;
+//!     let capture = SessionCaptureOptions::new(
+//!         5440,
+//!         "live-session-id",
+//!         DanmakuCaptureOptions::default(),
+//!     );
+//!     let session = DanmakuLiveSession::start(
+//!         LiveSessionConfig::new(capture),
+//!         |event| {
+//!             // Forward to a DanmakuSegmentActor owned by the caller.
+//!             let _ = event;
+//!         },
+//!     )?;
 //!
-//!     // ... let the video recorder run ...
+//!     // ... let the video recorder open/close segments on the same actor ...
 //!     std::thread::sleep(Duration::from_secs(1));
 //!
-//!     recorder.stop(); // non-blocking request; the worker closes the XML
-//!     let outcome = recorder.join(); // final path, counters and stop reason
-//!     assert!(outcome.file_path.exists());
+//!     session.stop(); // non-blocking request; the worker closes the socket
+//!     let outcome = session.join(); // final status/counters
+//!     assert!(matches!(outcome.stop_reason, LiveStopReason::Requested));
 //!     Ok(())
 //! }
 //! ```
+//!
+//! See the crate README for the complete lifecycle, row format, safety limits
+//! and test instructions.
 
 #![forbid(unsafe_code)]
 
@@ -279,7 +258,6 @@ mod md5;
 mod message;
 mod paths;
 pub mod protocol;
-mod recorder;
 mod recovery;
 mod row;
 mod segment;
@@ -296,8 +274,8 @@ pub use live_session::{
 };
 pub use actor::DanmakuSegmentActor;
 pub use config::{
-    ConfigError, DanmakuCaptureOptions, DanmakuIdentity, DEFAULT_WS_ENDPOINT, OutputTarget,
-    RecorderConfig, RetryPolicy, Timeouts,
+    ConfigError, DanmakuCaptureOptions, DanmakuIdentity, DEFAULT_WS_ENDPOINT, RetryPolicy,
+    Timeouts,
 };
 pub use event::{
     DEFAULT_RAW_MAX_BYTES, DanmakuEvent, DanmakuEventKind, IgnoreReason, InteractAction,
@@ -306,9 +284,6 @@ pub use event::{
 };
 pub use message::DanmakuMessage;
 pub use protocol::{DecodeLimits, Packet, ProtocolError};
-pub use recorder::{
-    DisconnectReason, Error, Recorder, RecorderEvent, RecorderOutcome, StopReason,
-};
 pub use recovery::{
     MAX_RECOVERY_HEADER_LINE_BYTES, MAX_RECOVERY_ROW_LINE_BYTES, RecoveryBinding, RecoveryError,
     RecoveryPolicy, RecoveryRequest, SalvagedXml, TempRecoveryOutcome, XmlRootIdentity,

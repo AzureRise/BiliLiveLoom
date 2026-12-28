@@ -2782,7 +2782,6 @@ pub struct RecorderRoom {
     pub is_streaming: bool,
     pub is_recording: bool,
     pub auto_record: bool,
-    pub danmaku_status: String,
 }
 
 impl RecorderRoom {

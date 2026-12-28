@@ -277,8 +277,6 @@ pub struct LiveSession {
     pub attempts: Vec<String>,
     #[serde(default)]
     pub media_files: Vec<String>,
-    #[serde(default)]
-    pub danmaku_captures: Vec<String>,
     /// Session-bound danmaku capture child of this live session. `None` when
     /// danmaku capture was disabled when the LiveSession started. A session
     /// has at most one `DanmakuSession`; it may have many bindings.
@@ -304,7 +302,6 @@ impl Default for LiveSession {
             end_reason: None,
             attempts: Vec::new(),
             media_files: Vec::new(),
-            danmaku_captures: Vec::new(),
             danmaku_session: None,
             created_at: now,
             updated_at: now,
@@ -737,16 +734,11 @@ impl RecordingAttempt {
 #[serde(tag = "kind", content = "id", rename_all = "snake_case")]
 pub enum MediaFileOwner {
     Attempt(String),
-    DanmakuCapture(String),
 }
 
 impl MediaFileOwner {
     pub fn attempt(id: impl Into<String>) -> Self {
         Self::Attempt(id.into())
-    }
-
-    pub fn danmaku_capture(id: impl Into<String>) -> Self {
-        Self::DanmakuCapture(id.into())
     }
 }
 
@@ -804,7 +796,8 @@ impl MediaFileState {
     }
 }
 
-/// One physical output file owned by an attempt or a danmaku capture.
+/// One physical output file owned by an attempt: a video segment, its
+/// same-base danmaku XML sidecar, or a cover.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MediaFile {
@@ -971,189 +964,6 @@ impl MediaFile {
         self.state = MediaFileState::Missing;
         self.closed_at.get_or_insert(now);
         self.error = Some(message.into());
-        Ok(())
-    }
-}
-
-// ---------------------------------------------------------------------------
-// DanmakuCapture
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum DanmakuCaptureState {
-    #[default]
-    Connecting,
-    Receiving,
-    Reconnecting,
-    Stopped,
-}
-
-impl DanmakuCaptureState {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Connecting => "connecting",
-            Self::Receiving => "receiving",
-            Self::Reconnecting => "reconnecting",
-            Self::Stopped => "stopped",
-        }
-    }
-
-    pub fn is_terminal(self) -> bool {
-        matches!(self, Self::Stopped)
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DanmakuStopReason {
-    Offline,
-    Disabled,
-    SessionEnded,
-    Interrupted,
-    Error,
-}
-
-impl DanmakuStopReason {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Offline => "offline",
-            Self::Disabled => "disabled",
-            Self::SessionEnded => "session_ended",
-            Self::Interrupted => "interrupted",
-            Self::Error => "error",
-        }
-    }
-}
-
-/// Danmaku capture lifecycle, independent of video attempts. It may be
-/// associated with a live session, or have an empty `session_id` when the
-/// standalone danmaku engine runs without any video attempt/session.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct DanmakuCapture {
-    pub id: String,
-    pub session_id: String,
-    pub room_id: u32,
-    pub state: DanmakuCaptureState,
-    #[serde(default)]
-    pub started_at: Option<DateTime<Utc>>,
-    #[serde(default)]
-    pub ended_at: Option<DateTime<Utc>>,
-    #[serde(default)]
-    pub stop_reason: Option<DanmakuStopReason>,
-    #[serde(default)]
-    pub reconnect_count: u32,
-    #[serde(default)]
-    pub last_error: Option<String>,
-    #[serde(default)]
-    pub media_files: Vec<String>,
-}
-
-impl Default for DanmakuCapture {
-    fn default() -> Self {
-        Self {
-            id: String::new(),
-            session_id: String::new(),
-            room_id: 0,
-            state: DanmakuCaptureState::Connecting,
-            started_at: None,
-            ended_at: None,
-            stop_reason: None,
-            reconnect_count: 0,
-            last_error: None,
-            media_files: Vec::new(),
-        }
-    }
-}
-
-impl DanmakuCapture {
-    pub fn new(
-        id: impl Into<String>,
-        session_id: impl Into<String>,
-        room_id: u32,
-        now: DateTime<Utc>,
-    ) -> Self {
-        Self {
-            id: id.into(),
-            session_id: session_id.into(),
-            room_id,
-            state: DanmakuCaptureState::Connecting,
-            started_at: Some(now),
-            ..Self::default()
-        }
-    }
-
-    /// A capture started by the independent danmaku engine. It deliberately
-    /// has no LiveSession reference, so video failure/shutdown cannot stop or
-    /// orphan it, and it does not block the video engine for the same room.
-    pub fn independent(
-        id: impl Into<String>,
-        room_id: u32,
-        now: DateTime<Utc>,
-    ) -> Self {
-        Self {
-            id: id.into(),
-            room_id,
-            state: DanmakuCaptureState::Connecting,
-            started_at: Some(now),
-            ..Self::default()
-        }
-    }
-
-    /// A WebSocket connection is authenticated and frames are arriving.
-    pub fn mark_connected(&mut self) -> Result<(), TransitionError> {
-        if !matches!(
-            self.state,
-            DanmakuCaptureState::Connecting | DanmakuCaptureState::Reconnecting
-        ) {
-            return Err(TransitionError::new(
-                "DanmakuCapture",
-                self.state.as_str(),
-                "receiving",
-            ));
-        }
-        self.state = DanmakuCaptureState::Receiving;
-        self.last_error = None;
-        Ok(())
-    }
-
-    /// Connection lost or a connect attempt failed; a reconnect is scheduled.
-    pub fn begin_reconnecting(
-        &mut self,
-        error: impl Into<String>,
-    ) -> Result<(), TransitionError> {
-        if !matches!(
-            self.state,
-            DanmakuCaptureState::Connecting | DanmakuCaptureState::Receiving
-        ) {
-            return Err(TransitionError::new(
-                "DanmakuCapture",
-                self.state.as_str(),
-                "reconnecting",
-            ));
-        }
-        self.state = DanmakuCaptureState::Reconnecting;
-        self.reconnect_count = self.reconnect_count.saturating_add(1);
-        self.last_error = Some(error.into());
-        Ok(())
-    }
-
-    pub fn stop(
-        &mut self,
-        reason: DanmakuStopReason,
-        now: DateTime<Utc>,
-    ) -> Result<(), TransitionError> {
-        if self.state == DanmakuCaptureState::Stopped {
-            return Err(TransitionError::new(
-                "DanmakuCapture",
-                self.state.as_str(),
-                "stopped",
-            ));
-        }
-        self.state = DanmakuCaptureState::Stopped;
-        self.ended_at = Some(now);
-        self.stop_reason = Some(reason);
         Ok(())
     }
 }
@@ -1779,7 +1589,7 @@ mod tests {
         let mut missing = MediaFile::new(
             "f3",
             "s1",
-            MediaFileOwner::danmaku_capture("d1"),
+            MediaFileOwner::attempt("a1"),
             MediaFileKind::Danmaku,
             "C:/rec/a.xml",
             "a.xml",
@@ -1793,32 +1603,32 @@ mod tests {
     }
 
     #[test]
-    fn danmaku_capture_reconnect_and_stop_are_independent() {
-        let mut capture = DanmakuCapture::new("d1", "s1", 5440, at(0));
-        assert_eq!(capture.state, DanmakuCaptureState::Connecting);
-        assert_eq!(capture.started_at, Some(at(0)));
-        assert!(capture.begin_reconnecting("connect failed").is_ok());
-        assert_eq!(capture.state, DanmakuCaptureState::Reconnecting);
-        assert_eq!(capture.reconnect_count, 1);
-        assert_eq!(capture.last_error.as_deref(), Some("connect failed"));
-
-        capture.mark_connected().unwrap();
-        assert_eq!(capture.state, DanmakuCaptureState::Receiving);
-        assert_eq!(capture.last_error, None);
-        assert_eq!(capture.reconnect_count, 1);
-
-        capture.begin_reconnecting("ws closed").unwrap();
-        capture.mark_connected().unwrap();
-        assert_eq!(capture.reconnect_count, 2);
-        assert!(capture.mark_connected().is_err(), "already receiving");
-
-        capture.stop(DanmakuStopReason::Offline, at(5)).unwrap();
-        assert_eq!(capture.state, DanmakuCaptureState::Stopped);
-        assert_eq!(capture.ended_at, Some(at(5)));
-        assert_eq!(capture.stop_reason, Some(DanmakuStopReason::Offline));
-        assert!(capture.mark_connected().is_err());
-        assert!(capture.begin_reconnecting("late").is_err());
-        assert!(capture.stop(DanmakuStopReason::Error, at(6)).is_err());
+    fn session_capture_options_default_to_full_content_with_raw_off() {
+        let options = DanmakuCaptureOptions::default();
+        assert!(options.gift);
+        assert!(options.super_chat);
+        assert!(options.guard);
+        assert!(options.room_changes);
+        assert!(options.server_timestamp);
+        assert!(!options.raw);
+        let parsed: DanmakuCaptureOptions = serde_json::from_str("{}").unwrap();
+        assert_eq!(parsed, DanmakuCaptureOptions::default());
+        let partial: DanmakuCaptureOptions =
+            serde_json::from_str(r#"{"gift":false,"raw":true}"#).unwrap();
+        assert!(!partial.gift);
+        assert!(partial.raw);
+        assert!(partial.super_chat, "missing fields keep the full-content default");
+        assert_eq!(
+            serde_json::to_value(DanmakuCaptureOptions::default()).unwrap(),
+            serde_json::json!({
+                "gift": true,
+                "super_chat": true,
+                "guard": true,
+                "room_changes": true,
+                "server_timestamp": true,
+                "raw": false,
+            })
+        );
     }
 
     #[test]

@@ -881,28 +881,6 @@ impl DesktopApp {
         });
     }
 
-    pub fn start_danmaku_capture(&mut self, room_id: u32) {
-        let key = format!("live.danmaku.start.{room_id}");
-        self.async_rt.spawn(
-            self.backend.clone(),
-            key,
-            false,
-            Some("独立弹幕录制已启动"),
-            move |b| b.start_danmaku_capture(room_id).map(|_| Payload::None),
-        );
-    }
-
-    pub fn stop_danmaku_capture(&mut self, room_id: u32) {
-        let key = format!("live.danmaku.stop.{room_id}");
-        self.async_rt.spawn(
-            self.backend.clone(),
-            key,
-            false,
-            Some("正在结束独立弹幕录制"),
-            move |b| b.stop_danmaku_capture(room_id).map(|_| Payload::None),
-        );
-    }
-
     pub fn refresh_accounts(&mut self, silent: bool) {
         if self.async_rt.is_pending("accounts.refresh") {
             return;
@@ -2013,5 +1991,103 @@ mod lifecycle_tests {
         assert_eq!(round, changed);
         let labels: Vec<&str> = CloseBehavior::ALL.iter().map(|(_, l)| *l).collect();
         assert!(labels.iter().any(|l| l.contains("系统托盘")) && labels.iter().any(|l| l.contains("直接退出")));
+    }
+
+    #[test]
+    fn recording_danmaku_settings_defaults_and_content_flags_round_trip() {
+        // The global recording-settings form binds directly to
+        // `app.settings.draft: Settings`; these are the fields its switches use.
+        let defaults = Settings::default();
+        assert!(!defaults.recorder_danmaku, "session-bound capture is opt-in");
+        assert!(defaults.recorder_danmaku_gift);
+        assert!(defaults.recorder_danmaku_superchat);
+        assert!(defaults.recorder_danmaku_guard);
+        assert!(defaults.recorder_danmaku_room_change);
+        assert!(defaults.recorder_danmaku_server_timestamp);
+        assert!(!defaults.recorder_danmaku_raw);
+
+        // An older settings.json without any recorder_danmaku* field loads with
+        // the documented defaults (no migration step needed in the UI).
+        let from_old_json: Settings = serde_json::from_str("{}").expect("missing fields use defaults");
+        assert_eq!(from_old_json.recorder_danmaku, defaults.recorder_danmaku);
+        assert_eq!(from_old_json.recorder_danmaku_gift, defaults.recorder_danmaku_gift);
+        assert_eq!(from_old_json.recorder_danmaku_superchat, defaults.recorder_danmaku_superchat);
+        assert_eq!(from_old_json.recorder_danmaku_guard, defaults.recorder_danmaku_guard);
+        assert_eq!(from_old_json.recorder_danmaku_room_change, defaults.recorder_danmaku_room_change);
+        assert_eq!(
+            from_old_json.recorder_danmaku_server_timestamp,
+            defaults.recorder_danmaku_server_timestamp
+        );
+        assert_eq!(from_old_json.recorder_danmaku_raw, defaults.recorder_danmaku_raw);
+
+        // Every switch in the form writes its own field and survives a draft
+        // save/reload round trip.
+        let mut changed = defaults;
+        changed.recorder_danmaku = true;
+        changed.recorder_danmaku_gift = false;
+        changed.recorder_danmaku_superchat = false;
+        changed.recorder_danmaku_guard = false;
+        changed.recorder_danmaku_room_change = false;
+        changed.recorder_danmaku_server_timestamp = false;
+        changed.recorder_danmaku_raw = true;
+        let round: Settings = serde_json::from_str(&serde_json::to_string(&changed).unwrap()).unwrap();
+        assert_eq!(round, changed);
+        let value = serde_json::to_value(&changed).unwrap();
+        assert_eq!(value["recorder_danmaku"], true);
+        assert_eq!(value["recorder_danmaku_gift"], false);
+        assert_eq!(value["recorder_danmaku_superchat"], false);
+        assert_eq!(value["recorder_danmaku_guard"], false);
+        assert_eq!(value["recorder_danmaku_room_change"], false);
+        assert_eq!(value["recorder_danmaku_server_timestamp"], false);
+        assert_eq!(value["recorder_danmaku_raw"], true);
+    }
+
+    #[test]
+    fn room_config_danmaku_override_is_inherit_enable_disable_for_all_engines() {
+        use bililiveloom_core::recording::{ConfigSource, EffectiveConfig, RoomOverrides};
+        // The room config sheet binds `danmaku_enabled: Option<bool>` to an
+        // "覆盖" switch (None = inherit) plus a bool switch (Some(true/false)).
+        assert_eq!(
+            serde_json::to_value(RoomOverrides::default()).unwrap(),
+            serde_json::json!({})
+        );
+        let inherited: RoomOverrides = serde_json::from_str("{}").unwrap();
+        assert_eq!(inherited.danmaku_enabled, None);
+        let enabled: RoomOverrides =
+            serde_json::from_str(r#"{"danmaku_enabled":true}"#).unwrap();
+        assert_eq!(enabled.danmaku_enabled, Some(true));
+        let disabled: RoomOverrides =
+            serde_json::from_str(r#"{"danmaku_enabled":false}"#).unwrap();
+        assert_eq!(disabled.danmaku_enabled, Some(false));
+        let round: RoomOverrides =
+            serde_json::from_str(&serde_json::to_string(&disabled).unwrap()).unwrap();
+        assert_eq!(round, disabled);
+
+        for engine in [
+            RecorderEngine::Ffmpeg,
+            RecorderEngine::Mesio,
+            RecorderEngine::BililiveFlv,
+        ] {
+            let mut settings = Settings::default();
+            settings.recorder_engine = engine;
+            settings.records_dir = "D:/rec".into();
+            settings.recorder_danmaku = false;
+            let resolve_inherited =
+                EffectiveConfig::resolve(&settings, &RoomOverrides::default()).unwrap();
+            assert_eq!(resolve_inherited.danmaku_enabled.value, false);
+            assert_eq!(resolve_inherited.danmaku_enabled.source, ConfigSource::Global);
+            let resolve_enabled = EffectiveConfig::resolve(&settings, &enabled).unwrap();
+            assert_eq!(resolve_enabled.danmaku_enabled.value, true, "{engine:?}");
+            assert_eq!(resolve_enabled.danmaku_enabled.source, ConfigSource::Room);
+
+            settings.recorder_danmaku = true;
+            let resolve_inherited =
+                EffectiveConfig::resolve(&settings, &RoomOverrides::default()).unwrap();
+            assert_eq!(resolve_inherited.danmaku_enabled.value, true, "{engine:?}");
+            assert_eq!(resolve_inherited.danmaku_enabled.source, ConfigSource::Global);
+            let resolve_disabled = EffectiveConfig::resolve(&settings, &disabled).unwrap();
+            assert_eq!(resolve_disabled.danmaku_enabled.value, false, "{engine:?}");
+            assert_eq!(resolve_disabled.danmaku_enabled.source, ConfigSource::Room);
+        }
     }
 }

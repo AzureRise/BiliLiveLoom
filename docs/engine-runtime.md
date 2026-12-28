@@ -1,8 +1,8 @@
 # Recording engine runtime and fallback contract
 
-Status: embedded recording engine and supervisor wiring implemented (2026-12-28).
-This document records the runtime contract; remaining per-segment danmaku and
-unified-store items are listed in section 6.
+Status: embedded recording engine, supervisor wiring and session-bound danmaku
+capture implemented (2026-12-28). This document records the runtime contract;
+remaining unified-store items are listed in section 6.
 
 ## 1. Engine family
 
@@ -189,8 +189,9 @@ Phase-0 measurements are in `experiments/phase0-media/REPORT.md`:
   single-part Off recording is therefore `<base>_PART000.flv`). Each valid part
   is a MediaFile row under the same session/attempt with its ordinal and its
   own opened/closed events; empty/`hasMedia=false`/zero-byte parts produce no
-  rows or events. XML binding can key off the retained PartOpened facts but is
-  owned by another workstream.
+  rows or events. The core session binding creates one same-base `.xml`
+  `MediaFile`/`DanmakuBinding` per accepted non-empty part using the retained
+  open fact; empty parts never get XML.
 * Time segmentation is wired: FFmpeg writes `<base>_partNNN.<ext>` through its
   segment muxer, mesio writes `<base>_partNNN.flv` through `-d`/`--name`. Off
   remains the single-file path. The supervisor discovers parts, registers one
@@ -230,8 +231,15 @@ At the time of this document:
   degrades with an attempt warning;
 * full message-type danmaku protocol, optional auth helpers, and a deterministic
   segment XML coordinator/writer/actor with crash recovery — implemented in the
-  danmaku crate; per-segment MediaFile / XML backend/store binding is not
-  yet wired;
+  danmaku crate. The core session binding is wired end to end: one recording
+  `LiveSession` owns one `DanmakuSession`, one anonymous WebSocket and one
+  ordered actor; every accepted non-empty video segment gets a same-base XML
+  through a persisted `DanmakuBinding`; segment switches, retries and engine
+  fallback reuse the same connection. The store is schema 2 and normalizes
+  schema-1 files by dropping legacy standalone capture rows while preserving
+  video history. The legacy standalone `Recorder`/`DanmakuCapture` code, manual
+  APIs and UI are removed. Real-network backend E2E pairing and logged-in
+  capture were not verified here;
 * FLV repair aligned with BiliLive-Tools — FLV-only input/output, selectable
   embedded BililiveRecorder fixer or mesio `--fix`, per-run UUID workspace,
   full structural FLV validation, primary-only overwrite with secondary-first /
@@ -240,6 +248,8 @@ At the time of this document:
   explicitly; embedded repair still has no ABI progress/cancellation handle.
   CI fetches the pinned mesio asset from `tools.lock.json` and runs the real
   mesio repair test with no-skip enforcement;
-* WebHook outbound and DDTV/oneLiveRec inbound adapters — pending;
+* WebHook inbound DDTV/oneLiveRec adapters — implemented (see
+  `docs/webhook-ingress.md`); outbound WebHook deliveries remain limited;
 * recording-account credential bridge/Provider boundary, per-room monitor modes,
-  unified-store legacy removal and complete UI — pending or partially present.
+  remaining unified-store legacy removal and complete UI — pending or partially
+  present.

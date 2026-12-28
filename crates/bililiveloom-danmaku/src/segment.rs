@@ -209,7 +209,7 @@ pub fn temp_xml_path_for(
     Ok(temp_dir.join(format!("{binding_id}.xml.tmp")))
 }
 
-/// Recorder/coordinator error for invalid usage or an unrecoverable path
+/// Coordinator error for invalid usage or an unrecoverable path
 /// problem. Writer/seal failures after a segment opened are reported as
 /// terminal [`SegmentXmlRecord`]s (state `Failed`) instead.
 #[derive(Debug)]

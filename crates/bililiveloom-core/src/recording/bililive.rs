@@ -599,7 +599,7 @@ fn resume_if_ending(
 }
 
 /// Point a session at a real recorder id. Every reference to the old id is
-/// rewritten in the same transaction; entity ids of attempts/media/captures do
+/// rewritten in the same transaction; entity ids of attempts/media do
 /// not change, so ownership and history stay intact.
 fn rebind_session(store: &mut RecordingStore, session_idx: usize, new_key: &str) {
     let old_key = store.sessions[session_idx].id.clone();
@@ -612,11 +612,6 @@ fn rebind_session(store: &mut RecordingStore, session_idx: usize, new_key: &str)
     for media in &mut store.media_files {
         if media.session_id == old_key {
             media.session_id = new_key.to_string();
-        }
-    }
-    for capture in &mut store.danmaku_captures {
-        if capture.session_id == old_key {
-            capture.session_id = new_key.to_string();
         }
     }
 }
@@ -1586,10 +1581,8 @@ fn handle_file_opening(
     if let Some(media_idx) = find_media_in_session(store, &session_id, &relative) {
         require_video_media(store, media_idx, &relative)?;
         let media = &store.media_files[media_idx];
-        let attempt_id = match &media.owner {
-            MediaFileOwner::Attempt(id) => Some(id.clone()),
-            MediaFileOwner::DanmakuCapture(_) => None,
-        };
+        let MediaFileOwner::Attempt(attempt_id) = &media.owner;
+        let attempt_id = Some(attempt_id.clone());
         return Ok(BililiveEventOutcome::duplicate(
             Some(session_id),
             attempt_id,
@@ -1646,10 +1639,8 @@ fn handle_file_closed(
     if let Some(media_idx) = find_media_in_session(store, &session_id, &relative) {
         require_video_media(store, media_idx, &relative)?;
         let media = &store.media_files[media_idx];
-        let attempt_id = match &media.owner {
-            MediaFileOwner::Attempt(id) => Some(id.clone()),
-            MediaFileOwner::DanmakuCapture(_) => None,
-        };
+        let MediaFileOwner::Attempt(attempt_id) = &media.owner;
+        let attempt_id = Some(attempt_id.clone());
         let media_id = media.id.clone();
         if store.media_files[media_idx].state.is_terminal() {
             // Duplicate or late close of finalized media: first observation

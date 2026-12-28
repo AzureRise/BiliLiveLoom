@@ -420,7 +420,6 @@ pub fn import_legacy_live(
             end_reason: Some(LiveEndReason::LegacyImport),
             attempts: vec![attempt_id],
             media_files: media_ids,
-            danmaku_captures: Vec::new(),
             danmaku_session: None,
             created_at: started_at,
             updated_at: legacy_session.updated_at.max(ended_at),

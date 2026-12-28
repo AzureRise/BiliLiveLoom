@@ -3,7 +3,7 @@ name = "bililiveloom-danmaku"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Independent blocking Bilibili live danmaku (XML) recording engine for BiliLiveLoom"
+description = "Bilibili live danmaku transport, parser and session-bound segment XML engine for BiliLiveLoom"
 publish = false
 
 [dependencies]

@@ -36,7 +36,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                 widgets::card(ui, |ui| {
                     widgets::section_header(ui, "可以交给它做的事", "");
                     for line in [
-                        "B 站直播录制：选择 FFmpeg、mesio 或内嵌录播姬 FLV 引擎自动运行，管理直播间与自动录制，接收外部录播姬、blrec、DDTV、oneLiveRec 的 WebHook 并归档场次与文件。",
+                        "B 站直播录制：选择 FFmpeg、mesio 或内嵌录播姬 FLV 引擎自动运行，管理直播间与自动录制，接收外部录播姬、blrec、DDTV、oneLiveRec 的 WebHook 并归档场次与文件。开启后随每个直播录制会话匿名采集弹幕（聊天、礼物、SuperChat、舰长、房间变化与服务器时间戳可选），为每个被接受的有效视频分段生成同名 XML。",
                         "工作台：XML 弹幕转 ASS、FFmpeg 压制、字幕偏移、区间裁剪，完成后可自动投稿。",
                         "画面预览：用同一套 DanmakuFactory / libass / FFmpeg 链路取一帧成片画面，不写最终输出。",
                         "媒体处理与工具：转码、音频提取、弹幕转换、高能进度 PNG、切片、合并、FLV 修复。",
@@ -62,6 +62,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                         "监控室是状态墙，不含视频播放器；监控数据来自 B 站公开接口。",
                         "没有实时视频播放器、复杂时间线剪辑与合集投稿；画面预览是单帧静态图。",
                         "blrec / DDTV / oneLiveRec 仅支持以 WebHook 接入事件（不内置它们的录制引擎），且只处理文件完成事件；自定义 JS 弹幕过滤仍不支持。",
+                        "弹幕采集目前只支持匿名访问，登录账号弹幕采集尚未接入。旧版独立（不随录制会话）弹幕采集及其手动按钮已移除；旧录制历史里的独立弹幕捕获/XML 记录不迁移，原文件保留在磁盘上。",
                         "通知渠道的逐类成功/失败订阅与直播开播专属通知仍不等价于原版全部选项。",
                     ] {
                         ui.row().w_fill().gap(8).items_start().children(|ui| {

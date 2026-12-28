@@ -1,7 +1,8 @@
 # Phase 0 design — danmaku XML bound to video segments
 
 Status: core session-bound capture implemented on branch `feat/danmaku-binding`
-(see §11 for the implementation status, deviations and remaining work). The
+(see §11) and the legacy standalone capture/UI/crate removal completed on
+branch `feat/remove-legacy-danmaku` (see §12; §10 decisions are unchanged). The
 original design spike text below is kept as the binding contract.
 
 Scope: make Bilibili live danmaku follow the actual video segments produced by
@@ -1539,6 +1540,7 @@ the legacy path).
   present; new arrays are serde-defaulted, so existing stores load. No v1→v2
   migration (R10) was written; when the follow-up removes legacy
   `danmaku_captures`/`DanmakuCapture`, the schema can be bumped then.
+  *(Superseded by §12: schema 2 with tolerant v1 load normalization.)*
 * **`LiveSession.danmaku_captures` and legacy validation are kept** until that
   removal; new binding validation is additive.
 * **Ingress/control priority (review H2).** The crate's actor queue is
@@ -1566,9 +1568,9 @@ the legacy path).
 ### 11.3 Remaining / not done in this branch
 
 * Removal of legacy `Recorder`/`DanmakuCapture` domain/store/backend helper
-  functions and the desktop manual danmaku UI (follow-up; manual
-  `start_danmaku_capture` currently returns an explicit unavailable error and
-  auto-start is disabled so no second socket/XML can open).
+  functions and the desktop manual danmaku UI — completed in §12 (on this
+  branch manual `start_danmaku_capture` returned an explicit unavailable error
+  and auto-start was disabled so no second socket/XML could open).
 * Desktop binding/session view and the new settings switches in the UI
   (core model/settings/validation/tests only here).
 * Authenticated danmaku account lease/token bridge (R8; anonymous only now).
@@ -1582,3 +1584,115 @@ the legacy path).
 * Automation/upload/subscription execution gates remain paused and untouched;
   `LoomEvent::Danmaku` is delivered to in-process subscribers only (no ledger,
   no rule execution).
+
+## 12. Legacy removal follow-up (2026-12-28, branch `feat/remove-legacy-danmaku`)
+
+§11 described the state on `feat/danmaku-binding`, where the legacy standalone
+capture was disabled but still present. This branch removes it and finishes the
+deferred items from §11.3. **§10 (R1–R15) remains the binding contract and is
+unchanged.**
+
+### 12.1 Removed
+
+* **Core domain/store/backend.** `DanmakuCapture`, `DanmakuCaptureState`,
+  `DanmakuStopReason`, `LiveSession.danmaku_captures`, `MediaFileOwner::DanmakuCapture`,
+  `RecorderRoom.danmaku_status`, the standalone-capture validation/recovery/prune
+  helpers and `RecoveryReport.danmaku_captures_stopped` are gone. In the backend:
+  `DanmakuHandle`, `DanmakuStartGate`, the `danmaku_handles` /
+  `danmaku_manual_stop` / `danmaku_op_lock` state, `start_danmaku_capture*`,
+  `stop_danmaku_capture`, `request_stop_danmaku*`,
+  `stop_all_danmaku_and_wait`, `sync_danmaku_captures`,
+  `recording_reconcile_orphaned_danmaku`, `recording_on_danmaku_event` and
+  `reconcile_danmaku_engine_after_config_change` (with their call sites) are
+  deleted. There is no second code path that can open a danmaku socket or XML;
+  the only path is the session-bound runtime in `danmaku_binding.rs`.
+* **Crate.** `Recorder`, `RecorderConfig`, `OutputTarget`, `RecorderEvent`,
+  `RecorderOutcome`, `StopReason`, `DisconnectReason`, `Error` and the
+  continuous single-file `XmlWriter`/capture-name reservation are removed,
+  along with `tests/live_public_room.rs` and the legacy unit tests. The
+  session-bound live transport, parser, coordinator, actor, storage/row writer,
+  recovery, protocol/token/auth helpers, `DanmakuCaptureOptions`,
+  `SessionCaptureOptions`, `RetryPolicy`/`Timeouts`/`DanmakuIdentity` and
+  `DanmakuMessage` (used by the full-content parser) stay.
+* **Desktop.** Manual "录制弹幕/停止弹幕" buttons, the standalone-capture
+  badges/list, `LiveAct::StartDanmaku/StopDanmaku`, the app
+  `start_danmaku_capture`/`stop_danmaku_capture` helpers and the copy promising
+  independent FFmpeg danmaku are removed.
+
+Kept for the new path: `DanmakuSession`/`DanmakuBinding`/`DanmakuCaptureOptions`
+and all `recorder_danmaku*` settings (global `recorder_danmaku` is inherited by
+the per-room `danmaku_enabled`; content flags are global and frozen at
+LiveSession start, R11/R12). Anonymous-only capture (R8) is unchanged.
+
+### 12.2 Store schema and old stores
+
+`SCHEMA_VERSION` is now **2**. `RecordingStore::load` accepts both schema 1 and
+schema 2; other versions are rejected untouched. A schema-1 document is
+normalized in memory before deserialization and then persisted as schema 2:
+
+* the top-level `danmaku_captures` array and each `LiveSession.danmaku_captures`
+  list are dropped;
+* every `MediaFile` owned by `danmaku_capture` (all legacy standalone XML rows)
+  is dropped, and its id is defensively removed from session/attempt
+  `media_files` lists;
+* all rooms, live sessions, attempts, video media rows, other media rows and any
+  additive `danmaku_sessions`/`danmaku_bindings` written by the binding branch
+  are preserved and revalidated with the new binding invariants.
+
+This is not a v1 capture/XML migration (R10): old standalone captures and their
+XML rows are not carried forward, and existing XML files on disk are left
+untouched. Recordings predating the change keep their video history. A fixture
+test (`v1_store_with_legacy_standalone_danmaku_loads_and_drops_only_legacy_rows`)
+covers a schema-1 store with legacy captures, legacy-owned XML, preserved
+videos and a session-bound binding, including the persisted schema-2 JSON and a
+stable second load.
+
+### 12.3 Desktop UI
+
+* **Settings → 直播录制** has a "弹幕（随录制会话采集）" card: the global
+  `recorder_danmaku` switch is labelled "随录制会话采集弹幕（匿名）；没有录制
+  会话就不采集", followed by the global content switches for gift, SuperChat,
+  guard, room change, server timestamp and raw (defaults shown in the labels;
+  raw off, the rest on). Hints state that capture follows the LiveSession, that
+  there is one anonymous WebSocket per session regardless of segments/retries/
+  fallback, that only accepted valid video segments get same-base XML, and that
+  content changes apply to the next LiveSession while only enable is per-room.
+* **Room config sheet** shows "随录像保存弹幕（XML）" for every engine, with
+  inherit / room-enable / room-disable via the existing override switch plus
+  boolean switch, and hints describing the same behaviour for FFmpeg, mesio and
+  the embedded engine (anonymous-only today; empty parts get no XML).
+* Room cards show a passive session-bound badge (`弹幕连接中/弹幕接收中/
+  弹幕重连中/弹幕已停止`) driven by the room's active `LiveSession` →
+  `DanmakuSession.state`, with no manual control.
+* The Attempts view lists an attempt's `Danmaku` media as "弹幕 XML" beside its
+  video rows and shows the paired same-base video filename. The separate
+  History tab still renders the legacy snapshot file list, so Danmaku sidecars
+  are not shown there yet; that is left to the history unification.
+
+### 12.4 Verification
+
+Verified on this branch: `cargo test --locked --workspace` is green (core lib
+352, `e2e_tools` 5, `ffmpeg_engine_probe` 1, `flv_repair_engines` 1,
+`native_engine_host` 8, danmaku lib 141, `full_content_api` 2,
+`segment_coordinator` 33, desktop `BiliLiveLoom` 7 and `screenshots` 7, danmaku
+doctests 3; the only ignored test is the opt-in real-room
+`live_session_public_room`), and
+`cargo check -p bililiveloom-desktop --bins --locked` passes. Re-running the
+core lib, `native_engine_host` and `flv_repair_engines` suites with
+`BILILIVELOOM_NATIVE_ENGINE_DIR` pointing at the hostfxr engine layout and
+`BLT_MESIO`/`BILILIVELOOM_REQUIRE_MESIO=1` is also green. New tests cover the
+schema-1 store normalization, per-room `danmaku_enabled` resolution for all
+three engines, settings/content-flag defaults and serde, and the desktop
+settings/room-override forms. Automation/upload/subscription paused gates are
+untouched.
+
+### 12.5 Still open
+
+* Logged-in danmaku account lease/token bridge (R8): anonymous only.
+* Real-network backend E2E (real Bilibili room through the supervisor and
+  backend store) and a DanmakuFactory conversion run: not executed here. The
+  crate-level opt-in real-room smoke (`tests/live_session_public_room.rs`)
+  remains the only live-network smoke.
+* History-tab unification (Danmaku sidecars and binding state in History).
+* `LoomEvent::Danmaku` still has no ledger/rules; upload/automation/subscription
+  execution remains paused.

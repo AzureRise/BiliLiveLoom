@@ -4,12 +4,15 @@
 // (https://github.com/biliup/biliup), dual-licensed MIT OR Apache-2.0.
 // This file is part of BiliLiveLoom and is licensed GPL-3.0-or-later.
 
-//! Configuration accepted by [`crate::Recorder`].
+//! Shared configuration types for the live transport and segment capture.
+//!
+//! [`DanmakuIdentity`], [`RetryPolicy`], [`Timeouts`] and
+//! [`DanmakuCaptureOptions`] are used by [`crate::DanmakuLiveSession`] and the
+//! segment coordinator. There is no file-oriented recorder configuration any
+//! more: output paths are chosen by the core per video segment.
 
-use crate::auth::DanmakuCredentials;
 use crate::event::{DEFAULT_RAW_MAX_BYTES, RawRetention};
 use std::fmt;
-use std::path::PathBuf;
 use std::time::Duration;
 
 /// The public, unauthenticated Bilibili live danmaku WebSocket endpoint.
@@ -136,7 +139,7 @@ pub struct RetryPolicy {
     /// `0.0` makes reconnects deterministic.
     pub jitter: f64,
     /// Maximum number of consecutive retries after failed attempts before the
-    /// recorder gives up. `None` retries until stopped. `Some(0)` means no
+    /// transport gives up. `None` retries until stopped. `Some(0)` means no
     /// retry at all. The budget resets after a successfully authenticated
     /// connection.
     pub max_retries: Option<u32>,
@@ -318,178 +321,6 @@ impl DanmakuCaptureOptions {
     }
 }
 
-/// Where the capture file should be created.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum OutputTarget {
-    /// Create a new file inside this directory. The file name is derived from
-    /// the room display name and the local start time and made unique.
-    Directory(PathBuf),
-    /// Use this file path if free; otherwise append `_2`, `_3`, ... to the stem
-    /// until a free name is found. An existing file is never overwritten.
-    File(PathBuf),
-}
-
-impl OutputTarget {
-    /// Shorthand for [`OutputTarget::Directory`].
-    pub fn directory(path: impl Into<PathBuf>) -> Self {
-        Self::Directory(path.into())
-    }
-
-    /// Shorthand for [`OutputTarget::File`].
-    pub fn file(path: impl Into<PathBuf>) -> Self {
-        Self::File(path.into())
-    }
-}
-
-/// Complete recorder configuration.
-///
-/// Use [`RecorderConfig::new`] for an anonymous public-room configuration with
-/// the default endpoint, retry policy and timeouts, then chain the `with_*`
-/// builders for the rest.
-#[derive(Debug, Clone)]
-pub struct RecorderConfig {
-    /// Real Bilibili room id (not the short id used in URLs). Must be non-zero.
-    pub room_id: u64,
-    /// Display name used for the capture file name and diagnostics. It is
-    /// sanitized for the file system; an empty name falls back to `room-<id>`.
-    pub room_name: String,
-    /// Directory or explicit file target.
-    pub output: OutputTarget,
-    /// Reconnect backoff and retry budget.
-    pub retry: RetryPolicy,
-    /// Connection, heartbeat and idle timeouts.
-    pub timeouts: Timeouts,
-    /// Ordered `wss://` endpoints. Retries rotate through the list. An empty
-    /// list is invalid; the constructor starts with [`DEFAULT_WS_ENDPOINT`].
-    pub endpoints: Vec<String>,
-    /// Anonymous identity by default. With an empty token the worker fetches
-    /// an anonymous token from Bilibili's public API for every attempt; a
-    /// caller-supplied token skips that fetch and is also the extension point
-    /// for later authenticated uid/token support.
-    pub identity: DanmakuIdentity,
-    /// Optional in-memory account cookie for authenticated token acquisition.
-    /// When set (and no caller-supplied token is present) each connection
-    /// attempt fetches its token from `getDanmuInfo` with these cookies. The
-    /// value is never logged or persisted; only the token request and the
-    /// derived uid/buvid are used. A caller-supplied `identity.token` takes
-    /// precedence over this field.
-    pub credentials: Option<DanmakuCredentials>,
-    /// If authenticated token acquisition fails, retry that attempt's token
-    /// with the anonymous flow. Defaults to `true`. Only meaningful when
-    /// `credentials` is set and no token was supplied. Auth degradation is
-    /// reported through [`crate::RecorderOutcome::auth_degraded`].
-    pub anonymous_fallback: bool,
-}
-
-impl RecorderConfig {
-    /// Anonymous public-room configuration writing a uniquely named file into
-    /// `output_dir`.
-    pub fn new(room_id: u64, room_name: impl Into<String>, output_dir: impl Into<PathBuf>) -> Self {
-        Self {
-            room_id,
-            room_name: room_name.into(),
-            output: OutputTarget::Directory(output_dir.into()),
-            retry: RetryPolicy::default(),
-            timeouts: Timeouts::default(),
-            endpoints: vec![DEFAULT_WS_ENDPOINT.to_string()],
-            identity: DanmakuIdentity::default(),
-            credentials: None,
-            anonymous_fallback: true,
-        }
-    }
-
-    /// Write to an explicit file path instead of a generated name. Existing
-    /// files are not overwritten; the recorder picks a suffixed name.
-    pub fn with_output_file(mut self, path: impl Into<PathBuf>) -> Self {
-        self.output = OutputTarget::File(path.into());
-        self
-    }
-
-    /// Replace the output target.
-    pub fn with_output(mut self, output: OutputTarget) -> Self {
-        self.output = output;
-        self
-    }
-
-    /// Replace the retry/backoff policy.
-    pub fn with_retry(mut self, retry: RetryPolicy) -> Self {
-        self.retry = retry;
-        self
-    }
-
-    /// Replace the network timeouts.
-    pub fn with_timeouts(mut self, timeouts: Timeouts) -> Self {
-        self.timeouts = timeouts;
-        self
-    }
-
-    /// Replace the endpoint list. Endpoints must be `wss://` URLs; an omitted
-    /// path defaults to `/sub`.
-    pub fn with_endpoints<I, S>(mut self, endpoints: I) -> Self
-    where
-        I: IntoIterator<Item = S>,
-        S: Into<String>,
-    {
-        self.endpoints = endpoints.into_iter().map(Into::into).collect();
-        self
-    }
-
-    /// Supply a non-anonymous identity from a future authenticated flow.
-    pub fn with_identity(mut self, identity: DanmakuIdentity) -> Self {
-        self.identity = identity;
-        self
-    }
-
-    /// Supply in-memory account credentials for authenticated token
-    /// acquisition. They are used only when `identity.token` is empty.
-    pub fn with_credentials(mut self, credentials: DanmakuCredentials) -> Self {
-        self.credentials = Some(credentials);
-        self
-    }
-
-    /// Enable or disable falling back to the anonymous token flow when
-    /// authenticated token acquisition fails. Defaults to enabled.
-    pub fn with_anonymous_fallback(mut self, enabled: bool) -> Self {
-        self.anonymous_fallback = enabled;
-        self
-    }
-
-    /// Validate everything that can be checked without network or disk I/O.
-    pub fn validate(&self) -> Result<(), ConfigError> {
-        if self.room_id == 0 {
-            return Err(ConfigError::new("room_id must be greater than zero"));
-        }
-        self.retry.validate()?;
-        self.timeouts.validate()?;
-        if self.endpoints.is_empty() {
-            return Err(ConfigError::new(
-                "endpoints must contain at least one wss:// URL",
-            ));
-        }
-        for endpoint in &self.endpoints {
-            crate::ws::Endpoint::parse(endpoint).map_err(ConfigError::new)?;
-        }
-        if self.identity.uid != 0 && self.identity.token.is_empty() {
-            return Err(ConfigError::new(
-                "identity.token must not be empty when identity.uid is non-zero",
-            ));
-        }
-        match &self.output {
-            OutputTarget::Directory(directory) => {
-                if directory.as_os_str().is_empty() {
-                    return Err(ConfigError::new("output directory must not be empty"));
-                }
-            }
-            OutputTarget::File(file) => {
-                if file.as_os_str().is_empty() || file.file_name().is_none() {
-                    return Err(ConfigError::new("output file path must name a file"));
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -498,95 +329,6 @@ mod tests {
         RetryPolicy {
             jitter: 0.0,
             ..RetryPolicy::default()
-        }
-    }
-
-    #[test]
-    fn default_configuration_is_valid() {
-        let config = RecorderConfig::new(6, "room", "captures");
-        config.validate().unwrap();
-        assert_eq!(config.endpoints, vec![DEFAULT_WS_ENDPOINT.to_string()]);
-        assert_eq!(config.identity, DanmakuIdentity::anonymous());
-        assert_eq!(config.retry, RetryPolicy::default());
-        assert_eq!(config.timeouts, Timeouts::default());
-        assert_eq!(config.output, OutputTarget::Directory(PathBuf::from("captures")));
-        assert!(config.credentials.is_none());
-        assert!(config.anonymous_fallback);
-    }
-
-    #[test]
-    fn builders_override_each_section() {
-        let retry = retry_without_jitter();
-        let timeouts = Timeouts {
-            heartbeat: Duration::from_secs(5),
-            idle: Duration::from_secs(20),
-            ..Timeouts::default()
-        };
-        let identity = DanmakuIdentity::authenticated(42, "token");
-        let config = RecorderConfig::new(7, "room", "ignored")
-            .with_output_file("a/b.xml")
-            .with_retry(retry.clone())
-            .with_timeouts(timeouts.clone())
-            .with_endpoints(["wss://one.example/sub", "wss://two.example:8443/sub"])
-            .with_identity(identity.clone())
-            .with_anonymous_fallback(false);
-        config.validate().unwrap();
-        assert_eq!(config.output, OutputTarget::File(PathBuf::from("a/b.xml")));
-        assert_eq!(config.retry, retry);
-        assert_eq!(config.timeouts, timeouts);
-        assert_eq!(config.identity, identity);
-        assert_eq!(config.endpoints.len(), 2);
-        assert!(!config.anonymous_fallback);
-    }
-
-    #[test]
-    fn invalid_rooms_endpoints_and_outputs_are_rejected() {
-        let cases: Vec<(RecorderConfig, &str)> = vec![
-            (RecorderConfig::new(0, "room", "dir"), "room_id"),
-            (
-                RecorderConfig::new(1, "room", "dir").with_endpoints(Vec::<String>::new()),
-                "endpoints",
-            ),
-            (
-                RecorderConfig::new(1, "room", "dir").with_endpoints(["http://example.com/sub"]),
-                "wss://",
-            ),
-            (
-                RecorderConfig::new(1, "room", "dir").with_endpoints(["ws://example.com/sub"]),
-                "wss://",
-            ),
-            (
-                RecorderConfig::new(1, "room", "dir").with_endpoints(["wss://user:pass@example.com/sub"]),
-                "credentials",
-            ),
-            (
-                RecorderConfig::new(1, "room", "dir").with_endpoints(["wss://example.com/sub#frag"]),
-                "fragment",
-            ),
-            (
-                RecorderConfig::new(1, "room", "dir").with_endpoints(["wss://:443/sub"]),
-                "host",
-            ),
-            (
-                RecorderConfig::new(1, "room", "dir")
-                    .with_identity(DanmakuIdentity::authenticated(42, "")),
-                "identity.token",
-            ),
-            (
-                RecorderConfig::new(1, "room", "dir").with_output(OutputTarget::File(PathBuf::new())),
-                "output file",
-            ),
-            (
-                RecorderConfig::new(1, "room", "dir").with_output(OutputTarget::Directory(PathBuf::new())),
-                "output directory",
-            ),
-        ];
-        for (config, expected) in cases {
-            let error = config.validate().unwrap_err().to_string();
-            assert!(
-                error.contains(expected),
-                "expected {expected:?} in error {error:?}"
-            );
         }
     }
 
@@ -678,24 +420,23 @@ mod tests {
         assert!(rendered.contains("12345"));
         let anonymous = format!("{:?}", DanmakuIdentity::anonymous());
         assert!(anonymous.contains("<empty>"));
-        let config = RecorderConfig::new(1, "room", "dir")
-            .with_identity(DanmakuIdentity::authenticated(1, "another-secret"));
-        assert!(!format!("{config:?}").contains("another-secret"));
     }
 
     #[test]
-    fn credentials_are_redacted_from_config_debug_and_never_serialized_here() {
-        let credentials = DanmakuCredentials::from_cookie(
-            "SESSDATA=FIXTURE_SESSDATA_VALUE; DedeUserID=12345; buvid3=FIXTURE-BUVID-infoc",
-        )
-        .unwrap();
-        let config = RecorderConfig::new(1, "room", "dir").with_credentials(credentials.clone());
-        assert_eq!(config.credentials, Some(credentials));
-        let rendered = format!("{config:?}");
-        assert!(rendered.contains("<redacted>"));
-        for secret in ["FIXTURE_SESSDATA_VALUE", "FIXTURE-BUVID-infoc"] {
-            assert!(!rendered.contains(secret), "config Debug leaked {secret}");
-        }
+    fn capture_options_default_to_full_content_with_raw_off() {
+        let options = DanmakuCaptureOptions::default();
+        assert!(!options.gift);
+        assert!(options.super_chat);
+        assert!(options.guard);
+        assert!(options.room_changes);
+        assert!(options.server_timestamp);
+        assert!(!options.raw);
+        assert_eq!(options.raw_retention(), RawRetention::off());
+        let raw = DanmakuCaptureOptions {
+            raw: true,
+            ..DanmakuCaptureOptions::default()
+        };
+        assert_eq!(raw.raw_retention(), RawRetention::bounded(DEFAULT_RAW_MAX_BYTES));
     }
 
     #[test]

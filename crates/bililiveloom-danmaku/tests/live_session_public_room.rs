@@ -8,9 +8,9 @@
 //! cargo test -p bililiveloom-danmaku --test live_session_public_room -- --ignored --nocapture
 //! ```
 //!
-//! The test is ignored by default (like `live_public_room.rs`): it needs
-//! network access, the room must be live, and chat rate/content is outside our
-//! control. It proves the transport → actor → XML path on real traffic: a
+//! The test is ignored by default: it needs network access, the room must be
+//! live, and chat rate/content is outside our control. It proves the
+//! transport → actor → XML path on real traffic: a
 //! successful anonymous connection, accepted events, rows assigned to one
 //! segment, and a sealed same-base XML file. It does not test the backend
 //! binding, authentication, or the recording supervisor.

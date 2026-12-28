@@ -975,4 +975,60 @@ mod tests {
             serde_json::json!("platform")
         );
     }
+
+    #[test]
+    fn danmaku_enabled_inherits_global_and_room_override_applies_to_every_engine() {
+        for engine in [
+            RecorderEngine::Ffmpeg,
+            RecorderEngine::Mesio,
+            RecorderEngine::BililiveFlv,
+        ] {
+            let mut settings = Settings::default();
+            settings.recorder_engine = engine;
+            settings.records_dir = "D:/rec".into();
+            // Global default: capture is opt-in and inherited by every engine.
+            assert!(!settings.recorder_danmaku);
+            let effective = EffectiveConfig::resolve(&settings, &RoomOverrides::default()).unwrap();
+            assert_eq!(effective.engine.value, engine);
+            assert_eq!(
+                effective.danmaku_enabled,
+                Resolved::new(false, ConfigSource::Global)
+            );
+
+            settings.recorder_danmaku = true;
+            let effective = EffectiveConfig::resolve(&settings, &RoomOverrides::default()).unwrap();
+            assert_eq!(
+                effective.danmaku_enabled,
+                Resolved::new(true, ConfigSource::Global),
+                "{engine:?} rooms inherit the global enable flag"
+            );
+
+            // Per-room disable wins over a globally enabled capture, without
+            // touching engine resolution for any engine family.
+            let disabled = RoomOverrides {
+                danmaku_enabled: Some(false),
+                ..RoomOverrides::default()
+            };
+            let effective = EffectiveConfig::resolve(&settings, &disabled).unwrap();
+            assert_eq!(effective.engine.value, engine);
+            assert_eq!(
+                effective.danmaku_enabled,
+                Resolved::new(false, ConfigSource::Room)
+            );
+
+            // Per-room enable wins over a globally disabled capture.
+            settings.recorder_danmaku = false;
+            let enabled = RoomOverrides {
+                danmaku_enabled: Some(true),
+                ..RoomOverrides::default()
+            };
+            let effective = EffectiveConfig::resolve(&settings, &enabled).unwrap();
+            assert_eq!(effective.engine.value, engine);
+            assert_eq!(
+                effective.danmaku_enabled,
+                Resolved::new(true, ConfigSource::Room),
+                "{engine:?} rooms can explicitly enable session-bound capture"
+            );
+        }
+    }
 }

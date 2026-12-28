@@ -19,11 +19,10 @@ pub fn command_base(command: &str) -> &str {
 
 /// One normalized text chat message decoded from a `DANMU_MSG` notification.
 ///
-/// This legacy parser is used by the standalone [`crate::Recorder`], which
-/// still records only text chat. The additive full-content parser
-/// ([`crate::parse_notification`] / [`crate::DanmakuEvent`]) normalizes gifts,
-/// guards, SuperChats, room changes and supporting signals as well. Field
-/// ranges are clamped to sane defaults so hostile input cannot produce
+/// This parser extracts the chat fields used by the full-content parser
+/// ([`crate::parse_notification`] / [`crate::DanmakuEvent`]), which also
+/// normalizes gifts, guards, SuperChats, room changes and supporting signals.
+/// Field ranges are clamped to sane defaults so hostile input cannot produce
 /// nonsense XML numeric fields:
 ///
 /// * `mode` is `1..=9` (default `1`);

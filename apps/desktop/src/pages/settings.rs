@@ -244,13 +244,28 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                         });
 
                         widgets::card(ui, |ui| {
-                            widgets::section_header(ui, "弹幕", "");
+                            widgets::section_header(ui, "弹幕（随录制会话采集）", "无录制会话就不采集");
                             let d = &mut app.settings.draft;
-                            recorder_field(ui, "弹幕录制", |ui| { ui.switch(&mut d.recorder_danmaku, ""); });
+                            ui.column().w_fill().gap(8).children(|ui| {
+                                recorder_field(ui, "启用弹幕采集", |ui| {
+                                    ui.switch(&mut d.recorder_danmaku, "随录制会话采集弹幕（匿名）；没有录制会话就不采集");
+                                });
+                                widgets::hint(ui, "这是全局开关，并被没有在房间配置中覆盖“随录像保存弹幕”的直播间继承；房间可单独设为启用或停用。采集随直播录制会话启动/结束，没有录制会话就不采集，不能单独手动启停。");
+                                widgets::hint(ui, "一个直播会话只建立一条弹幕 WebSocket（当前仅匿名），分段、重试与引擎回退都不会新开连接；只有被接受的有效视频分段才生成同名 .xml，空分段/无媒体尾部不生成。");
+                                widgets::hint(ui, "以下内容开关是全局的：修改后从下一次直播会话起生效（采集配置在会话开始时冻结；逐房间只有启用/停用可覆盖）。");
+                                ui.flow().w_fill().gap(16).items_center().children(|ui| {
+                                    ui.switch(&mut d.recorder_danmaku_gift, "礼物（默认开）");
+                                    ui.switch(&mut d.recorder_danmaku_superchat, "SuperChat（默认开）");
+                                    ui.switch(&mut d.recorder_danmaku_guard, "舰长/提督/总督（默认开）");
+                                    ui.switch(&mut d.recorder_danmaku_room_change, "房间标题/分区变化（默认开）");
+                                    ui.switch(&mut d.recorder_danmaku_server_timestamp, "服务器时间戳（默认开）");
+                                    ui.switch(&mut d.recorder_danmaku_raw, "保留原始 JSON raw（默认关）");
+                                });
+                            });
                         });
 
                         widgets::card(ui, |ui| {
-                            widgets::section_header(ui, "弹幕与内容", "");
+                            widgets::section_header(ui, "录制内容与过滤", "");
                             let d = &mut app.settings.draft;
                             ui.column().w_fill().gap(8).children(|ui| {
                                 ui.switch(&mut d.recorder_only_audio, "仅录制音频（FFmpeg / 内嵌录播姬）");

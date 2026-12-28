@@ -3,10 +3,12 @@
 //!
 //! The store is a single JSON document at `<data_dir>/recording/store.json`,
 //! written atomically through [`crate::fsutil::write_json`]. A store file is
-//! accepted only when it explicitly declares the current `schema_version` and
-//! carries every required array; anything else is rejected without writing
-//! over it (call [`RecordingStore::quarantine_store`] explicitly if the caller
-//! wants to move a bad file aside before starting a fresh store).
+//! accepted only when it explicitly declares a supported `schema_version`
+//! (`SCHEMA_VERSION`, or the legacy version 1 that is normalized on load by
+//! dropping the removed standalone danmaku fields) and carries every required
+//! array; anything else is rejected without writing over it (call
+//! [`RecordingStore::quarantine_store`] explicitly if the caller wants to move
+//! a bad file aside before starting a fresh store).
 //!
 //! Only the **active** engine's legacy room file is imported, exactly once:
 //! FFmpeg reads `ffmpeg-rooms.json`, BililiveRecorder reads `v2-rooms.json`.
@@ -32,15 +34,21 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use super::model::{
-    AttemptState, DanmakuBinding, DanmakuBindingState, DanmakuCapture, DanmakuCaptureState,
-    DanmakuSession, DanmakuSessionStopReason, DanmakuStopReason, EngineKind,
-    LiveEndReason, LiveSession, LiveSessionState, MediaFile, MediaFileKind, MediaFileOwner,
-    MediaFileState, RecordingAttempt, Room,
+    AttemptState, DanmakuBinding, DanmakuBindingState, DanmakuSession,
+    DanmakuSessionStopReason, EngineKind, LiveEndReason, LiveSession, LiveSessionState, MediaFile,
+    MediaFileKind, MediaFileOwner, MediaFileState, RecordingAttempt, Room,
 };
 use crate::fsutil::write_json;
 
-/// Current on-disk schema version. Store files must declare exactly this value.
-pub const SCHEMA_VERSION: u32 = 1;
+/// Current on-disk schema version.
+///
+/// Version 2 removed the legacy standalone danmaku capture arrays
+/// (`danmaku_captures`, `LiveSession.danmaku_captures`) and the
+/// `MediaFileOwner::DanmakuCapture` owner. A version 1 store is still accepted
+/// on load: its standalone captures and legacy-owned XML media rows are dropped
+/// (R10: no v1 capture/XML migration), while every session, attempt, video and
+/// other media row is kept. Saving always writes version 2.
+pub const SCHEMA_VERSION: u32 = 2;
 /// Sub-directory under the app data directory that holds the store.
 pub const STORE_DIR: &str = "recording";
 /// Store file name.
@@ -53,12 +61,11 @@ pub const V2_ROOMS_FILE: &str = "v2-rooms.json";
 /// sessions are never pruned.
 pub const FINISHED_SESSION_HISTORY_LIMIT: usize = 300;
 
-const REQUIRED_ARRAYS: [&str; 5] = [
+const REQUIRED_ARRAYS: [&str; 4] = [
     "rooms",
     "sessions",
     "attempts",
     "media_files",
-    "danmaku_captures",
 ];
 
 /// `<data_dir>/recording/store.json`
@@ -216,7 +223,6 @@ pub struct RecoveryReport {
     /// Non-terminal files whose state could not be probed because of a
     /// transient I/O error. They are left untouched for the next recovery.
     pub media_files_unresolved: usize,
-    pub danmaku_captures_stopped: usize,
     /// Non-terminal session-bound `DanmakuSession` rows marked `Stopped`.
     pub danmaku_sessions_stopped: usize,
     /// Non-terminal `DanmakuBinding`s whose XML was recovered (sealed or
@@ -242,7 +248,6 @@ impl RecoveryReport {
             || self.media_files_closed > 0
             || self.media_files_failed > 0
             || self.media_files_missing > 0
-            || self.danmaku_captures_stopped > 0
             || self.danmaku_sessions_stopped > 0
             || self.danmaku_bindings_recovered > 0
             || self.xml_salvaged > 0
@@ -259,7 +264,6 @@ impl std::ops::AddAssign for RecoveryReport {
         self.media_files_failed += other.media_files_failed;
         self.media_files_missing += other.media_files_missing;
         self.media_files_unresolved += other.media_files_unresolved;
-        self.danmaku_captures_stopped += other.danmaku_captures_stopped;
         self.danmaku_sessions_stopped += other.danmaku_sessions_stopped;
         self.danmaku_bindings_recovered += other.danmaku_bindings_recovered;
         self.xml_salvaged += other.xml_salvaged;
@@ -286,8 +290,9 @@ pub struct OpenOutcome {
 
 /// The whole recording domain store. Unknown JSON fields are ignored, every
 /// missing non-essential field falls back to a default, but the document as a
-/// whole must carry an explicit current `schema_version` and all required
-/// arrays (enforced by [`RecordingStore::load`], not by serde alone).
+/// whole must carry an explicit supported `schema_version` and all required
+/// arrays (enforced by [`RecordingStore::load`], not by serde alone). Version 1
+/// documents are normalized on load as described in [`SCHEMA_VERSION`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RecordingStore {
@@ -303,14 +308,12 @@ pub struct RecordingStore {
     pub sessions: Vec<LiveSession>,
     pub attempts: Vec<RecordingAttempt>,
     pub media_files: Vec<MediaFile>,
-    pub danmaku_captures: Vec<DanmakuCapture>,
     /// One session-bound danmaku capture per LiveSession (at most one).
-    /// Additive field: old stores without it load with an empty list.
+    /// Old stores without it load with an empty list.
     #[serde(default)]
     pub danmaku_sessions: Vec<DanmakuSession>,
-    /// Per-video-segment XML bindings. Additive field (old stores load with an
-    /// empty list); `schema_version` stays 1 while the legacy standalone
-    /// capture domain is still present for the follow-up removal.
+    /// Per-video-segment XML bindings. Old stores without this array load with
+    /// an empty list.
     #[serde(default)]
     pub danmaku_bindings: Vec<DanmakuBinding>,
 }
@@ -325,7 +328,6 @@ impl Default for RecordingStore {
             sessions: Vec::new(),
             attempts: Vec::new(),
             media_files: Vec::new(),
-            danmaku_captures: Vec::new(),
             danmaku_sessions: Vec::new(),
             danmaku_bindings: Vec::new(),
         }
@@ -401,10 +403,71 @@ fn parse_legacy_rooms(text: &str) -> Result<Vec<LegacyManagedRoom>, String> {
     Ok(rooms)
 }
 
+/// Normalize a schema-1 store document in place.
+///
+/// The removed standalone danmaku domain is dropped: the top-level
+/// `danmaku_captures` array, each `LiveSession.danmaku_captures` list, and every
+/// `MediaFile` owned by `DanmakuCapture` (i.e. `owner.kind ==
+/// "danmaku_capture"`). Their ids are also removed from session/attempt media
+/// lists defensively. Every room, session, attempt, video row and other media
+/// row is preserved byte-for-byte in meaning; session-bound
+/// `danmaku_sessions`/`danmaku_bindings` (additive fields the version-1 schema
+/// already allowed) are untouched. The document version becomes
+/// [`SCHEMA_VERSION`]. Old XML files on disk are not touched (R10).
+fn normalize_v1_store(value: &mut Value) {
+    let Some(object) = value.as_object_mut() else {
+        return;
+    };
+    object.remove("danmaku_captures");
+    let mut legacy_media_ids: HashSet<String> = HashSet::new();
+    if let Some(Value::Array(media)) = object.get_mut("media_files") {
+        media.retain(|row| {
+            let legacy = row
+                .get("owner")
+                .and_then(Value::as_object)
+                .and_then(|owner| owner.get("kind"))
+                .and_then(Value::as_str)
+                == Some("danmaku_capture");
+            if legacy {
+                if let Some(id) = row.get("id").and_then(Value::as_str) {
+                    legacy_media_ids.insert(id.to_string());
+                }
+                false
+            } else {
+                true
+            }
+        });
+    }
+    for key in ["sessions", "attempts"] {
+        let Some(Value::Array(rows)) = object.get_mut(key) else {
+            continue;
+        };
+        for row in rows {
+            let Some(entity) = row.as_object_mut() else {
+                continue;
+            };
+            if key == "sessions" {
+                entity.remove("danmaku_captures");
+            }
+            if let Some(Value::Array(ids)) = entity.get_mut("media_files") {
+                ids.retain(|id| {
+                    id.as_str()
+                        .is_none_or(|id| !legacy_media_ids.contains(id))
+                });
+            }
+        }
+    }
+    object.insert("schema_version".to_string(), Value::from(SCHEMA_VERSION));
+}
+
 impl RecordingStore {
     /// Parse and validate a store document without writing anything.
-    fn from_text(path: &Path, text: &str) -> Result<Self, StoreError> {
-        let value: Value = serde_json::from_str(text).map_err(|err| StoreError::Json {
+    ///
+    /// Returns the store and whether a schema-1 document was normalized by
+    /// dropping its legacy standalone danmaku fields (the caller must persist
+    /// the result to complete the upgrade to [`SCHEMA_VERSION`]).
+    fn from_text(path: &Path, text: &str) -> Result<(Self, bool), StoreError> {
+        let mut value: Value = serde_json::from_str(text).map_err(|err| StoreError::Json {
             path: path.to_path_buf(),
             message: err.to_string(),
         })?;
@@ -417,7 +480,10 @@ impl RecordingStore {
         let Some(version) = raw_version.as_u64() else {
             return Err(invalid_store(path, "schema_version 必须是整数"));
         };
-        if version != u64::from(SCHEMA_VERSION) {
+        // Version 2 is current. Version 1 is the schema written before the
+        // legacy standalone danmaku capture removal; it is normalized below
+        // and saved as version 2. Everything else is rejected untouched.
+        if version != 1 && version != u64::from(SCHEMA_VERSION) {
             return Err(StoreError::UnsupportedSchema {
                 found: version.min(u64::from(u32::MAX)) as u32,
                 supported: SCHEMA_VERSION,
@@ -440,6 +506,10 @@ impl RecordingStore {
                 return Err(invalid_store(path, "legacy_live_imported 必须是布尔值"));
             }
         }
+        let migrated = version == 1;
+        if migrated {
+            normalize_v1_store(&mut value);
+        }
 
         let store: Self = serde_json::from_value(value).map_err(|err| StoreError::Json {
             path: path.to_path_buf(),
@@ -452,10 +522,10 @@ impl RecordingStore {
                 violations,
             });
         }
-        Ok(store)
+        Ok((store, migrated))
     }
 
-    fn read(path: &Path) -> Result<Self, StoreError> {
+    fn read(path: &Path) -> Result<(Self, bool), StoreError> {
         let text = fs::read_to_string(path).map_err(|err| StoreError::Io {
             path: path.to_path_buf(),
             message: err.to_string(),
@@ -484,12 +554,13 @@ impl RecordingStore {
             return Err(invalid_store(&path, "录制存储路径存在但不是文件"));
         }
         let existed = path.is_file();
-        let mut store = if existed {
-            Self::read(&path)?
+        let (mut store, migrated) = if existed {
+            let (store, migrated) = Self::read(&path)?;
+            (store, migrated)
         } else {
-            Self::default()
+            (Self::default(), false)
         };
-        let mut dirty = !existed;
+        let mut dirty = !existed || migrated;
 
         let was_imported = store.legacy_rooms_imported;
         let import = store.import_legacy_once(data_dir, preferred_engine);
@@ -531,10 +602,9 @@ impl RecordingStore {
     }
 
     /// Bound the durable history by dropping the oldest ended sessions together
-    /// with their attempts, media files and danmaku captures. Active sessions
-    /// are never removed. Standalone stopped danmaku captures are bounded by
-    /// the same `keep_recent` value. Returns the total number of removed
-    /// sessions/captures so callers can decide whether to persist.
+    /// with their attempts, media files, danmaku sessions and bindings. Active
+    /// sessions are never removed. Returns the number of removed sessions so
+    /// callers can decide whether to persist.
     ///
     /// Callers that mutate a live store should invoke this before `save`.
     pub fn prune_finished_sessions(&mut self, keep_recent: usize) -> usize {
@@ -560,49 +630,13 @@ impl RecordingStore {
             self.sessions.retain(|session| !remove.contains(&session.id));
             self.attempts.retain(|attempt| !remove.contains(&attempt.session_id));
             self.media_files.retain(|media| !remove.contains(&media.session_id));
-            self.danmaku_captures.retain(|capture| !remove.contains(&capture.session_id));
             self.danmaku_sessions.retain(|session| !remove.contains(&session.session_id));
             self.danmaku_bindings.retain(|binding| !remove.contains(&binding.session_id));
             remove_count
         } else {
             0
         };
-        session_removed + self.prune_finished_standalone_danmaku(keep_recent)
-    }
-
-    /// Bound standalone (no-session) danmaku captures. Linked captures are
-    /// removed with their owning session by `prune_finished_sessions`.
-    pub fn prune_finished_standalone_danmaku(&mut self, keep_recent: usize) -> usize {
-        let mut stopped: Vec<(DateTime<Utc>, String)> = self
-            .danmaku_captures
-            .iter()
-            .filter(|capture| {
-                capture.session_id.is_empty()
-                    && capture.state == DanmakuCaptureState::Stopped
-            })
-            .map(|capture| {
-                (
-                    capture.ended_at.unwrap_or_else(Utc::now),
-                    capture.id.clone(),
-                )
-            })
-            .collect();
-        if stopped.len() <= keep_recent {
-            return 0;
-        }
-        stopped.sort_by(|left, right| left.0.cmp(&right.0));
-        let remove_count = stopped.len() - keep_recent;
-        let remove: HashSet<String> = stopped
-            .into_iter()
-            .take(remove_count)
-            .map(|(_, id)| id)
-            .collect();
-        self.danmaku_captures.retain(|capture| !remove.contains(&capture.id));
-        self.media_files.retain(|media| match &media.owner {
-            MediaFileOwner::DanmakuCapture(id) => !remove.contains(id),
-            MediaFileOwner::Attempt(_) => true,
-        });
-        remove_count
+        session_removed
     }
 
     /// Load/create, run startup recovery, and persist the store if recovery
@@ -894,54 +928,6 @@ impl RecordingStore {
             }
         }
 
-        let mut capture_by_id: HashMap<&str, &DanmakuCapture> = HashMap::new();
-        for capture in &self.danmaku_captures {
-            if capture.id.trim().is_empty() {
-                violations.push(StoreViolation::new(
-                    "empty_identity",
-                    "DanmakuCapture 缺少非空 id",
-                ));
-            }
-            if capture_by_id
-                .insert(capture.id.as_str(), capture)
-                .is_some()
-            {
-                violations.push(StoreViolation::new(
-                    "duplicate_danmaku_capture",
-                    format!("DanmakuCapture id 重复：{}", capture.id),
-                ));
-            }
-            if capture.room_id == 0 {
-                violations.push(StoreViolation::new(
-                    "invalid_room_id",
-                    format!("DanmakuCapture {} 的 room_id 为 0", capture.id),
-                ));
-            }
-            if capture.session_id.is_empty() {
-                // Standalone independent capture: no video session exists.
-                continue;
-            }
-            match session_by_id.get(capture.session_id.as_str()) {
-                None => violations.push(StoreViolation::new(
-                    "dangling_session_reference",
-                    format!(
-                        "DanmakuCapture {} 引用了不存在的 LiveSession {}",
-                        capture.id, capture.session_id
-                    ),
-                )),
-                Some(session) if session.room_id != capture.room_id => {
-                    violations.push(StoreViolation::new(
-                        "mismatched_session_room",
-                        format!(
-                            "DanmakuCapture {} 的 room_id {} 与 LiveSession {} 的 room_id {} 不一致",
-                            capture.id, capture.room_id, session.id, session.room_id
-                        ),
-                    ));
-                }
-                Some(_) => {}
-            }
-        }
-
         // Ownership references from media files back to their owner entity.
         for file in &self.media_files {
             match &file.owner {
@@ -975,50 +961,6 @@ impl RecordingStore {
                                 file.id, file.session_id
                             ),
                         ));
-                    }
-                }
-                MediaFileOwner::DanmakuCapture(capture_id) => {
-                    match capture_by_id.get(capture_id.as_str()) {
-                        None => violations.push(StoreViolation::new(
-                            "dangling_capture_reference",
-                            format!(
-                                "MediaFile {} 的 owner 引用了不存在的 DanmakuCapture {}",
-                                file.id, capture_id
-                            ),
-                        )),
-                        Some(capture) if capture.session_id != file.session_id => {
-                            violations.push(StoreViolation::new(
-                                "mismatched_session",
-                                format!(
-                                    "MediaFile {} 的会话 {} 与所属 DanmakuCapture {} 的会话 {} 不一致",
-                                    file.id, file.session_id, capture.id, capture.session_id
-                                ),
-                            ));
-                        }
-                        Some(capture) if capture.session_id.is_empty() => {
-                            // Standalone capture + independent file: both
-                            // session ids are empty by construction.
-                            if !file.session_id.is_empty() {
-                                violations.push(StoreViolation::new(
-                                    "mismatched_session",
-                                    format!(
-                                        "MediaFile {} 的会话 {} 与独立 DanmakuCapture {} 不一致",
-                                        file.id, file.session_id, capture.id
-                                    ),
-                                ));
-                            }
-                        }
-                        Some(_) => {
-                            if !session_by_id.contains_key(file.session_id.as_str()) {
-                                violations.push(StoreViolation::new(
-                                    "dangling_session_reference",
-                                    format!(
-                                        "MediaFile {} 引用了不存在的 LiveSession {}",
-                                        file.id, file.session_id
-                                    ),
-                                ));
-                            }
-                        }
                     }
                 }
             }
@@ -1136,30 +1078,6 @@ impl RecordingStore {
                             format!(
                                 "LiveSession {} 引用的 MediaFile {} 属于其他会话 {}",
                                 session.id, file.id, file.session_id
-                            ),
-                        ));
-                    }
-                    Some(_) => {}
-                }
-            }
-            for capture_id in &session.danmaku_captures {
-                match capture_by_id.get(capture_id.as_str()) {
-                    None => violations.push(StoreViolation::new(
-                        "dangling_capture_reference",
-                        format!(
-                            "LiveSession {} 引用了不存在的 DanmakuCapture {}",
-                            session.id, capture_id
-                        ),
-                    )),
-                    Some(capture)
-                        if capture.session_id != session.id
-                            || capture.room_id != session.room_id =>
-                    {
-                        violations.push(StoreViolation::new(
-                            "mismatched_session",
-                            format!(
-                                "LiveSession {} 引用的 DanmakuCapture {} 属于其他会话/直播间",
-                                session.id, capture.id
                             ),
                         ));
                     }
@@ -1560,10 +1478,9 @@ impl RecordingStore {
             }
         }
         // Every attempt-owned Danmaku media row must belong to exactly one
-        // binding. Legacy standalone DanmakuCapture-owned XML media is exempt.
+        // binding.
         for file in &self.media_files {
             if file.kind == MediaFileKind::Danmaku
-                && matches!(file.owner, MediaFileOwner::Attempt(_))
                 && !xml_binding_by_media.contains_key(file.id.as_str())
             {
                 violations.push(StoreViolation::new(
@@ -1586,7 +1503,9 @@ impl RecordingStore {
     ///   missing files become Missing, and files whose state cannot be probed
     ///   due to a transient I/O error are left untouched and counted as
     ///   `media_files_unresolved`.
-    /// - Non-terminal danmaku captures become Stopped with `Interrupted`.
+    /// - Non-terminal session-bound `DanmakuSession`s become Stopped with
+    ///   `Interrupted` (their bindings are resolved afterwards by
+    ///   [`Self::recover_danmaku_bindings`]).
     ///
     /// The pass is idempotent: running it again reports no changes.
     pub fn recover_after_restart(&mut self, now: DateTime<Utc>) -> RecoveryReport {
@@ -1689,16 +1608,6 @@ impl RecordingStore {
                         report.media_files_missing += 1;
                     }
                 }
-            }
-        }
-
-        for capture in &mut self.danmaku_captures {
-            if capture.state != DanmakuCaptureState::Stopped
-                && capture
-                    .stop(DanmakuStopReason::Interrupted, now)
-                    .is_ok()
-            {
-                report.danmaku_captures_stopped += 1;
             }
         }
 
@@ -2057,8 +1966,8 @@ fn observe_media_path(path: &str) -> FileObservation {
 mod tests {
     use super::*;
     use crate::recording::model::{
-        AttemptEndCause, AttemptError, AttemptTrigger, DanmakuCaptureOptions, DanmakuStopReason,
-        MediaFileKind, MediaFileOwner,
+        AttemptEndCause, AttemptError, AttemptTrigger, DanmakuCaptureOptions, MediaFileKind,
+        MediaFileOwner,
     };
     use std::path::PathBuf;
 
@@ -2115,7 +2024,6 @@ mod tests {
         let mut session = LiveSession::start("s1", 5440, now);
         session.attempts.push("a1".into());
         session.media_files.push("f1".into());
-        session.danmaku_captures.push("d1".into());
         store.sessions.push(session);
 
         let mut attempt = RecordingAttempt::new(
@@ -2142,10 +2050,6 @@ mod tests {
         );
         file.mark_writing().unwrap();
         store.media_files.push(file);
-
-        let mut capture = DanmakuCapture::new("d1", "s1", 5440, at(1));
-        capture.mark_connected().unwrap();
-        store.danmaku_captures.push(capture);
 
         store
     }
@@ -2233,45 +2137,6 @@ mod tests {
     }
 
     #[test]
-    fn standalone_danmaku_capture_and_media_validate_and_prune_without_a_session() {
-        let mut store = RecordingStore {
-            legacy_rooms_imported: true,
-            ..RecordingStore::default()
-        };
-        let mut capture = DanmakuCapture::independent("d-standalone", 5440, at(0));
-        capture.mark_connected().unwrap();
-        capture.media_files.push("f-standalone".into());
-        let mut media = MediaFile::new(
-            "f-standalone",
-            "",
-            MediaFileOwner::danmaku_capture("d-standalone"),
-            MediaFileKind::Danmaku,
-            "C:/rec/danmaku/5440/a.xml",
-            "danmaku/5440/a.xml",
-            at(0),
-        );
-        media.mark_writing().unwrap();
-        media.begin_finalizing().unwrap();
-        media.close(at(1), 512, None).unwrap();
-        capture.stop(DanmakuStopReason::Disabled, at(1)).unwrap();
-        store.danmaku_captures.push(capture);
-        store.media_files.push(media);
-        assert!(
-            store.validate().is_empty(),
-            "standalone capture must not require a session: {:?}",
-            store.validate()
-        );
-        assert_eq!(
-            store.prune_finished_sessions(0),
-            1,
-            "standalone history must be pruned even when session history is already below its limit"
-        );
-        assert!(store.danmaku_captures.is_empty());
-        assert!(store.media_files.is_empty());
-        assert!(store.validate().is_empty());
-    }
-
-    #[test]
     fn store_roundtrips_through_json_without_losing_fields() {
         let dir = TempDir::new();
         let store = sample_store();
@@ -2286,7 +2151,7 @@ mod tests {
         // JSON shape used by the UI/tests stays readable and compact.
         let value: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(store_path(dir.path())).unwrap()).unwrap();
-        assert_eq!(value["schema_version"], 1);
+        assert_eq!(value["schema_version"], 2);
         assert_eq!(value["legacy_rooms_imported"], true);
         assert_eq!(value["rooms"][0]["room_id"], 5440);
         assert_eq!(value["rooms"][0]["overrides"]["quality"], 25_000);
@@ -2294,7 +2159,152 @@ mod tests {
         assert_eq!(value["media_files"][0]["owner"]["kind"], "attempt");
         assert_eq!(value["media_files"][0]["owner"]["id"], "a1");
         assert_eq!(value["attempts"][0]["trigger"], "auto");
-        assert_eq!(value["danmaku_captures"][0]["state"], "receiving");
+        assert!(value.get("danmaku_captures").is_none());
+        assert!(value["sessions"][0].get("danmaku_captures").is_none());
+    }
+
+    #[test]
+    fn v1_store_with_legacy_standalone_danmaku_loads_and_drops_only_legacy_rows() {
+        let dir = TempDir::new();
+        // Realistic schema-1 document: one ended session with a video and a
+        // legacy standalone capture XML, one ended session that already uses
+        // the additive session-bound arrays (written while the schema was
+        // still 1), plus a linked legacy capture row.
+        let fixture = serde_json::json!({
+            "schema_version": 1,
+            "legacy_rooms_imported": true,
+            "rooms": [{"room_id": 5440, "auto_record": true, "name": "主播", "title": "标题"}],
+            "sessions": [
+                {
+                    "id": "s-video", "room_id": 5440, "state": "ended",
+                    "end_reason": "offline", "attempts": ["a-video"],
+                    "media_files": ["v-video", "x-legacy"],
+                    "danmaku_captures": ["d-legacy"]
+                },
+                {
+                    "id": "s-bound", "room_id": 5441, "state": "ended",
+                    "end_reason": "offline", "attempts": ["a-bound"],
+                    "media_files": ["v-bound", "x-bound"],
+                    "danmaku_captures": [], "danmaku_session": "ds-bound"
+                }
+            ],
+            "attempts": [
+                {
+                    "id": "a-video", "session_id": "s-video", "room_id": 5440, "seq": 1,
+                    "trigger": "auto", "engine": "ffmpeg", "state": "completed",
+                    "media_files": ["v-video"]
+                },
+                {
+                    "id": "a-bound", "session_id": "s-bound", "room_id": 5441, "seq": 1,
+                    "trigger": "manual", "engine": "ffmpeg", "state": "completed",
+                    "media_files": ["v-bound", "x-bound"]
+                }
+            ],
+            "media_files": [
+                {
+                    "id": "v-video", "session_id": "s-video",
+                    "owner": {"kind": "attempt", "id": "a-video"}, "kind": "video",
+                    "state": "closed", "path": "C:/rec/a.flv", "relative_path": "a.flv",
+                    "size_bytes": 128
+                },
+                {
+                    "id": "x-legacy", "session_id": "",
+                    "owner": {"kind": "danmaku_capture", "id": "d-legacy"},
+                    "kind": "danmaku", "state": "closed",
+                    "path": "C:/rec/danmaku/5440/a.xml",
+                    "relative_path": "danmaku/5440/a.xml", "size_bytes": 64
+                },
+                {
+                    "id": "v-bound", "session_id": "s-bound",
+                    "owner": {"kind": "attempt", "id": "a-bound"}, "kind": "video",
+                    "state": "closed", "path": "C:/rec/b.flv", "relative_path": "b.flv",
+                    "size_bytes": 256
+                },
+                {
+                    "id": "x-bound", "session_id": "s-bound",
+                    "owner": {"kind": "attempt", "id": "a-bound"}, "kind": "danmaku",
+                    "state": "closed", "path": "C:/rec/b.xml", "relative_path": "b.xml",
+                    "size_bytes": 200
+                }
+            ],
+            "danmaku_captures": [
+                {
+                    "id": "d-legacy", "session_id": "", "room_id": 5440,
+                    "state": "stopped", "stop_reason": "disabled",
+                    "media_files": ["x-legacy"]
+                },
+                {
+                    "id": "d-linked", "session_id": "s-video", "room_id": 5440,
+                    "state": "stopped", "stop_reason": "session_ended",
+                    "media_files": []
+                }
+            ],
+            "danmaku_sessions": [
+                {
+                    "id": "ds-bound", "session_id": "s-bound", "room_id": 5441,
+                    "state": "stopped", "stop_reason": "session_ended",
+                    "bindings": ["b-bound"]
+                }
+            ],
+            "danmaku_bindings": [
+                {
+                    "id": "b-bound", "session_id": "s-bound",
+                    "danmaku_session_id": "ds-bound", "attempt_id": "a-bound",
+                    "engine": "ffmpeg", "ordinal": 0, "video_media_id": "v-bound",
+                    "xml_media_id": "x-bound", "state": "sealed",
+                    "anchor_tick_ms": 1, "anchor_unix_ms": 1767000000000i64,
+                    "rows": 2, "bytes": 200
+                }
+            ]
+        });
+        write_raw_store(dir.path(), &fixture.to_string());
+
+        let loaded = RecordingStore::load(dir.path(), EngineKind::Ffmpeg).unwrap();
+        let store = &loaded.store;
+        assert!(store.validate().is_empty(), "{:?}", store.validate());
+        assert_eq!(loaded.store.schema_version, SCHEMA_VERSION);
+        // Video history, attempts and sessions survive; only legacy rows go.
+        assert_eq!(store.sessions.len(), 2);
+        assert_eq!(store.attempts.len(), 2);
+        assert_eq!(
+            store.media_files.len(),
+            3,
+            "legacy-owned XML is dropped; both videos and the bound XML stay"
+        );
+        assert!(store.media_files.iter().all(|media| media.id != "x-legacy"));
+        assert_eq!(
+            store.sessions[0].media_files,
+            vec!["v-video".to_string()],
+            "dangling reference to the dropped legacy XML is removed"
+        );
+        assert_eq!(store.attempts[0].media_files, vec!["v-video".to_string()]);
+        // The session-bound domain is preserved and still valid.
+        assert_eq!(store.danmaku_sessions.len(), 1);
+        assert_eq!(store.danmaku_sessions[0].id, "ds-bound");
+        assert_eq!(store.danmaku_bindings.len(), 1);
+        assert_eq!(store.danmaku_bindings[0].state, DanmakuBindingState::Sealed);
+        assert_eq!(store.sessions[1].danmaku_session.as_deref(), Some("ds-bound"));
+
+        // load() persisted the normalized schema-2 document.
+        let saved_text = fs::read_to_string(store_path(dir.path())).unwrap();
+        let saved: Value = serde_json::from_str(&saved_text).unwrap();
+        assert_eq!(saved["schema_version"], 2);
+        assert!(saved.get("danmaku_captures").is_none());
+        for session in saved["sessions"].as_array().unwrap() {
+            assert!(session.get("danmaku_captures").is_none());
+        }
+        assert!(saved["media_files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|media| media["owner"]["kind"] != "danmaku_capture"));
+        assert_eq!(saved["media_files"].as_array().unwrap().len(), 3);
+        assert_eq!(saved["danmaku_bindings"].as_array().unwrap().len(), 1);
+
+        // A second load is stable and no longer needs migration.
+        let again = RecordingStore::load(dir.path(), EngineKind::Ffmpeg).unwrap().store;
+        assert_eq!(&again, store);
+        assert!(again.validate().is_empty(), "{:?}", again.validate());
     }
 
     #[test]
@@ -2615,18 +2625,18 @@ mod tests {
 
     #[test]
     fn invalid_store_files_are_rejected_without_overwriting() {
-        let empty_arrays = r#""rooms":[],"sessions":[],"attempts":[],"media_files":[],"danmaku_captures":[]"#;
+        let empty_arrays = r#""rooms":[],"sessions":[],"attempts":[],"media_files":[]"#;
         let cases = [
             ("empty object", "{}".to_string()),
             ("foreign object", r#"{"hello":"world"}"#.to_string()),
             (
                 "missing arrays",
-                r#"{"schema_version":1,"rooms":[],"sessions":[],"attempts":[],"media_files":[]}"#
+                r#"{"schema_version":2,"rooms":[],"sessions":[],"attempts":[]}"#
                     .to_string(),
             ),
             (
                 "array of wrong type",
-                r#"{"schema_version":1,"rooms":{},"sessions":[],"attempts":[],"media_files":[],"danmaku_captures":[]}"#
+                r#"{"schema_version":2,"rooms":{},"sessions":[],"attempts":[],"media_files":[]}"#
                     .to_string(),
             ),
             ("top-level array", "[]".to_string()),
@@ -2663,7 +2673,7 @@ mod tests {
         for version in [0_u32, SCHEMA_VERSION + 1] {
             let dir = TempDir::new();
             let text = format!(
-                r#"{{"schema_version":{version},"rooms":[],"sessions":[],"attempts":[],"media_files":[],"danmaku_captures":[]}}"#
+                r#"{{"schema_version":{version},"rooms":[],"sessions":[],"attempts":[],"media_files":[]}}"#
             );
             write_raw_store(dir.path(), &text);
             let error = RecordingStore::load(dir.path(), EngineKind::Ffmpeg).unwrap_err();
@@ -2714,7 +2724,6 @@ mod tests {
             "f-gone".into(),
             "f-closed".into(),
         ];
-        live.danmaku_captures = vec!["d-active".into(), "d-done".into()];
         store.sessions.push(live);
         let mut ended = LiveSession::start("s-ended", 5441, at(0));
         ended.end(LiveEndReason::Offline, at(1)).unwrap();
@@ -2804,14 +2813,6 @@ mod tests {
             .media_files
             .extend([ok_file, empty_file, gone_file, closed_file]);
 
-        let mut active_capture = DanmakuCapture::new("d-active", "s-live", 5440, at(0));
-        active_capture.mark_connected().unwrap();
-        let mut done_capture = DanmakuCapture::new("d-done", "s-live", 5440, at(0));
-        done_capture.stop(DanmakuStopReason::Disabled, at(1)).unwrap();
-        let done_capture_before = done_capture.clone();
-        store
-            .danmaku_captures
-            .extend([active_capture, done_capture]);
         assert!(store.validate().is_empty(), "{:?}", store.validate());
 
         let sizes: &[(&str, u64)] = &[("C:/rec/ok.flv", 100), ("C:/rec/empty.flv", 0)];
@@ -2828,7 +2829,6 @@ mod tests {
         assert_eq!(report.media_files_failed, 1);
         assert_eq!(report.media_files_missing, 1);
         assert_eq!(report.media_files_unresolved, 0);
-        assert_eq!(report.danmaku_captures_stopped, 1);
 
         let live = store.sessions.iter().find(|s| s.id == "s-live").unwrap();
         assert_eq!(live.state, LiveSessionState::Ended);
@@ -2895,25 +2895,6 @@ mod tests {
             &closed_before
         );
 
-        let active_capture = store
-            .danmaku_captures
-            .iter()
-            .find(|c| c.id == "d-active")
-            .unwrap();
-        assert_eq!(active_capture.state, DanmakuCaptureState::Stopped);
-        assert_eq!(
-            active_capture.stop_reason,
-            Some(DanmakuStopReason::Interrupted)
-        );
-        assert_eq!(active_capture.ended_at, Some(at(10)));
-        assert_eq!(
-            store
-                .danmaku_captures
-                .iter()
-                .find(|c| c.id == "d-done")
-                .unwrap(),
-            &done_capture_before
-        );
         assert!(store.validate().is_empty(), "{:?}", store.validate());
 
         // Second pass changes nothing and reports nothing.
@@ -3137,14 +3118,6 @@ mod tests {
         store.sessions[0].media_files.push("missing-file".into());
         assert!(has_violation(&store.validate(), "dangling_media_reference"));
         store.sessions[0].media_files.pop();
-
-        // Danmaku capture -> missing session.
-        store.danmaku_captures[0].session_id = "missing-session".into();
-        assert!(has_violation(
-            &store.validate(),
-            "dangling_session_reference"
-        ));
-        store.danmaku_captures[0].session_id = "s1".into();
 
         // References that differ in session or room.
         store.media_files[0].session_id = "other-session".into();
