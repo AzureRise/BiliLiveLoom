@@ -397,9 +397,6 @@ pub(crate) struct Inner {
     /// preparation/commit and ticks must not create a new runtime in that
     /// window, even if they captured the new generation.
     recorder_stopping: std::sync::atomic::AtomicUsize,
-    /// Set by the desktop app after open; when true, settings changes restart
-    /// the selected recording engine automatically.
-    auto_engine: AtomicBool,
     /// Set on shutdown so an in-flight auto-start cannot spawn/keep a recorder
     /// after the window has closed.
     shutting_down: AtomicBool,
@@ -1150,7 +1147,6 @@ impl Backend {
             ffmpeg_tick_lock: Mutex::new(()),
             engine_generation: AtomicU64::new(0),
             recorder_stopping: std::sync::atomic::AtomicUsize::new(0),
-            auto_engine: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
             room_cache: Mutex::new(HashMap::new()),
             room_last_poll: Mutex::new(HashMap::new()),
@@ -1313,39 +1309,12 @@ impl Backend {
         }
         let previous = lock(&self.inner.settings).clone();
         let execution_changed = next.execution != previous.execution;
-        let auto_engine = self.inner.auto_engine.load(Ordering::SeqCst);
-        // A default-engine change alone never restarts the supervisor or stops
-        // active rooms: rooms that inherit it pick the new default up on their
-        // next attempt, and rooms with an explicit override keep their engine.
-        let engine_restart_needed = next.records_dir.trim() != previous.records_dir.trim()
-            || next.monitor_interval_secs != previous.monitor_interval_secs
-            || next.bili_monitor_interval_secs != previous.bili_monitor_interval_secs
-            || next.bili_recorder_max_concurrent != previous.bili_recorder_max_concurrent
-            || next.bili_recorder_wait_ms != previous.bili_recorder_wait_ms
-            || next.ffmpeg_path != previous.ffmpeg_path
-            || next.mesio_path != previous.mesio_path
-            || next.recorder_quality != previous.recorder_quality
-            || next.recorder_stream_format != previous.recorder_stream_format
-            || next.recorder_stream_codec != previous.recorder_stream_codec
-            || next.recorder_name_rule != previous.recorder_name_rule
-            || next.recorder_max_concurrent != previous.recorder_max_concurrent
-            || next.recorder_wait_ms != previous.recorder_wait_ms
-            || next.recorder_save_cover != previous.recorder_save_cover
-            || next.recorder_quality_retry != previous.recorder_quality_retry
-            || next.recorder_record_retry_immediately != previous.recorder_record_retry_immediately
-            || next.recorder_danmaku != previous.recorder_danmaku
-            || next.recorder_only_audio != previous.recorder_only_audio
-            || next.recorder_custom_host != previous.recorder_custom_host
-            || next.recorder_title_keywords != previous.recorder_title_keywords
-            || next.recorder_handle_time_start != previous.recorder_handle_time_start
-            || next.recorder_handle_time_end != previous.recorder_handle_time_end;
-        if auto_engine && engine_restart_needed {
-            // Engine options are live-applied: stop the old engine with the old
-            // settings, persist, then start the selected engine again below.
-            // Independent danmaku captures are per-room and reconciled after
-            // the new settings are applied.
-            self.stop_recorder_inner(true, false);
-        }
+        // Recording settings never stop an active recording or restart the
+        // supervisor. Scheduling fields are read on the next tick; content/
+        // tool/engine fields are read when the next attempt starts and apply
+        // only to rooms that inherit them. The supervisor thread also
+        // re-reads its monitor interval each poll instead of capturing it at
+        // startup.
         for dir in [&next.output_dir, &next.records_dir, &next.downloads_dir] {
             ensure_dir(Path::new(dir)).map_err(|e| format!("无法创建目录 {dir}：{e}"))?;
         }
@@ -1386,12 +1355,6 @@ impl Backend {
                 self.inner.note_error(format!("设置已保存，但启动 WebHook 失败：{err}"));
             }
         }
-        if auto_engine && engine_restart_needed {
-            let worker = self.clone();
-            thread::spawn(move || {
-                let _ = worker.start_recorder();
-            });
-        }
         self.inner.bump();
         if execution_changed {
             // A gate may have been lifted through settings import/edit; let
@@ -1428,9 +1391,9 @@ impl Backend {
     }
 
     /// Called by the desktop app after opening: start the selected recorder
-    /// engine automatically and live-apply future engine-related settings.
+    /// engine automatically. Recording-setting changes are applied live/at the
+    /// next attempt and never restart the supervisor.
     pub fn enable_auto_engine(&self) {
-        self.inner.auto_engine.store(true, Ordering::SeqCst);
         let worker = self.clone();
         thread::spawn(move || {
             let _ = worker.start_recorder();
@@ -3426,7 +3389,6 @@ impl Backend {
         self.ffmpeg_update_cached();
         let cached = self.recorder_cached();
         let weak = Arc::downgrade(&self.inner);
-        let interval = Duration::from_secs(self.effective_recorder_timing().interval_secs.max(5));
         let _ = thread::Builder::new().name("blt-ffmpeg-recorder".into()).spawn(move || {
             loop {
                 {
@@ -3436,10 +3398,19 @@ impl Backend {
                     let _ = backend.ffmpeg_tick();
                 }
                 let started = Instant::now();
-                while started.elapsed() < interval {
-                    thread::sleep(Duration::from_millis(200));
+                // Re-read the interval on every poll so monitor-setting changes
+                // apply to the next scheduling decision without restarting the
+                // supervisor or interrupting active recordings.
+                loop {
+                    thread::sleep(Duration::from_millis(240));
                     let Some(inner) = weak.upgrade() else { return; };
                     if inner.engine_generation.load(Ordering::SeqCst) != engine_generation { return; }
+                    let backend = Backend { inner: inner.clone() };
+                    let interval =
+                        Duration::from_secs(backend.effective_recorder_timing().interval_secs.max(5));
+                    if started.elapsed() >= interval {
+                        break;
+                    }
                 }
             }
         });
@@ -8604,6 +8575,40 @@ mod tests {
         assert_eq!(b.inner.recorder_stopping.load(Ordering::SeqCst), 0);
         assert!(lock(&b.inner.ffmpeg_active).is_empty());
 
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn recording_setting_changes_do_not_interrupt_active_rooms() {
+        let (b, dir) = backend();
+        let mut settings = b.snapshot().settings;
+        settings.ffmpeg_path = fake_recorder_binary().to_string_lossy().into_owned();
+        b.save_settings(settings.clone()).unwrap();
+        let room = 7612;
+        add_live_room(&b, room, Some(RecorderEngine::Ffmpeg), false);
+        let records = dir.join("settings-live");
+        std::fs::create_dir_all(&records).unwrap();
+        install_active_stop_sentinel(&b, room, &records);
+        lock(&b.inner.recorder).cached.running = true;
+
+        // Mix scheduling fields (read on the next tick) and recording-content/
+        // tool fields (read on the next attempt). None may stop the running
+        // room; this used to route through stop_recorder_inner.
+        settings.monitor_interval_secs = 45;
+        settings.bili_monitor_interval_secs = 20;
+        settings.recorder_quality = 12_000;
+        settings.recorder_stream_codec = RecorderStreamCodec::Hevc;
+        settings.recorder_title_keywords = "回放".into();
+        settings.records_dir = dir.join("next-records").to_string_lossy().into_owned();
+        b.save_settings(settings).unwrap();
+        assert!(
+            lock(&b.inner.ffmpeg_active).contains_key(&room),
+            "saving recording settings must not stop an active recording"
+        );
+        assert_eq!(b.inner.recorder_stopping.load(Ordering::SeqCst), 0);
+        assert!(b.recorder_cached().running);
         b.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
