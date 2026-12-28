@@ -85,9 +85,11 @@ is documented in `native/BililiveFlvEngine/blf_engine.h` (ABI 2):
   still in flight; the host may only drop callback state after release returns
   `OK`.
 * ABI 2 has additive event metadata: `severity`, `fatal`, `endReason` and, for
-  repair results, per-output `outputHasMedia`. Older ABI-2 engines lacked these;
-  the host must treat absent `fatal` conservatively but recognize the historic
-  `upstream-log` diagnostics as non-fatal.
+  repair results, per-output `outputHasMedia`. The Rust host requires the
+  hardened semantics: a missing `fatal` field fails closed (treated as fatal),
+  so engine and host must ship as a pair. `endReason` is `error` (fatal failure;
+  precedence over a later cleanup stop), `user-stop`, `watchdog`, or
+  `upstream-ended`. Recoverable file-close diagnostics are warnings, not fatal.
 * Empty parts are flagged (`hasMedia: false`) rather than silently deleted. The
   supervisor decides whether to register or remove them; an empty part must
   never create an orphan XML.

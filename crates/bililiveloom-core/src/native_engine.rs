@@ -205,9 +205,10 @@ mod platform {
         }
 
         /// True only for an error that ends/fails the operation. The ABI's
-        /// Error event also carries non-fatal upstream diagnostics; older
-        /// engines did not have the `fatal` field, but their upstream-log
-        /// diagnostics were never session failures.
+        /// Error event also carries non-fatal upstream diagnostics. The `fatal`
+        /// field is part of the hardened event semantics this host targets; if
+        /// it is missing from an Error event, fail closed rather than silently
+        /// dropping a possible session-ending failure.
         pub fn is_fatal_error(&self) -> bool {
             if self.kind != EVENT_ERROR {
                 return false;
@@ -215,12 +216,7 @@ mod platform {
             if let Some(fatal) = self.value.get("fatal").and_then(serde_json::Value::as_bool) {
                 return fatal;
             }
-            if self.value.get("severity").and_then(serde_json::Value::as_str)
-                == Some("warning")
-            {
-                return false;
-            }
-            self.state() != Some("upstream-log")
+            true
         }
 
         pub fn end_reason(&self) -> Option<&str> {
@@ -1252,10 +1248,9 @@ mod tests {
             r#"{"kind":4,"fatal":false,"severity":"warning","state":"upstream-log","message":"warning"}"#
         )
         .is_fatal_error());
-        // Older ABI-2 engines had no fatal/severity fields. Their upstream-log
-        // diagnostics were never failures; other Error events are treated as
-        // failures for safety.
-        assert!(!event(
+        // The hardened event semantics are required for supervision. Missing
+        // metadata fails closed, including older quiet upstream-log warnings.
+        assert!(event(
             EVENT_ERROR,
             r#"{"kind":4,"state":"upstream-log","message":"warning"}"#
         )

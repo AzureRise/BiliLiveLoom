@@ -170,7 +170,9 @@ pub fn source_extension(source_format: &str) -> &'static str {
         "flv" => "flv",
         "ts" => "ts",
         "fmp4" => "mp4",
-        _ => "flv",
+        // Keep unknown protocol payloads on the same default as the FFmpeg
+        // command layer (HLS/fMP4-like -> mp4), never silently as FLV.
+        _ => "mp4",
     }
 }
 
