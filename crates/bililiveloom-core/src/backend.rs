@@ -11988,7 +11988,9 @@ mod tests {
         let seen = Arc::new(Mutex::new(Vec::<(EventSource, String)>::new()));
         let sink = seen.clone();
         b.inner.event_hub.subscribe(move |event| {
-            let LoomEvent::Recording(recording) = event;
+            let LoomEvent::Recording(recording) = event else {
+                return;
+            };
             sink.lock().unwrap().push((recording.source, recording.event.event_type.clone()));
         });
         b.save_rule(AutomationRule {
@@ -12116,7 +12118,9 @@ mod tests {
         let seen = Arc::new(Mutex::new(Vec::<(EventSource, String)>::new()));
         let sink = seen.clone();
         b.inner.event_hub.subscribe(move |event| {
-            let LoomEvent::Recording(recording) = event;
+            let LoomEvent::Recording(recording) = event else {
+                return;
+            };
             sink.lock().unwrap().push((recording.source, recording.event.event_type.clone()));
         });
         let video = dir.join("oneliverec-out").join("record.mp4");
