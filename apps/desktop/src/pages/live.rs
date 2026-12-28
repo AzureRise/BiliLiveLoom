@@ -237,6 +237,14 @@ fn rooms_tab(
         for room in &rooms {
             let info = room_info(infos, room.room_id);
             let live_now = room.is_streaming || info.is_some_and(|i| i.live_status == 1);
+            let room_engine = app
+                .snapshot
+                .recording
+                .rooms
+                .iter()
+                .find(|candidate| candidate.room_id == room.room_id)
+                .and_then(|candidate| candidate.overrides.engine)
+                .unwrap_or(app.snapshot.settings.recorder_engine);
             let name = if !room.name.trim().is_empty() {
                 room.name.clone()
             } else if let Some(i) = info {
@@ -342,7 +350,7 @@ fn rooms_tab(
                     } else if ui.button("录制").icon(IconName::Play).outline().small().clicked() {
                         *act = LiveAct::StartRoom(room.room_id);
                     }
-                    if recorder.engine == RecorderEngine::Ffmpeg {
+                    if room_engine == RecorderEngine::Ffmpeg {
                         let key = if danmaku_active {
                             format!("live.danmaku.stop.{}", room.room_id)
                         } else {
@@ -634,12 +642,7 @@ fn attempts_tab(ui: &mut Ui<'_>, app: &mut DesktopApp, act: &mut LiveAct) {
             AttemptState::Failed => ("失败", widgets::Tone::Danger),
             AttemptState::Cancelled => ("已取消", widgets::Tone::Neutral),
         };
-        let engine = match attempt.engine {
-            EngineKind::Ffmpeg => "FFmpeg",
-            EngineKind::Bililive => "录播姬",
-                EngineKind::Mesio => "mesio",
-                EngineKind::BililiveFlv => "录播姬 FLV",
-        };
+        let engine = engine_kind_label(attempt.engine);
         widgets::card(ui, |ui| {
             ui.row().w_fill().items_center().gap(8).children(|ui| {
                 widgets::badge(ui, state_label, tone);
@@ -656,6 +659,20 @@ fn attempts_tab(ui: &mut Ui<'_>, app: &mut DesktopApp, act: &mut LiveAct) {
                 bililiveloom_core::recording::AttemptTrigger::Retry => "重试",
                 bililiveloom_core::recording::AttemptTrigger::Fallback => "回退",
             })).text_sm().muted();
+            if attempt.requested_engine.is_some_and(|requested| requested != attempt.engine) {
+                let requested = attempt.requested_engine.map(engine_kind_label).unwrap_or("未知");
+                widgets::hint(
+                    ui,
+                    format!(
+                        "引擎回退：请求 {} → 实际 {} · 原因：{}",
+                        requested,
+                        engine_kind_label(attempt.engine),
+                        attempt.fallback_reason.as_deref().unwrap_or("未记录")
+                    ),
+                );
+            } else if let Some(reason) = &attempt.fallback_reason {
+                widgets::hint(ui, format!("引擎回退原因：{reason}"));
+            }
             if let Some(error) = &attempt.error {
                 widgets::inline_error(ui, &error.message);
             }
@@ -769,9 +786,6 @@ fn room_config_sheet(app: &mut DesktopApp, ui: &mut Ui<'_>) {
         return;
     };
     let settings = app.snapshot.settings.clone();
-    let engine = settings.recorder_engine;
-    let is_flv_only = engine.is_flv_only();
-    let is_ffmpeg = engine == RecorderEngine::Ffmpeg;
     let base = bililiveloom_core::recording::resolve_effective_config(
         &settings,
         &bililiveloom_core::recording::RoomOverrides::default(),
@@ -799,6 +813,9 @@ fn room_config_sheet(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                     // immediate-mode, so a per-frame local clone would discard
                     // every edit before Save can be pressed.
                     let draft = &mut app.live.room_overrides;
+                    let selected_engine = draft.engine.unwrap_or(settings.recorder_engine);
+                    let is_flv_only = selected_engine.is_flv_only();
+                    let is_ffmpeg = selected_engine == RecorderEngine::Ffmpeg;
                     if let Some(err) = &previous_error {
                         widgets::inline_error(ui, err);
                     }
@@ -809,6 +826,14 @@ fn room_config_sheet(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                             *draft = bililiveloom_core::recording::RoomOverrides::default();
                         }
                     });
+                    override_select(
+                        ui,
+                        "录制引擎",
+                        &mut draft.engine,
+                        settings.recorder_engine,
+                        &RecorderEngine::ALL,
+                    );
+                    widgets::hint(ui, "引擎是每个房间的首选项：缺失、不支持该房间的输出格式/仅音频/直播源，或进程在直播仍进行时失败，会自动回退一次到 FFmpeg。");
                     override_text(
                         ui,
                         "录制目录",
@@ -969,6 +994,15 @@ fn room_config_sheet(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                 app.async_rt.toast("保存房间配置失败", err, ToastTone::Danger);
             }
         }
+    }
+}
+
+fn engine_kind_label(engine: EngineKind) -> &'static str {
+    match engine {
+        EngineKind::Ffmpeg => "FFmpeg",
+        EngineKind::Bililive => "录播姬",
+        EngineKind::Mesio => "mesio",
+        EngineKind::BililiveFlv => "录播姬 FLV",
     }
 }
 

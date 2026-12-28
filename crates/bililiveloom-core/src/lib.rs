@@ -12,6 +12,7 @@ pub mod bililive_flv;
 pub mod biliup;
 pub mod danmaku;
 pub mod engine;
+pub(crate) mod engine_routing;
 pub mod events;
 pub mod ffmpeg;
 pub mod ffmpeg_recorder;

@@ -504,7 +504,16 @@ pub struct RecordingAttempt {
     pub room_id: u32,
     pub seq: u32,
     pub trigger: AttemptTrigger,
+    /// Engine requested by the room/global configuration. `None` in records
+    /// written before per-room engine routing; readers then treat `engine` as
+    /// both requested and actual.
+    #[serde(default)]
+    pub requested_engine: Option<EngineKind>,
     pub engine: EngineKind,
+    /// Stable trigger code plus detail when this attempt is the one-time FFmpeg
+    /// fallback for its fault chain. `None` for a normal (non-fallback) attempt.
+    #[serde(default)]
+    pub fallback_reason: Option<String>,
     pub state: AttemptState,
     #[serde(default = "utc_now")]
     pub created_at: DateTime<Utc>,
@@ -530,7 +539,9 @@ impl Default for RecordingAttempt {
             room_id: 0,
             seq: 0,
             trigger: AttemptTrigger::Auto,
+            requested_engine: None,
             engine: EngineKind::default(),
+            fallback_reason: None,
             state: AttemptState::Preparing,
             created_at: utc_now(),
             started_at: None,
@@ -560,6 +571,8 @@ impl RecordingAttempt {
             seq,
             trigger,
             engine,
+            requested_engine: None,
+            fallback_reason: None,
             state: AttemptState::Preparing,
             created_at: now,
             ..Self::default()
@@ -1478,5 +1491,36 @@ mod tests {
         assert_eq!(room.name, "主播");
         assert!(!room.update_metadata("主播", "标题", 9, 1, "生活 · 聊天", "cover", at(3)));
         assert_eq!(room.updated_at, at(2));
+    }
+
+    #[test]
+    fn attempt_engine_evidence_defaults_for_old_records_and_roundtrips() {
+        let old: RecordingAttempt = serde_json::from_str(
+            r#"{"id":"a","session_id":"s","room_id":1,"seq":1,"trigger":"auto","engine":"mesio","state":"completed"}"#,
+        )
+        .unwrap();
+        assert_eq!(old.requested_engine, None, "old records have no requested engine");
+        assert_eq!(old.fallback_reason, None, "old records are not fallback attempts");
+
+        let mut attempt = RecordingAttempt::new(
+            "a",
+            "s",
+            1,
+            1,
+            AttemptTrigger::Fallback,
+            EngineKind::Ffmpeg,
+            at(1),
+        );
+        attempt.requested_engine = Some(EngineKind::Mesio);
+        attempt.fallback_reason = Some("only_audio: mesio 不支持仅录制音频".into());
+        let value = serde_json::to_value(&attempt).unwrap();
+        assert_eq!(value["engine"], "ffmpeg");
+        assert_eq!(value["requested_engine"], "mesio");
+        assert_eq!(value["fallback_reason"], "only_audio: mesio 不支持仅录制音频");
+        let parsed: RecordingAttempt = serde_json::from_value(value).unwrap();
+        assert_eq!(parsed.requested_engine, Some(EngineKind::Mesio));
+        assert_eq!(parsed.fallback_reason.as_deref(), Some("only_audio: mesio 不支持仅录制音频"));
+        assert_eq!(parsed.engine, EngineKind::Ffmpeg);
+        assert_eq!(parsed.trigger, AttemptTrigger::Fallback);
     }
 }

@@ -187,8 +187,11 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                                     widgets::hint(ui, "当前引擎仅支持 FLV；即使选择自动，录制时也会强制匹配 FLV 流。");
                                 }
                             });
-                            recorder_field(ui, "录制器", |ui| {
-                                ui.select(&mut d.recorder_engine, &RecorderEngine::ALL).w(240);
+                            recorder_field(ui, "默认录制引擎", |ui| {
+                                ui.column().w_fill().gap(4).children(|ui| {
+                                    ui.select(&mut d.recorder_engine, &RecorderEngine::ALL).w(240);
+                                    widgets::hint(ui, "未在房间配置中覆盖引擎的直播间使用此默认值；修改后从下一次录制尝试起生效，不会打断正在录制的房间。");
+                                });
                             });
                             recorder_field(ui, "流匹配重试次数", |ui| {
                                 ui.number_input(&mut d.recorder_quality_retry, 0_u32..=10).w(140);
