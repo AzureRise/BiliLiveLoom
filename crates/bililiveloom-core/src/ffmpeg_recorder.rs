@@ -1,7 +1,40 @@
 //! FFmpeg live-recording engine helpers: Bilibili play-info selection, argv
-//! building and safe file-name rendering. The supervisor lives in backend.rs.
+//! building, output-container/segment path prediction and safe file-name
+//! rendering. The supervisor lives in backend.rs and owns process lifetime,
+//! retries, output discovery/completion and recording-domain events.
+//!
+//! Command-layer contract:
+//! - [`build_record_args_for_output`] builds `-c copy` args for an explicit
+//!   target container or `Auto` (follows the source: `flv` → FLV, `ts` →
+//!   MPEG-TS, anything else → MP4, matching [`recording_extension`]). Output is
+//!   always a direct file, never a pipe.
+//! - Single-file MP4 and MP4 segment parts use the fragmented flag set in
+//!   [`MP4_LIVE_MOVFLAGS`] (for segments via `-segment_format_options`), so the
+//!   muxer never needs a final seek. FLV, MPEG-TS and Matroska use their plain
+//!   muxers.
+//! - Time limits use FFmpeg's segment muxer with the deterministic template
+//!   `<base>_part%03d.<ext>`, zero-based (FFmpeg's default start number). Use
+//!   [`segment_output_path`] / [`segment_output_paths`] to predict parts; do not
+//!   parse FFmpeg output. `-n` is passed, but the segment muxer does not honor
+//!   it for part files: callers must reserve a base whose parts do not already
+//!   exist ([`unique_segment_output_path`]).
+//! - Size limits are not implemented by this arg builder. FFmpeg's `-fs` is not
+//!   segmentation (it truncates the file and ends the process) and the segment
+//!   muxer has no size option. [`build_record_args_for_request`] rejects
+//!   `RecorderSegmentMode::Size`; the supervisor routes size-limited rooms
+//!   through the host FLV-pipe splitter (remuxing closed parts) instead.
+//! - The fallible entry points reject before spawn: AV1 video into MPEG-TS
+//!   (FFmpeg writes a private-data stream) and `only_audio` with an explicit
+//!   target container. `only_audio` with `Auto` keeps the legacy behavior of
+//!   following the source container.
+//! - [`build_record_args`] and [`build_record_args_with_options`] are the
+//!   infallible legacy entry points (Auto target, no segmentation). They
+//!   delegate to the same argv builder but intentionally skip the new pre-spawn
+//!   checks, so the supervisor should adopt the fallible API.
 
-use crate::models::{RecorderStreamCodec, RecorderStreamFormat};
+use crate::models::{
+    RecorderOutputFormat, RecorderSegmentMode, RecorderStreamCodec, RecorderStreamFormat,
+};
 use chrono::{DateTime, Local};
 use serde_json::Value;
 use std::io::Read;
@@ -9,6 +42,11 @@ use std::path::{Path, PathBuf};
 
 pub const RECORD_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
 pub const RECORD_REFERER: &str = "https://live.bilibili.com/";
+/// Live-safe fragmented MP4 flags verified with FFmpeg n7.1.1 for direct files
+/// and `-f segment` parts. `moov` is written up front and every keyframe starts
+/// a `moof`+`mdat` fragment, so the muxer never needs a final seek. Do not use
+/// `+faststart` for live output: it rewrites the file on clean close.
+pub const MP4_LIVE_MOVFLAGS: &str = "+frag_keyframe+empty_moov+default_base_moof";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamChoice {
@@ -157,15 +195,162 @@ pub fn recording_extension(format: &str) -> &'static str {
     }
 }
 
-/// FFmpeg argv (without the executable) for a copy-code stream recording.
-pub fn build_record_args(choice: &StreamChoice, output: &Path) -> Vec<String> {
-    build_record_args_with_options(choice, output, false)
+/// Concrete output container after resolving [`RecorderOutputFormat::Auto`]
+/// against the chosen source stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OutputContainer {
+    Flv,
+    Ts,
+    Mkv,
+    Mp4,
 }
 
-/// Same as [`build_record_args`] with unified recorder options. `only_audio`
-/// maps only the audio stream(s) and skips video entirely; the container is
-/// still chosen from the stream format so the result stays seekable/readable.
-pub fn build_record_args_with_options(choice: &StreamChoice, output: &Path, only_audio: bool) -> Vec<String> {
+impl OutputContainer {
+    /// File extension (without the dot) for direct output and predicted parts.
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Flv => "flv",
+            Self::Ts => "ts",
+            Self::Mkv => "mkv",
+            Self::Mp4 => "mp4",
+        }
+    }
+
+    /// FFmpeg muxer name; also the value passed to `-segment_format`.
+    pub fn muxer(self) -> &'static str {
+        match self {
+            Self::Flv => "flv",
+            Self::Ts => "mpegts",
+            Self::Mkv => "matroska",
+            Self::Mp4 => "mp4",
+        }
+    }
+}
+
+/// Resolve the requested target for a chosen source. `Auto` follows the source
+/// container exactly like [`recording_extension`] maps source formats to
+/// extensions: `flv` → FLV, `ts` → MPEG-TS, `fmp4` (or any unknown value) → MP4.
+pub fn resolve_output_container(choice: &StreamChoice, target: RecorderOutputFormat) -> OutputContainer {
+    match target {
+        RecorderOutputFormat::Auto => match choice.format.as_str() {
+            "flv" => OutputContainer::Flv,
+            "ts" => OutputContainer::Ts,
+            _ => OutputContainer::Mp4,
+        },
+        RecorderOutputFormat::Flv => OutputContainer::Flv,
+        RecorderOutputFormat::Ts => OutputContainer::Ts,
+        RecorderOutputFormat::Mkv => OutputContainer::Mkv,
+        RecorderOutputFormat::Mp4 => OutputContainer::Mp4,
+    }
+}
+
+/// Extension of the file(s) a request will produce. The supervisor should use
+/// this (rather than the source format) when rendering the output name.
+pub fn resolved_extension(choice: &StreamChoice, target: RecorderOutputFormat) -> &'static str {
+    resolve_output_container(choice, target).extension()
+}
+
+/// Validate a copy-remux request before any process is spawned and return the
+/// concrete container it will write.
+///
+/// Rejected combinations:
+/// - AV1 video with MPEG-TS output (explicit TS target, or `Auto` on a `ts`
+///   source): FFmpeg writes AV1 as an unrecognized private-data stream, so the
+///   recording is unusable.
+/// - `only_audio` with an explicit target container: only `Auto` (container
+///   follows the source) is currently supported for audio-only recordings.
+pub fn validate_record_request(
+    choice: &StreamChoice,
+    only_audio: bool,
+    target: RecorderOutputFormat,
+) -> Result<OutputContainer, String> {
+    let container = resolve_output_container(choice, target);
+    if only_audio && target != RecorderOutputFormat::Auto {
+        return Err(format!(
+            "仅录制音频只支持“自动（跟随源容器）”输出，不能指定 {} 容器；请把输出格式改为自动，或关闭仅录制音频",
+            target.label()
+        ));
+    }
+    if container == OutputContainer::Ts && choice.codec.eq_ignore_ascii_case("av1") {
+        return Err("AV1 视频流不能封装为 MPEG-TS（FFmpeg 会写成私有数据流，ffprobe 无法识别视频）；请改用 FLV、MKV 或 MP4 输出，或切换直播流编码".into());
+    }
+    Ok(container)
+}
+
+/// Whether this argument builder implements the segment mode itself. `Off` and
+/// `Time` are direct FFmpeg arguments; `Size` needs the host FLV-pipe splitter
+/// (FFmpeg has no working size-segmenting mode) and is rejected here.
+pub fn supports_direct_segment_mode(mode: RecorderSegmentMode) -> bool {
+    matches!(mode, RecorderSegmentMode::Off | RecorderSegmentMode::Time)
+}
+
+fn segment_base_name(output: &Path) -> String {
+    match output.file_stem() {
+        Some(stem) if !stem.is_empty() => stem.to_string_lossy().into_owned(),
+        _ => "output".to_string(),
+    }
+}
+
+/// FFmpeg segment output template `<base>_part%03d.<ext>` for a single-file
+/// output path. `<base>` is `output`'s parent and file stem; the extension is
+/// the resolved container's extension (not whatever `output` may carry).
+pub fn segment_output_pattern(output: &Path, container: OutputContainer) -> PathBuf {
+    let base = segment_base_name(output);
+    output.with_file_name(format!("{base}_part%03d.{}", container.extension()))
+}
+
+/// Predicted path of one time-segment part: `<base>_partNNN.<ext>`, where the
+/// index is zero-based and zero-padded to at least three digits (`000`, `001`,
+/// …, `999`, `1000`, …). This relies on FFmpeg's segment muxer default
+/// `-segment_start_number` of 0; the builder does not override it.
+pub fn segment_output_path(output: &Path, container: OutputContainer, index: u32) -> PathBuf {
+    let base = segment_base_name(output);
+    output.with_file_name(format!("{base}_part{index:03}.{}", container.extension()))
+}
+
+/// Predicted paths for part indices `0..count` (the usual first parts of a
+/// recording). The actual number of parts depends on the stream duration.
+pub fn segment_output_paths(output: &Path, container: OutputContainer, count: u32) -> Vec<PathBuf> {
+    (0..count).map(|index| segment_output_path(output, container, index)).collect()
+}
+
+/// Whether any directory entry looks like a part of `base` (`<base>_part*`).
+/// The comparison is case-insensitive (Windows naming semantics; conservative
+/// on case-sensitive filesystems).
+fn segment_parts_exist(output: &Path, base: &str) -> bool {
+    let prefix = format!("{base}_part").to_lowercase();
+    let dir = output.parent().unwrap_or_else(|| Path::new("."));
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { return false; };
+        name.to_lowercase().starts_with(&prefix)
+    })
+}
+
+/// Choose a single-file-shaped output path for time segmentation whose own
+/// file and already-existing segment parts are unused. FFmpeg's segment muxer
+/// overwrites existing part files even though `-n` is passed, so callers must
+/// reserve the base with this helper (not with a single-file uniqueness check)
+/// before building a Time-mode request. Collisions are resolved with " (2)",
+/// " (3)", ... suffixes, like the other unique-path helpers.
+pub fn unique_segment_output_path(output: &Path, container: OutputContainer) -> PathBuf {
+    let base = segment_base_name(output);
+    for index in 0..10_000u32 {
+        let suffix = if index == 0 { String::new() } else { format!(" ({})", index + 1) };
+        let candidate = output.with_file_name(format!("{base}{suffix}.{}", container.extension()));
+        if !candidate.exists() && !segment_parts_exist(&candidate, &format!("{base}{suffix}")) {
+            return candidate;
+        }
+    }
+    output.with_file_name(format!("{base}.{}", container.extension()))
+}
+
+/// Prefix shared by the legacy and format-aware builders: headers, input and
+/// stream mapping with stream copy.
+fn copy_record_prefix(choice: &StreamChoice, only_audio: bool) -> Vec<String> {
     let mut args: Vec<String> = vec![
         "-hide_banner".into(), "-loglevel".into(), "info".into(), "-nostats".into(),
         "-user_agent".into(), RECORD_USER_AGENT.into(),
@@ -181,14 +366,129 @@ pub fn build_record_args_with_options(choice: &StreamChoice, output: &Path, only
     } else {
         args.extend(["-map", "0:v?", "-map", "0:a?", "-c", "copy"].iter().map(|s| s.to_string()));
     }
-    match choice.format.as_str() {
-        "flv" => args.extend(["-f", "flv"].iter().map(|s| s.to_string())),
-        "ts" => args.extend(["-f", "mpegts"].iter().map(|s| s.to_string())),
-        _ => args.extend(["-f", "mp4", "-movflags", "+frag_keyframe+empty_moov+separate_moof", "-min_frag_duration", "10000000"].iter().map(|s| s.to_string())),
-    }
-    args.push("-n".into());
-    args.push(output.to_string_lossy().into_owned());
     args
+}
+
+/// Infallible argv builder shared by all entry points once the container has
+/// been resolved. `output` is the exact file path for `None`; `Some(seconds)`
+/// appends the segment muxer options and the path template.
+fn record_args_for_container(
+    choice: &StreamChoice,
+    output: &Path,
+    only_audio: bool,
+    container: OutputContainer,
+    segment_time_secs: Option<u64>,
+) -> Vec<String> {
+    let mut args = copy_record_prefix(choice, only_audio);
+    match segment_time_secs {
+        Some(seconds) => {
+            args.extend(["-f".to_string(), "segment".to_string()]);
+            args.extend(["-segment_time".to_string(), seconds.to_string()]);
+            args.extend(["-reset_timestamps".to_string(), "1".to_string()]);
+            args.extend(["-segment_format".to_string(), container.muxer().to_string()]);
+            if container == OutputContainer::Mp4 {
+                // `-movflags` would configure the segment muxer, not the inner
+                // MP4 muxer; pass the live-safe flags through segment options.
+                args.extend([
+                    "-segment_format_options".to_string(),
+                    format!("movflags={MP4_LIVE_MOVFLAGS}"),
+                ]);
+            }
+            args.extend([
+                "-n".to_string(),
+                segment_output_pattern(output, container).to_string_lossy().into_owned(),
+            ]);
+        }
+        None => {
+            if container == OutputContainer::Mp4 {
+                args.extend(["-movflags".to_string(), MP4_LIVE_MOVFLAGS.to_string()]);
+                args.extend(["-f".to_string(), "mp4".to_string()]);
+            } else {
+                args.extend(["-f".to_string(), container.muxer().to_string()]);
+            }
+            args.extend(["-n".to_string(), output.to_string_lossy().into_owned()]);
+        }
+    }
+    args
+}
+
+/// Format-aware FFmpeg argv (without the executable) for a stream-copy
+/// recording.
+///
+/// * `output` — without segmentation, the exact single-file output path (use
+///   [`resolved_extension`] for its extension); with time segmentation, the
+///   base is derived from its parent and file stem and parts follow
+///   [`segment_output_pattern`].
+/// * `target` — explicit container, or `Auto` to follow the source.
+/// * `segment_time_secs` — `Some(seconds)` enables time rotation at the given
+///   threshold (keyframe-granular, not a hard limit); `None` writes one file.
+///   `Some(0)` is rejected.
+///
+/// Returns an error for the combinations listed on [`validate_record_request`].
+pub fn build_record_args_for_output(
+    choice: &StreamChoice,
+    output: &Path,
+    only_audio: bool,
+    target: RecorderOutputFormat,
+    segment_time_secs: Option<u64>,
+) -> Result<Vec<String>, String> {
+    let container = validate_record_request(choice, only_audio, target)?;
+    if segment_time_secs == Some(0) {
+        return Err("录制分段的时间阈值必须大于 0 秒".into());
+    }
+    Ok(record_args_for_container(choice, output, only_audio, container, segment_time_secs))
+}
+
+/// Settings-shaped convenience around [`build_record_args_for_output`]: `Off`
+/// writes one file; `Time` converts `segment_minutes` (validated 1–1440, as in
+/// the settings) to seconds. `Size` is rejected because FFmpeg cannot do it;
+/// the supervisor must use the host FLV-pipe splitter for that mode.
+pub fn build_record_args_for_request(
+    choice: &StreamChoice,
+    output: &Path,
+    only_audio: bool,
+    target: RecorderOutputFormat,
+    segment_mode: RecorderSegmentMode,
+    segment_minutes: u32,
+) -> Result<Vec<String>, String> {
+    match segment_mode {
+        RecorderSegmentMode::Off => build_record_args_for_output(choice, output, only_audio, target, None),
+        RecorderSegmentMode::Time => {
+            if !(1..=1440).contains(&segment_minutes) {
+                return Err("录制分段的时长阈值需在 1–1440 分钟之间".into());
+            }
+            build_record_args_for_output(
+                choice,
+                output,
+                only_audio,
+                target,
+                Some(u64::from(segment_minutes) * 60),
+            )
+        }
+        RecorderSegmentMode::Size => Err(
+            "FFmpeg 参数不能按文件大小分段：-fs 不是分段（会截断文件并结束进程），segment 复用器也没有大小选项；大小分段请走宿主 FLV 管道拆分路径".into(),
+        ),
+    }
+}
+
+/// FFmpeg argv (without the executable) for a copy-code stream recording.
+///
+/// Legacy entry point: explicit `Auto` target (container follows the source)
+/// and no segmentation. Prefer [`build_record_args_for_output`] so unsupported
+/// combinations are rejected before spawn.
+pub fn build_record_args(choice: &StreamChoice, output: &Path) -> Vec<String> {
+    build_record_args_with_options(choice, output, false)
+}
+
+/// Same as [`build_record_args`] with unified recorder options. `only_audio`
+/// maps only the audio stream(s) and skips video entirely; the container is
+/// still chosen from the stream format so the result stays seekable/readable.
+///
+/// Legacy entry point: infallible, `Auto` target and no segmentation. It does
+/// not apply the new pre-spawn checks; prefer [`build_record_args_for_output`].
+pub fn build_record_args_with_options(choice: &StreamChoice, output: &Path, only_audio: bool) -> Vec<String> {
+    let container = resolve_output_container(choice, RecorderOutputFormat::Auto);
+    record_args_for_container(choice, output, only_audio, container, None)
 }
 
 /// Replace the URL authority while preserving scheme, path and signed query.
@@ -439,5 +739,219 @@ mod tests {
         assert!(handling_time_allows("22:00", "02:00", at(1, 59)));
         assert!(!handling_time_allows("22:00", "02:00", at(2, 0)));
         assert!(!handling_time_allows("bad", "02:00", at(1, 0)));
+    }
+
+    fn avc_flv_choice() -> StreamChoice {
+        StreamChoice { url: "https://a.example/live/avc.flv?k=1".into(), protocol: "http_stream".into(), format: "flv".into(), codec: "avc".into(), qn: 10000 }
+    }
+
+    #[test]
+    fn explicit_containers_use_copy_muxers_and_live_safe_mp4() {
+        let choice = avc_flv_choice();
+        for (target, muxer, ext) in [
+            (RecorderOutputFormat::Flv, "flv", "flv"),
+            (RecorderOutputFormat::Ts, "mpegts", "ts"),
+            (RecorderOutputFormat::Mkv, "matroska", "mkv"),
+            (RecorderOutputFormat::Mp4, "mp4", "mp4"),
+        ] {
+            let output = PathBuf::from(format!("C:/rec/主播/a.{ext}"));
+            let args = build_record_args_for_output(&choice, &output, false, target, None).unwrap();
+            assert!(args.windows(2).any(|w| w[0] == "-c" && w[1] == "copy"), "{target:?}: {args:?}");
+            assert!(args.windows(2).any(|w| w[0] == "-f" && w[1] == muxer), "{target:?}: {args:?}");
+            assert_eq!(PathBuf::from(args.last().unwrap()), output, "{target:?}: direct file output");
+            assert!(!args.iter().any(|a| a.contains("pipe:")), "{target:?}: must write a direct file");
+            assert_eq!(PathBuf::from(&args[args.iter().position(|a| a == "-n").unwrap() + 1]), output);
+            let movflags = args.windows(2).find(|w| w[0] == "-movflags").map(|w| w[1].as_str());
+            if target == RecorderOutputFormat::Mp4 {
+                assert_eq!(movflags, Some(MP4_LIVE_MOVFLAGS), "{args:?}");
+                assert_eq!(MP4_LIVE_MOVFLAGS, "+frag_keyframe+empty_moov+default_base_moof");
+                assert!(!args.iter().any(|a| a.contains("faststart") || a.contains("separate_moof")), "{args:?}");
+            } else {
+                assert!(movflags.is_none(), "{target:?}: {args:?}");
+            }
+            assert_eq!(resolved_extension(&choice, target), ext);
+        }
+    }
+
+    #[test]
+    fn auto_follows_source_container_and_legacy_entry_points_agree() {
+        let base = avc_flv_choice();
+        for (format, muxer, ext) in [("flv", "flv", "flv"), ("ts", "mpegts", "ts"), ("fmp4", "mp4", "mp4")] {
+            let protocol = if format == "flv" { "http_stream" } else { "http_hls" };
+            let choice = StreamChoice { protocol: protocol.into(), format: format.into(), ..base.clone() };
+            let output = PathBuf::from(format!("C:/rec/a.{ext}"));
+            let args = build_record_args_for_output(&choice, &output, false, RecorderOutputFormat::Auto, None).unwrap();
+            assert!(args.windows(2).any(|w| w[0] == "-f" && w[1] == muxer), "{format}: {args:?}");
+            assert!(args.windows(2).any(|w| w[0] == "-c" && w[1] == "copy"), "{format}: {args:?}");
+            assert_eq!(PathBuf::from(args.last().unwrap()), output, "{format}: Auto must keep the requested path");
+            assert_eq!(resolved_extension(&choice, RecorderOutputFormat::Auto), ext);
+            // The legacy entry points are the same builder with Auto + no segmentation.
+            assert_eq!(build_record_args(&choice, &output), args, "{format}: build_record_args must delegate");
+            assert_eq!(build_record_args_with_options(&choice, &output, false), args, "{format}");
+            assert_eq!(
+                build_record_args_with_options(&choice, &output, true),
+                build_record_args_for_output(&choice, &output, true, RecorderOutputFormat::Auto, None).unwrap(),
+                "{format}: only_audio legacy delegation"
+            );
+        }
+        let audio = build_record_args_for_output(&base, Path::new("C:/rec/audio.flv"), true, RecorderOutputFormat::Auto, None).unwrap();
+        assert!(audio.windows(2).any(|w| w[0] == "-map" && w[1] == "0:a?"));
+        assert!(!audio.iter().any(|a| a == "0:v?"));
+        // Unknown source formats keep the legacy recording_extension mapping (MP4).
+        let unknown = StreamChoice { format: "something-new".into(), ..base };
+        assert_eq!(resolve_output_container(&unknown, RecorderOutputFormat::Auto), OutputContainer::Mp4);
+    }
+
+    #[test]
+    fn time_segment_args_use_segment_muxer_and_zero_based_paths() {
+        let choice = avc_flv_choice();
+        let output = Path::new("C:/rec/主播/2026 标题.mp4");
+        let args = build_record_args_for_output(&choice, output, false, RecorderOutputFormat::Mp4, Some(3600)).unwrap();
+        assert!(args.windows(2).any(|w| w[0] == "-f" && w[1] == "segment"), "{args:?}");
+        assert!(args.windows(2).any(|w| w[0] == "-segment_time" && w[1] == "3600"), "{args:?}");
+        assert!(args.windows(2).any(|w| w[0] == "-reset_timestamps" && w[1] == "1"), "{args:?}");
+        assert!(args.windows(2).any(|w| w[0] == "-segment_format" && w[1] == "mp4"), "{args:?}");
+        assert!(
+            args.windows(2).any(|w| w[0] == "-segment_format_options" && w[1] == format!("movflags={MP4_LIVE_MOVFLAGS}")),
+            "{args:?}"
+        );
+        // Outer-muxer movflags and a segment list are not used for segments.
+        assert!(!args.iter().any(|a| a == "-movflags" || a == "-segment_list"), "{args:?}");
+        // The start number stays at FFmpeg's default 0 (part000).
+        assert!(!args.iter().any(|a| a == "-segment_start_number"), "{args:?}");
+        assert_eq!(PathBuf::from(args.last().unwrap()), segment_output_pattern(output, OutputContainer::Mp4));
+        let template = args.last().unwrap();
+        assert!(template.ends_with("2026 标题_part%03d.mp4"), "{template}");
+        assert_eq!(segment_output_path(output, OutputContainer::Mp4, 0), Path::new("C:/rec/主播/2026 标题_part000.mp4"));
+        assert_eq!(segment_output_path(output, OutputContainer::Mp4, 12), Path::new("C:/rec/主播/2026 标题_part012.mp4"));
+        assert_eq!(segment_output_path(output, OutputContainer::Mp4, 1000), Path::new("C:/rec/主播/2026 标题_part1000.mp4"));
+        assert_eq!(
+            segment_output_paths(output, OutputContainer::Mp4, 3),
+            vec![
+                PathBuf::from("C:/rec/主播/2026 标题_part000.mp4"),
+                PathBuf::from("C:/rec/主播/2026 标题_part001.mp4"),
+                PathBuf::from("C:/rec/主播/2026 标题_part002.mp4"),
+            ]
+        );
+        // FLV/TS/MKV segments use only their inner muxer; the base extension
+        // comes from the resolved container, not from the passed output path.
+        for (target, muxer, ext) in [
+            (RecorderOutputFormat::Flv, "flv", "flv"),
+            (RecorderOutputFormat::Ts, "mpegts", "ts"),
+            (RecorderOutputFormat::Mkv, "matroska", "mkv"),
+        ] {
+            let out = PathBuf::from(format!("C:/rec/t.{ext}"));
+            let args = build_record_args_for_output(&choice, &out, false, target, Some(6)).unwrap();
+            assert!(args.windows(2).any(|w| w[0] == "-segment_time" && w[1] == "6"), "{target:?}: {args:?}");
+            assert!(args.windows(2).any(|w| w[0] == "-segment_format" && w[1] == muxer), "{target:?}: {args:?}");
+            assert!(!args.iter().any(|a| a == "-segment_format_options"), "{target:?}: {args:?}");
+            let container = resolve_output_container(&choice, target);
+            assert_eq!(PathBuf::from(args.last().unwrap()), segment_output_pattern(&out, container));
+            assert_eq!(segment_output_path(&out, container, 3), PathBuf::from(format!("C:/rec/t_part003.{ext}")));
+        }
+        // A trailing path component with dots keeps everything before the last
+        // extension as the base, and a wrong/missing extension is replaced in
+        // segment naming.
+        let dotted = Path::new("C:/rec/v1.2 final.flv");
+        assert_eq!(segment_output_pattern(dotted, OutputContainer::Mp4), Path::new("C:/rec/v1.2 final_part%03d.mp4"));
+    }
+
+    #[test]
+    fn unique_segment_base_avoids_existing_parts_and_single_file() {
+        let dir = std::env::temp_dir().join(format!("blt-ffmpeg-seg-unique-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let candidate = dir.join("title.flv");
+        let first = unique_segment_output_path(&candidate, OutputContainer::Flv);
+        assert_eq!(first, candidate);
+        // FFmpeg overwrites existing parts even with -n (verified with n7.1.1),
+        // so an existing part must force a new base.
+        std::fs::write(dir.join("title_part000.flv"), b"sentinel").unwrap();
+        let second = unique_segment_output_path(&candidate, OutputContainer::Flv);
+        assert_eq!(second, dir.join("title (2).flv"));
+        assert_eq!(segment_output_path(&second, OutputContainer::Flv, 0), dir.join("title (2)_part000.flv"));
+        std::fs::write(dir.join("title (2)_part001.flv"), b"x").unwrap();
+        let third = unique_segment_output_path(&candidate, OutputContainer::Flv);
+        assert_eq!(third, dir.join("title (3).flv"));
+        // The candidate's own file is avoided too.
+        std::fs::write(dir.join("title (3).flv"), b"x").unwrap();
+        assert_eq!(unique_segment_output_path(&candidate, OutputContainer::Flv), dir.join("title (4).flv"));
+        // The returned extension follows the resolved container.
+        let mp4_candidate = dir.join("show.mp4");
+        std::fs::write(&mp4_candidate, b"x").unwrap();
+        let mp4_next = unique_segment_output_path(&mp4_candidate, OutputContainer::Mp4);
+        assert_eq!(mp4_next, dir.join("show (2).mp4"));
+        assert_eq!(segment_output_pattern(&mp4_next, OutputContainer::Mp4), dir.join("show (2)_part%03d.mp4"));
+        // A mismatched extension on the input candidate is replaced.
+        assert_eq!(unique_segment_output_path(&dir.join("clip.flv"), OutputContainer::Mkv), dir.join("clip.mkv"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn unsupported_requests_are_rejected_before_spawn() {
+        let avc = avc_flv_choice();
+        for target in [
+            RecorderOutputFormat::Flv,
+            RecorderOutputFormat::Ts,
+            RecorderOutputFormat::Mkv,
+            RecorderOutputFormat::Mp4,
+        ] {
+            let err = build_record_args_for_output(&avc, Path::new("C:/rec/audio.flv"), true, target, None).unwrap_err();
+            assert!(err.contains("仅录制音频"), "{target:?}: {err}");
+            assert!(validate_record_request(&avc, true, target).is_err(), "{target:?}");
+        }
+        // only_audio + Auto stays valid (container follows the source).
+        assert!(build_record_args_for_output(&avc, Path::new("C:/rec/audio.flv"), true, RecorderOutputFormat::Auto, None).is_ok());
+        assert!(validate_record_request(&avc, true, RecorderOutputFormat::Auto).is_ok());
+        // AV1 + MPEG-TS: explicit target, and Auto resolving to TS.
+        let av1 = StreamChoice { codec: "av1".into(), ..avc.clone() };
+        let err = build_record_args_for_output(&av1, Path::new("C:/rec/a.ts"), false, RecorderOutputFormat::Ts, None).unwrap_err();
+        assert!(err.contains("AV1") && err.contains("MPEG-TS"), "{err}");
+        assert!(build_record_args_for_output(&av1, Path::new("C:/rec/a.ts"), false, RecorderOutputFormat::Ts, Some(60)).is_err());
+        let av1_ts_source = StreamChoice { format: "ts".into(), ..av1.clone() };
+        assert!(build_record_args_for_output(&av1_ts_source, Path::new("C:/rec/a.ts"), false, RecorderOutputFormat::Auto, None).is_err());
+        assert!(validate_record_request(&av1_ts_source, false, RecorderOutputFormat::Auto).is_err());
+        // AV1 is accepted for FLV (Enhanced-FLV), MKV and MP4.
+        for (target, ext) in [(RecorderOutputFormat::Flv, "flv"), (RecorderOutputFormat::Mkv, "mkv"), (RecorderOutputFormat::Mp4, "mp4")] {
+            assert!(build_record_args_for_output(&av1, &PathBuf::from(format!("C:/rec/a.{ext}")), false, target, None).is_ok(), "{target:?}");
+        }
+        // H.264/HEVC into MPEG-TS remains supported.
+        for codec in ["avc", "hevc"] {
+            let choice = StreamChoice { codec: codec.into(), ..avc.clone() };
+            assert!(build_record_args_for_output(&choice, Path::new("C:/rec/a.ts"), false, RecorderOutputFormat::Ts, None).is_ok(), "{codec}");
+        }
+        // The legacy entry points stay infallible and do not apply the new checks.
+        let legacy_args = build_record_args(&av1_ts_source, Path::new("C:/rec/a.ts"));
+        assert!(legacy_args.windows(2).any(|w| w[0] == "-f" && w[1] == "mpegts"));
+    }
+
+    #[test]
+    fn request_builder_maps_modes_and_rejects_size_mode() {
+        let choice = avc_flv_choice();
+        let output = Path::new("C:/rec/主播/2026 标题.flv");
+        let off = build_record_args_for_request(&choice, output, false, RecorderOutputFormat::Auto, RecorderSegmentMode::Off, 90).unwrap();
+        assert_eq!(off, build_record_args_for_output(&choice, output, false, RecorderOutputFormat::Auto, None).unwrap());
+        assert!(!off.iter().any(|a| a == "segment"), "{off:?}");
+        // Time + only_audio + Auto is allowed and still follows the source.
+        let timed = build_record_args_for_request(&choice, output, true, RecorderOutputFormat::Auto, RecorderSegmentMode::Time, 90).unwrap();
+        assert!(timed.windows(2).any(|w| w[0] == "-segment_time" && w[1] == "5400"), "{timed:?}");
+        assert!(timed.windows(2).any(|w| w[0] == "-segment_format" && w[1] == "flv"), "{timed:?}");
+        assert!(timed.windows(2).any(|w| w[0] == "-map" && w[1] == "0:a?"), "{timed:?}");
+        assert!(!timed.iter().any(|a| a == "0:v?"), "{timed:?}");
+        assert!(timed.windows(2).any(|w| w[0] == "-f" && w[1] == "segment"), "{timed:?}");
+        assert_eq!(PathBuf::from(timed.last().unwrap()), segment_output_pattern(output, OutputContainer::Flv));
+        // Minutes are validated like the settings, and zero seconds is rejected.
+        assert!(build_record_args_for_request(&choice, output, false, RecorderOutputFormat::Auto, RecorderSegmentMode::Time, 0).is_err());
+        assert!(build_record_args_for_request(&choice, output, false, RecorderOutputFormat::Auto, RecorderSegmentMode::Time, 1441).is_err());
+        assert!(build_record_args_for_output(&choice, output, false, RecorderOutputFormat::Auto, Some(0)).is_err());
+        // Size mode is not an FFmpeg argument; it must be routed to the host splitter.
+        let err = build_record_args_for_request(&choice, output, false, RecorderOutputFormat::Mp4, RecorderSegmentMode::Size, 90).unwrap_err();
+        assert!(err.contains("-fs") && err.contains("宿主 FLV 管道"), "{err}");
+        assert!(!supports_direct_segment_mode(RecorderSegmentMode::Size));
+        assert!(supports_direct_segment_mode(RecorderSegmentMode::Off));
+        assert!(supports_direct_segment_mode(RecorderSegmentMode::Time));
+        // Time mode with an explicit container + only_audio is rejected by the
+        // same validation as the non-segmented request.
+        let err = build_record_args_for_request(&choice, output, true, RecorderOutputFormat::Mp4, RecorderSegmentMode::Time, 90).unwrap_err();
+        assert!(err.contains("仅录制音频"), "{err}");
     }
 }

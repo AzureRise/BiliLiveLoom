@@ -1,0 +1,2118 @@
+{
+ "generated_at": "2026-12-28T11:19:11+00:00",
+ "scope": "Phase-1 command/path layer verification; generated with scripts/verify_phase1.py",
+ "environment": {
+  "ffmpeg": "ffmpeg version n7.1.1-5-g276bd388f3-20250322 Copyright (c) 2000-2025 the FFmpeg developers",
+  "ffprobe": "ffprobe version n7.1.1-5-g276bd388f3-20250322 Copyright (c) 2007-2025 the FFmpeg developers",
+  "mesio": "mesio 0.9.3",
+  "python": "3.12.14",
+  "platform": "win32",
+  "fixture": "native/fixtures/sample20s.flv",
+  "fixture_bytes": 715999,
+  "fixture_expected_frames": {
+   "video": 300,
+   "audio": 863
+  }
+ },
+ "builder_mirror": {
+  "mp4_live_movflags": "+frag_keyframe+empty_moov+default_base_moof",
+  "ffmpeg_direct": "prefix -c copy; flv: -f flv; ts: -f mpegts; mkv: -f matroska; mp4: -movflags <movflags> -f mp4; -n <output>",
+  "ffmpeg_segment": "prefix -c copy; -f segment -segment_time <seconds> -reset_timestamps 1 -segment_format <flv|mpegts|matroska|mp4> [mp4: -segment_format_options movflags=<movflags>] -n <base>_part%03d.<ext>",
+  "mesio_off": "--fix --disable-log-file --flv-stall-timeout 8s --hls-max-stall 8s --connect-timeout 8 --hls-playlist-fetch-timeout 8 --no-proxy -H ... --output-dir=<dir> --name=<stem> <url>",
+  "mesio_time": "same, with --name=<base>_part%i -d <minutes*60>s before the URL",
+  "note": "The script hard-codes the same argv shapes as the Rust builders; the Rust unit tests assert the builder output itself."
+ },
+ "ffmpeg": [
+  {
+   "label": "direct-flv",
+   "note": null,
+   "argv": [
+    "<workspace>\\.dev-toolchains\\ffmpeg-bundled\\ffmpeg.exe",
+    "-hide_banner",
+    "-loglevel",
+    "info",
+    "-nostats",
+    "-user_agent",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+    "-headers",
+    "Referer: https://live.bilibili.com/\r\nOrigin: https://live.bilibili.com\r\n",
+    "-i",
+    "http://127.0.0.1:<port>/sample20s.flv",
+    "-map",
+    "0:v?",
+    "-map",
+    "0:a?",
+    "-c",
+    "copy",
+    "-f",
+    "flv",
+    "-n",
+    "<workspace>\\BiliLiveLoom-format-segment\\experiments\\phase1-format-args\\output\\ffmpeg\\direct-flv\\2026 标题.flv"
+   ],
+   "exit": 0,
+   "elapsed_secs": 0.11,
+   "files": [
+    "2026 标题.flv"
+   ],
+   "parts": [
+    {
+     "name": "2026 标题.flv",
+     "format": "flv",
+     "duration": 20.038,
+     "size": 715999,
+     "video": [
+      [
+       "h264",
+       300
+      ]
+     ],
+     "audio": [
+      [
+       "aac",
+       863
+      ]
+     ],
+     "vframes": 300,
+     "aframes": 863,
+     "decode_exit": 0,
+     "decode_err": ""
+    }
+   ],
+   "total_video_frames": 300,
+   "total_audio_frames": 863,
+   "all_decoded": true,
+   "ok": true,
+   "problems": []
+  },
+  {
+   "label": "direct-ts",
+   "note": null,
+   "argv": [
+    "<workspace>\\.dev-toolchains\\ffmpeg-bundled\\ffmpeg.exe",
+    "-hide_banner",
+    "-loglevel",
+    "info",
+    "-nostats",
+    "-user_agent",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+    "-headers",
+    "Referer: https://live.bilibili.com/\r\nOrigin: https://live.bilibili.com\r\n",
+    "-i",
+    "http://127.0.0.1:<port>/sample20s.flv",
+    "-map",
+    "0:v?",
+    "-map",
+    "0:a?",
+    "-c",
+    "copy",
+    "-f",
+    "mpegts",
+    "-n",
+    "<workspace>\\BiliLiveLoom-format-segment\\experiments\\phase1-format-args\\output\\ffmpeg\\direct-ts\\2026 标题.ts"
+   ],
+   "exit": 0,
+   "elapsed_secs": 0.062,
+   "files": [
+    "2026 标题.ts"
+   ],
+   "parts": [
+    {
+     "name": "2026 标题.ts",
+     "format": "mpegts",
+     "duration": 20.023,
+     "size": 820620,
+     "video": [
+      [
+       "h264",
+       300
+      ]
+     ],
+     "audio": [
+      [
+       "aac",
+       863
+      ]
+     ],
+     "vframes": 300,
+     "aframes": 863,
+     "decode_exit": 0,
+     "decode_err": ""
+    }
+   ],
+   "total_video_frames": 300,
+   "total_audio_frames": 863,
+   "all_decoded": true,
+   "ok": true,
+   "problems": []
+  },
+  {
+   "label": "direct-mkv",
+   "note": null,
+   "argv": [
+    "<workspace>\\.dev-toolchains\\ffmpeg-bundled\\ffmpeg.exe",
+    "-hide_banner",
+    "-loglevel",
+    "info",
+    "-nostats",
+    "-user_agent",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+    "-headers",
+    "Referer: https://live.bilibili.com/\r\nOrigin: https://live.bilibili.com\r\n",
+    "-i",
+    "http://127.0.0.1:<port>/sample20s.flv",
+    "-map",
+    "0:v?",
+    "-map",
+    "0:a?",
+    "-c",
+    "copy",
+    "-f",
+    "matroska",
+    "-n",
+    "<workspace>\\BiliLiveLoom-format-segment\\experiments\\phase1-format-args\\output\\ffmpeg\\direct-mkv\\2026 标题.mkv"
+   ],
+   "exit": 0,
+   "elapsed_secs": 0.064,
+   "files": [
+    "2026 标题.mkv"
+   ],
+   "parts": [
+    {
+     "name": "2026 标题.mkv",
+     "format": "matroska,webm",
+     "duration": 20.038,
+     "size": 703241,
+     "video": [
+      [
+       "h264",
+       300
+      ]
+     ],
+     "audio": [
+      [
+       "aac",
+       863
+      ]
+     ],
+     "vframes": 300,
+     "aframes": 863,
+     "decode_exit": 0,
+     "decode_err": ""
+    }
+   ],
+   "total_video_frames": 300,
+   "total_audio_frames": 863,
+   "all_decoded": true,
+   "ok": true,
+   "problems": []
+  },
+  {
+   "label": "direct-mp4",
+   "note": "MP4 uses -movflags +frag_keyframe+empty_moov+default_base_moof with direct file output.",
+   "argv": [
+    "<workspace>\\.dev-toolchains\\ffmpeg-bundled\\ffmpeg.exe",
+    "-hide_banner",
+    "-loglevel",
+    "info",
+    "-nostats",
+    "-user_agent",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+    "-headers",
+    "Referer: https://live.bilibili.com/\r\nOrigin: https://live.bilibili.com\r\n",
+    "-i",
+    "http://127.0.0.1:<port>/sample20s.flv",
+    "-map",
+    "0:v?",
+    "-map",
+    "0:a?",
+    "-c",
+    "copy",
+    "-movflags",
+    "+frag_keyframe+empty_moov+default_base_moof",
+    "-f",
+    "mp4",
+    "-n",
+    "<workspace>\\BiliLiveLoom-format-segment\\experiments\\phase1-format-args\\output\\ffmpeg\\direct-mp4\\2026 标题.mp4"
+   ],
+   "exit": 0,
+   "elapsed_secs": 0.07,
+   "files": [
+    "2026 标题.mp4"
+   ],
+   "parts": [
+    {
+     "name": "2026 标题.mp4",
+     "format": "mov,mp4,m4a,3gp,3g2,mj2",
+     "duration": 20.038,
+     "size": 705037,
+     "video": [
+      [
+       "h264",
+       300
+      ]
+     ],
+     "audio": [
+      [
+       "aac",
+       863
+      ]
+     ],
+     "vframes": 300,
+     "aframes": 863,
+     "decode_exit": 0,
+     "decode_err": "",
+     "mp4_boxes": {
+      "moof_count": 10,
+      "moov_offset": 32,
+      "mdat_offset": 2378
+     }
+    }
+   ],
+   "total_video_frames": 300,
+   "total_audio_frames": 863,
+   "all_decoded": true,
+   "ok": true,
+   "problems": []
+  },
+  {
+   "label": "time-flv",
+   "note": null,
+   "argv": [
+    "<workspace>\\.dev-toolchains\\ffmpeg-bundled\\ffmpeg.exe",
+    "-hide_banner",
+    "-loglevel",
+    "info",
+    "-nostats",
+    "-user_agent",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+    "-headers",
+    "Referer: https://live.bilibili.com/\r\nOrigin: https://live.bilibili.com\r\n",
+    "-i",
+    "http://127.0.0.1:<port>/sample20s.flv",
+    "-map",
+    "0:v?",
+    "-map",
+    "0:a?",
+    "-c",
+    "copy",
+    "-f",
+    "segment",
+    "-segment_time",
+    "6",
+    "-reset_timestamps",
+    "1",
+    "-segment_format",
+    "flv",
+    "-n",
+    "<workspace>\\BiliLiveLoom-format-segment\\experiments\\phase1-format-args\\output\\ffmpeg\\time-flv\\2026 标题_part%03d.flv"
+   ],
+   "exit": 0,
+   "elapsed_secs": 0.066,
+   "files": [
+    "2026 标题_part000.flv",
+    "2026 标题_part001.flv",
+    "2026 标题_part002.flv",
+    "2026 标题_part003.flv"
+   ],
+   "parts": [
+    {
+     "name": "2026 标题_part000.flv",
+     "format": "flv",
+     "duration": 6.037,
+     "size": 212934,
+     "video": [
+      [
+       "h264",
+       90
+      ]
+     ],
+     "audio": [
+      [
+       "aac",
+       260
+      ]
+     ],
+     "vframes": 90,
+     "aframes": 260,
+     "decode_exit": 0,
+     "decode_err": ""
+    },
+    {
+     "name": "2026 标题_part001.flv",
+     "format": "flv",
+     "duration": 6.004,
+     "size": 214777,
+     "video": [
+      [
+       "h264",
+       90
+      ]
+     ],
+     "audio": [
+      [
+       "aac",
+       258
+      ]
+     ],
+     "vframes": 90,
+     "aframes": 258,
+     "decode_exit": 0,
+     "decode_err": ""
+    },
+    {
+     "name": "2026 标题_part002.flv",
+     "format": "flv",
+     "duration": 6.018,
+     "size": 214204,
+     "video": [
+      [
+       "h264",
+       90
+      ]
+     ],
+     "audio": [
+      [
+       "aac",
+       259
+      ]
+     ],
+     "vframes": 90,
+     "aframes": 259,
+     "decode_exit": 0,
+     "decode_err": ""
+    },
+    {
+     "name": "2026 标题_part003.flv",
+     "format": "flv",
+     "duration": 2.015,
+     "size": 75347,
+     "video": [
+      [
+       "h264",
+       30
+      ]
+     ],
+     "audio": [
+      [
+       "aac",
+       86
+      ]
+     ],
+     "vframes": 30,
+     "aframes": 86,
+     "decode_exit": 0,
+     "decode_err": ""
+    }
+   ],
+   "total_video_frames": 300,
+   "total_audio_frames": 863,
+   "all_decoded": true,
+   "ok": true,
+   "problems": []
+  },
+  {
+   "label": "time-ts",
+   "note": null,
+   "argv": [
+    "<workspace>\\.dev-toolchains\\ffmpeg-bundled\\ffmpeg.exe",
+    "-hide_banner",
+    "-loglevel",
+    "info",
+    "-nostats",
+    "-user_agent",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+    "-headers",
+    "Referer: https://live.bilibili.com/\r\nOrigin: https://live.bilibili.com\r\n",
+    "-i",
+    "http://127.0.0.1:<port>/sample20s.flv",
+    "-map",
+    "0:v?",
+    "-map",
+    "0:a?",
+    "-c",
+    "copy",
+    "-f",
+    "segment",
+    "-segment_time",
+    "6",
+    "-reset_timestamps",
+    "1",
+    "-segment_format",
+    "mpegts",
+    "-n",
+    "<workspace>\\BiliLiveLoom-format-segment\\experiments\\phase1-format-args\\output\\ffmpeg\\time-ts\\2026 标题_part%03d.ts"
+   ],
+   "exit": 0,
+   "elapsed_secs": 0.087,
+   "files": [
+    "2026 标题_part000.ts",
+    "2026 标题_part001.ts",
+    "2026 标题_part002.ts",
+    "2026 标题_part003.ts"
+   ],
+   "parts": [
+    {
+     "name": "2026 标题_part000.ts",
+     "format": "mpegts",
+     "duration": 6.023,
+     "size": 244588,
+     "video": [
+      [
+       "h264",
+       90
+      ]
+     ],
+     "audio": [
+      [
+       "aac",
+       260
+      ]
+     ],
+     "vframes": 90,
+     "aframes": 260,
+     "decode_exit": 0,
+     "decode_err": ""
+    },
+    {
+     "name": "2026 标题_part001.ts",
+     "format": "mpegts",
+     "duration": 6.0,
+     "size": 245528,
+     "video": [
+      [
+       "h264",
+       90
+      ]
+     ],
+     "audio": [
+      [
+       "aac",
+       258
+      ]
+     ],
+     "vframes": 90,
+     "aframes": 258,
+     "decode_exit": 0,
+     "decode_err": ""
+    },
+    {
+     "name": "2026 标题_part002.ts",
+     "format": "mpegts",
+     "duration": 6.0,
+     "size": 245904,
+     "video": [
+      [
+       "h264",
+       90
+      ]
+     ],
+     "audio": [
+      [
+       "aac",
+       259
+      ]
+     ],
+     "vframes": 90,
+     "aframes": 259,
+     "decode_exit": 0,
+     "decode_err": ""
+    },
+    {
+     "name": "2026 标题_part003.ts",
+     "format": "mpegts",
+     "duration": 2.0,
+     "size": 85540,
+     "video": [
+      [
+       "h264",
+       30
+      ]
+     ],
+     "audio": [
+      [
+       "aac",
+       86
+      ]
+     ],
+     "vframes": 30,
+     "aframes": 86,
+     "decode_exit": 0,
+     "decode_err": ""
+    }
+   ],
+   "total_video_frames": 300,
+   "total_audio_frames": 863,
+   "all_decoded": true,
+   "ok": true,
+   "problems": []
+  },
+  {
+   "label": "time-mkv",
+   "note": null,
+   "argv": [
+    "<workspace>\\.dev-toolchains\\ffmpeg-bundled\\ffmpeg.exe",
+    "-hide_banner",
+    "-loglevel",
+    "info",
+    "-nostats",
+    "-user_agent",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+    "-headers",
+    "Referer: https://live.bilibili.com/\r\nOrigin: https://live.bilibili.com\r\n",
+    "-i",
+    "http://127.0.0.1:<port>/sample20s.flv",
+    "-map",
+    "0:v?",
+    "-map",
+    "0:a?",
+    "-c",
+    "copy",
+    "-f",
+    "segment",
+    "-segment_time",
+    "6",
+    "-reset_timestamps",
+    "1",
+    "-segment_format",
+    "matroska",
+    "-n",
+    "<workspace>\\BiliLiveLoom-format-segment\\experiments\\phase1-format-args\\output\\ffmpeg\\time-mkv\\2026 标题_part%03d.mkv"
+   ],
+   "exit": 0,
+   "elapsed_secs": 0.072,
+   "files": [
+    "2026 标题_part000.mkv",
+    "2026 标题_part001.mkv",
+    "2026 标题_part002.mkv",
+    "2026 标题_part003.mkv"
+   ],
+   "parts": [
+    {
+     "name": "2026 标题_part000.mkv",
+     "format": "matroska,webm",
+     "duration": 6.037,
+     "size": 209294,
+     "video": [
+      [
+       "h264",
+       90
+      ]
+     ],
+     "audio": [
+      [
+       "aac",
+       260
+      ]
+     ],
+     "vframes": 90,
+     "aframes": 260,
+     "decode_exit": 0,
+     "decode_err": ""
+    },
+    {
+     "name": "2026 标题_part001.mkv",
+     "format": "matroska,webm",
+     "duration": 6.004,
+     "size": 211157,
+     "video": [
+      [
+       "h264",
+       90
+      ]
+     ],
+     "audio": [
+      [
+       "aac",
+       258
+      ]
+     ],
+     "vframes": 90,
+     "aframes": 258,
+     "decode_exit": 0,
+     "decode_err": ""
+    },
+    {
+     "name": "2026 标题_part002.mkv",
+     "format": "matroska,webm",
+     "duration": 6.018,
+     "size": 210575,
+     "video": [
+      [
+       "h264",
+       90
+      ]
+     ],
+     "audio": [
+      [
+       "aac",
+       259
+      ]
+     ],
+     "vframes": 90,
+     "aframes": 259,
+     "decode_exit": 0,
+     "decode_err": ""
+    },
+    {
+     "name": "2026 标题_part003.mkv",
+     "format": "matroska,webm",
+     "duration": 2.015,
+     "size": 74327,
+     "video": [
+      [
+       "h264",
+       30
+      ]
+     ],
+     "audio": [
+      [
+       "aac",
+       86
+      ]
+     ],
+     "vframes": 30,
+     "aframes": 86,
+     "decode_exit": 0,
+     "decode_err": ""
+    }
+   ],
+   "total_video_frames": 300,
+   "total_audio_frames": 863,
+   "all_decoded": true,
+   "ok": true,
+   "problems": []
+  },
+  {
+   "label": "time-mp4",
+   "note": "segment parts carry -segment_format_options movflags=... (fragmented, live-safe).",
+   "argv": [
+    "<workspace>\\.dev-toolchains\\ffmpeg-bundled\\ffmpeg.exe",
+    "-hide_banner",
+    "-loglevel",
+    "info",
+    "-nostats",
+    "-user_agent",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+    "-headers",
+    "Referer: https://live.bilibili.com/\r\nOrigin: https://live.bilibili.com\r\n",
+    "-i",
+    "http://127.0.0.1:<port>/sample20s.flv",
+    "-map",
+    "0:v?",
+    "-map",
+    "0:a?",
+    "-c",
+    "copy",
+    "-f",
+    "segment",
+    "-segment_time",
+    "6",
+    "-reset_timestamps",
+    "1",
+    "-segment_format",
+    "mp4",
+    "-segment_format_options",
+    "movflags=+frag_keyframe+empty_moov+default_base_moof",
+    "-n",
+    "<workspace>\\BiliLiveLoom-format-segment\\experiments\\phase1-format-args\\output\\ffmpeg\\time-mp4\\2026 标题_part%03d.mp4"
+   ],
+   "exit": 0,
+   "elapsed_secs": 0.073,
+   "files": [
+    "2026 标题_part000.mp4",
+    "2026 标题_part001.mp4",
+    "2026 标题_part002.mp4",
+    "2026 标题_part003.mp4"
+   ],
+   "parts": [
+    {
+     "name": "2026 标题_part000.mp4",
+     "format": "mov,mp4,m4a,3gp,3g2,mj2",
+     "duration": 6.037,
+     "size": 210544,
+     "video": [
+      [
+       "h264",
+       90
+      ]
+     ],
+     "audio": [
+      [
+       "aac",
+       260
+      ]
+     ],
+     "vframes": 90,
+     "aframes": 260,
+     "decode_exit": 0,
+     "decode_err": "",
+     "mp4_boxes": {
+      "moof_count": 4,
+      "moov_offset": 32,
+      "mdat_offset": 2378
+     }
+    },
+    {
+     "name": "2026 标题_part001.mp4",
+     "format": "mov,mp4,m4a,3gp,3g2,mj2",
+     "duration": 6.005,
+     "size": 212405,
+     "video": [
+      [
+       "h264",
+       90
+      ]
+     ],
+     "audio": [
+      [
+       "aac",
+       258
+      ]
+     ],
+     "vframes": 90,
+     "aframes": 258,
+     "decode_exit": 0,
+     "decode_err": "",
+     "mp4_boxes": {
+      "moof_count": 4,
+      "moov_offset": 32,
+      "mdat_offset": 2362
+     }
+    },
+    {
+     "name": "2026 标题_part002.mp4",
+     "format": "mov,mp4,m4a,3gp,3g2,mj2",
+     "duration": 6.018,
+     "size": 211819,
+     "video": [
+      [
+       "h264",
+       90
+      ]
+     ],
+     "audio": [
+      [
+       "aac",
+       259
+      ]
+     ],
+     "vframes": 90,
+     "aframes": 259,
+     "decode_exit": 0,
+     "decode_err": "",
+     "mp4_boxes": {
+      "moof_count": 4,
+      "moov_offset": 32,
+      "mdat_offset": 2362
+     }
+    },
+    {
+     "name": "2026 标题_part003.mp4",
+     "format": "mov,mp4,m4a,3gp,3g2,mj2",
+     "duration": 2.015,
+     "size": 75467,
+     "video": [
+      [
+       "h264",
+       30
+      ]
+     ],
+     "audio": [
+      [
+       "aac",
+       86
+      ]
+     ],
+     "vframes": 30,
+     "aframes": 86,
+     "decode_exit": 0,
+     "decode_err": "",
+     "mp4_boxes": {
+      "moof_count": 2,
+      "moov_offset": 32,
+      "mdat_offset": 2338
+     }
+    }
+   ],
+   "total_video_frames": 300,
+   "total_audio_frames": 863,
+   "all_decoded": true,
+   "ok": true,
+   "problems": []
+  },
+  {
+   "label": "time-audio-auto-flv",
+   "note": "Only -map 0:a? is passed; the container follows the FLV source (Auto + only_audio).",
+   "argv": [
+    "<workspace>\\.dev-toolchains\\ffmpeg-bundled\\ffmpeg.exe",
+    "-hide_banner",
+    "-loglevel",
+    "info",
+    "-nostats",
+    "-user_agent",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+    "-headers",
+    "Referer: https://live.bilibili.com/\r\nOrigin: https://live.bilibili.com\r\n",
+    "-i",
+    "http://127.0.0.1:<port>/sample20s.flv",
+    "-map",
+    "0:a?",
+    "-c",
+    "copy",
+    "-f",
+    "segment",
+    "-segment_time",
+    "6",
+    "-reset_timestamps",
+    "1",
+    "-segment_format",
+    "flv",
+    "-n",
+    "<workspace>\\BiliLiveLoom-format-segment\\experiments\\phase1-format-args\\output\\ffmpeg\\time-audio-auto-flv\\audio_part%03d.flv"
+   ],
+   "exit": 0,
+   "elapsed_secs": 0.092,
+   "files": [
+    "audio_part000.flv",
+    "audio_part001.flv",
+    "audio_part002.flv",
+    "audio_part003.flv"
+   ],
+   "parts": [
+    {
+     "name": "audio_part000.flv",
+     "format": "flv",
+     "duration": 6.014,
+     "size": 29099,
+     "video": [],
+     "audio": [
+      [
+       "aac",
+       259
+      ]
+     ],
+     "vframes": 0,
+     "aframes": 259,
+     "decode_exit": 0,
+     "decode_err": ""
+    },
+    {
+     "name": "audio_part001.flv",
+     "format": "flv",
+     "duration": 5.99,
+     "size": 28989,
+     "video": [],
+     "audio": [
+      [
+       "aac",
+       258
+      ]
+     ],
+     "vframes": 0,
+     "aframes": 258,
+     "decode_exit": 0,
+     "decode_err": ""
+    },
+    {
+     "name": "audio_part002.flv",
+     "format": "flv",
+     "duration": 6.014,
+     "size": 29116,
+     "video": [],
+     "audio": [
+      [
+       "aac",
+       259
+      ]
+     ],
+     "vframes": 0,
+     "aframes": 259,
+     "decode_exit": 0,
+     "decode_err": ""
+    },
+    {
+     "name": "audio_part003.flv",
+     "format": "flv",
+     "duration": 2.02,
+     "size": 9828,
+     "video": [],
+     "audio": [
+      [
+       "aac",
+       87
+      ]
+     ],
+     "vframes": 0,
+     "aframes": 87,
+     "decode_exit": 0,
+     "decode_err": ""
+    }
+   ],
+   "total_video_frames": 0,
+   "total_audio_frames": 863,
+   "all_decoded": true,
+   "ok": true,
+   "problems": []
+  },
+  {
+   "label": "time-flv-existing-part",
+   "note": "Negative control: a pre-existing part000 is overwritten even though -n is passed; callers must reserve a fresh base.",
+   "argv": [
+    "<workspace>\\.dev-toolchains\\ffmpeg-bundled\\ffmpeg.exe",
+    "-hide_banner",
+    "-loglevel",
+    "info",
+    "-nostats",
+    "-user_agent",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+    "-headers",
+    "Referer: https://live.bilibili.com/\r\nOrigin: https://live.bilibili.com\r\n",
+    "-i",
+    "http://127.0.0.1:<port>/sample20s.flv",
+    "-map",
+    "0:v?",
+    "-map",
+    "0:a?",
+    "-c",
+    "copy",
+    "-f",
+    "segment",
+    "-segment_time",
+    "6",
+    "-reset_timestamps",
+    "1",
+    "-segment_format",
+    "flv",
+    "-n",
+    "<workspace>\\BiliLiveLoom-format-segment\\experiments\\phase1-format-args\\output\\ffmpeg\\time-flv-existing-part\\existing_part%03d.flv"
+   ],
+   "exit": 0,
+   "elapsed_secs": 0.087,
+   "files": [
+    "existing_part000.flv",
+    "existing_part001.flv",
+    "existing_part002.flv",
+    "existing_part003.flv"
+   ],
+   "parts": [
+    {
+     "name": "existing_part000.flv",
+     "format": "flv",
+     "duration": 6.037,
+     "size": 212934,
+     "video": [
+      [
+       "h264",
+       90
+      ]
+     ],
+     "audio": [
+      [
+       "aac",
+       260
+      ]
+     ],
+     "vframes": 90,
+     "aframes": 260,
+     "decode_exit": 0,
+     "decode_err": ""
+    },
+    {
+     "name": "existing_part001.flv",
+     "format": "flv",
+     "duration": 6.004,
+     "size": 214777,
+     "video": [
+      [
+       "h264",
+       90
+      ]
+     ],
+     "audio": [
+      [
+       "aac",
+       258
+      ]
+     ],
+     "vframes": 90,
+     "aframes": 258,
+     "decode_exit": 0,
+     "decode_err": ""
+    },
+    {
+     "name": "existing_part002.flv",
+     "format": "flv",
+     "duration": 6.018,
+     "size": 214204,
+     "video": [
+      [
+       "h264",
+       90
+      ]
+     ],
+     "audio": [
+      [
+       "aac",
+       259
+      ]
+     ],
+     "vframes": 90,
+     "aframes": 259,
+     "decode_exit": 0,
+     "decode_err": ""
+    },
+    {
+     "name": "existing_part003.flv",
+     "format": "flv",
+     "duration": 2.015,
+     "size": 75347,
+     "video": [
+      [
+       "h264",
+       30
+      ]
+     ],
+     "audio": [
+      [
+       "aac",
+       86
+      ]
+     ],
+     "vframes": 30,
+     "aframes": 86,
+     "decode_exit": 0,
+     "decode_err": ""
+    }
+   ],
+   "total_video_frames": 300,
+   "total_audio_frames": 863,
+   "all_decoded": true,
+   "ok": true,
+   "problems": [],
+   "sentinel_overwritten": true
+  }
+ ],
+ "mesio": [
+  {
+   "label": "off",
+   "note": "Off mode: --name=<sanitized single-file stem>, no -d, one <stem>.flv.",
+   "argv": [
+    "<workspace>\\.dev-toolchains\\mesio\\mesio.exe",
+    "--fix",
+    "--disable-log-file",
+    "--flv-stall-timeout",
+    "8s",
+    "--hls-max-stall",
+    "8s",
+    "--connect-timeout",
+    "8",
+    "--hls-playlist-fetch-timeout",
+    "8",
+    "--no-proxy",
+    "-H",
+    "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+    "-H",
+    "Referer: https://live.bilibili.com/",
+    "--output-dir=<workspace>\\BiliLiveLoom-format-segment\\experiments\\phase1-format-args\\output\\mesio\\off",
+    "--name=2026 标题",
+    "http://127.0.0.1:<port>/sample20s.flv"
+   ],
+   "exit": 0,
+   "elapsed_secs": 0.16,
+   "files": [
+    "2026 标题.flv"
+   ],
+   "logged_segment_paths": [
+    "2026 标题.flv"
+   ],
+   "precreated_unchanged": [],
+   "parts": [
+    {
+     "name": "2026 标题.flv",
+     "format": "flv",
+     "duration": 20.023,
+     "size": 835718,
+     "video": [
+      [
+       "h264",
+       300
+      ]
+     ],
+     "audio": [
+      [
+       "aac",
+       863
+      ]
+     ],
+     "vframes": 300,
+     "aframes": 863,
+     "decode_exit": 0,
+     "decode_err": ""
+    }
+   ],
+   "total_video_frames": 300,
+   "total_audio_frames": 863,
+   "all_decoded": true,
+   "ok": true,
+   "problems": []
+  },
+  {
+   "label": "off-long-stable",
+   "note": "Off mode with the stem unique_final_output_path() returns for a 300-byte CJK title: mesio writes exactly <stem>.flv.",
+   "argv": [
+    "<workspace>\\.dev-toolchains\\mesio\\mesio.exe",
+    "--fix",
+    "--disable-log-file",
+    "--flv-stall-timeout",
+    "8s",
+    "--hls-max-stall",
+    "8s",
+    "--connect-timeout",
+    "8",
+    "--hls-playlist-fetch-timeout",
+    "8",
+    "--no-proxy",
+    "-H",
+    "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+    "-H",
+    "Referer: https://live.bilibili.com/",
+    "--output-dir=<workspace>\\BiliLiveLoom-format-segment\\experiments\\phase1-format-args\\output\\mesio\\off-long-stable",
+    "--name=标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标",
+    "http://127.0.0.1:<port>/sample20s.flv"
+   ],
+   "exit": 0,
+   "elapsed_secs": 0.159,
+   "files": [
+    "标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标.flv"
+   ],
+   "logged_segment_paths": [
+    "标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标.flv"
+   ],
+   "precreated_unchanged": [],
+   "parts": [
+    {
+     "name": "标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标标.flv",
+     "format": "flv",
+     "duration": 20.023,
+     "size": 835718,
+     "video": [
+      [
+       "h264",
+       300
+      ]
+     ],
+     "audio": [
+      [
+       "aac",
+       863
+      ]
+     ],
+     "vframes": 300,
+     "aframes": 863,
+     "decode_exit": 0,
+     "decode_err": ""
+    }
+   ],
+   "total_video_frames": 300,
+   "total_audio_frames": 863,
+   "all_decoded": true,
+   "ok": true,
+   "problems": []
+  },
+  {
+   "label": "time60-builder",
+   "note": "Time mode argv: --name=<base>_part%i -d 60s (1 minute); a stream shorter than the threshold yields one _part000.flv.",
+   "argv": [
+    "<workspace>\\.dev-toolchains\\mesio\\mesio.exe",
+    "--fix",
+    "--disable-log-file",
+    "--flv-stall-timeout",
+    "8s",
+    "--hls-max-stall",
+    "8s",
+    "--connect-timeout",
+    "8",
+    "--hls-playlist-fetch-timeout",
+    "8",
+    "--no-proxy",
+    "-H",
+    "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+    "-H",
+    "Referer: https://live.bilibili.com/",
+    "--output-dir=<workspace>\\BiliLiveLoom-format-segment\\experiments\\phase1-format-args\\output\\mesio\\time60-builder",
+    "--name=2026 标题_part%i",
+    "-d",
+    "60s",
+    "http://127.0.0.1:<port>/sample20s.flv"
+   ],
+   "exit": 0,
+   "elapsed_secs": 0.154,
+   "files": [
+    "2026 标题_part000.flv"
+   ],
+   "logged_segment_paths": [
+    "2026 标题_part000.flv"
+   ],
+   "precreated_unchanged": [],
+   "parts": [
+    {
+     "name": "2026 标题_part000.flv",
+     "format": "flv",
+     "duration": 20.023,
+     "size": 716918,
+     "video": [
+      [
+       "h264",
+       300
+      ]
+     ],
+     "audio": [
+      [
+       "aac",
+       863
+      ]
+     ],
+     "vframes": 300,
+     "aframes": 863,
+     "decode_exit": 0,
+     "decode_err": ""
+    }
+   ],
+   "total_video_frames": 300,
+   "total_audio_frames": 863,
+   "all_decoded": true,
+   "ok": true,
+   "problems": []
+  },
+  {
+   "label": "time6-rotation",
+   "note": "Experiment-only 6 s threshold (settings minimum is 1 minute) so the 20 s fixture rotates: zero-based _part000.._part003.",
+   "argv": [
+    "<workspace>\\.dev-toolchains\\mesio\\mesio.exe",
+    "--fix",
+    "--disable-log-file",
+    "--flv-stall-timeout",
+    "8s",
+    "--hls-max-stall",
+    "8s",
+    "--connect-timeout",
+    "8",
+    "--hls-playlist-fetch-timeout",
+    "8",
+    "--no-proxy",
+    "-H",
+    "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+    "-H",
+    "Referer: https://live.bilibili.com/",
+    "--output-dir=<workspace>\\BiliLiveLoom-format-segment\\experiments\\phase1-format-args\\output\\mesio\\time6-rotation",
+    "--name=title_part%i",
+    "-d",
+    "6s",
+    "http://127.0.0.1:<port>/sample20s.flv"
+   ],
+   "exit": 0,
+   "elapsed_secs": 0.162,
+   "files": [
+    "title_part000.flv",
+    "title_part001.flv",
+    "title_part002.flv",
+    "title_part003.flv"
+   ],
+   "logged_segment_paths": [
+    "title_part000.flv",
+    "title_part001.flv",
+    "title_part002.flv",
+    "title_part003.flv"
+   ],
+   "precreated_unchanged": [],
+   "parts": [
+    {
+     "name": "title_part000.flv",
+     "format": "flv",
+     "duration": 6.023,
+     "size": 213329,
+     "video": [
+      [
+       "h264",
+       90
+      ]
+     ],
+     "audio": [
+      [
+       "aac",
+       260
+      ]
+     ],
+     "vframes": 90,
+     "aframes": 260,
+     "decode_exit": 0,
+     "decode_err": ""
+    },
+    {
+     "name": "title_part001.flv",
+     "format": "flv",
+     "duration": 6.0,
+     "size": 215172,
+     "video": [
+      [
+       "h264",
+       90
+      ]
+     ],
+     "audio": [
+      [
+       "aac",
+       258
+      ]
+     ],
+     "vframes": 90,
+     "aframes": 258,
+     "decode_exit": 0,
+     "decode_err": ""
+    },
+    {
+     "name": "title_part002.flv",
+     "format": "flv",
+     "duration": 6.0,
+     "size": 214599,
+     "video": [
+      [
+       "h264",
+       90
+      ]
+     ],
+     "audio": [
+      [
+       "aac",
+       259
+      ]
+     ],
+     "vframes": 90,
+     "aframes": 259,
+     "decode_exit": 0,
+     "decode_err": ""
+    },
+    {
+     "name": "title_part003.flv",
+     "format": "flv",
+     "duration": 2.0,
+     "size": 75762,
+     "video": [
+      [
+       "h264",
+       30
+      ]
+     ],
+     "audio": [
+      [
+       "aac",
+       86
+      ]
+     ],
+     "vframes": 30,
+     "aframes": 86,
+     "decode_exit": 0,
+     "decode_err": ""
+    }
+   ],
+   "total_video_frames": 300,
+   "total_audio_frames": 863,
+   "all_decoded": true,
+   "ok": true,
+   "problems": []
+  },
+  {
+   "label": "time6-no-percent-i",
+   "note": "Negative control: -d without %i emits title.flv, title-001.flv, ...; the host cannot use one _partNNN prediction.",
+   "argv": [
+    "<workspace>\\.dev-toolchains\\mesio\\mesio.exe",
+    "--fix",
+    "--disable-log-file",
+    "--flv-stall-timeout",
+    "8s",
+    "--hls-max-stall",
+    "8s",
+    "--connect-timeout",
+    "8",
+    "--hls-playlist-fetch-timeout",
+    "8",
+    "--no-proxy",
+    "-H",
+    "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+    "-H",
+    "Referer: https://live.bilibili.com/",
+    "--output-dir=<workspace>\\BiliLiveLoom-format-segment\\experiments\\phase1-format-args\\output\\mesio\\time6-no-percent-i",
+    "--name=title",
+    "-d",
+    "6s",
+    "http://127.0.0.1:<port>/sample20s.flv"
+   ],
+   "exit": 0,
+   "elapsed_secs": 0.166,
+   "files": [
+    "title-001.flv",
+    "title-002.flv",
+    "title-003.flv",
+    "title.flv"
+   ],
+   "logged_segment_paths": [
+    "title.flv",
+    "title-001.flv",
+    "title-002.flv",
+    "title-003.flv"
+   ],
+   "precreated_unchanged": [],
+   "parts": [
+    {
+     "name": "title-001.flv",
+     "format": "flv",
+     "duration": 6.0,
+     "size": 215172,
+     "video": [
+      [
+       "h264",
+       90
+      ]
+     ],
+     "audio": [
+      [
+       "aac",
+       258
+      ]
+     ],
+     "vframes": 90,
+     "aframes": 258,
+     "decode_exit": 0,
+     "decode_err": ""
+    },
+    {
+     "name": "title-002.flv",
+     "format": "flv",
+     "duration": 6.0,
+     "size": 214599,
+     "video": [
+      [
+       "h264",
+       90
+      ]
+     ],
+     "audio": [
+      [
+       "aac",
+       259
+      ]
+     ],
+     "vframes": 90,
+     "aframes": 259,
+     "decode_exit": 0,
+     "decode_err": ""
+    },
+    {
+     "name": "title-003.flv",
+     "format": "flv",
+     "duration": 2.0,
+     "size": 75762,
+     "video": [
+      [
+       "h264",
+       30
+      ]
+     ],
+     "audio": [
+      [
+       "aac",
+       86
+      ]
+     ],
+     "vframes": 30,
+     "aframes": 86,
+     "decode_exit": 0,
+     "decode_err": ""
+    },
+    {
+     "name": "title.flv",
+     "format": "flv",
+     "duration": 6.023,
+     "size": 213329,
+     "video": [
+      [
+       "h264",
+       90
+      ]
+     ],
+     "audio": [
+      [
+       "aac",
+       260
+      ]
+     ],
+     "vframes": 90,
+     "aframes": 260,
+     "decode_exit": 0,
+     "decode_err": ""
+    }
+   ],
+   "total_video_frames": 300,
+   "total_audio_frames": 863,
+   "all_decoded": true,
+   "ok": true,
+   "problems": []
+  },
+  {
+   "label": "collision-part000",
+   "note": "Negative control: pre-existing title_part000.flv stays untouched and mesio writes the first part as title_part000-dup0001.flv; unique_segment_output_path() avoids this.",
+   "argv": [
+    "<workspace>\\.dev-toolchains\\mesio\\mesio.exe",
+    "--fix",
+    "--disable-log-file",
+    "--flv-stall-timeout",
+    "8s",
+    "--hls-max-stall",
+    "8s",
+    "--connect-timeout",
+    "8",
+    "--hls-playlist-fetch-timeout",
+    "8",
+    "--no-proxy",
+    "-H",
+    "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+    "-H",
+    "Referer: https://live.bilibili.com/",
+    "--output-dir=<workspace>\\BiliLiveLoom-format-segment\\experiments\\phase1-format-args\\output\\mesio\\collision-part000",
+    "--name=title_part%i",
+    "-d",
+    "6s",
+    "http://127.0.0.1:<port>/sample20s.flv"
+   ],
+   "exit": 0,
+   "elapsed_secs": 0.161,
+   "files": [
+    "title_part000-dup0001.flv",
+    "title_part000.flv",
+    "title_part001.flv",
+    "title_part002.flv",
+    "title_part003.flv"
+   ],
+   "logged_segment_paths": [
+    "title_part000-dup0001.flv",
+    "title_part001.flv",
+    "title_part002.flv",
+    "title_part003.flv"
+   ],
+   "precreated_unchanged": [
+    "title_part000.flv"
+   ],
+   "parts": [
+    {
+     "name": "title_part000-dup0001.flv",
+     "format": "flv",
+     "duration": 6.023,
+     "size": 213329,
+     "video": [
+      [
+       "h264",
+       90
+      ]
+     ],
+     "audio": [
+      [
+       "aac",
+       260
+      ]
+     ],
+     "vframes": 90,
+     "aframes": 260,
+     "decode_exit": 0,
+     "decode_err": ""
+    },
+    {
+     "name": "title_part001.flv",
+     "format": "flv",
+     "duration": 6.0,
+     "size": 215172,
+     "video": [
+      [
+       "h264",
+       90
+      ]
+     ],
+     "audio": [
+      [
+       "aac",
+       258
+      ]
+     ],
+     "vframes": 90,
+     "aframes": 258,
+     "decode_exit": 0,
+     "decode_err": ""
+    },
+    {
+     "name": "title_part002.flv",
+     "format": "flv",
+     "duration": 6.0,
+     "size": 214599,
+     "video": [
+      [
+       "h264",
+       90
+      ]
+     ],
+     "audio": [
+      [
+       "aac",
+       259
+      ]
+     ],
+     "vframes": 90,
+     "aframes": 259,
+     "decode_exit": 0,
+     "decode_err": ""
+    },
+    {
+     "name": "title_part003.flv",
+     "format": "flv",
+     "duration": 2.0,
+     "size": 75761,
+     "video": [
+      [
+       "h264",
+       30
+      ]
+     ],
+     "audio": [
+      [
+       "aac",
+       86
+      ]
+     ],
+     "vframes": 30,
+     "aframes": 86,
+     "decode_exit": 0,
+     "decode_err": ""
+    }
+   ],
+   "total_video_frames": 300,
+   "total_audio_frames": 863,
+   "all_decoded": true,
+   "ok": true,
+   "problems": []
+  },
+  {
+   "label": "collision-avoided",
+   "note": "With title_part000.flv present, unique_segment_output_path(title.flv) returns title (2).flv; mesio then emits title (2)_part000..003.flv with no -dup names.",
+   "argv": [
+    "<workspace>\\.dev-toolchains\\mesio\\mesio.exe",
+    "--fix",
+    "--disable-log-file",
+    "--flv-stall-timeout",
+    "8s",
+    "--hls-max-stall",
+    "8s",
+    "--connect-timeout",
+    "8",
+    "--hls-playlist-fetch-timeout",
+    "8",
+    "--no-proxy",
+    "-H",
+    "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+    "-H",
+    "Referer: https://live.bilibili.com/",
+    "--output-dir=<workspace>\\BiliLiveLoom-format-segment\\experiments\\phase1-format-args\\output\\mesio\\collision-avoided",
+    "--name=title (2)_part%i",
+    "-d",
+    "6s",
+    "http://127.0.0.1:<port>/sample20s.flv"
+   ],
+   "exit": 0,
+   "elapsed_secs": 0.164,
+   "files": [
+    "title (2)_part000.flv",
+    "title (2)_part001.flv",
+    "title (2)_part002.flv",
+    "title (2)_part003.flv",
+    "title_part000.flv"
+   ],
+   "logged_segment_paths": [
+    "title (2)_part000.flv",
+    "title (2)_part001.flv",
+    "title (2)_part002.flv",
+    "title (2)_part003.flv"
+   ],
+   "precreated_unchanged": [
+    "title_part000.flv"
+   ],
+   "parts": [
+    {
+     "name": "title (2)_part000.flv",
+     "format": "flv",
+     "duration": 6.023,
+     "size": 213329,
+     "video": [
+      [
+       "h264",
+       90
+      ]
+     ],
+     "audio": [
+      [
+       "aac",
+       260
+      ]
+     ],
+     "vframes": 90,
+     "aframes": 260,
+     "decode_exit": 0,
+     "decode_err": ""
+    },
+    {
+     "name": "title (2)_part001.flv",
+     "format": "flv",
+     "duration": 6.0,
+     "size": 215172,
+     "video": [
+      [
+       "h264",
+       90
+      ]
+     ],
+     "audio": [
+      [
+       "aac",
+       258
+      ]
+     ],
+     "vframes": 90,
+     "aframes": 258,
+     "decode_exit": 0,
+     "decode_err": ""
+    },
+    {
+     "name": "title (2)_part002.flv",
+     "format": "flv",
+     "duration": 6.0,
+     "size": 214599,
+     "video": [
+      [
+       "h264",
+       90
+      ]
+     ],
+     "audio": [
+      [
+       "aac",
+       259
+      ]
+     ],
+     "vframes": 90,
+     "aframes": 259,
+     "decode_exit": 0,
+     "decode_err": ""
+    },
+    {
+     "name": "title (2)_part003.flv",
+     "format": "flv",
+     "duration": 2.0,
+     "size": 75762,
+     "video": [
+      [
+       "h264",
+       30
+      ]
+     ],
+     "audio": [
+      [
+       "aac",
+       86
+      ]
+     ],
+     "vframes": 30,
+     "aframes": 86,
+     "decode_exit": 0,
+     "decode_err": ""
+    }
+   ],
+   "total_video_frames": 300,
+   "total_audio_frames": 863,
+   "all_decoded": true,
+   "ok": true,
+   "problems": []
+  },
+  {
+   "label": "long-base-raw-193",
+   "note": "Negative control: 193-byte base + _part000 exceeds mesio's 200-byte stem cap; the suffix is truncated to '...' and later parts collide (-dup0001..0003).",
+   "argv": [
+    "<workspace>\\.dev-toolchains\\mesio\\mesio.exe",
+    "--fix",
+    "--disable-log-file",
+    "--flv-stall-timeout",
+    "8s",
+    "--hls-max-stall",
+    "8s",
+    "--connect-timeout",
+    "8",
+    "--hls-playlist-fetch-timeout",
+    "8",
+    "--no-proxy",
+    "-H",
+    "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+    "-H",
+    "Referer: https://live.bilibili.com/",
+    "--output-dir=<workspace>\\BiliLiveLoom-format-segment\\experiments\\phase1-format-args\\output\\mesio\\long-base-raw-193",
+    "--name=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa_part%i",
+    "-d",
+    "6s",
+    "http://127.0.0.1:<port>/sample20s.flv"
+   ],
+   "exit": 0,
+   "elapsed_secs": 0.165,
+   "files": [
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa_par...-dup0001.flv",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa_par...-dup0002.flv",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa_par...-dup0003.flv",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa_par....flv"
+   ],
+   "logged_segment_paths": [
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa_par....flv",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa_par...-dup0001.flv",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa_par...-dup0002.flv",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa_par...-dup0003.flv"
+   ],
+   "precreated_unchanged": [],
+   "parts": [
+    {
+     "name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa_par...-dup0001.flv",
+     "format": "flv",
+     "duration": 6.0,
+     "size": 215172,
+     "video": [
+      [
+       "h264",
+       90
+      ]
+     ],
+     "audio": [
+      [
+       "aac",
+       258
+      ]
+     ],
+     "vframes": 90,
+     "aframes": 258,
+     "decode_exit": 0,
+     "decode_err": ""
+    },
+    {
+     "name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa_par...-dup0002.flv",
+     "format": "flv",
+     "duration": 6.0,
+     "size": 214599,
+     "video": [
+      [
+       "h264",
+       90
+      ]
+     ],
+     "audio": [
+      [
+       "aac",
+       259
+      ]
+     ],
+     "vframes": 90,
+     "aframes": 259,
+     "decode_exit": 0,
+     "decode_err": ""
+    },
+    {
+     "name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa_par...-dup0003.flv",
+     "format": "flv",
+     "duration": 2.0,
+     "size": 75762,
+     "video": [
+      [
+       "h264",
+       30
+      ]
+     ],
+     "audio": [
+      [
+       "aac",
+       86
+      ]
+     ],
+     "vframes": 30,
+     "aframes": 86,
+     "decode_exit": 0,
+     "decode_err": ""
+    },
+    {
+     "name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa_par....flv",
+     "format": "flv",
+     "duration": 6.023,
+     "size": 213329,
+     "video": [
+      [
+       "h264",
+       90
+      ]
+     ],
+     "audio": [
+      [
+       "aac",
+       260
+      ]
+     ],
+     "vframes": 90,
+     "aframes": 260,
+     "decode_exit": 0,
+     "decode_err": ""
+    }
+   ],
+   "total_video_frames": 300,
+   "total_audio_frames": 863,
+   "all_decoded": true,
+   "ok": true,
+   "problems": []
+  },
+  {
+   "label": "long-base-reserved-185",
+   "note": "Reserved base (185 bytes, as mesio_segment_stem returns for long titles) keeps the _partNNN suffix and yields predictable names.",
+   "argv": [
+    "<workspace>\\.dev-toolchains\\mesio\\mesio.exe",
+    "--fix",
+    "--disable-log-file",
+    "--flv-stall-timeout",
+    "8s",
+    "--hls-max-stall",
+    "8s",
+    "--connect-timeout",
+    "8",
+    "--hls-playlist-fetch-timeout",
+    "8",
+    "--no-proxy",
+    "-H",
+    "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+    "-H",
+    "Referer: https://live.bilibili.com/",
+    "--output-dir=<workspace>\\BiliLiveLoom-format-segment\\experiments\\phase1-format-args\\output\\mesio\\long-base-reserved-185",
+    "--name=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa..._part%i",
+    "-d",
+    "6s",
+    "http://127.0.0.1:<port>/sample20s.flv"
+   ],
+   "exit": 0,
+   "elapsed_secs": 0.168,
+   "files": [
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa..._part000.flv",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa..._part001.flv",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa..._part002.flv",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa..._part003.flv"
+   ],
+   "logged_segment_paths": [
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa..._part000.flv",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa..._part001.flv",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa..._part002.flv",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa..._part003.flv"
+   ],
+   "precreated_unchanged": [],
+   "parts": [
+    {
+     "name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa..._part000.flv",
+     "format": "flv",
+     "duration": 6.023,
+     "size": 213329,
+     "video": [
+      [
+       "h264",
+       90
+      ]
+     ],
+     "audio": [
+      [
+       "aac",
+       260
+      ]
+     ],
+     "vframes": 90,
+     "aframes": 260,
+     "decode_exit": 0,
+     "decode_err": ""
+    },
+    {
+     "name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa..._part001.flv",
+     "format": "flv",
+     "duration": 6.0,
+     "size": 215172,
+     "video": [
+      [
+       "h264",
+       90
+      ]
+     ],
+     "audio": [
+      [
+       "aac",
+       258
+      ]
+     ],
+     "vframes": 90,
+     "aframes": 258,
+     "decode_exit": 0,
+     "decode_err": ""
+    },
+    {
+     "name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa..._part002.flv",
+     "format": "flv",
+     "duration": 6.0,
+     "size": 214599,
+     "video": [
+      [
+       "h264",
+       90
+      ]
+     ],
+     "audio": [
+      [
+       "aac",
+       259
+      ]
+     ],
+     "vframes": 90,
+     "aframes": 259,
+     "decode_exit": 0,
+     "decode_err": ""
+    },
+    {
+     "name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa..._part003.flv",
+     "format": "flv",
+     "duration": 2.0,
+     "size": 75762,
+     "video": [
+      [
+       "h264",
+       30
+      ]
+     ],
+     "audio": [
+      [
+       "aac",
+       86
+      ]
+     ],
+     "vframes": 30,
+     "aframes": 86,
+     "decode_exit": 0,
+     "decode_err": ""
+    }
+   ],
+   "total_video_frames": 300,
+   "total_audio_frames": 863,
+   "all_decoded": true,
+   "ok": true,
+   "problems": []
+  }
+ ],
+ "all_ok": true,
+ "failed_cases": []
+}

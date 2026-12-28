@@ -1,0 +1,5 @@
+output/
+logs/
+fixtures/
+**/__pycache__/
+*.pyc
