@@ -82,6 +82,13 @@ cargo test -p bililiveloom-core --test ffmpeg_engine_probe -- --nocapture
 
 `ffmpeg_engine_probe` 依赖当时 B 站有直播间开播/可访问，不是离线确定性测试；`BLT_E2E_NETWORK=1` 才会真正访问网络。
 
+可选的弹幕真实房间冒烟测试（默认 `ignored`，需要网络与正在直播的房间；只验证匿名实时传输 → 分段协调器 → 同名 XML，不覆盖后端绑定或登录凭证）：
+
+```powershell
+$env:BILILIVELOOM_DANMAKU_LIVE_ROOM="<真实房间号>"
+cargo test -p bililiveloom-danmaku --test live_session_public_room -- --ignored --nocapture
+```
+
 离屏重新渲染 34 张界面截图（写入 `docs/screenshots`）：
 
 ```powershell
