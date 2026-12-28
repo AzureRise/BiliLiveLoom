@@ -25,14 +25,22 @@
 //! `$env:BLT_E2E_NETWORK='1'`
 //! `$env:BLT_REAL_BACKEND_ENGINE='ffmpeg' | 'mesio' | 'embedded'` (default ffmpeg),
 //! optional: `BILILIVELOOM_REAL_BACKEND_ROOM` (real room id, not the short id),
+//! `BLT_REAL_BACKEND_STREAM_FORMAT` (`auto` (default) | `flv` | `hls` | `fmp4`
+//! | `flv_only` | `hls_only` | `fmp4_only`; only FFmpeg supports the HLS
+//! preferences and forced formats, mesio/embedded record FLV only),
 //! `BLT_REAL_BACKEND_RECORD_SECS` (default 35), `BLT_FFMPEG`, `BLT_FFPROBE`,
 //! `BLT_DANMAKU_FACTORY`, `BLT_KEEP_REAL_BACKEND_E2E=1` (keep the temp dir).
 //! `mesio` requires `BLT_MESIO` to point at an existing mesio CLI; `embedded`
 //! takes `BILILIVELOOM_NATIVE_ENGINE_DIR` as `settings.bililive_engine_dir`
 //! when set (otherwise the embedded engine's normal asset resolution applies).
-//! Both non-FFmpeg engines record FLV (`recorder_output_format = Auto`). A
-//! missing mesio CLI or embedded engine asset skips with a clear message; a
-//! backend fallback to FFmpeg fails the test with the attempt evidence.
+//! Both non-FFmpeg engines record FLV (`recorder_output_format = Auto`), so a
+//! non-auto stream format with them skips with a clear message. For FFmpeg the
+//! output container stays `Auto` (follows the source: HLS-TS -> TS, HLS-fMP4 ->
+//! fragmented MP4). When an HLS preference/forced format was requested, the
+//! FFmpeg log files under `<data_dir>/logs` must reference `.m3u8` playlists
+//! and/or open HLS segments and must not show an FLV input. A missing mesio CLI
+//! or embedded engine asset skips with a clear message; a backend fallback to
+//! FFmpeg fails the test with the attempt evidence.
 //! `cargo test -p bililiveloom-core --test real_backend_e2e -- --nocapture --test-threads=1`
 //!
 //! Without `BLT_E2E_NETWORK=1` the test returns early, so the regular workspace
@@ -41,7 +49,7 @@
 
 use bililiveloom_core::bili_api;
 use bililiveloom_core::models::{
-    RecorderEngine, RecorderOutputFormat, RecorderSegmentMode, Settings,
+    RecorderEngine, RecorderOutputFormat, RecorderSegmentMode, RecorderStreamFormat, Settings,
 };
 use bililiveloom_core::recording::{
     AttemptState, DanmakuAuthMode, DanmakuBindingState, DanmakuSessionState, EngineKind,
@@ -54,6 +62,116 @@ use std::time::{Duration, Instant};
 
 fn enabled() -> bool {
     std::env::var("BLT_E2E_NETWORK").ok().as_deref() == Some("1")
+}
+
+/// Stream protocol/format preference, selected with `BLT_REAL_BACKEND_STREAM_FORMAT`.
+fn stream_format_from_env() -> Result<RecorderStreamFormat, String> {
+    let raw = std::env::var("BLT_REAL_BACKEND_STREAM_FORMAT").unwrap_or_default();
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "auto" => Ok(RecorderStreamFormat::Auto),
+        "flv" => Ok(RecorderStreamFormat::Flv),
+        "hls" => Ok(RecorderStreamFormat::Hls),
+        "fmp4" => Ok(RecorderStreamFormat::Fmp4),
+        "flv_only" | "flv-only" => Ok(RecorderStreamFormat::FlvOnly),
+        "hls_only" | "hls-only" => Ok(RecorderStreamFormat::HlsOnly),
+        "fmp4_only" | "fmp4-only" => Ok(RecorderStreamFormat::Fmp4Only),
+        other => Err(format!(
+            "BLT_REAL_BACKEND_STREAM_FORMAT must be auto, flv, hls, fmp4, flv_only, hls_only or fmp4_only, got {other:?}"
+        )),
+    }
+}
+
+fn requests_hls(format: RecorderStreamFormat) -> bool {
+    matches!(
+        format,
+        RecorderStreamFormat::Hls
+            | RecorderStreamFormat::HlsOnly
+            | RecorderStreamFormat::Fmp4
+            | RecorderStreamFormat::Fmp4Only
+    )
+}
+
+/// What the FFmpeg logs under `<data_dir>/logs` say about the actual input.
+struct HlsLogEvidence {
+    log_files: usize,
+    playlist_refs: usize,
+    segment_openings: usize,
+    hls_input: usize,
+    flv_input: usize,
+}
+
+fn hls_log_evidence(dir: &Path) -> HlsLogEvidence {
+    let mut evidence = HlsLogEvidence {
+        log_files: 0,
+        playlist_refs: 0,
+        segment_openings: 0,
+        hls_input: 0,
+        flv_input: 0,
+    };
+    let Ok(entries) = std::fs::read_dir(dir.join("logs")) else {
+        return evidence;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("log") {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        evidence.log_files += 1;
+        for line in text.lines() {
+            if line.contains("Input #0, hls") {
+                evidence.hls_input += 1;
+            }
+            if line.contains("Input #0, flv") {
+                evidence.flv_input += 1;
+            }
+            if line.contains(".m3u8") {
+                evidence.playlist_refs += 1;
+            }
+            // Every playlist refresh and every segment fetch is logged as
+            // `Opening '<url>' for reading`; a non-playlist URL is a segment
+            // (or fMP4 init) fetch.
+            if let Some(start) = line.find("Opening '") {
+                let rest = &line[start + "Opening '".len()..];
+                if let Some(end) = rest.find('\'') {
+                    if !rest[..end].contains(".m3u8") {
+                        evidence.segment_openings += 1;
+                    }
+                }
+            }
+        }
+    }
+    evidence
+}
+
+fn assert_hls_was_used(dir: &Path, format: RecorderStreamFormat) {
+    if !requests_hls(format) {
+        return;
+    }
+    let evidence = hls_log_evidence(dir);
+    println!(
+        "HLS log evidence (stream_format={:?}): log_files={} playlist_refs(.m3u8)={} segment_openings={} input_hls={} input_flv={}",
+        format,
+        evidence.log_files,
+        evidence.playlist_refs,
+        evidence.segment_openings,
+        evidence.hls_input,
+        evidence.flv_input
+    );
+    assert!(
+        evidence.flv_input == 0,
+        "HLS was requested (stream_format={:?}) but the FFmpeg log shows an FLV input {} time(s); HLS was not actually used",
+        format,
+        evidence.flv_input
+    );
+    assert!(
+        evidence.playlist_refs >= 1 || evidence.segment_openings >= 1,
+        "HLS was requested (stream_format={:?}) but the FFmpeg logs show no .m3u8 playlist reference and no HLS segment opening (log_files={})",
+        format,
+        evidence.log_files
+    );
 }
 
 /// Recording engine under test, selected with `BLT_REAL_BACKEND_ENGINE`.
@@ -184,15 +302,25 @@ fn real_backend_records_live_room_with_anonymous_danmaku_and_danmaku_factory_con
         return;
     }
     let engine = TestEngine::from_env().unwrap_or_else(|err| panic!("{err}"));
+    let stream_format = stream_format_from_env().unwrap_or_else(|err| panic!("{err}"));
     println!(
-        "real backend E2E engine={} (BLT_REAL_BACKEND_ENGINE, default ffmpeg)",
-        engine.label()
+        "real backend E2E engine={} stream_format={:?} (BLT_REAL_BACKEND_ENGINE, BLT_REAL_BACKEND_STREAM_FORMAT; defaults ffmpeg/auto)",
+        engine.label(),
+        stream_format
     );
+    if engine != TestEngine::Ffmpeg && stream_format != RecorderStreamFormat::Auto {
+        println!(
+            "skip: BLT_REAL_BACKEND_STREAM_FORMAT={stream_format:?} needs the ffmpeg engine; {} is FLV-only",
+            engine.label()
+        );
+        return;
+    }
     let dir = std::env::temp_dir().join(format!("blt-real-backend-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let mut settings = Settings::for_dir(&dir);
     settings.auto_start_webhook = false;
     settings.recorder_engine = engine.requested();
+    settings.recorder_stream_format = stream_format;
     settings.recorder_output_format = RecorderOutputFormat::Auto;
     settings.recorder_segment_mode = RecorderSegmentMode::Off;
     // Session-bound anonymous danmaku capture: enabled, no account lease.
@@ -263,8 +391,9 @@ fn real_backend_records_live_room_with_anonymous_danmaku_and_danmaku_factory_con
         return;
     }
     println!(
-        "settings: recorder_engine={:?} output_format={:?} segment_mode={:?} mesio_path={:?} bililive_engine_dir={:?} embedded_assets={:?} ffmpeg={:?} ffprobe={:?} danmaku_factory={:?}",
+        "settings: recorder_engine={:?} stream_format={:?} output_format={:?} segment_mode={:?} mesio_path={:?} bililive_engine_dir={:?} embedded_assets={:?} ffmpeg={:?} ffprobe={:?} danmaku_factory={:?}",
         settings.recorder_engine,
+        settings.recorder_stream_format,
         settings.recorder_output_format,
         settings.recorder_segment_mode,
         settings.mesio_path,
@@ -468,6 +597,11 @@ fn real_backend_records_live_room_with_anonymous_danmaku_and_danmaku_factory_con
             fallbacks
         );
     }
+
+    // The requested stream format must be what the FFmpeg process actually
+    // consumed: for HLS preferences/forced modes the engine logs must show HLS
+    // playlist refreshes/segment fetches, never an FLV input.
+    assert_hls_was_used(&dir, stream_format);
 
     // 1) Closed video rows, each with a sealed same-base XML sidecar.
     let videos: Vec<_> = store
