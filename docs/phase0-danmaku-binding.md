@@ -1815,9 +1815,14 @@ untouched.
   selection, refresh/revocation and real-account E2E remain open). The crate's
   close-before-`AUTH_REPLY` degradation is fixed (`f5a35e6`).
 * Real-network backend E2E (real Bilibili room through the supervisor and
-  backend store) and a DanmakuFactory conversion run: not executed here. The
-  crate-level opt-in real-room smoke (`tests/live_session_public_room.rs`,
-  passed against room 47867 on 2026-12-28) remains the only live-network smoke.
+  backend store) and a DanmakuFactory conversion run: executed 2026-12-28 by
+  the opt-in `tests/real_backend_e2e.rs` (`BLT_E2E_NETWORK=1`). Room 47867 was
+  recorded for 35.7 s (H.264/AAC); 21 anonymous danmaku rows were written to the
+  same-base XML and the sealed binding, and DanmakuFactory 2.1.2 converted the
+  XML to an ASS with 21 dialogue lines. The crate-level opt-in real-room smoke
+  (`tests/live_session_public_room.rs`, also passed against room 47867 on
+  2026-12-28) remains a separate check. A real logged-in account run is still
+  not verified.
 * History tab shows recording-domain video rows only; Danmaku sidecars/binding
   state are shown in Attempts but not yet in History.
 * `LoomEvent::Danmaku` still has no ledger/rules; upload/automation/subscription

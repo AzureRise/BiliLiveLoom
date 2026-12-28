@@ -291,8 +291,9 @@ At the time of this document:
   fallback reuse the same connection. The store is schema 2 and normalizes
   schema-1 files by dropping legacy standalone capture rows while preserving
   video history. The legacy standalone `Recorder`/`DanmakuCapture` code, manual
-  APIs and UI are removed. Real-network backend E2E pairing and a real
-  logged-in account run were not verified here;
+  APIs and UI are removed. Real-network backend E2E pairing is verified by the
+  opt-in `tests/real_backend_e2e.rs` (one live room, anonymous danmaku,
+  2026-12-28); a real logged-in account run was not verified here;
 * FLV repair aligned with BiliLive-Tools — FLV-only input/output, selectable
   embedded BililiveRecorder fixer or mesio `--fix`, per-run UUID workspace,
   full structural FLV validation, primary-only overwrite with secondary-first /
@@ -332,6 +333,11 @@ At the time of this document:
   tab/attempt summaries. Remaining: no global default mode or room-config-sheet
   mode field, no dedicated HTTPS→HTTP snapshot test, screenshots to be
   regenerated. Design record: `docs/plans/monitor-modes.md`;
-* real-network backend E2E (supervisor + recording store + live danmaku rows)
-  and a DanmakuFactory conversion run — not yet executed; the crate-level
-  opt-in real-room smoke test exists.
+* real-network backend E2E (supervisor + recording store + live anonymous
+  danmaku rows + sealed same-base XML) — implemented as the opt-in
+  `crates/bililiveloom-core/tests/real_backend_e2e.rs` (`BLT_E2E_NETWORK=1`).
+  Passed against room 47867 on 2026-12-28: 35.7 s H.264/AAC recording,
+  21 danmaku rows in a 2,432-byte XML, FFprobe ok. The same test runs
+  DanmakuFactory 2.1.2 over the produced XML and requires dialogue events
+  (21 produced). The real logged-in account path and the crate-level
+  real-room smoke remain separate opt-in checks.
