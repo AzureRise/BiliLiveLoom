@@ -2,9 +2,9 @@
 
 所有重要更改都记录在此文件。版本号遵循工作区 `Cargo.toml` 的 `0.x` 序列。
 
-## [Unreleased]
+## [0.1.0-alpha-1229] - 2026-12-29
 
-> 以下变更发生在 2026-12-27 的 alpha-1227 之后，尚未打新版本号。`0.1.0-alpha-1227` 及更早条目是历史记录，其中仍描述当时存在的内置录播姬 v2 CLI/daemon。
+> 以下变更发生在 2026-12-27 的 alpha-1227 之后，自 0.1.0-alpha-1229 起包含。`0.1.0-alpha-1227` 及更早条目是历史记录，其中仍描述当时存在的内置录播姬 v2 CLI/daemon。
 
 ### Changed
 - **内置录播姬 v2 CLI/daemon 与旧 fork CLI 已移除**：录制引擎现为 FFmpeg（默认）、mesio CLI（实验性）与进程内的 BililiveRecorder FLV 引擎库（NativeAOT 发布布局首选、hostfxr 开发/回退布局；无录播姬子进程 CLI/daemon）。外部运行的录播姬仍可通过 WebHook 上报录制事件。
@@ -21,7 +21,7 @@
 
 ## [0.1.0-alpha-1227] - 2026-12-27
 
-> 历史条目：本版本仍包含内置录播姬 v2 CLI。后续变更见上方 `[Unreleased]`。
+> 历史条目：本版本仍包含内置录播姬 v2 CLI。后续变更见上方 `[0.1.0-alpha-1229]`。
 
 ### Added
 - **B 站录制独立参数**：`bili_monitor_interval_secs`、`bili_recorder_max_concurrent`、`bili_recorder_wait_ms` 可单独覆盖录制检查间隔、并发数与等待时间（0 为继承全局），实际生效于 FFmpeg 录制循环与录播姬 v2 `optionalTimingCheckInterval`；「设置 → 直播录制 → B站」按参考图补齐画质、流格式、流编码、避免 hs 自动分段、自定义 Host 与「默认从全局继承」步进器。

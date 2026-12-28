@@ -1,5 +1,5 @@
 ﻿param(
-    [string]$Version = "0.1.0-alpha-1227",
+    [string]$Version = "0.1.0-alpha-1229",
     [string]$ToolsDir = "",
     [string]$EngineDir = "",
     [switch]$SkipBuild,
@@ -109,11 +109,11 @@ $engineNote = if ($engineLayout) {
 $readme = @"
 BiliLiveLoom $Version - Windows x64 便携版
 
-运行 BiliLiveLoom.exe。tools/ 中的 FFmpeg、FFprobe、DanmakuFactory、biliup 与 tools/bililive-engine 内嵌录播姬引擎会被自动发现。
+运行 BiliLiveLoom.exe。tools/ 中的 FFmpeg、FFprobe、DanmakuFactory、mesio、biliup 与 tools/bililive-engine 内嵌录播姬引擎会被自动发现。
 $engineNote
 
 - 便携版默认数据目录为应用文件夹（BiliLiveLoom.exe 所在目录）：settings.json、downloads/、output/、recordings/、logs/ 均位于应用文件夹内；可用环境变量 BLT_DATA_DIR 覆盖。
-- 直播录制只支持 B 站。默认使用 FFmpeg 内置引擎，也可在 设置 -> 直播录制 选择 mesio（需自备 mesio.exe）或录播姬（内嵌引擎，随包分发，只录制 FLV，支持仅音频）；选择并保存后应用会自动运行所选引擎，无需手动启动录制器。引擎可按房间覆盖，非 FFmpeg 房间失败时最多自动回退一次 FFmpeg。外部录播姬可通过 WebHook 接入；内置的录播姬 v2 CLI/daemon 与旧 CLI 引擎已移除，不会作为回退启动。
+- 直播录制只支持 B 站。默认使用 FFmpeg 引擎，也可在 设置 -> 直播录制 选择 mesio（实验性，本包随附 tools/mesio.exe）或录播姬（内嵌引擎，随包分发，只录制 FLV，支持仅音频）；选择并保存后应用会自动运行所选引擎，无需手动启动录制器。引擎可按房间覆盖，非 FFmpeg 房间失败时最多自动回退一次 FFmpeg。外部录播姬可通过 WebHook 接入；内置的录播姬 v2 CLI/daemon 与旧 CLI 引擎已移除，不会作为回退启动。
 - 登录/上传由 biliup 管理，本应用不保存 Cookie；请先在侧栏 工具 -> B站上传 中打开登录终端完成扫码，再刷新登录态、只读预检并上传。
 - 架构、设计取舍、第三方组件与已知边界见 docs/DESIGN.md、docs/PRODUCT.md、docs/THIRD_PARTY.md。
 - 本目录随附第三方程序，各自许可证与来源见 docs\THIRD_PARTY.md；项目自身为 GPL-3.0-or-later。
