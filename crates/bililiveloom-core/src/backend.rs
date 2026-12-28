@@ -18867,9 +18867,33 @@ mod tests {
         // The child exits immediately but the splitter is blocked at EOF, so
         // the single part is still open: reap must keep the runtime active.
         wait_until_child_exited(&b, 6703);
-        thread::sleep(Duration::from_millis(100));
-        assert_eq!(b.ffmpeg_reap_finished(), 0, "child exit alone must not finish a split runtime");
-        assert!(lock(&b.inner.ffmpeg_active).contains_key(&6703));
+        // The pump registers the open part row and its Open binding
+        // asynchronously. Wait for both (rather than a fixed delay) so a loaded
+        // CI runner cannot observe the row before its binding exists. While the
+        // splitter is blocked at EOF reap must keep the runtime active.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            assert_eq!(b.ffmpeg_reap_finished(), 0, "child exit alone must not finish a split runtime");
+            assert!(lock(&b.inner.ffmpeg_active).contains_key(&6703));
+            let snap = b.snapshot();
+            let row_open = snap.recording.media_files.iter().any(|media| {
+                media.owner == recording::MediaFileOwner::attempt(attempt_id.clone())
+                    && media.kind == recording::MediaFileKind::Video
+                    && media.state == recording::MediaFileState::Writing
+            });
+            let binding_open = snap.recording.danmaku_bindings.iter().any(|binding| {
+                binding.session_id == "size-split-reap"
+                    && binding.state == recording::DanmakuBindingState::Open
+            });
+            if row_open && binding_open {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the open part row and its Open binding were not registered within 10s"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
         let snap = b.snapshot();
         let owner = recording::MediaFileOwner::attempt(attempt_id.clone());
         let rows: Vec<_> = snap
