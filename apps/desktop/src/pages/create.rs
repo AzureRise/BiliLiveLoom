@@ -10,6 +10,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
     let presets = app.snapshot.presets.clone();
     let accounts = app.snapshot.accounts.accounts.clone();
     let has_biliup = app.snapshot.tools.available("biliup");
+    let upload_paused = app.snapshot.settings.execution.upload_paused;
     app.create.upload_account =
         widgets::account_choice_id(&accounts, &app.create.upload_account);
     if app.create.auto_upload && app.create.upload_account.trim().is_empty() {
@@ -19,7 +20,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
             .map(|account| account.id.clone())
             .unwrap_or_default();
     }
-    let upload_account_ok = !app.create.auto_upload
+    let upload_account_ok = upload_paused || !app.create.auto_upload
         || accounts.iter().any(|account| {
             account.id == app.create.upload_account && account.is_usable()
         });
@@ -110,9 +111,13 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                                 if ui.switch(&mut hot, "高能进度条").changed() {
                                     app.create.burn_hot_progress = hot;
                                 }
-                                let mut auto = app.create.auto_upload;
-                                if ui.switch(&mut auto, "完成后自动上传").changed() {
-                                    app.create.auto_upload = auto;
+                                if upload_paused {
+                                    widgets::hint(ui, "完成后自动上传：当前阶段已暂停执行");
+                                } else {
+                                    let mut auto = app.create.auto_upload;
+                                    if ui.switch(&mut auto, "完成后自动上传").changed() {
+                                        app.create.auto_upload = auto;
+                                    }
                                 }
                             });
                             if app.create.burn_hot_progress {
@@ -311,13 +316,21 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                     if app.create.trim_enabled {
                         widgets::summary_row(ui, "范围", format!("{:.2}s 起 · {:.2}s 长", app.create.trim_start, app.create.trim_duration));
                     }
-                    if app.create.auto_upload {
+                    if app.create.auto_upload && !upload_paused {
                         widgets::summary_row(ui, "自动上传", format!("tid {} · {}", app.create.upload_tid, if app.create.upload_account.trim().is_empty() { "默认账号" } else { app.create.upload_account.trim() }));
                         if !upload_account_ok {
                             ui.alert("请先在账户页登录可用的 B 站账号，并在“上传设置”中选择自动上传账户。").title("需要可用账户").warning();
                         }
                     }
-                    let validation = app.create.validate_for_submit();
+                    let validation = if upload_paused {
+                        let previous_auto_upload = app.create.auto_upload;
+                        app.create.auto_upload = false;
+                        let result = app.create.validate_for_submit();
+                        app.create.auto_upload = previous_auto_upload;
+                        result
+                    } else {
+                        app.create.validate_for_submit()
+                    };
                     widgets::validation_message(ui, &validation.as_ref().map(|_| ()).map_err(|e| e.clone()));
                     if ui.button("启动！").icon(IconName::Play).primary().w_fill().disabled(validation.is_err() || !upload_account_ok).clicked() {
                         do_submit = true;
@@ -364,7 +377,8 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
         app.render_create_preview();
     }
     if do_submit {
-        if app.create.auto_upload
+        if !upload_paused
+            && app.create.auto_upload
             && !app.create.upload_account.trim().is_empty()
             && !app.snapshot.accounts.accounts.iter().any(|account| {
                 account.id == app.create.upload_account.trim() && account.is_usable()
@@ -375,8 +389,17 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                 "请到账户页登录可用的 B 站账号，并在工作台重新选择上传账户",
                 ToastTone::Warning,
             );
-        } else if let Ok((burn, upload)) = app.create.validate_for_submit() {
-            let follow = upload.map(TaskSpec::Upload);
+        } else {
+            // While uploads are paused, validate and submit only the burn step;
+            // keep the form's saved auto-upload preference untouched.
+            let previous_auto_upload = app.create.auto_upload;
+            if upload_paused {
+                app.create.auto_upload = false;
+            }
+            let validation = app.create.validate_for_submit();
+            app.create.auto_upload = previous_auto_upload;
+            if let Ok((burn, upload)) = validation {
+            let follow = if upload_paused { None } else { upload.map(TaskSpec::Upload) };
             match app.backend.add_task_with_follow_up(TaskSpec::Burn(burn), follow) {
                 Ok(task) => {
                     let detail = if app.backend.queue_paused() {
@@ -389,6 +412,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                     app.create.sync_output(&app.backend);
                 }
                 Err(err) => app.async_rt.toast("无法加入压制队列", err, ToastTone::Danger),
+            }
             }
         }
     }

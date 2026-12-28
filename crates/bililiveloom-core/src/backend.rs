@@ -306,6 +306,26 @@ fn managed_engine_label(engine: RecorderEngine) -> &'static str {
     }
 }
 
+/// Execution gate for queued work. Saved tasks stay in the ledger; gated
+/// tasks are skipped with an explanatory stage instead of being deleted.
+fn task_execution_blocked(gates: &ExecutionGates, task: &TaskSnapshot) -> Option<&'static str> {
+    if gates.upload_paused && matches!(&task.spec, TaskSpec::Upload(_)) {
+        return Some("B 站投稿上传已暂停");
+    }
+    // Subscription tasks are marked automated and get a durable source label.
+    // They have their own gate: an operator may re-enable generic automation
+    // while subscription auto-processing is still intentionally paused.
+    if gates.subscription_auto_paused
+        && task.origin.as_deref().is_some_and(|origin| origin.starts_with("订阅"))
+    {
+        return Some("稿件订阅自动处理已暂停");
+    }
+    if gates.automation_paused && task.automated {
+        return Some("自动化动作执行已暂停");
+    }
+    None
+}
+
 /// Stable prefix for room ids exposed by the supervisor's cached roster.
 fn managed_engine_prefix(engine: RecorderEngine) -> &'static str {
     match engine {
@@ -976,6 +996,7 @@ impl Backend {
             }
         }
         let previous = lock(&self.inner.settings).clone();
+        let execution_changed = next.execution != previous.execution;
         let auto_engine = self.inner.auto_engine.load(Ordering::SeqCst);
         let engine_restart_needed = next.recorder_engine != previous.recorder_engine
             || next.records_dir.trim() != previous.records_dir.trim()
@@ -1068,6 +1089,11 @@ impl Backend {
             });
         }
         self.inner.bump();
+        if execution_changed {
+            // A gate may have been lifted through settings import/edit; let
+            // any previously held tasks resume without waiting for another event.
+            self.inner.schedule();
+        }
         Ok(())
     }
 
@@ -4454,6 +4480,18 @@ impl Backend {
             .find(|s| s.id == id)
             .cloned()
             .ok_or_else(|| "订阅不存在".to_string())?;
+        let gates = lock(&self.inner.settings).execution.clone();
+        if gates.automation_paused || gates.subscription_auto_paused {
+            return Ok(SubscriptionCheck {
+                subscription_id: id.to_string(),
+                name: initial.name,
+                baseline: false,
+                listed: 0,
+                new_ids: Vec::new(),
+                queued_task_ids: Vec::new(),
+                error: Some("当前重构阶段已暂停订阅自动处理与自动化动作；订阅与基线数据保留。".into()),
+            });
+        }
         let account_bound = !(initial.account_id == ANONYMOUS_ACCOUNT_ID
             && initial.account.trim().is_empty());
         if account_bound {
@@ -4585,7 +4623,8 @@ impl Backend {
                             subtitle_lang: String::new(),
                             pages: String::new(),
                         });
-                        match self.inner.add_task_spec(spec, true) {
+                        let origin = format!("订阅 · {}", current.name);
+                        match self.inner.add_task_spec_with_origin(spec, true, Some(origin)) {
                             Ok(task) => {
                                 queued_task_ids.push(task.id);
                                 queued_bvids.push(item.bvid.clone());
@@ -4659,7 +4698,16 @@ impl Backend {
         // apply path holds `subscriptions` and enqueues tasks, whose scheduler
         // locks `settings`. Both locks must always be acquired in one order or
         // a concurrent single-check + check-all could deadlock the app.
-        let minutes = lock(&self.inner.settings).subscription_check_minutes;
+        let (minutes, check_paused) = {
+            let settings = lock(&self.inner.settings);
+            (
+                settings.subscription_check_minutes,
+                settings.execution.subscription_auto_paused || settings.execution.automation_paused,
+            )
+        };
+        if check_paused {
+            return Vec::new();
+        }
         let subs: Vec<Subscription> = {
             let store = lock(&self.inner.subscriptions);
             store.subscriptions.iter().filter(|s| s.enabled).cloned().collect()
@@ -5066,15 +5114,51 @@ impl Inner {
     // ----- task queue -----
 
     pub(crate) fn add_task_spec(self: &Arc<Self>, spec: TaskSpec, automated: bool) -> Result<TaskSnapshot, String> {
-        self.add_task_spec_with_follow_up(spec, automated, None)
+        self.add_task_spec_with_origin(spec, automated, None)
+    }
+
+    /// Add a task whose source must survive scheduling (used for subscription
+    /// tasks so the subscription gate can be enforced independently of the
+    /// generic automation gate).
+    pub(crate) fn add_task_spec_with_origin(
+        self: &Arc<Self>,
+        spec: TaskSpec,
+        automated: bool,
+        origin: Option<String>,
+    ) -> Result<TaskSnapshot, String> {
+        self.add_task_spec_with_follow_up_origin(spec, automated, None, origin)
     }
 
     pub(crate) fn add_task_spec_with_follow_up(
         self: &Arc<Self>,
+        spec: TaskSpec,
+        automated: bool,
+        follow_up: Option<TaskSpec>,
+    ) -> Result<TaskSnapshot, String> {
+        self.add_task_spec_with_follow_up_origin(spec, automated, follow_up, None)
+    }
+
+    fn add_task_spec_with_follow_up_origin(
+        self: &Arc<Self>,
         mut spec: TaskSpec,
         automated: bool,
         mut follow_up: Option<TaskSpec>,
+        origin: Option<String>,
     ) -> Result<TaskSnapshot, String> {
+        let gates = lock(&self.settings).execution.clone();
+        let mut skipped_paused_upload_follow_up = false;
+        if gates.upload_paused && matches!(&spec, TaskSpec::Upload(_)) {
+            return Err("当前重构阶段已暂停 B 站投稿上传，任务未加入队列；已保存的模板与队列仍保留。".into());
+        }
+        if gates.upload_paused && follow_up.as_ref().is_some_and(|next| matches!(next, TaskSpec::Upload(_))) {
+            // Keep the primary task workable; the paused upload step is simply
+            // not attached. The UI also disables "auto upload" while paused.
+            follow_up = None;
+            skipped_paused_upload_follow_up = true;
+        }
+        if gates.automation_paused && automated {
+            return Err("当前重构阶段已暂停自动化动作执行，任务未加入队列；规则与历史仍保留。".into());
+        }
         self.normalize_task_account(&mut spec)?;
         validate_spec(&spec)?;
         validate_io_targets(&spec)?;
@@ -5084,7 +5168,11 @@ impl Inner {
             validate_io_targets(next)?;
         }
         let mut snapshot = TaskSnapshot::new(spec, automated);
+        snapshot.origin = origin;
         snapshot.follow_up = follow_up.map(Box::new);
+        if skipped_paused_upload_follow_up {
+            snapshot.logs.push("[后续任务] B 站投稿上传当前已暂停，自动上传步骤未附加。".into());
+        }
         {
             let mut state = lock(&self.tasks);
             // Keep history bounded: drop the oldest terminal tasks when over the cap.
@@ -5110,23 +5198,49 @@ impl Inner {
                 break;
             }
             let max = lock(&self.settings).max_concurrent.clamp(1, 16);
+            let gates = lock(&self.settings).execution.clone();
+            let mut blocked_stage_changed = false;
             let chosen = {
                 let mut state = lock(&self.tasks);
                 if lock(&self.running).len() >= max {
                     None
-                } else if let Some(idx) = state.tasks.iter().position(|t| t.status == TaskStatus::Queued) {
-                    let task = &mut state.tasks[idx];
-                    task.status = TaskStatus::Running;
-                    task.started_at = Some(now());
-                    task.stage = "准备中".into();
-                    task.progress = 0.0;
-                    let picked = (task.id.clone(), task.spec.clone());
-                    self.persist_tasks(&state.tasks);
-                    Some(picked)
                 } else {
-                    None
+                    let mut picked_index = None;
+                    let mut stage_changed = false;
+                    for (index, task) in state.tasks.iter_mut().enumerate() {
+                        if task.status != TaskStatus::Queued {
+                            continue;
+                        }
+                        if let Some(reason) = task_execution_blocked(&gates, task) {
+                            let label = format!("{reason}，等待恢复或用户处理");
+                            if task.stage != label {
+                                task.stage = label;
+                                stage_changed = true;
+                            }
+                            continue;
+                        }
+                        picked_index = Some(index);
+                        break;
+                    }
+                    if stage_changed {
+                        self.persist_tasks(&state.tasks);
+                        blocked_stage_changed = true;
+                    }
+                    picked_index.map(|idx| {
+                        let task = &mut state.tasks[idx];
+                        task.status = TaskStatus::Running;
+                        task.started_at = Some(now());
+                        task.stage = "准备中".into();
+                        task.progress = 0.0;
+                        let picked = (task.id.clone(), task.spec.clone());
+                        self.persist_tasks(&state.tasks);
+                        picked
+                    })
                 }
             };
+            if blocked_stage_changed {
+                self.bump();
+            }
             let Some((id, spec)) = chosen else { break };
             let token = CancelToken::new();
             lock(&self.running).insert(id.clone(), token.clone());
@@ -5225,17 +5339,17 @@ impl Inner {
     }
 
     fn retry_task(self: &Arc<Self>, id: &str) -> Result<TaskSnapshot, String> {
-        let (spec, automated, follow_up) = {
+        let (spec, automated, follow_up, origin) = {
             let state = lock(&self.tasks);
             let task = state.tasks.iter().find(|t| t.id == id).ok_or_else(|| "任务不存在".to_string())?;
             if !task.status.is_terminal() {
                 return Err("只能重新运行已结束的任务".into());
             }
-            (task.spec.clone(), task.automated, task.follow_up.as_deref().cloned())
+            (task.spec.clone(), task.automated, task.follow_up.as_deref().cloned(), task.origin.clone())
         };
         // Retrying a task keeps its "on success" follow-up; otherwise a failed
         // burn-in with auto-upload would silently lose its upload step.
-        self.add_task_spec_with_follow_up(spec, automated, follow_up)
+        self.add_task_spec_with_follow_up_origin(spec, automated, follow_up, origin)
     }
 
     fn remove_task(&self, id: &str) -> Result<(), String> {
@@ -5437,6 +5551,11 @@ impl Inner {
     }
 
     fn run_rules_for_event(self: &Arc<Self>, event: &WebhookEvent) {
+        if lock(&self.settings).execution.automation_paused {
+            // Events stay recorded and WebHooks stay connected; only rule
+            // actions/notifications are paused in this stage.
+            return;
+        }
         let rules = lock(&self.automation).rules.clone();
         if rules.is_empty() {
             return;
@@ -5633,7 +5752,15 @@ fn finish_task(inner: &Arc<Inner>, id: &str, result: TaskRunResult, _token: &Can
             task.logs.drain(0..20);
         }
         task.logs.push(final_line);
-        let info = (task.title.clone(), result.status, result.error.clone(), result.notify, task.spec.kind(), task.follow_up.clone());
+        let info = (
+            task.title.clone(),
+            result.status,
+            result.error.clone(),
+            result.notify,
+            task.spec.kind(),
+            task.follow_up.clone(),
+            task.automated,
+        );
         inner.persist_tasks(&state.tasks);
         info
     };
@@ -5641,7 +5768,7 @@ fn finish_task(inner: &Arc<Inner>, id: &str, result: TaskRunResult, _token: &Can
     inner.bump();
 
     if finished.3 {
-        let (title, status, error, _, kind, _) = &finished;
+        let (title, status, error, _, kind, _, _) = &finished;
         let settings = lock(&inner.settings).clone();
         let result_selected = match status {
             TaskStatus::Succeeded => settings.notify_task_success,
@@ -5688,7 +5815,10 @@ fn finish_task(inner: &Arc<Inner>, id: &str, result: TaskRunResult, _token: &Can
     }
     if finished.1 == TaskStatus::Succeeded {
         if let Some(next) = finished.5.clone() {
-            match inner.add_task_spec(*next, true) {
+            // The follow-up inherits whether its parent was automation-created;
+            // manual burn→upload chains must not be refused merely because
+            // generic automation actions are paused (upload has its own gate).
+            match inner.add_task_spec(*next, finished.6) {
                 Ok(task) => {
                     inner.log_task(id, &format!("[后续任务] 已自动创建：{}", task.title));
                     let state = lock(&inner.tasks);
@@ -5751,6 +5881,13 @@ mod tests {
         // Disable auto webhook so tests never bind a shared default port unless asked.
         let mut s = lock(&b.inner.settings).clone();
         s.auto_start_webhook = false;
+        // Existing tests exercise the upload/automation/subscription paths;
+        // explicit gate tests opt back into the paused defaults.
+        s.execution = crate::models::ExecutionGates {
+            upload_paused: false,
+            automation_paused: false,
+            subscription_auto_paused: false,
+        };
         b.save_settings(s).unwrap();
         // save_settings may keep server running if it was auto-started; stop it.
         b.stop_webhook();
@@ -7328,7 +7465,7 @@ mod tests {
             if tasks.len() == 2 && tasks.iter().all(|t| t.status.is_terminal()) {
                 assert_eq!(tasks[0].status, TaskStatus::Succeeded, "first: {:?}", tasks[0].error);
                 assert_eq!(tasks[1].status, TaskStatus::Succeeded, "follow-up: {:?}", tasks[1].error);
-                assert!(tasks[1].automated, "follow-up should be marked automated");
+                assert!(!tasks[1].automated, "a manual task's follow-up keeps the manual source");
                 assert_eq!(tasks[1].spec.kind(), TaskKind::Sync);
                 assert!(tasks[0].follow_up.is_some());
                 assert!(png.is_file());
@@ -7627,6 +7764,130 @@ mod tests {
             thread::sleep(Duration::from_millis(30));
         }
         receiver.join().unwrap();
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn execution_gates_block_upload_and_automation_sources_but_not_manual_tasks() {
+        let paused = ExecutionGates::default();
+        let repair = TaskSpec::Repair(RepairSpec {
+            input: "a.flv".into(),
+            output: "b.flv".into(),
+            prefer_bililive: false,
+            overwrite: false,
+        });
+        let manual = TaskSnapshot::new(repair.clone(), false);
+        assert_eq!(task_execution_blocked(&paused, &manual), None);
+
+        let mut subscription = TaskSnapshot::new(repair.clone(), true);
+        subscription.origin = Some("订阅 · 测试".into());
+        let mut subscription_only = paused.clone();
+        subscription_only.automation_paused = false;
+        assert_eq!(
+            task_execution_blocked(&subscription_only, &subscription),
+            Some("稿件订阅自动处理已暂停")
+        );
+        let mut automation_task = TaskSnapshot::new(repair, true);
+        automation_task.origin = Some("自动化规则".into());
+        assert_eq!(
+            task_execution_blocked(&paused, &automation_task),
+            Some("自动化动作执行已暂停")
+        );
+        let upload = TaskSnapshot::new(upload_for("test-main", "main"), false);
+        assert_eq!(
+            task_execution_blocked(&paused, &upload),
+            Some("B 站投稿上传已暂停")
+        );
+    }
+
+    #[test]
+    fn execution_gates_default_to_paused_and_keep_old_work_but_do_not_run_it() {
+        let dir = std::env::temp_dir().join(format!("blt-execution-gates-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let b = Backend::open(&dir).unwrap();
+        let snap = b.snapshot();
+        assert!(snap.settings.execution.upload_paused, "upload must default to paused");
+        assert!(snap.settings.execution.automation_paused, "automation must default to paused");
+        assert!(snap.settings.execution.subscription_auto_paused, "subscription auto must default to paused");
+
+        // New uploads are rejected with an explicit reason.
+        let err = b.add_task(upload_for("test-main", "main")).unwrap_err();
+        assert!(err.contains("暂停"), "{err}");
+
+        // A queued upload left by an older version stays in the ledger but is
+        // not picked by the scheduler.
+        let queued = TaskSnapshot::new(upload_for("test-main", "main"), false);
+        {
+            let mut state = lock(&b.inner.tasks);
+            state.tasks.push(queued.clone());
+            b.inner.persist_tasks(&state.tasks);
+        }
+        b.inner.schedule();
+        let snap = b.snapshot();
+        let task = snap.tasks.iter().find(|task| task.id == queued.id).unwrap();
+        assert_eq!(task.status, TaskStatus::Queued);
+        assert!(task.stage.contains("暂停"), "stage should explain why the old task is waiting: {}", task.stage);
+
+        // Automation rules still validate/store, and WebHook events are still
+        // accepted, but no action or notification runs while paused.
+        let rule = AutomationRule {
+            id: String::new(),
+            name: "暂停期规则".into(),
+            enabled: true,
+            event_type: "FileClosed".into(),
+            room_id: None,
+            title_contains: String::new(),
+            created_at: now(),
+            action: RuleAction::Notify {
+                title_template: "暂停期规则通知".into(),
+                body_template: "{title}".into(),
+            },
+        };
+        b.save_rule(rule).unwrap();
+        let ingest = b.inner.ingest_webhook(
+            "/webhook/biloliverecorder",
+            json!({
+                "version": 3, "id": "evt-paused-rule-1", "type": "recording.output.closed",
+                "occurredAt": "2026-12-26T12:00:00Z",
+                "room": {"number": 5440, "name": "主播", "title": "标题"},
+                "data": {"RelativePath": "5440/a.flv"}
+            }),
+        );
+        assert!(ingest.is_ok(), "WebHook ingestion must stay available: {ingest:?}");
+        let snap = b.snapshot();
+        assert!(snap.live.events.iter().any(|event| event.id == "evt-paused-rule-1"), "events must still be recorded while automation is paused");
+        assert!(snap.automation.runs.is_empty());
+        assert!(snap.automation.processed.is_empty());
+        assert!(!snap.inbox.items.iter().any(|item| item.title == "暂停期规则通知"));
+
+        // Subscription checks (automatic or manual variants through the due
+        // checker) do not queue downloads while the gate is on.
+        {
+            let mut store = lock(&b.inner.subscriptions);
+            store.subscriptions.push(Subscription {
+                id: "paused-sub".into(),
+                name: "暂停期订阅".into(),
+                url: "https://space.bilibili.com/1/lists/2?type=series".into(),
+                kind: "series".into(),
+                mid: 1,
+                sub_id: 2,
+                quality: "best".into(),
+                account: String::new(),
+                account_id: ANONYMOUS_ACCOUNT_ID.into(),
+                download_dir: dir.to_string_lossy().into_owned(),
+                enabled: true,
+                baseline_done: true,
+                seen: vec!["BV1".into()],
+                last_checked: None,
+                last_error: None,
+                last_found: 0,
+                created_at: now(),
+            });
+        }
+        assert!(b.check_due_subscriptions(false).is_empty());
+        assert!(b.check_due_subscriptions(true).is_empty());
+
         b.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }

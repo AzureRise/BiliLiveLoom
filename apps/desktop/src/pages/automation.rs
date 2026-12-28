@@ -49,6 +49,11 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
             }
         });
         ui.tabs(&mut app.automation.tab, &AutomationTab::ALL);
+        if app.snapshot.settings.execution.automation_paused {
+            ui.alert("自动化动作与规则通知在当前重构阶段暂停执行；已保存的规则、模板与历史记录保留，WebHook 接收与事件记录仍正常。")
+                .title("自动化执行暂不可用")
+                .warning();
+        }
 
         match app.automation.tab {
             AutomationTab::Rules => {

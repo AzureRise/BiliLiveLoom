@@ -456,8 +456,18 @@ impl DesktopApp {
             }
             (key, Payload::Subscription(sub)) if key == "publish.sub.add" => {
                 self.publish.sub_url.clear();
-                self.toast("订阅已添加", "正在读取合集，建立已有视频的基线…", ToastTone::Success);
-                self.check_subscription(&sub.id);
+                let paused = self.snapshot.settings.execution.automation_paused
+                    || self.snapshot.settings.execution.subscription_auto_paused;
+                if paused {
+                    self.toast(
+                        "订阅已添加",
+                        "订阅检查与自动处理当前已暂停；订阅设置已保存，恢复功能后可建立基线。",
+                        ToastTone::Success,
+                    );
+                } else {
+                    self.toast("订阅已添加", "正在读取合集，建立已有视频的基线…", ToastTone::Success);
+                    self.check_subscription(&sub.id);
+                }
             }
             (key, Payload::SubscriptionCheck(check)) => {
                 let manual = key != "publish.sub.auto";
@@ -959,6 +969,10 @@ impl DesktopApp {
     }
 
     pub fn submit_upload(&mut self) {
+        if self.snapshot.settings.execution.upload_paused {
+            self.toast("上传暂不可用", "B 站投稿上传在当前重构阶段暂停执行；模板与队列数据保留。", ToastTone::Warning);
+            return;
+        }
         let spec = self.publish.upload_spec();
         let append_mode = spec.append_only || !spec.append_to.trim().is_empty();
         if let Err(err) = validate_spec(&TaskSpec::Upload(spec.clone())) {

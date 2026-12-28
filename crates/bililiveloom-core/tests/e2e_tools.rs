@@ -33,6 +33,13 @@ fn test_backend(name: &str) -> (Backend, PathBuf) {
     let root = temp_root(name);
     let mut settings = Settings::for_dir(&root);
     settings.auto_start_webhook = false;
+    // These E2E probes exercise upload-subscription/automation plumbing that
+    // is intentionally paused in the product; opt in explicitly for the test.
+    settings.execution = bililiveloom_core::models::ExecutionGates {
+        upload_paused: false,
+        automation_paused: false,
+        subscription_auto_paused: false,
+    };
     settings.max_concurrent = 1;
     settings.webhook_port = free_port();
     settings.recorder_api_port = free_port();

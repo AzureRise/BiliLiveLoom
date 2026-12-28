@@ -326,6 +326,11 @@ pub struct Settings {
     /// DingTalk, Bark, generic webhook). Empty means only the legacy
     /// `notify_webhook_url` (if any) is used.
     pub notification_channels: Vec<NotificationChannel>,
+    /// Temporary execution switches for the reconstruction stage. Missing
+    /// fields default to paused so upgraded installations never start old
+    /// uploads or automation actions by surprise.
+    #[serde(default)]
+    pub execution: ExecutionGates,
     pub default_danmaku: DanmakuOptions,
     pub default_encode: EncodeOptions,
     pub default_upload: UploadDefaults,
@@ -339,6 +344,26 @@ pub struct UploadDefaults {
     pub source: String,
     pub tags: String,
     pub submit: String,
+}
+
+/// Feature-level execution gates. Saved templates, rules and queued tasks are
+/// preserved while paused; only execution is blocked.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ExecutionGates {
+    pub upload_paused: bool,
+    pub automation_paused: bool,
+    pub subscription_auto_paused: bool,
+}
+
+impl Default for ExecutionGates {
+    fn default() -> Self {
+        Self {
+            upload_paused: true,
+            automation_paused: true,
+            subscription_auto_paused: true,
+        }
+    }
 }
 
 impl Default for UploadDefaults {
@@ -499,6 +524,7 @@ impl Default for Settings {
             notify_subscription_new: false,
             notify_task_kinds: TaskKind::ALL.to_vec(),
             notification_channels: Vec::new(),
+            execution: ExecutionGates::default(),
             default_danmaku: DanmakuOptions::default(),
             default_encode: EncodeOptions::default(),
             default_upload: UploadDefaults::default(),
@@ -1885,6 +1911,31 @@ mod account_reference_compat_tests {
         .unwrap();
         assert_eq!(subscription.account, "main");
         assert!(subscription.account_id.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod execution_gate_tests {
+    use super::*;
+
+    #[test]
+    fn settings_without_execution_block_default_to_paused() {
+        let mut value = serde_json::to_value(Settings::default()).unwrap();
+        value.as_object_mut().unwrap().remove("execution");
+        let parsed: Settings = serde_json::from_value(value).unwrap();
+        assert!(parsed.execution.upload_paused);
+        assert!(parsed.execution.automation_paused);
+        assert!(parsed.execution.subscription_auto_paused);
+    }
+
+    #[test]
+    fn partial_execution_block_keeps_missing_flags_paused() {
+        let mut value = serde_json::to_value(Settings::default()).unwrap();
+        value["execution"] = serde_json::json!({ "upload_paused": false });
+        let parsed: Settings = serde_json::from_value(value).unwrap();
+        assert!(!parsed.execution.upload_paused);
+        assert!(parsed.execution.automation_paused);
+        assert!(parsed.execution.subscription_auto_paused);
     }
 }
 

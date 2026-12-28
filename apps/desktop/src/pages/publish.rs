@@ -76,6 +76,7 @@ fn upload_tab(
     do_upload: &mut bool,
 ) {
     let preflight_pending = app.async_rt.is_pending("publish.preflight");
+    let upload_paused = app.snapshot.settings.execution.upload_paused;
     let mut info_changed = false;
     let accounts = app.snapshot.accounts.accounts.clone();
     app.publish.upload_account =
@@ -93,6 +94,12 @@ fn upload_tab(
         .find(|account| account.id == app.publish.upload_account)
         .cloned();
     let account_ok = selected_account.as_ref().is_some_and(|account| account.is_usable());
+
+    if upload_paused {
+        ui.alert("B 站投稿上传在当前重构阶段暂停执行。已保存的模板、设置与队列保留，恢复功能后可继续使用。")
+            .title("上传暂不可用")
+            .warning();
+    }
 
     ui.row().w_fill().gap(16).items_start().children(|ui| {
         ui.column().w_fill().gap(16).children(|ui| {
@@ -374,10 +381,10 @@ fn upload_tab(
                 }
                 let spec_ok = validation.is_ok() && issues.is_empty();
                 ui.row().w_fill().gap(8).children(|ui| {
-                    if ui.button(if preflight_pending { "预检中…" } else { "只读预检" }).icon(IconName::ShieldCheck).outline().w_fill().disabled(preflight_pending || !spec_ok || !account_ok).clicked() {
+                    if ui.button(if preflight_pending { "预检中…" } else { "只读预检" }).icon(IconName::ShieldCheck).outline().w_fill().disabled(preflight_pending || !spec_ok || !account_ok || upload_paused).clicked() {
                         *do_preflight = true;
                     }
-                    if ui.button(if append_mode { "追加分 P" } else { "开始上传" }).icon(IconName::Upload).primary().w_fill().disabled(!spec_ok || preflight_pending || !account_ok).clicked() {
+                    if ui.button(if append_mode { "追加分 P" } else { "开始上传" }).icon(IconName::Upload).primary().w_fill().disabled(!spec_ok || preflight_pending || !account_ok || upload_paused).clicked() {
                         if append_mode {
                             // Appending modifies an existing online submission; get explicit confirmation with target/files/submit first.
                             app.confirm_append_upload = Some(spec.append_to.clone());
@@ -595,6 +602,8 @@ fn subscribe_tab(
     let any_checking = all_pending
         || app.async_rt.is_pending("publish.sub.auto")
         || app.async_rt.is_pending_prefix("publish.sub.check.");
+    let checks_paused = app.snapshot.settings.execution.automation_paused
+        || app.snapshot.settings.execution.subscription_auto_paused;
     let mut save_interval = false;
     let subs = app.snapshot.subscriptions.clone();
     let accounts = app.snapshot.accounts.accounts.clone();
@@ -608,6 +617,11 @@ fn subscribe_tab(
         || accounts.iter().any(|account| {
             account.id == app.publish.sub_account && account.is_usable()
         });
+    if checks_paused {
+        ui.alert("订阅的检查、基线建立、新投稿下载与自动处理在当前重构阶段均暂停执行；订阅设置与已有基线保留，WebHook、录制与手动稿件下载不受影响。")
+            .title("订阅处理已暂停")
+            .warning();
+    }
     widgets::card(ui, |ui| {
         widgets::section_header(ui, "B 站合集与系列订阅", "");
         ui.field("合集或系列链接").children(|ui| {
@@ -669,16 +683,30 @@ fn subscribe_tab(
 
     if subs.is_empty() {
         widgets::card(ui, |ui| {
-            widgets::empty_block(ui, IconName::Inbox, "还没有订阅", "粘贴一个 B 站合集或系列链接。添加后会自动建立基线；之后有新投稿时，下载任务会出现在任务队列。", None);
+            widgets::empty_block(
+                ui,
+                IconName::Inbox,
+                "还没有订阅",
+                if checks_paused {
+                    "粘贴一个 B 站合集或系列链接即可保存订阅。当前阶段订阅检查与自动处理暂停，恢复功能后才会建立基线与下载新投稿。"
+                } else {
+                    "粘贴一个 B 站合集或系列链接。添加后会自动建立基线；之后有新投稿时，下载任务会出现在任务队列。"
+                },
+                None,
+            );
         });
         return;
     }
 
     ui.row().w_fill().gap(8).items_center().children(|ui| {
         let enabled = subs.iter().filter(|s| s.enabled).count();
-        ui.text(format!("{} 个订阅 · {enabled} 个启用 · 暂停的订阅只可手工检查", subs.len())).text_sm().muted();
+        ui.text(format!(
+            "{} 个订阅 · {enabled} 个启用{}",
+            subs.len(),
+            if checks_paused { " · 检查与自动处理已暂停" } else { "" }
+        )).text_sm().muted();
         ui.spacer();
-        if ui.button(if any_checking { "检查中…" } else { "立即检查全部启用订阅" }).icon(IconName::Refresh).outline().small().disabled(any_checking).clicked() {
+        if ui.button(if any_checking { "检查中…" } else { "立即检查全部启用订阅" }).icon(IconName::Refresh).outline().small().disabled(any_checking || checks_paused).clicked() {
             *do_check_all = true;
         }
     });
@@ -737,7 +765,7 @@ fn subscribe_tab(
                         }
                     }
                 }
-                if ui.button(if checking { "检查中…" } else { "立即检查" }).icon(IconName::Refresh).outline().small().disabled(checking).aria_label(format!("立即检查订阅：{}", sub.name)).clicked() {
+                if ui.button(if checking { "检查中…" } else { "立即检查" }).icon(IconName::Refresh).outline().small().disabled(checking || checks_paused).aria_label(format!("立即检查订阅：{}", sub.name)).clicked() {
                     *do_check_one = Some(sub.id.clone());
                 }
                 if ui.button("移除订阅").icon(IconName::Trash).ghost().small().aria_label(format!("移除订阅：{}", sub.name)).clicked() {
