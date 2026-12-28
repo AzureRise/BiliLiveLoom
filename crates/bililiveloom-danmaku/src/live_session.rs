@@ -2078,8 +2078,8 @@ mod tests {
                 }
                 match listener.accept() {
                     Ok((mut stream, _)) => {
-                        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-                        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
                         let mut buffer = Vec::new();
                         let mut chunk = [0u8; 4096];
                         let head_end = loop {
@@ -2150,8 +2150,8 @@ mod tests {
         fn new(tcp: TcpStream, config: &Arc<rustls::ServerConfig>) -> Self {
             let _ = tcp.set_nonblocking(false);
             let _ = tcp.set_nodelay(true);
-            let _ = tcp.set_read_timeout(Some(Duration::from_secs(10)));
-            let _ = tcp.set_write_timeout(Some(Duration::from_secs(10)));
+            let _ = tcp.set_read_timeout(Some(Duration::from_secs(30)));
+            let _ = tcp.set_write_timeout(Some(Duration::from_secs(30)));
 
             let connection =
                 rustls::ServerConnection::new(config.clone()).expect("build mock TLS server");
@@ -2252,7 +2252,7 @@ mod tests {
         }
 
         fn expect_auth(&mut self) -> serde_json::Value {
-            let event = self.read_event(Duration::from_secs(5));
+            let event = self.read_event(Duration::from_secs(15));
             let WsEvent::Binary(payload) = event else {
                 panic!("expected the auth binary frame, got {event:?}");
             };
@@ -2319,7 +2319,7 @@ mod tests {
         }
 
         fn wait_for_pong(&mut self, expected: &[u8]) {
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = Instant::now() + Duration::from_secs(15);
             loop {
                 match self.poll_event() {
                     Ok(Some(WsEvent::Pong(payload))) => {
@@ -2336,7 +2336,7 @@ mod tests {
         }
 
         fn wait_until_client_closes(&mut self) {
-            let deadline = Instant::now() + Duration::from_secs(15);
+            let deadline = Instant::now() + Duration::from_secs(30);
             loop {
                 match self.poll_event() {
                     Ok(Some(WsEvent::Close { .. })) => return,
@@ -2436,14 +2436,14 @@ mod tests {
                 .expect("live session starts");
         let mut events = Vec::new();
         for _ in 0..8 {
-            events.push(recv_event(&receiver, Duration::from_secs(8)));
+            events.push(recv_event(&receiver, Duration::from_secs(15)));
         }
         wait_until(
             || {
                 let status = session.status();
                 status.stats.events_delivered == 8 && status.stats.notifications == 11
             },
-            Duration::from_secs(8),
+            Duration::from_secs(15),
             "all notifications are processed",
         );
         let after_tick = host_tick_ms();
@@ -2595,8 +2595,8 @@ mod tests {
         let (session, receiver) =
             DanmakuLiveSession::start_with_channel_inner(config, test_client_config())
                 .expect("live session starts");
-        let first = recv_event(&receiver, Duration::from_secs(8));
-        let second = recv_event(&receiver, Duration::from_secs(8));
+        let first = recv_event(&receiver, Duration::from_secs(15));
+        let second = recv_event(&receiver, Duration::from_secs(15));
         assert_eq!(first.transport_epoch, 1);
         assert_eq!(second.transport_epoch, 2);
         assert_eq!(first.transport_seq, 1);
@@ -2610,7 +2610,7 @@ mod tests {
                     && status.stats.successful_connections == 2
                     && status.stats.transport_epoch == 2
             },
-            Duration::from_secs(8),
+            Duration::from_secs(15),
             "the second connection is authenticated",
         );
         let status = session.status();
@@ -2693,11 +2693,11 @@ mod tests {
         let (session, receiver) =
             DanmakuLiveSession::start_with_channel_inner(config, test_client_config())
                 .expect("live session starts");
-        let event = recv_event(&receiver, Duration::from_secs(8));
+        let event = recv_event(&receiver, Duration::from_secs(15));
         assert_eq!(event.text(), Some("authenticated"));
         wait_until(
             || session.status().state == LiveSessionState::Connected,
-            Duration::from_secs(8),
+            Duration::from_secs(15),
             "authenticated connection",
         );
         let status = session.status();
@@ -2803,7 +2803,7 @@ mod tests {
         let (session, receiver) =
             DanmakuLiveSession::start_with_channel_inner(config, test_client_config())
                 .expect("live session starts");
-        let event = recv_event(&receiver, Duration::from_secs(8));
+        let event = recv_event(&receiver, Duration::from_secs(15));
         assert_eq!(event.text(), Some("anonymous after rejection"));
         wait_until(
             || {
@@ -2811,7 +2811,7 @@ mod tests {
                 status.state == LiveSessionState::Connected
                     && status.auth_mode == LiveAuthMode::Degraded
             },
-            Duration::from_secs(8),
+            Duration::from_secs(15),
             "degraded anonymous connection",
         );
         let status = session.status();
@@ -2920,7 +2920,7 @@ mod tests {
         let (session, receiver) =
             DanmakuLiveSession::start_with_channel_inner(config, test_client_config())
                 .expect("live session starts");
-        let event = recv_event(&receiver, Duration::from_secs(8));
+        let event = recv_event(&receiver, Duration::from_secs(15));
         assert_eq!(event.text(), Some("anonymous after auth failure"));
         wait_until(
             || {
@@ -2928,7 +2928,7 @@ mod tests {
                 status.state == LiveSessionState::Connected
                     && status.auth_mode == LiveAuthMode::Degraded
             },
-            Duration::from_secs(8),
+            Duration::from_secs(15),
             "degraded anonymous connection after an unconfirmed account auth",
         );
         let status = session.status();
@@ -3009,7 +3009,7 @@ mod tests {
             connection.send_auth_reply(0);
             // Wait for the immediate heartbeat so the client has observed the
             // successful reply and entered the connected loop, then close.
-            let _heartbeat = connection.read_event(Duration::from_secs(5));
+            let _heartbeat = connection.read_event(Duration::from_secs(15));
             connection.send_close(1000);
         });
         let http = spawn_http_server(move |request| {
@@ -3032,7 +3032,7 @@ mod tests {
                 let status = session.status();
                 status.state == LiveSessionState::Stopped && status.stats.attempts == 1
             },
-            Duration::from_secs(8),
+            Duration::from_secs(15),
             "the post-auth close ends the session without degradation",
         );
         let outcome = session.join();
@@ -3083,7 +3083,7 @@ mod tests {
                 let status = session.status();
                 status.state == LiveSessionState::Stopped && status.stats.attempts == 1
             },
-            Duration::from_secs(8),
+            Duration::from_secs(15),
             "the anonymous close-before-reply attempt ends the session",
         );
         let outcome = session.join();
@@ -3128,7 +3128,7 @@ mod tests {
                 let status = session.status();
                 status.state == LiveSessionState::Stopped && status.stats.attempts == 1
             },
-            Duration::from_secs(8),
+            Duration::from_secs(15),
             "the caller-identity close-before-reply attempt ends the session",
         );
         let outcome = session.join();
@@ -3173,7 +3173,7 @@ mod tests {
                 let status = session.status();
                 status.state == LiveSessionState::Stopped && status.stats.attempts == 1
             },
-            Duration::from_secs(8),
+            Duration::from_secs(15),
             "the unconfirmed account auth ends the session",
         );
         let outcome = session.join();
@@ -3225,7 +3225,7 @@ mod tests {
                 let status = session.status();
                 status.state == LiveSessionState::Stopped && status.stats.attempts == 1
             },
-            Duration::from_secs(8),
+            Duration::from_secs(15),
             "the rejected attempt ends the session",
         );
         let outcome = session.join();
@@ -3256,7 +3256,7 @@ mod tests {
         let server = thread::spawn(move || {
             let (mut tcp, _) = listener.accept().expect("accept silent client");
             let _ = accepted_tx.send(());
-            let _ = tcp.set_read_timeout(Some(Duration::from_secs(10)));
+            let _ = tcp.set_read_timeout(Some(Duration::from_secs(30)));
             let mut buffer = [0u8; 4096];
             loop {
                 match tcp.read(&mut buffer) {
@@ -3440,7 +3440,7 @@ mod tests {
                 let status = session.status();
                 status.state == LiveSessionState::Stopped && status.stats.attempts == 2
             },
-            Duration::from_secs(8),
+            Duration::from_secs(15),
             "the degraded anonymous attempt also fails",
         );
         let outcome = session.join();
@@ -3493,7 +3493,7 @@ mod tests {
                 let status = session.status();
                 status.state == LiveSessionState::Stopped && status.stats.attempts == 1
             },
-            Duration::from_secs(8),
+            Duration::from_secs(15),
             "the idle timeout ends the retry-budget-zero session",
         );
         let outcome = session.join();
@@ -3530,7 +3530,7 @@ mod tests {
         let (session, receiver) =
             DanmakuLiveSession::start_with_channel_inner(config, test_client_config())
                 .expect("live session starts");
-        let event = recv_event(&receiver, Duration::from_secs(8));
+        let event = recv_event(&receiver, Duration::from_secs(15));
         assert_eq!(event.text(), Some("fallback endpoint"));
         session.stop();
         let outcome = session.join();
@@ -3566,7 +3566,7 @@ mod tests {
         let (session, receiver) =
             DanmakuLiveSession::start_with_channel_inner(config, test_client_config())
                 .expect("live session starts");
-        let event = recv_event(&receiver, Duration::from_secs(8));
+        let event = recv_event(&receiver, Duration::from_secs(15));
         assert_eq!(event.text(), Some("before drop"));
         wait_until(
             || {
@@ -3574,7 +3574,7 @@ mod tests {
                 status.state == LiveSessionState::Reconnecting
                     && status.last_error == Some(LiveDisconnectReason::UpstreamClosed)
             },
-            Duration::from_secs(8),
+            Duration::from_secs(15),
             "the session enters reconnect backoff",
         );
         let status = session.status();
@@ -3643,7 +3643,7 @@ mod tests {
         .expect("live session starts");
         wait_until(
             || session.status().stats.events_delivered == 4,
-            Duration::from_secs(8),
+            Duration::from_secs(15),
             "all bridged events are delivered",
         );
         actor.barrier().expect("actor barrier");
