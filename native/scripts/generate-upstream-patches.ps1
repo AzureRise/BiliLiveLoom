@@ -260,7 +260,10 @@ try {
     [void]$manifest.AppendLine('4. Run `../scripts/run-phase0.ps1` (from `native/`) and require all harness/ffprobe/C-host checks to pass.')
     [void]$manifest.AppendLine('5. Run `../scripts/build-engine.ps1` (Auto/Aot/HostFxr); where MSVC is available also run `../scripts/verify-aot-host.ps1`. CI (`.github/workflows/native.yml`) runs the AOT build, harness, ffprobe validation, AOT host self-test and a regeneration-diff check of this patch set.')
     [void]$manifest.AppendLine('')
-    [System.IO.File]::WriteAllText((Join-Path $patchesDir 'MANIFEST.md'), $manifest.ToString(), (New-Object System.Text.UTF8Encoding($false)))
+    # StringBuilder.AppendLine uses the platform newline; the repository stores
+    # this generated document as LF, so write it with a stable newline.
+    $manifestText = $manifest.ToString().Replace("`r`n", "`n").Replace("`r", "`n")
+    [System.IO.File]::WriteAllText((Join-Path $patchesDir 'MANIFEST.md'), $manifestText, (New-Object System.Text.UTF8Encoding($false)))
     Write-Host "WROTE upstream/patches/MANIFEST.md"
 }
 finally {
