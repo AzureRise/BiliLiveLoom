@@ -368,7 +368,9 @@ At the time of this document:
   intermediate FLV bytes, FLV direct and TS/MKV/MP4 per-part remux via FFmpeg,
   per-part MediaFile/event/XML binding, fallback preserves Size. Remaining:
   manual cut for FFmpeg/mesio, combined time+size, crash salvage of non-FLV
-  intermediates, real-network HLS reconnect long run;
+  intermediates; a real-network HLS long run is now verified only for natural
+  playlist refreshes/segment fetches (180 s, room 5050, 2026-12-29; see the
+  real-network E2E bullet below), not for a forced network outage/reconnect;
 * recording-account credential bridge — Phase 0+1+2a+2b implemented: explicit
   global `recorder_danmaku_account_id` selecting a biliup managed account
   (never `biliup_account` or biliup's active account), read-only
@@ -427,7 +429,26 @@ At the time of this document:
   the same test on 2026-12-29: 12.0 s H.264/AAC 1280x720, one
   `<base>_PART000.flv` part, 9 rows / 9 dialogue lines, no fallback. The real
   logged-in account path and the crate-level real-room smoke remain separate
-  opt-in checks.
+  opt-in checks. `BLT_REAL_BACKEND_STREAM_FORMAT` (`auto` default; `flv`,
+  `hls`, `fmp4`, `flv_only`, `hls_only`, `fmp4_only`) sets
+  `settings.recorder_stream_format`; non-FFmpeg engines skip on a non-auto
+  value (FLV-only). For FFmpeg HLS preference/forced modes the test reads the
+  FFmpeg logs under `<data_dir>/logs`: `.m3u8` playlist references and/or HLS
+  segment openings must be present and `Input #0, flv` must be absent.
+  On 2026-12-29 (01:03–01:06 +08:00) a 180 s FFmpeg `hls_only` run against
+  live room 5050 passed with output container `Auto` (HLS-TS source -> TS):
+  started recording, still recording after 180 s, stop Ok, session Ended,
+  attempt Ffmpeg/requested Ffmpeg/Completed with no `fallback_reason`; one
+  Closed video row (35,349,452 bytes, FFprobe 188.5 s H.264/AAC 1280x720),
+  210 danmaku rows in the same-base XML (Sealed binding rows = 210),
+  DanmakuFactory 2.1.2 produced 210 dialogue lines (21,665-byte ASS). The
+  FFmpeg log `logs/ffmpeg-recorder-5050.log` (334 lines) held 42 `.m3u8`
+  references (1 `Input #0, hls` URL + 41 playlist `Opening` refreshes) and 48
+  `.ts` segment openings, with 0 `Input #0, flv` lines. This verifies natural
+  playlist refresh/segment fetch, not a forced network outage or reconnect.
+  A 20 s `hls_only` run (28.1 s `.ts`, 38 XML rows / 38 dialogue lines, 5
+  `.m3u8` lines, 8 segment openings) and an 8 s default `auto` run (11.5 s
+  `.flv`, 9 dialogue lines) also passed with no fallback.
 * operator automation — `scripts/fetch-tools.ps1` was executed on 2026-12-29:
   it downloaded mesio 0.9.3 from the URL in `tools.lock.json`, verified the
   pinned SHA256 (`a7c21b33…`, 8,997,376 bytes) and the binary reports
