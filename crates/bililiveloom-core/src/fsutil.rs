@@ -156,6 +156,38 @@ pub fn unique_path(path: &Path) -> PathBuf {
     parent.join(format!("{stem} (copy).{}", ext.unwrap_or_else(|| "bin".into())))
 }
 
+/// Whether both a video candidate and its same-base danmaku XML path are free.
+fn video_path_pair_free(path: &Path) -> bool {
+    !path.exists() && !path.with_extension("xml").exists()
+}
+
+/// Like [`unique_path`] but for video outputs: a candidate is reserved only
+/// when both the video file and its same-base `.xml` sidecar path are free
+/// (R7: video and XML names are reserved together). Never overwrites an
+/// existing XML.
+pub fn unique_video_path(path: &Path) -> PathBuf {
+    if video_path_pair_free(path) {
+        return path.to_path_buf();
+    }
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "output".into());
+    let ext = path.extension().map(|e| e.to_string_lossy().into_owned());
+    for n in 2..=9999 {
+        let name = match &ext {
+            Some(ext) if !ext.is_empty() => format!("{stem} ({n}).{ext}"),
+            _ => format!("{stem} ({n})"),
+        };
+        let candidate = parent.join(name);
+        if video_path_pair_free(&candidate) {
+            return candidate;
+        }
+    }
+    parent.join(format!("{stem} (copy).{}", ext.unwrap_or_else(|| "bin".into())))
+}
+
 /// Sibling task-specific temp path preserving the final extension so FFmpeg can
 /// infer its muxer from the file name. Hidden dot prefix avoids visual clutter.
 pub fn task_temp_for(final_path: &Path, task_id: &str) -> PathBuf {

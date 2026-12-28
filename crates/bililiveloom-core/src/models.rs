@@ -295,9 +295,29 @@ pub struct Settings {
     pub recorder_quality_retry: u32,
     #[serde(default = "default_true")]
     pub recorder_record_retry_immediately: bool,
-    /// Record chat danmaku XML alongside FFmpeg recordings.
+    /// Capture danmaku XML alongside this room's live video session. This is
+    /// the global enable source for the session-bound capture (the effective
+    /// per-room flag is `EffectiveConfig.danmaku_enabled`, which inherits this
+    /// value unless the room overrides it). It no longer starts an independent
+    /// standalone capture.
     #[serde(default)]
     pub recorder_danmaku: bool,
+    /// Session-bound danmaku content switches (R12/R15). Resolved once per
+    /// LiveSession at start; global only, because the only per-room danmaku
+    /// override is `danmaku_enabled`. Defaults capture full content except raw
+    /// JSON, which stays opt-in.
+    #[serde(default = "default_true")]
+    pub recorder_danmaku_gift: bool,
+    #[serde(default = "default_true")]
+    pub recorder_danmaku_superchat: bool,
+    #[serde(default = "default_true")]
+    pub recorder_danmaku_guard: bool,
+    #[serde(default = "default_true")]
+    pub recorder_danmaku_room_change: bool,
+    #[serde(default = "default_true")]
+    pub recorder_danmaku_server_timestamp: bool,
+    #[serde(default)]
+    pub recorder_danmaku_raw: bool,
     #[serde(default)]
     pub recorder_only_audio: bool,
     #[serde(default)]
@@ -530,6 +550,12 @@ impl Default for Settings {
             recorder_quality_retry: 0,
             recorder_record_retry_immediately: true,
             recorder_danmaku: false,
+            recorder_danmaku_gift: true,
+            recorder_danmaku_superchat: true,
+            recorder_danmaku_guard: true,
+            recorder_danmaku_room_change: true,
+            recorder_danmaku_server_timestamp: true,
+            recorder_danmaku_raw: false,
             recorder_only_audio: false,
             recorder_custom_host: String::new(),
             recorder_title_keywords: String::new(),

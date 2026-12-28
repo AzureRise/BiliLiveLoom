@@ -10,6 +10,7 @@ pub mod backend;
 pub mod bili_api;
 pub mod biliup;
 pub mod danmaku;
+mod danmaku_binding;
 pub mod embedded_engine;
 pub mod engine;
 pub(crate) mod engine_routing;

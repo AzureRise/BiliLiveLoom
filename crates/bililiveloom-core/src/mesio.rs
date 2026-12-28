@@ -185,7 +185,9 @@ pub fn unique_final_output_path(candidate: &Path) -> PathBuf {
         };
         stem.push_str(&suffix);
         let path = dir.join(format!("{stem}.flv"));
-        if !path.exists() {
+        // Reserve the same-base danmaku XML path together with the video (R7):
+        // never reuse a base whose `.xml` already exists.
+        if !path.exists() && !path.with_extension("xml").exists() {
             return path;
         }
     }

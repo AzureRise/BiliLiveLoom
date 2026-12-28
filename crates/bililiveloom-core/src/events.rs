@@ -52,6 +52,33 @@ pub struct RecordingEvent {
 #[derive(Debug, Clone)]
 pub enum LoomEvent {
     Recording(RecordingEvent),
+    /// The internal XML sidecar for one accepted video segment reached a
+    /// terminal state (`Sealed` or `Failed`). Distinct from the video-only
+    /// `Recording`/`FileClosed` event: it is not a WebHook payload, is not
+    /// persisted in the external event ledger, and does not run automation
+    /// rules by itself. Mode-0 consumers that need the video+XML pair must
+    /// wait for this event or check `DanmakuBinding.state == Sealed`.
+    Danmaku(DanmakuFileClosed),
+}
+
+/// Terminal XML outcome for one `DanmakuBinding`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DanmakuFileClosed {
+    pub session_id: String,
+    pub binding_id: String,
+    pub attempt_id: String,
+    pub video_media_id: String,
+    pub xml_media_id: String,
+    pub video_path: String,
+    pub xml_path: String,
+    /// `Sealed` (final same-base XML exists) or `Failed` (no usable XML).
+    pub state: crate::recording::DanmakuBindingState,
+    /// Rows in the sealed XML; rows discarded for a failed binding.
+    pub rows: u64,
+    /// Rows discarded with this binding (0 for a sealed XML).
+    pub dropped: u64,
+    pub error: Option<String>,
+    pub occurred_at: chrono::DateTime<chrono::Utc>,
 }
 
 type Handler = Arc<dyn Fn(&LoomEvent) + Send + Sync>;
@@ -195,7 +222,9 @@ mod tests {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let sink = seen.clone();
         let first = hub.subscribe(move |event| {
-            let LoomEvent::Recording(recording) = event;
+            let LoomEvent::Recording(recording) = event else {
+                return;
+            };
             sink.lock().unwrap().push(recording.event.id.clone());
         });
         let count = Arc::new(AtomicUsize::new(0));

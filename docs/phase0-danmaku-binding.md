@@ -1,6 +1,8 @@
 # Phase 0 design — danmaku XML bound to video segments
 
-Status: design spike only; no production code was changed.
+Status: core session-bound capture implemented on branch `feat/danmaku-binding`
+(see §11 for the implementation status, deviations and remaining work). The
+original design spike text below is kept as the binding contract.
 
 Scope: make Bilibili live danmaku follow the actual video segments produced by
 the refactored recording architecture. One danmaku network session follows one
@@ -1432,3 +1434,151 @@ Implementation ordering consequence: path-at-open (R7) and per-part
 MediaFile/XML binding must land together with or before the native supervisor
 switch for segmented recordings. The transitional supervisor that renames
 `_PARTnnn` files to a single final path is not sufficient for multi-part XML.
+
+## 11. Implementation status (2026-12-28, branch `feat/danmaku-binding`)
+
+Core session-bound danmaku capture is wired end to end; the legacy
+`Recorder`/`DanmakuCapture` domain, desktop UI and most legacy backend helpers
+are intentionally **still present** for the follow-up removal commit (manual
+start is disabled, auto-start is disabled, no second socket or XML is opened by
+the legacy path).
+
+### 11.1 Implemented
+
+* **Runtime (`crates/bililiveloom-core/src/danmaku_binding.rs`).** One
+  `DanmakuLiveSession` + one `DanmakuSegmentActor` per recording `LiveSession`
+  while the effective `danmaku_enabled` is on. Anonymous only (R8).
+  Transport starts at LiveSession creation (before the first segment) and
+  stops with the LiveSession; only transport-level reconnects exist (R1).
+  Fallback attempts and segment switches reuse the same transport/actor and
+  `DanmakuSession`.
+* **Single ordered dispatcher.** One dispatcher thread per runtime owns every
+  actor mutation. Supervisor `Open`/`Accept`/`SessionEnd`/`Barrier` commands
+  are prioritized in send order; transport rows arrive through a bounded
+  drop-oldest ingress ring (`DEFAULT_INGRESS_MAX_EVENTS = 8,192`) and are
+  forwarded in ≤256-row batches with one barrier per batch. Overflow rows are
+  counted in `DanmakuSessionCounters::dropped_transport_overflow_events`
+  (persisted/visible). The dispatcher ticks the actor with `host_tick_ms()`
+  every 250 ms for flush/`sync_data`, drains terminal records, and checkpoints
+  counters/transport status. Because control has priority, an already queued
+  `Open`/`Accept` is applied before not-yet-forwarded rows; those rows then
+  land in the new target/buffer at offsets clamped to zero. No row is written
+  twice or moved after writing.
+* **Per-segment XML binding.** `RecordingStore` gains additive
+  `danmaku_sessions` and `danmaku_bindings` arrays plus
+  `LiveSession.danmaku_session`. Binding + same-base XML `MediaFile` rows are
+  persisted before the actor creates the temp XML
+  (`<final-dir>/.loom-danmaku/<binding-id>.xml.tmp`). The temp is sealed with
+  `sync_all` + no-clobber hard-link promotion only after the explicit
+  `SegmentMediaProbe::MediaPresent`; empty/metadata-only/rejected parts pass
+  `NoMedia` and never get a video row or XML (rows buffered into the
+  transient empty target are discarded and counted). Each terminal record is
+  drained exactly once and applied to binding/XML media state plus the new
+  internal `LoomEvent::Danmaku(DanmakuFileClosed)` (sealed/failed, rows,
+  dropped, error) — distinct from the video-only `FileClosed`.
+* **Completion barrier (R6).** An attempt is finalized `Completed` only after
+  every accepted video segment's XML binding is terminal (`Sealed` or
+  visibly `Failed`), while video `FileClosed` events are still emitted
+  earlier. Store validation rejects a `Completed` attempt with a non-terminal
+  binding and requires at least one closed `Video` media row. An XML terminal
+  failure is visible through the binding error, `state_error`, the internal
+  event and the retained temp/diagnostic; it never blocks video completion.
+* **All video sources.** Off single-file FFmpeg/mesio (binding opens at first
+  observed bytes), FFmpeg/mesio time segments (per-part media rows + same-base
+  XML), embedded single/multi-part, manual cuts, size mode, and
+  embedded→FFmpeg fallback (same session, session-wide ordinals). Pause/marker
+  events never create segments or XML.
+* **Persistence, validation, recovery.** `RecordingStore::validate` rejects
+  dangling/duplicate/invalid bindings, duplicate ordinals, two bindings for
+  one video, duplicate XML refs, non-same-base XML paths, mismatched
+  owners/sessions/attempts, inconsistent terminal states, multiple `Open`
+  bindings in a `DanmakuSession`, unlisted bindings, and attempt-owned
+  `Danmaku` media without a binding. `RecordingStore::recover_after_restart_with`
+  skips binding-owned XML media, stops non-terminal `DanmakuSession`s and
+  preserves video/legacy behaviour; `recover_danmaku_bindings` (called by
+  `RecordingStore::open`) runs the `recover_temp_xml` policy: verified
+  interrupted accepted video → salvage/adopt final; missing/empty/unaccepted
+  video → fail binding, delete temp, never publish; failed-binding temps get
+  one `.failed` diagnostic; orphan `.loom-danmaku/*.xml.tmp` are removed.
+  The pass is idempotent.
+* **Settings.** `Settings` gains global `recorder_danmaku_gift`,
+  `recorder_danmaku_superchat`, `recorder_danmaku_guard`,
+  `recorder_danmaku_room_change`, `recorder_danmaku_server_timestamp`
+  (all default `true`) and `recorder_danmaku_raw` (default `false`), with
+  serde defaults so old settings JSON still loads. `recorder_danmaku` remains
+  the global enable source inherited by the per-room `danmaku_enabled`
+  override (R12); only the enable flag is per-room. Content flags are frozen
+  into the `DanmakuSession`/`SessionCaptureOptions` at LiveSession start (R11);
+  mid-session settings changes apply to the next session. UI controls remain a
+  follow-up.
+* **Path reservation (R7).** FFmpeg single-file (`fsutil::unique_video_path`),
+  mesio single-file (`unique_final_output_path`), and embedded
+  (`unique_output_path` incl. `_PARTnnn.xml`) skip a candidate when the video
+  or its same-base XML/part-XML already exists; FFmpeg/mesio time segmentation
+  already reserves bases whose `_part*`/`_partNNN` names (now including XML)
+  exist.
+* **Embedded case-insensitive fix (from the segment review).**
+  `embedded_engine::part_paths`, `part_index`, `part_xml_exists`,
+  `unique_output_path` and `recover_leftover_parts` match `_PART`/`.flv`/`.FLV`
+  case-insensitively; `collect_valid_parts` and the supervisor
+  (`observe_parts` open/closed tracking, `recording_reconcile_part` media-row
+  dedupe) use a case-folded path key on Windows while storing the on-disk
+  spelling (`on_disk_spelling`). Duplicate `PartClosed` records and
+  case-variant reports are counted once.
+
+### 11.2 Deviations from the design text (binding decisions)
+
+* **XML `MediaFile` owner is `Attempt(attempt_id)`** (kind `Danmaku`), not
+  `MediaFileOwner::DanmakuSession`. The lead's implementation task specified
+  "owned by the attempt (kind Danmaku)"; the `DanmakuBinding` record carries
+  the `danmaku_session_id`/video/xml linkage and validation enforces it. This
+  avoids changing the existing owner enum/legacy `DanmakuCapture` domain until
+  the follow-up removal. `LiveSession.danmaku_session: Option<String>` and the
+  new `RecordingStore.danmaku_sessions`/`danmaku_bindings` arrays are additive.
+* **`SCHEMA_VERSION` stays 1** while the legacy standalone domain is still
+  present; new arrays are serde-defaulted, so existing stores load. No v1→v2
+  migration (R10) was written; when the follow-up removes legacy
+  `danmaku_captures`/`DanmakuCapture`, the schema can be bumped then.
+* **`LiveSession.danmaku_captures` and legacy validation are kept** until that
+  removal; new binding validation is additive.
+* **Ingress/control priority (review H2).** The crate's actor queue is
+  unbounded; the core bounds the transport→dispatcher handoff with the
+  drop-oldest counted ring described above and forwards only bounded batches
+  with barriers, so memory cannot grow without bound even when the actor is
+  blocked on disk I/O. Control commands do not preempt events already inside
+  the actor queue (bounded by the ≤256-row batch), only rows not yet forwarded
+  from the ring. This is the explicit overload policy; a full lossless
+  bounded-blocking channel with independent heartbeat scheduling was not
+  implemented in the crate.
+* **Transport stop promptness.** `stop`/`join` are prompt during backoff/socket
+  read but can wait for an in-progress TCP connect or token HTTP request
+  (bounded by connect/timeout values; OS DNS is not interruptible). Session
+  stop may therefore wait up to those bounds.
+* **`DanmakuSession.stop_reason`** is set by the LiveSession-end stop
+  (`SessionEnded`/`Interrupted`/`Disabled`) unless the transport already
+  stopped earlier with `TransportExhausted`/`StartFailed`; the first recorded
+  reason wins.
+* **Raw retention counters** (`raw_events_stripped` etc.) are not exposed in
+  the persisted session summary; with `raw` off the coordinator's
+  `raw_events_stripped` is always 0 and oversized parsed raw shows as
+  `raw_events_unavailable` (known crate semantics).
+
+### 11.3 Remaining / not done in this branch
+
+* Removal of legacy `Recorder`/`DanmakuCapture` domain/store/backend helper
+  functions and the desktop manual danmaku UI (follow-up; manual
+  `start_danmaku_capture` currently returns an explicit unavailable error and
+  auto-start is disabled so no second socket/XML can open).
+* Desktop binding/session view and the new settings switches in the UI
+  (core model/settings/validation/tests only here).
+* Authenticated danmaku account lease/token bridge (R8; anonymous only now).
+  Reviewer H1 (WS auth rejection delivered as a close before the auth reply
+  not triggering the one-time anonymous degradation) applies only to that
+  future credentialed path.
+* Real-network E2E against a live Bilibili room and a DanmakuFactory
+  conversion run were not executed here (offline environment); coverage is
+  deterministic store/filesystem/fake-transport tests plus a real local
+  embedded-engine recording producing `<base>_PART000.flv` + same-base `.xml`.
+* Automation/upload/subscription execution gates remain paused and untouched;
+  `LoomEvent::Danmaku` is delivered to in-process subscribers only (no ledger,
+  no rule execution).

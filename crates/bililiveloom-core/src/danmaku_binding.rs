@@ -1,0 +1,1763 @@
+//! Session-bound danmaku capture runtime (core wiring).
+//!
+//! One [`DanmakuLiveSession`] transport and one ordered
+//! [`DanmakuSegmentActor`] exist per recording `LiveSession` while the
+//! effective `danmaku_enabled` flag is on. The transport owns the WebSocket
+//! (anonymous only, R8) and never reconnects because a video segment, attempt
+//! or engine fallback changed (R1).
+//!
+//! # One ordered dispatcher
+//!
+//! Every actor mutation is issued by exactly one dispatcher thread per
+//! runtime. It owns the [`DanmakuSegmentActor`] and serializes:
+//!
+//! * **supervisor control commands** (`open`/`accept`/`session_end`), which
+//!   are prioritized and delivered in send order;
+//! * **transport rows**, which arrive through a bounded drop-oldest ring
+//!   (`Ingress`: 8,192 events by default). When the ring is full the oldest
+//!   row is dropped, the newest is kept, and the drop is counted in
+//!   `DanmakuSessionCounters::dropped_transport_overflow_events` — memory is
+//!   bounded even if the ordered actor is busy with disk I/O;
+//! * periodic `tick(host_tick_ms())` so quiet rooms flush/`sync_data`, plus
+//!   terminal-record drain and status/counter checkpointing.
+//!
+//! Control priority means a supervisor `open`/`accept` that is queued while
+//! rows are waiting in the ring is applied before those not-yet-forwarded
+//! rows; the rows then land in the new target/buffer with offsets clamped to
+//! zero. Assignment is always by actor processing order and no row is ever
+//! written twice or moved after it was written.
+//!
+//! # Supervisor contract
+//!
+//! The supervisor calls [`open_binding_for_video`] after the video `MediaFile`
+//! row exists durably and [`close_binding_for_video`] when that video row is
+//! closed (accepted) or failed (rejected/empty). Terminal XML records are
+//! drained from the actor exactly once and applied to the store as
+//! `DanmakuBinding`/XML `MediaFile` state plus the internal
+//! [`LoomEvent::Danmaku`] event — distinct from the video-only
+//! `recording.output.closed` WebHook event. [`stop_session`] stops the
+//! transport, flushes already-accepted rows, closes remaining bindings, ends
+//! the actor session, drains/persists terminal records and only then lets the
+//! runtime be dropped.
+
+use crate::backend::Inner;
+use crate::events::{DanmakuFileClosed, LoomEvent};
+use crate::recording::{
+    self, DanmakuAnchorQuality, DanmakuBinding, DanmakuBindingState, DanmakuCaptureOptions,
+    DanmakuKindCounts, DanmakuSessionCounters, DanmakuSessionState, DanmakuSessionStopReason,
+    MediaFile, MediaFileKind, MediaFileOwner, MediaFileState,
+};
+use bililiveloom_danmaku::{
+    CoordinatorError, DanmakuCaptureOptions as CrateCaptureOptions, DanmakuEvent,
+    DanmakuLiveSession, DanmakuSegmentActor, KindCounts, SegmentMediaProbe, SegmentOpen,
+    SegmentOpened, SegmentXmlFailure, SegmentXmlRecord, SegmentXmlState, SessionCaptureOptions,
+    SessionStats, SessionSummary, host_tick_ms, temp_xml_path_for, xml_path_for_video,
+};
+use chrono::{DateTime, TimeZone, Utc};
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// Dispatcher tick interval: actor timers (flush 1 s / 64 rows, sync ~10 s)
+/// and transport/status checkpointing are driven from the dispatcher loop.
+const TICK_INTERVAL: Duration = Duration::from_millis(250);
+/// Checkpoint interval for stats-only store updates (state/connection changes
+/// are persisted immediately).
+const STATS_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(5);
+/// Maximum transport rows forwarded to the actor before a barrier; keeps the
+/// actor's own queue bounded by this batch even if disk I/O is slow.
+const EVENT_BATCH: usize = 256;
+/// Default bound of the transport→dispatcher handoff ring (rows). Matches the
+/// crate's default pre-open buffer bound (R5).
+const DEFAULT_INGRESS_MAX_EVENTS: usize = 8_192;
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Supervisor control commands handled by the dispatcher (prioritized over
+/// transport rows).
+enum DispatchCommand {
+    Open(SegmentOpen, SyncSender<Result<SegmentOpened, CoordinatorError>>),
+    Accept {
+        seq: u64,
+        closed_tick_ms: u64,
+        media: SegmentMediaProbe,
+        reply: SyncSender<Result<(), CoordinatorError>>,
+    },
+    SessionEnd {
+        end_tick_ms: u64,
+        reply: SyncSender<Result<SessionSummary, CoordinatorError>>,
+    },
+    /// Flush every already-queued transport row into the actor, wait for the
+    /// actor to apply them, then reply. Used by the stop sequence and tests.
+    Barrier(SyncSender<()>),
+    Stop(SyncSender<()>),
+}
+
+/// Bounded transport→dispatcher handoff ring (drop-oldest, counted).
+struct Ingress {
+    state: Mutex<IngressState>,
+    wake: Condvar,
+    dropped: AtomicU64,
+    max_events: usize,
+}
+
+struct IngressState {
+    queue: VecDeque<DanmakuEvent>,
+    accepting: bool,
+}
+
+impl Ingress {
+    fn new(max_events: usize) -> Self {
+        Self {
+            state: Mutex::new(IngressState {
+                queue: VecDeque::new(),
+                accepting: true,
+            }),
+            wake: Condvar::new(),
+            dropped: AtomicU64::new(0),
+            max_events: max_events.max(1),
+        }
+    }
+
+    /// Non-blocking producer entry (transport sink). Never blocks on disk I/O;
+    /// drops the oldest queued row when full and counts the drop.
+    fn push(&self, event: DanmakuEvent) -> bool {
+        let mut state = lock(&self.state);
+        if !state.accepting {
+            return false;
+        }
+        if state.queue.len() >= self.max_events {
+            state.queue.pop_front();
+            self.dropped.fetch_add(1, Ordering::SeqCst);
+        }
+        state.queue.push_back(event);
+        drop(state);
+        self.wake.notify_all();
+        true
+    }
+
+    fn pop_batch(&self, max: usize) -> Vec<DanmakuEvent> {
+        let mut state = lock(&self.state);
+        let count = state.queue.len().min(max);
+        state.queue.drain(..count).collect()
+    }
+
+    fn pending(&self) -> usize {
+        lock(&self.state).queue.len()
+    }
+
+    fn stop_accepting(&self) {
+        lock(&self.state).accepting = false;
+    }
+
+    /// Wait until work (a control command wakes this condvar too) or timeout.
+    fn wait_for_work(&self, timeout: Duration) {
+        let state = lock(&self.state);
+        if !state.queue.is_empty() {
+            return;
+        }
+        let _ = self
+            .wake
+            .wait_timeout(state, timeout)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+    }
+}
+
+/// Runtime state shared by the dispatcher thread and the supervisor.
+pub(crate) struct DanmakuRuntime {
+    pub live_session_id: String,
+    pub danmaku_session_id: String,
+    pub room_id: u32,
+    /// Frozen for the whole LiveSession (R11).
+    pub options: SessionCaptureOptions,
+    control_tx: Mutex<Sender<DispatchCommand>>,
+    ingress: Arc<Ingress>,
+    transport: Mutex<Option<DanmakuLiveSession>>,
+    dispatch: Mutex<Option<thread::JoinHandle<()>>>,
+    next_ordinal: AtomicU32,
+    /// Serializes binding allocation + open between supervisor paths.
+    open_lock: Mutex<()>,
+    stop_flag: AtomicBool,
+    actor_failure: Mutex<Option<String>>,
+    last_persist: Mutex<LastPersist>,
+}
+
+#[derive(Default)]
+struct LastPersist {
+    state: DanmakuSessionState,
+    stop_reason: Option<DanmakuSessionStopReason>,
+    last_error: Option<String>,
+    connections: u32,
+    reconnect_count: u32,
+    stats: Option<DanmakuSessionCounters>,
+    at: Option<Instant>,
+}
+
+/// Frozen content switches for a new LiveSession: the global
+/// `Settings.recorder_danmaku_*` fields, gated by the room's effective
+/// `danmaku_enabled` flag. Returns `None` when capture is disabled.
+pub(crate) fn capture_options_for_room(
+    inner: &Arc<Inner>,
+    room_id: u32,
+) -> Option<DanmakuCaptureOptions> {
+    let settings = lock(&inner.settings).clone();
+    let overrides = inner.recording_room_overrides(room_id);
+    let effective = recording::EffectiveConfig::resolve(&settings, &overrides).ok()?;
+    if !effective.danmaku_enabled.value {
+        return None;
+    }
+    Some(DanmakuCaptureOptions {
+        gift: settings.recorder_danmaku_gift,
+        super_chat: settings.recorder_danmaku_superchat,
+        guard: settings.recorder_danmaku_guard,
+        room_changes: settings.recorder_danmaku_room_change,
+        server_timestamp: settings.recorder_danmaku_server_timestamp,
+        raw: settings.recorder_danmaku_raw,
+    })
+}
+
+fn crate_options(options: &DanmakuCaptureOptions) -> CrateCaptureOptions {
+    CrateCaptureOptions {
+        gift: options.gift,
+        super_chat: options.super_chat,
+        guard: options.guard,
+        room_changes: options.room_changes,
+        server_timestamp: options.server_timestamp,
+        raw: options.raw,
+    }
+}
+
+fn map_kind_counts(counts: &KindCounts) -> DanmakuKindCounts {
+    DanmakuKindCounts {
+        chat: counts.chat,
+        gift: counts.gift,
+        super_chat: counts.super_chat,
+        guard: counts.guard,
+        room_change: counts.room_change,
+    }
+}
+
+fn map_stats(stats: &SessionStats) -> DanmakuSessionCounters {
+    DanmakuSessionCounters {
+        events_received: stats.events_received,
+        accepted: stats.accepted,
+        duplicates_suppressed: stats.duplicates_suppressed,
+        filtered_disabled_kind: stats.filtered_disabled_kind,
+        ignored_non_recordable: stats.ignored_non_recordable,
+        by_kind: map_kind_counts(&stats.by_kind),
+        written_total: stats.written_total,
+        bytes_written: stats.bytes_written,
+        sealed_segments: stats.sealed_segments,
+        failed_segments: stats.failed_segments,
+        buffered_rows: stats.buffered_rows,
+        pending_rows: stats.pending_rows,
+        dropped_buffer_overflow_rows: stats.dropped_buffer_overflow_rows,
+        dropped_unassigned_at_end_rows: stats.dropped_unassigned_at_end_rows,
+        dropped_rejected_segment_rows: stats.dropped_rejected_segment_rows,
+        dropped_empty_segment_rows: stats.dropped_empty_segment_rows,
+        dropped_writer_failed_rows: stats.dropped_writer_failed_rows,
+        dropped_session_end_rows: stats.dropped_session_end_rows,
+        dropped_transport_overflow_events: 0,
+    }
+}
+
+fn record_failure_text(failure: Option<&SegmentXmlFailure>) -> String {
+    match failure {
+        Some(SegmentXmlFailure::Rejected { reason }) => {
+            format!("分段被拒绝，未生成弹幕 XML：{reason}")
+        }
+        Some(SegmentXmlFailure::EmptyMedia) => {
+            "视频分段为空或无媒体，未生成弹幕 XML".to_string()
+        }
+        Some(SegmentXmlFailure::FinalXmlExists) => {
+            "最终弹幕 XML 已存在，未覆盖".to_string()
+        }
+        Some(SegmentXmlFailure::Writer { message }) => {
+            format!("写入弹幕 XML 失败：{message}")
+        }
+        Some(SegmentXmlFailure::Seal { message }) => {
+            format!("封存弹幕 XML 失败：{message}")
+        }
+        Some(SegmentXmlFailure::SessionEnded) => {
+            "弹幕会话结束时该分段仍未关闭，未生成弹幕 XML".to_string()
+        }
+        None => "弹幕 XML 未生成（未知失败）".to_string(),
+    }
+}
+
+fn unix_ms_to_datetime(ms: i64) -> Option<DateTime<Utc>> {
+    Utc.timestamp_millis_opt(ms).single()
+}
+
+fn file_created_unix_ms(path: &Path) -> Option<i64> {
+    std::fs::metadata(path)
+        .ok()
+        .and_then(|meta| meta.created().ok())
+        .map(|created| DateTime::<Utc>::from(created).timestamp_millis())
+        .filter(|ms| *ms > 0)
+}
+
+impl DanmakuRuntime {
+    fn send_control(&self, command: DispatchCommand) -> Result<(), CoordinatorError> {
+        let sender = lock(&self.control_tx);
+        sender
+            .send(command)
+            .map_err(|_| CoordinatorError::ActorStopped)?;
+        // Wake the dispatcher when it is waiting on the ingress condvar.
+        self.ingress.wake.notify_all();
+        Ok(())
+    }
+
+    fn request_open(&self, open: SegmentOpen) -> Result<SegmentOpened, CoordinatorError> {
+        let (reply, response) = mpsc::sync_channel(1);
+        self.send_control(DispatchCommand::Open(open, reply))?;
+        response.recv().map_err(|_| CoordinatorError::ActorStopped)?
+    }
+
+    fn request_accept(
+        &self,
+        seq: u64,
+        closed_tick_ms: u64,
+        media: SegmentMediaProbe,
+    ) -> Result<(), CoordinatorError> {
+        let (reply, response) = mpsc::sync_channel(1);
+        self.send_control(DispatchCommand::Accept {
+            seq,
+            closed_tick_ms,
+            media,
+            reply,
+        })?;
+        response.recv().map_err(|_| CoordinatorError::ActorStopped)?
+    }
+
+    fn request_session_end(&self, end_tick_ms: u64) -> Result<SessionSummary, CoordinatorError> {
+        let (reply, response) = mpsc::sync_channel(1);
+        self.send_control(DispatchCommand::SessionEnd {
+            end_tick_ms,
+            reply,
+        })?;
+        response
+            .recv()
+            .map_err(|_| CoordinatorError::ActorStopped)?
+    }
+
+    fn request_barrier(&self) -> Result<(), CoordinatorError> {
+        let (reply, response) = mpsc::sync_channel(1);
+        self.send_control(DispatchCommand::Barrier(reply))?;
+        response.recv().map_err(|_| CoordinatorError::ActorStopped)
+    }
+
+    /// Record an actor/transport failure once (visible through `state_error`
+    /// and the session `last_error`).
+    fn note_actor_failure(&self, inner: &Arc<Inner>, message: String) {
+        let mut slot = lock(&self.actor_failure);
+        if slot.is_some() {
+            return;
+        }
+        *slot = Some(message.clone());
+        drop(slot);
+        inner.note_error(format!("直播间 {}：{message}", self.room_id));
+    }
+
+    fn stats_from(&self, stats: &SessionStats) -> DanmakuSessionCounters {
+        let mut mapped = map_stats(stats);
+        mapped.dropped_transport_overflow_events =
+            self.ingress.dropped.load(Ordering::SeqCst);
+        mapped
+    }
+
+    /// Refresh the persisted `DanmakuSession` health/counters from the
+    /// transport status and the actor's checkpointed counters.
+    fn refresh_transport(self: &Arc<Self>, inner: &Arc<Inner>, force: bool) {
+        let status = {
+            let guard = lock(&self.transport);
+            guard.as_ref().map(|transport| transport.status())
+        };
+        let Some(status) = status else {
+            return;
+        };
+        let state = match status.state {
+            bililiveloom_danmaku::LiveSessionState::Connecting => DanmakuSessionState::Connecting,
+            bililiveloom_danmaku::LiveSessionState::Connected => DanmakuSessionState::Receiving,
+            bililiveloom_danmaku::LiveSessionState::Reconnecting => DanmakuSessionState::Reconnecting,
+            bililiveloom_danmaku::LiveSessionState::Stopped => DanmakuSessionState::Stopped,
+        };
+        let last_error = status.last_error.as_ref().map(|err| err.to_string());
+        // A transport that ended by itself stopped because retries were
+        // exhausted (or the worker panicked); the explicit stop path sets its
+        // own reason directly.
+        let stop_reason = if state == DanmakuSessionState::Stopped {
+            Some(if last_error.is_some() {
+                DanmakuSessionStopReason::TransportExhausted
+            } else {
+                DanmakuSessionStopReason::SessionEnded
+            })
+        } else {
+            None
+        };
+        self.persist_session(
+            inner,
+            state,
+            stop_reason,
+            last_error,
+            status.stats.successful_connections,
+            status.stats.reconnects,
+            None,
+            force,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn persist_session(
+        &self,
+        inner: &Arc<Inner>,
+        state: DanmakuSessionState,
+        stop_reason: Option<DanmakuSessionStopReason>,
+        last_error: Option<String>,
+        connections: u32,
+        reconnect_count: u32,
+        stats: Option<DanmakuSessionCounters>,
+        force: bool,
+    ) {
+        let mut last = lock(&self.last_persist);
+        let persisted_error = last_error.clone();
+        let critical = state != last.state
+            || stop_reason != last.stop_reason
+            || last_error != last.last_error
+            || connections != last.connections
+            || reconnect_count != last.reconnect_count;
+        let stats_changed = stats.is_some() && stats != last.stats;
+        let due = last
+            .at
+            .map(|at| at.elapsed() >= STATS_CHECKPOINT_INTERVAL)
+            .unwrap_or(true);
+        if !force && !critical && !(stats_changed && due) {
+            return;
+        }
+        let stamp = Utc::now();
+        let mut guard = lock(&inner.recording_store);
+        let Some(store) = guard.as_mut() else {
+            return;
+        };
+        let mut next = store.clone();
+        let Some(session) = next
+            .danmaku_sessions
+            .iter_mut()
+            .find(|session| session.id == self.danmaku_session_id)
+        else {
+            return;
+        };
+        if state != session.state {
+            session.state = state;
+        }
+        if let Some(reason) = stop_reason {
+            if session.stop_reason.is_none() {
+                session.stop_reason = Some(reason);
+            }
+            session.ended_at.get_or_insert(stamp);
+        }
+        if let Some(error) = last_error {
+            session.last_error = Some(error);
+        }
+        session.connections = session.connections.max(connections);
+        session.reconnect_count = session.reconnect_count.max(reconnect_count);
+        if let Some(stats) = &stats {
+            session.stats = stats.clone();
+        }
+        let changed = store
+            .danmaku_sessions
+            .iter()
+            .find(|session| session.id == self.danmaku_session_id)
+            .is_none_or(|original| original != session);
+        if !changed {
+            last.at = Some(Instant::now());
+            return;
+        }
+        if let Err(err) = next.save(&inner.data_dir) {
+            drop(guard);
+            drop(last);
+            inner.note_error(format!("保存弹幕会话状态失败：{err}"));
+            return;
+        }
+        *store = next;
+        drop(guard);
+        *last = LastPersist {
+            state,
+            stop_reason,
+            last_error: persisted_error,
+            connections,
+            reconnect_count,
+            stats,
+            at: Some(Instant::now()),
+        };
+        drop(last);
+        inner.bump();
+    }
+}
+
+/// Look up the live runtime for a LiveSession.
+fn runtime_for_session(inner: &Arc<Inner>, live_session_id: &str) -> Option<Arc<DanmakuRuntime>> {
+    lock(&inner.danmaku_runtimes)
+        .get(live_session_id)
+        .cloned()
+}
+
+/// Start the session-bound danmaku runtime after the LiveSession and its
+/// `DanmakuSession` row were committed. A transport start failure is visible
+/// (state `Stopped`, error recorded) but the dispatcher/actor stay alive so
+/// later accepted segments still receive empty (flag-carrying) XML files.
+pub(crate) fn start_session(
+    inner: &Arc<Inner>,
+    live_session_id: &str,
+    danmaku_session_id: &str,
+    room_id: u32,
+    content: DanmakuCaptureOptions,
+) {
+    let options = SessionCaptureOptions::new(room_id as u64, live_session_id, crate_options(&content));
+    let actor = match DanmakuSegmentActor::spawn(options.clone()) {
+        Ok(actor) => Arc::new(actor),
+        Err(err) => {
+            let message = format!("无法启动弹幕分段线程：{err}");
+            mark_session_stopped(
+                inner,
+                live_session_id,
+                danmaku_session_id,
+                DanmakuSessionStopReason::WriterFailed,
+                Some(message.clone()),
+            );
+            inner.note_error(format!("直播间 {room_id}：{message}"));
+            return;
+        }
+    };
+    let (control_tx, control_rx) = mpsc::channel();
+    let runtime = Arc::new(DanmakuRuntime {
+        live_session_id: live_session_id.to_string(),
+        danmaku_session_id: danmaku_session_id.to_string(),
+        room_id,
+        options,
+        control_tx: Mutex::new(control_tx),
+        ingress: Arc::new(Ingress::new(DEFAULT_INGRESS_MAX_EVENTS)),
+        transport: Mutex::new(None),
+        dispatch: Mutex::new(None),
+        next_ordinal: AtomicU32::new(0),
+        open_lock: Mutex::new(()),
+        stop_flag: AtomicBool::new(false),
+        actor_failure: Mutex::new(None),
+        last_persist: Mutex::new(LastPersist::default()),
+    });
+    // The dispatcher is the only thread that mutates the actor.
+    let weak_inner = Arc::downgrade(inner);
+    let dispatcher_runtime = Arc::clone(&runtime);
+    let handle = thread::Builder::new()
+        .name(format!("blt-danmaku-dispatch-{room_id}"))
+        .spawn(move || dispatch_loop(dispatcher_runtime, weak_inner, control_rx, actor))
+        .ok();
+    *lock(&runtime.dispatch) = handle;
+    lock(&inner.danmaku_runtimes).insert(live_session_id.to_string(), Arc::clone(&runtime));
+    if let Err(err) = start_transport(&runtime) {
+        let message = format!("弹幕连接未能启动：{err}");
+        runtime.persist_session(
+            inner,
+            DanmakuSessionState::Stopped,
+            Some(DanmakuSessionStopReason::StartFailed),
+            Some(message.clone()),
+            0,
+            0,
+            None,
+            true,
+        );
+        inner.note_error(format!("直播间 {room_id}：{message}"));
+    }
+    inner.bump();
+}
+
+/// Start the real WebSocket transport. In unit tests of this crate the
+/// transport is deliberately not started, so supervisor tests stay offline and
+/// deterministic; the crate's own mock-transport tests cover the real
+/// transport-to-actor bridge. The sink only pushes into the bounded ingress
+/// ring (never blocks on disk I/O).
+fn start_transport(runtime: &Arc<DanmakuRuntime>) -> Result<(), String> {
+    #[cfg(test)]
+    {
+        let _ = runtime;
+        Ok(())
+    }
+    #[cfg(not(test))]
+    {
+        let ingress = Arc::clone(&runtime.ingress);
+        let transport = DanmakuLiveSession::start(
+            bililiveloom_danmaku::LiveSessionConfig::new(runtime.options.clone()),
+            move |event| {
+                let _ = ingress.push(event);
+            },
+        )
+        .map_err(|err| err.to_string())?;
+        *lock(&runtime.transport) = Some(transport);
+        Ok(())
+    }
+}
+
+/// The single ordered dispatcher loop. It is the only caller of actor
+/// mutations: prioritized control commands first, then a bounded batch of
+/// transport rows (one barrier per batch), then tick/drain/status, then wait
+/// for new work or the next tick.
+fn dispatch_loop(
+    runtime: Arc<DanmakuRuntime>,
+    inner_weak: Weak<Inner>,
+    control_rx: Receiver<DispatchCommand>,
+    actor: Arc<DanmakuSegmentActor>,
+) {
+    'outer: loop {
+        let Some(inner) = inner_weak.upgrade() else {
+            return;
+        };
+        // 1. Supervisor control commands have priority and are applied in
+        //    send order before any not-yet-forwarded transport row.
+        loop {
+            match control_rx.try_recv() {
+                Ok(command) => match handle_control(&runtime, &inner, &actor, command) {
+                    ControlOutcome::Continue => {}
+                    ControlOutcome::Stop => break 'outer,
+                },
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => return,
+            }
+        }
+        // 2. Forward at most one bounded batch of transport rows, then wait
+        //    for the actor to apply them. The ring bounds memory while the
+        //    actor is busy; overflow rows are counted.
+        let batch = runtime.ingress.pop_batch(EVENT_BATCH);
+        if !batch.is_empty() {
+            let mut actor_failed = None;
+            for event in batch {
+                if let Err(err) = actor.enqueue_event(event) {
+                    actor_failed = Some(format!("弹幕队列已停止：{err}"));
+                    break;
+                }
+            }
+            if let Some(message) = actor_failed {
+                runtime.note_actor_failure(&inner, message);
+                // Drop rows that can no longer be delivered and tell the
+                // supervisor through visible counters.
+                let dropped = runtime.ingress.pop_batch(usize::MAX).len() as u64;
+                if dropped > 0 {
+                    runtime.ingress.dropped.fetch_add(dropped, Ordering::SeqCst);
+                }
+            } else if let Err(err) = actor.barrier() {
+                runtime.note_actor_failure(&inner, format!("弹幕线程已停止：{err}"));
+            }
+            runtime.drain_actor_records(&inner, &actor);
+        }
+        // 3. Timers (flush/sync) and checkpointing/status.
+        if let Err(err) = actor.tick(host_tick_ms()) {
+            runtime.note_actor_failure(&inner, format!("弹幕线程已停止：{err}"));
+        }
+        runtime.drain_actor_records(&inner, &actor);
+        runtime.refresh_transport(&inner, false);
+        // 4. Sleep until a control command/row arrives or the next tick.
+        runtime.ingress.wait_for_work(TICK_INTERVAL);
+    }
+    // Actor is dropped only after the dispatcher exits, which happens after
+    // `SessionEnd`/all terminal-record drains in the stop sequence.
+    drop(actor);
+}
+
+enum ControlOutcome {
+    Continue,
+    Stop,
+}
+
+fn handle_control(
+    runtime: &Arc<DanmakuRuntime>,
+    inner: &Arc<Inner>,
+    actor: &DanmakuSegmentActor,
+    command: DispatchCommand,
+) -> ControlOutcome {
+    match command {
+        DispatchCommand::Open(open, reply) => {
+            let result = actor.open_segment(open);
+            if result.is_err() && matches!(result, Err(CoordinatorError::ActorStopped)) {
+                runtime.note_actor_failure(inner, "弹幕线程已停止".to_string());
+            }
+            runtime.drain_actor_records(inner, actor);
+            let _ = reply.send(result);
+            ControlOutcome::Continue
+        }
+        DispatchCommand::Accept {
+            seq,
+            closed_tick_ms,
+            media,
+            reply,
+        } => {
+            let result = actor.accept_segment(seq, closed_tick_ms, media);
+            if matches!(result, Err(CoordinatorError::ActorStopped)) {
+                runtime.note_actor_failure(inner, "弹幕线程已停止".to_string());
+            }
+            // Apply the terminal record before acknowledging so the caller
+            // (completion barrier) observes the persisted Sealed/Failed state.
+            runtime.drain_actor_records(inner, actor);
+            let _ = reply.send(result);
+            ControlOutcome::Continue
+        }
+        DispatchCommand::SessionEnd {
+            end_tick_ms,
+            reply,
+        } => {
+            let summary = actor.session_end(end_tick_ms);
+            runtime.drain_actor_records(inner, actor);
+            let _ = reply.send(summary);
+            ControlOutcome::Continue
+        }
+        DispatchCommand::Barrier(reply) => {
+            // Flush every row already queued in the ring into the actor and
+            // wait until the actor applied them (and drained records).
+            loop {
+                let batch = runtime.ingress.pop_batch(EVENT_BATCH);
+                if batch.is_empty() {
+                    break;
+                }
+                let mut failed = None;
+                for event in batch {
+                    if let Err(err) = actor.enqueue_event(event) {
+                        failed = Some(format!("弹幕队列已停止：{err}"));
+                        break;
+                    }
+                }
+                if let Some(message) = failed {
+                    runtime.note_actor_failure(inner, message);
+                    break;
+                }
+                if let Err(err) = actor.barrier() {
+                    runtime.note_actor_failure(inner, format!("弹幕线程已停止：{err}"));
+                    break;
+                }
+            }
+            if let Err(err) = actor.barrier() {
+                runtime.note_actor_failure(inner, format!("弹幕线程已停止：{err}"));
+            }
+            runtime.drain_actor_records(inner, actor);
+            let _ = reply.send(());
+            ControlOutcome::Continue
+        }
+        DispatchCommand::Stop(reply) => {
+            runtime.drain_actor_records(inner, actor);
+            let _ = reply.send(());
+            ControlOutcome::Stop
+        }
+    }
+}
+
+impl DanmakuRuntime {
+    /// Drain terminal records (writer failures from events/ticks or
+    /// seal/accept outcomes) and checkpoint the actor counters. Only called
+    /// from the dispatcher thread.
+    fn drain_actor_records(&self, inner: &Arc<Inner>, actor: &DanmakuSegmentActor) {
+        let records = match actor.drain_records() {
+            Ok(records) => records,
+            Err(err) => {
+                self.note_actor_failure(inner, format!("弹幕线程已停止：{err}"));
+                return;
+            }
+        };
+        let stats = actor.stats().ok().map(|stats| self.stats_from(&stats));
+        if records.is_empty() && stats.is_none() {
+            return;
+        }
+        apply_records(inner, &self.danmaku_session_id, records, stats);
+    }
+}
+
+/// Mark one `DanmakuSession` row stopped when no live runtime exists for it
+/// (actor/transport start failed or the runtime was already dropped).
+fn mark_session_stopped(
+    inner: &Arc<Inner>,
+    live_session_id: &str,
+    danmaku_session_id: &str,
+    reason: DanmakuSessionStopReason,
+    error: Option<String>,
+) {
+    let stamp = Utc::now();
+    let mut guard = lock(&inner.recording_store);
+    let Some(store) = guard.as_mut() else {
+        return;
+    };
+    let mut next = store.clone();
+    let Some(session) = next
+        .danmaku_sessions
+        .iter_mut()
+        .find(|session| session.id == danmaku_session_id && session.session_id == live_session_id)
+    else {
+        return;
+    };
+    let mut changed = false;
+    if !session.state.is_terminal() {
+        session.state = DanmakuSessionState::Stopped;
+        session.ended_at = Some(stamp);
+        changed = true;
+    }
+    if session.stop_reason.is_none() {
+        session.stop_reason = Some(reason);
+        changed = true;
+    }
+    if let Some(error) = error {
+        if session.last_error.as_deref() != Some(error.as_str()) {
+            session.last_error = Some(error);
+            changed = true;
+        }
+    }
+    if !changed {
+        return;
+    }
+    if let Err(err) = next.save(&inner.data_dir) {
+        drop(guard);
+        inner.note_error(format!("保存弹幕会话停止状态失败：{err}"));
+        return;
+    }
+    *store = next;
+    drop(guard);
+    inner.bump();
+}
+
+/// Resolve the current values needed to open a binding for a video media row.
+struct VideoBindingContext {
+    session_id: String,
+    attempt_id: String,
+    danmaku_session_id: String,
+    engine: recording::EngineKind,
+    video_path: PathBuf,
+    relative_path: String,
+    segment_index: Option<u32>,
+    video_opened_at: DateTime<Utc>,
+    already_bound: bool,
+}
+
+fn video_binding_context(
+    inner: &Arc<Inner>,
+    video_media_id: &str,
+) -> Option<VideoBindingContext> {
+    let guard = lock(&inner.recording_store);
+    let store = guard.as_ref()?;
+    let media = store.media_files.iter().find(|media| media.id == video_media_id)?;
+    if media.kind != MediaFileKind::Video {
+        return None;
+    }
+    let MediaFileOwner::Attempt(attempt_id) = &media.owner else {
+        return None;
+    };
+    let attempt = store.attempts.iter().find(|attempt| attempt.id == *attempt_id)?;
+    let session = store.sessions.iter().find(|session| session.id == media.session_id)?;
+    let danmaku_session_id = session.danmaku_session.clone()?;
+    Some(VideoBindingContext {
+        session_id: media.session_id.clone(),
+        attempt_id: attempt.id.clone(),
+        danmaku_session_id,
+        engine: recording::EngineKind::from(attempt.engine),
+        video_path: PathBuf::from(&media.path),
+        relative_path: media.relative_path.clone(),
+        segment_index: media.segment_index,
+        video_opened_at: media.opened_at,
+        already_bound: store
+            .danmaku_bindings
+            .iter()
+            .any(|binding| binding.video_media_id == video_media_id),
+    })
+}
+
+/// Open the XML binding for a video segment after its video `MediaFile` row is
+/// durable. The binding + XML `MediaFile` (state `Opening`) are persisted
+/// before the dispatcher forwards the actor `open` command (which creates the
+/// temp file). Idempotent: a video media row is bound at most once.
+pub(crate) fn open_binding_for_video(
+    inner: &Arc<Inner>,
+    video_media_id: &str,
+    opened_unix_ms: Option<i64>,
+    anchor_quality: DanmakuAnchorQuality,
+) {
+    if video_media_id.is_empty() {
+        return;
+    }
+    let Some(context) = video_binding_context(inner, video_media_id) else {
+        return;
+    };
+    if context.already_bound {
+        return;
+    }
+    let Some(runtime) = runtime_for_session(inner, &context.session_id) else {
+        return;
+    };
+    let _open = lock(&runtime.open_lock);
+    let Some(context) = video_binding_context(inner, video_media_id) else {
+        return;
+    };
+    if context.already_bound {
+        return;
+    }
+    let xml_path = xml_path_for_video(&context.video_path);
+    let binding_id = uuid::Uuid::new_v4().to_string();
+    let xml_media_id = uuid::Uuid::new_v4().to_string();
+    let ordinal = runtime.next_ordinal.fetch_add(1, Ordering::SeqCst);
+    let opened_tick = host_tick_ms();
+    let (opened_unix_ms, anchor_quality) = match opened_unix_ms {
+        Some(ms) => (ms, anchor_quality),
+        None => match file_created_unix_ms(&context.video_path) {
+            Some(ms) => (ms, DanmakuAnchorQuality::FileCreation),
+            None => (context.video_opened_at.timestamp_millis(), anchor_quality),
+        },
+    };
+    let opened_at = unix_ms_to_datetime(opened_unix_ms).unwrap_or_else(Utc::now);
+    let temp_path = temp_xml_path_for(&context.video_path, &binding_id)
+        .map(|path| path.to_string_lossy().into_owned())
+        .ok();
+    let relative = {
+        let relative = Path::new(&context.relative_path).with_extension("xml");
+        relative.to_string_lossy().replace('\\', "/")
+    };
+    // 1. Durable binding + XML media row in one store transaction.
+    {
+        let mut guard = lock(&inner.recording_store);
+        let Some(store) = guard.as_mut() else {
+            return;
+        };
+        let mut next = store.clone();
+        if next
+            .danmaku_bindings
+            .iter()
+            .any(|binding| binding.video_media_id == video_media_id)
+        {
+            return;
+        }
+        let mut xml = MediaFile::new(
+            xml_media_id.clone(),
+            context.session_id.clone(),
+            MediaFileOwner::attempt(context.attempt_id.clone()),
+            MediaFileKind::Danmaku,
+            xml_path.to_string_lossy().into_owned(),
+            relative,
+            opened_at,
+        );
+        xml.segment_index = context.segment_index;
+        next.media_files.push(xml);
+        if let Some(attempt) = next
+            .attempts
+            .iter_mut()
+            .find(|attempt| attempt.id == context.attempt_id)
+        {
+            if !attempt.media_files.contains(&xml_media_id) {
+                attempt.media_files.push(xml_media_id.clone());
+            }
+        }
+        if let Some(session) = next
+            .sessions
+            .iter_mut()
+            .find(|session| session.id == context.session_id)
+        {
+            if !session.media_files.contains(&xml_media_id) {
+                session.media_files.push(xml_media_id.clone());
+                session.updated_at = opened_at;
+            }
+        }
+        let binding = DanmakuBinding {
+            id: binding_id.clone(),
+            session_id: context.session_id.clone(),
+            danmaku_session_id: context.danmaku_session_id.clone(),
+            attempt_id: context.attempt_id.clone(),
+            engine: context.engine,
+            ordinal,
+            video_media_id: video_media_id.to_string(),
+            xml_media_id: xml_media_id.clone(),
+            state: DanmakuBindingState::Open,
+            anchor_quality,
+            anchor_tick_ms: opened_tick,
+            anchor_unix_ms: opened_unix_ms,
+            opened_at,
+            temp_path: temp_path.clone(),
+            ..Default::default()
+        };
+        next.danmaku_bindings.push(binding);
+        if let Some(danmaku) = next
+            .danmaku_sessions
+            .iter_mut()
+            .find(|session| session.id == runtime.danmaku_session_id)
+        {
+            if !danmaku.bindings.contains(&binding_id) {
+                danmaku.bindings.push(binding_id.clone());
+            }
+        }
+        if let Err(err) = next.save(&inner.data_dir) {
+            drop(guard);
+            inner.note_error(format!(
+                "保存弹幕绑定失败（视频 {}）：{err}",
+                context.video_path.display()
+            ));
+            return;
+        }
+        *store = next;
+    }
+    inner.bump();
+    // 2. Only after the rows are durable: ask the dispatcher/actor to create
+    //    the temp XML.
+    let open = SegmentOpen::new(
+        binding_id.clone(),
+        u64::from(ordinal),
+        ordinal,
+        context.video_path.clone(),
+        opened_tick,
+        opened_unix_ms,
+    );
+    match runtime.request_open(open) {
+        Ok(_) => {
+            mark_xml_writing(inner, &binding_id);
+        }
+        Err(err) => {
+            let message = format!("无法打开弹幕 XML 分段：{err}");
+            fail_binding(inner, &binding_id, &message);
+        }
+    }
+}
+
+fn mark_xml_writing(inner: &Arc<Inner>, binding_id: &str) {
+    let mut guard = lock(&inner.recording_store);
+    let Some(store) = guard.as_mut() else {
+        return;
+    };
+    let mut next = store.clone();
+    let Some(binding) = next
+        .danmaku_bindings
+        .iter()
+        .find(|binding| binding.id == binding_id)
+        .cloned()
+    else {
+        return;
+    };
+    let Some(media) = next
+        .media_files
+        .iter_mut()
+        .find(|media| media.id == binding.xml_media_id)
+    else {
+        return;
+    };
+    if media.state == MediaFileState::Opening && media.mark_writing().is_ok() {
+        if let Err(err) = next.save(&inner.data_dir) {
+            drop(guard);
+            inner.note_error(format!("保存弹幕 XML 写入状态失败：{err}"));
+            return;
+        }
+        *store = next;
+        drop(guard);
+        inner.bump();
+    }
+}
+
+fn binding_event(
+    binding: &DanmakuBinding,
+    video_path: &str,
+    xml_path: &str,
+    rows: u64,
+    dropped: u64,
+    error: Option<String>,
+    occurred_at: DateTime<Utc>,
+) -> DanmakuFileClosed {
+    DanmakuFileClosed {
+        session_id: binding.session_id.clone(),
+        binding_id: binding.id.clone(),
+        attempt_id: binding.attempt_id.clone(),
+        video_media_id: binding.video_media_id.clone(),
+        xml_media_id: binding.xml_media_id.clone(),
+        video_path: video_path.to_string(),
+        xml_path: xml_path.to_string(),
+        state: binding.state,
+        rows,
+        dropped,
+        error,
+        occurred_at,
+    }
+}
+
+/// Mark a non-terminal binding (and its XML media) terminally failed with a
+/// visible error. Used for actor open/close failures where the actor never
+/// produced a terminal record.
+fn fail_binding(inner: &Arc<Inner>, binding_id: &str, message: &str) {
+    let stamp = Utc::now();
+    let mut event = None;
+    let error_to_note: Option<String>;
+    {
+        let mut guard = lock(&inner.recording_store);
+        let Some(store) = guard.as_mut() else {
+            return;
+        };
+        let mut next = store.clone();
+        let Some(index) = next
+            .danmaku_bindings
+            .iter()
+            .position(|binding| binding.id == binding_id)
+        else {
+            return;
+        };
+        if next.danmaku_bindings[index].state.is_terminal() {
+            return;
+        }
+        let binding = next.danmaku_bindings[index].clone();
+        let video_path = next
+            .media_files
+            .iter()
+            .find(|media| media.id == binding.video_media_id)
+            .map(|media| media.path.clone())
+            .unwrap_or_default();
+        let xml_path = next
+            .media_files
+            .iter()
+            .find(|media| media.id == binding.xml_media_id)
+            .map(|media| media.path.clone())
+            .unwrap_or_default();
+        if let Some(media) = next
+            .media_files
+            .iter_mut()
+            .find(|media| media.id == binding.xml_media_id)
+        {
+            if !media.state.is_terminal() {
+                let _ = media.fail(stamp, message);
+            }
+        }
+        let dropped = next.danmaku_bindings[index].rows;
+        let slot = &mut next.danmaku_bindings[index];
+        slot.state = DanmakuBindingState::Failed;
+        slot.closed_at = Some(stamp);
+        slot.dropped_rows = slot.dropped_rows.saturating_add(dropped);
+        slot.error = Some(message.to_string());
+        let temp_exists = slot
+            .temp_path
+            .as_deref()
+            .map(|path| Path::new(path).is_file())
+            .unwrap_or(false);
+        if !temp_exists {
+            slot.temp_path = None;
+        }
+        let event_ref = slot.clone();
+        if let Err(err) = next.save(&inner.data_dir) {
+            error_to_note = Some(format!("保存弹幕绑定失败状态失败：{err}"));
+        } else {
+            *store = next;
+            event = Some(binding_event(
+                &event_ref,
+                &video_path,
+                &xml_path,
+                event_ref.rows,
+                event_ref.dropped_rows,
+                Some(message.to_string()),
+                stamp,
+            ));
+            error_to_note = Some(format!(
+                "弹幕 XML 失败（视频 {} → {}）：{message}",
+                video_path, xml_path
+            ));
+        }
+    }
+    if let Some(event) = event {
+        let _ = inner.event_hub.publish(&LoomEvent::Danmaku(event));
+        inner.bump();
+    }
+    if let Some(message) = error_to_note {
+        inner.note_error(message);
+    }
+}
+
+/// Close the XML binding belonging to a closed/failed video segment. Sends the
+/// authoritative media probe (`MediaPresent` for an accepted video, `NoMedia`
+/// for empty/rejected) through the ordered dispatcher, then checks the
+/// persisted terminal state. Idempotent for an already terminal binding.
+pub(crate) fn close_binding_for_video(inner: &Arc<Inner>, video_media_id: &str, accepted: bool) {
+    if video_media_id.is_empty() {
+        return;
+    }
+    let binding = {
+        let guard = lock(&inner.recording_store);
+        let Some(store) = guard.as_ref() else {
+            return;
+        };
+        match store
+            .danmaku_bindings
+            .iter()
+            .find(|binding| binding.video_media_id == video_media_id)
+        {
+            Some(binding) => binding.clone(),
+            None => return,
+        }
+    };
+    let Some(runtime) = runtime_for_session(inner, &binding.session_id) else {
+        return;
+    };
+    if binding.state.is_terminal() {
+        let _ = runtime.request_barrier();
+        return;
+    }
+    // Persist the closing intent before the actor seals so a crash during the
+    // fsync is recovered as `Sealing` (video Closed) rather than `Open`.
+    {
+        let mut guard = lock(&inner.recording_store);
+        if let Some(store) = guard.as_mut() {
+            let mut next = store.clone();
+            let mut changed = false;
+            if let Some(slot) = next
+                .danmaku_bindings
+                .iter_mut()
+                .find(|slot| slot.id == binding.id)
+            {
+                if !slot.state.is_terminal() && slot.state != DanmakuBindingState::Sealing {
+                    slot.state = DanmakuBindingState::Sealing;
+                    changed = true;
+                }
+            }
+            if let Some(media) = next
+                .media_files
+                .iter_mut()
+                .find(|media| media.id == binding.xml_media_id)
+            {
+                if matches!(media.state, MediaFileState::Opening | MediaFileState::Writing)
+                    && media.begin_finalizing().is_ok()
+                {
+                    changed = true;
+                }
+            }
+            if changed {
+                if let Err(err) = next.save(&inner.data_dir) {
+                    inner.note_error(format!("保存弹幕分段封存状态失败：{err}"));
+                } else {
+                    *store = next;
+                }
+            }
+        }
+    }
+    let closed_tick = host_tick_ms();
+    let seq = u64::from(binding.ordinal);
+    let probe = if accepted {
+        SegmentMediaProbe::MediaPresent
+    } else {
+        SegmentMediaProbe::NoMedia
+    };
+    match runtime.request_accept(seq, closed_tick, probe) {
+        Ok(()) => {}
+        // A writer failure already queued the terminal record; the accept
+        // handler drains records before replying.
+        Err(CoordinatorError::SegmentAlreadyClosed(_)) => {}
+        Err(err) => {
+            let _ = runtime.request_barrier();
+            fail_binding_if_open(inner, &binding.id, &format!("关闭弹幕分段失败：{err}"));
+            return;
+        }
+    }
+    fail_binding_if_open(
+        inner,
+        &binding.id,
+        "关闭弹幕分段后没有收到终结记录，按失败处理",
+    );
+}
+
+fn fail_binding_if_open(inner: &Arc<Inner>, binding_id: &str, message: &str) {
+    let open = {
+        let guard = lock(&inner.recording_store);
+        guard.as_ref().is_some_and(|store| {
+            store
+                .danmaku_bindings
+                .iter()
+                .find(|binding| binding.id == binding_id)
+                .is_some_and(|binding| !binding.state.is_terminal())
+        })
+    };
+    if open {
+        fail_binding(inner, binding_id, message);
+    }
+}
+
+/// One reconcile step for a video segment: open its binding when the video row
+/// was just created and close it when the video row is being closed. Empty
+/// media ids (degraded store mode) and missing runtimes are no-ops.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sync_video_segment(
+    inner: &Arc<Inner>,
+    video_media_id: &str,
+    created: bool,
+    closing: bool,
+    accepted: bool,
+    opened_unix_ms: i64,
+    anchor_quality: DanmakuAnchorQuality,
+) {
+    if video_media_id.is_empty() {
+        return;
+    }
+    if created {
+        open_binding_for_video(
+            inner,
+            video_media_id,
+            Some(opened_unix_ms),
+            anchor_quality,
+        );
+    }
+    if closing {
+        close_binding_for_video(inner, video_media_id, accepted);
+    }
+}
+
+/// Record an engine part that is known to be empty/metadata-only: it never
+/// becomes a video media row and never gets an XML file, but it is still the
+/// actor's target while it is open so buffered rows assigned to it are
+/// discarded and counted (R4). An ephemeral `has_media = false` target is
+/// opened and rejected through the same ordered dispatcher.
+pub(crate) fn empty_video_part(
+    inner: &Arc<Inner>,
+    session_id: &str,
+    video_path: &Path,
+    opened_unix_ms: Option<i64>,
+) {
+    let Some(runtime) = runtime_for_session(inner, session_id) else {
+        return;
+    };
+    let _open = lock(&runtime.open_lock);
+    let ordinal = runtime.next_ordinal.fetch_add(1, Ordering::SeqCst);
+    let prefix: String = runtime
+        .live_session_id
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '-' || *ch == '_')
+        .take(90)
+        .collect();
+    let binding_id = format!("empty-{prefix}-{ordinal}");
+    let opened_unix_ms = opened_unix_ms.unwrap_or_else(|| Utc::now().timestamp_millis());
+    let opened_tick = host_tick_ms();
+    let open = SegmentOpen::new(
+        binding_id,
+        u64::from(ordinal),
+        ordinal,
+        video_path.to_path_buf(),
+        opened_tick,
+        opened_unix_ms,
+    )
+    .with_has_media(false);
+    if let Err(err) = runtime.request_open(open) {
+        inner.note_error(format!(
+            "登记空视频分段的弹幕目标失败（{}）：{err}",
+            video_path.display()
+        ));
+        return;
+    }
+    // No media: the segment fails as EmptyMedia, discarding rows that were
+    // buffered for the empty target and incrementing the empty counters. No
+    // binding/media row was ever persisted for this ephemeral target.
+    let _ = runtime.request_accept(
+        u64::from(ordinal),
+        host_tick_ms(),
+        SegmentMediaProbe::NoMedia,
+    );
+}
+
+/// Stop the session-bound danmaku runtime of a finished LiveSession:
+/// 1. stop the transport (no new rows),
+/// 2. barrier already-queued transport rows into the actor,
+/// 3. close every still-open binding with the video facts,
+/// 4. end the actor session and drain/persist the terminal records,
+/// 5. stop the dispatcher and mark the `DanmakuSession` stopped.
+pub(crate) fn stop_session(
+    inner: &Arc<Inner>,
+    live_session_id: &str,
+    reason: DanmakuSessionStopReason,
+) {
+    // Keep the runtime registered until every open binding is closed so
+    // `close_binding_for_video` can reach its dispatcher.
+    let runtime = lock(&inner.danmaku_runtimes).get(live_session_id).cloned();
+    let Some(runtime) = runtime else {
+        mark_stranded_session_stopped(inner, live_session_id, reason);
+        return;
+    };
+    runtime.stop_flag.store(true, Ordering::SeqCst);
+    // 1. Stop receiving rows.
+    let mut transport_error = None;
+    let mut transport_stats = None;
+    let transport = lock(&runtime.transport).take();
+    if let Some(transport) = transport {
+        transport.stop();
+        let outcome = transport.join();
+        if let Some(error) = outcome.last_error {
+            transport_error = Some(error.to_string());
+        }
+        transport_stats = Some(outcome.stats);
+    }
+    runtime.ingress.stop_accepting();
+    // 2. Flush rows that were already accepted into the ring before the
+    //    transport stopped; the barrier's control command has priority over
+    //    later rows, and any remaining rows are forwarded before it replies.
+    let _ = runtime.request_barrier();
+    // 3. Close every still-open binding in ordinal order with the video facts.
+    let pending: Vec<(String, bool)> = {
+        let guard = lock(&inner.recording_store);
+        guard
+            .as_ref()
+            .map(|store| {
+                let mut items: Vec<(String, u32, bool)> = store
+                    .danmaku_bindings
+                    .iter()
+                    .filter(|binding| {
+                        binding.session_id == live_session_id && !binding.state.is_terminal()
+                    })
+                    .map(|binding| {
+                        let accepted = store
+                            .media_files
+                            .iter()
+                            .find(|media| media.id == binding.video_media_id)
+                            .is_some_and(|media| {
+                                media.kind == MediaFileKind::Video
+                                    && media.state == MediaFileState::Closed
+                                    && media.size_bytes > 0
+                            });
+                        (binding.video_media_id.clone(), binding.ordinal, accepted)
+                    })
+                    .collect();
+                items.sort_by_key(|(_, ordinal, _)| *ordinal);
+                items
+                    .into_iter()
+                    .map(|(video_media_id, _, accepted)| (video_media_id, accepted))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    for (video_media_id, accepted) in pending {
+        close_binding_for_video(inner, &video_media_id, accepted);
+    }
+    // 4. End the ordered actor session and apply/drain remaining terminal
+    //    records (open segments fail as SessionEnded; buffered rows counted).
+    let summary = runtime
+        .request_session_end(host_tick_ms())
+        .ok();
+    let final_stats = summary
+        .as_ref()
+        .map(|summary| runtime.stats_from(&summary.stats));
+    // 5. Stop the dispatcher (also drops the actor handle).
+    let (stop_reply, stop_wait) = mpsc::sync_channel(1);
+    if runtime.send_control(DispatchCommand::Stop(stop_reply)).is_ok() {
+        let _ = stop_wait.recv();
+    }
+    if let Some(handle) = lock(&runtime.dispatch).take() {
+        let _ = handle.join();
+    }
+    // 6. Persist the stopped session with final counters.
+    let stamp = Utc::now();
+    {
+        let mut guard = lock(&inner.recording_store);
+        if let Some(store) = guard.as_mut() {
+            let mut next = store.clone();
+            let Some(session) = next.danmaku_sessions.iter_mut().find(|session| {
+                session.id == runtime.danmaku_session_id && session.session_id == live_session_id
+            }) else {
+                return;
+            };
+            if !session.state.is_terminal() {
+                session.state = DanmakuSessionState::Stopped;
+                session.ended_at = Some(stamp);
+            }
+            // Keep a transport-side stop reason (for example
+            // TransportExhausted) observed earlier in the session; otherwise
+            // record why the LiveSession ended.
+            if session.stop_reason.is_none() {
+                session.stop_reason = Some(reason);
+            }
+            if let Some(error) = transport_error {
+                session.last_error = Some(error);
+            }
+            if let Some(stats) = transport_stats {
+                session.connections = session.connections.max(stats.successful_connections);
+                session.reconnect_count = session.reconnect_count.max(stats.reconnects);
+            }
+            if let Some(stats) = final_stats {
+                session.stats = stats;
+            }
+            if let Some(error) = lock(&runtime.actor_failure).clone() {
+                if session.last_error.is_none() {
+                    session.last_error = Some(error);
+                }
+            }
+            if let Err(err) = next.save(&inner.data_dir) {
+                drop(guard);
+                inner.note_error(format!("保存弹幕会话结束状态失败：{err}"));
+                return;
+            }
+            *store = next;
+        }
+    }
+    lock(&inner.danmaku_runtimes).remove(live_session_id);
+    drop(runtime);
+    inner.bump();
+}
+
+/// If a `DanmakuSession` row exists for the LiveSession without a live runtime
+/// (for example because the actor thread failed to start), still mark it
+/// stopped when the LiveSession ends.
+fn mark_stranded_session_stopped(
+    inner: &Arc<Inner>,
+    live_session_id: &str,
+    reason: DanmakuSessionStopReason,
+) {
+    let danmaku_id = {
+        let guard = lock(&inner.recording_store);
+        guard.as_ref().and_then(|store| {
+            store
+                .sessions
+                .iter()
+                .find(|session| session.id == live_session_id)
+                .and_then(|session| session.danmaku_session.clone())
+        })
+    };
+    if let Some(danmaku_id) = danmaku_id {
+        mark_session_stopped(inner, live_session_id, &danmaku_id, reason, None);
+    }
+}
+
+/// Safety sweep used by supervisor stop/shutdown: stop every session-bound
+/// danmaku runtime that is still registered.
+pub(crate) fn stop_all_sessions(inner: &Arc<Inner>, reason: DanmakuSessionStopReason) {
+    let ids: Vec<String> = lock(&inner.danmaku_runtimes).keys().cloned().collect();
+    for id in ids {
+        stop_session(inner, &id, reason);
+    }
+}
+
+/// Flush queued rows and actor timers on every active session immediately
+/// (used by tests; the dispatcher otherwise ticks on its own).
+pub(crate) fn tick_active_sessions(inner: &Arc<Inner>) {
+    let runtimes: Vec<Arc<DanmakuRuntime>> =
+        lock(&inner.danmaku_runtimes).values().cloned().collect();
+    for runtime in runtimes {
+        let _ = runtime.request_barrier();
+    }
+}
+
+/// Test/supervisor helper: push one normalized transport row into the bounded
+/// ingress ring exactly as the real transport sink does. Returns `false` when
+/// the runtime does not exist or no longer accepts rows.
+#[allow(dead_code)]
+pub(crate) fn push_transport_event(
+    inner: &Arc<Inner>,
+    live_session_id: &str,
+    event: DanmakuEvent,
+) -> bool {
+    match runtime_for_session(inner, live_session_id) {
+        Some(runtime) => runtime.ingress.push(event),
+        None => false,
+    }
+}
+
+/// Read-only helper used by tests/snapshots: active session ids.
+#[allow(dead_code)]
+pub(crate) fn active_session_ids(inner: &Arc<Inner>) -> Vec<String> {
+    let mut ids: Vec<String> = lock(&inner.danmaku_runtimes).keys().cloned().collect();
+    ids.sort();
+    ids
+}
+
+/// Read-only helper for tests: transport→dispatcher overflow drops counted by
+/// the active runtime for a LiveSession.
+#[allow(dead_code)]
+pub(crate) fn ingress_dropped(inner: &Arc<Inner>, live_session_id: &str) -> u64 {
+    runtime_for_session(inner, live_session_id)
+        .map(|runtime| runtime.ingress.dropped.load(Ordering::SeqCst))
+        .unwrap_or(0)
+}
+
+/// Test helper: record `events` transport→dispatcher overflow drops for a live
+/// session so the persisted counter/visibility path can be asserted.
+#[allow(dead_code)]
+pub(crate) fn record_ingress_drops(inner: &Arc<Inner>, live_session_id: &str, events: u64) {
+    if let Some(runtime) = runtime_for_session(inner, live_session_id) {
+        runtime.ingress.dropped.fetch_add(events, Ordering::SeqCst);
+        runtime.ingress.wake.notify_all();
+    }
+}
+
+/// Apply drained terminal XML records to the store and publish one internal
+/// `DanmakuFileClosed` per record whose binding exists. Records for ephemeral
+/// empty-part targets (no persisted binding) are ignored.
+fn apply_records(
+    inner: &Arc<Inner>,
+    danmaku_session_id: &str,
+    records: Vec<SegmentXmlRecord>,
+    stats: Option<DanmakuSessionCounters>,
+) {
+    if records.is_empty() && stats.is_none() {
+        return;
+    }
+    let stamp = Utc::now();
+    let mut events: Vec<DanmakuFileClosed> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+    let mut persisted = false;
+    {
+        let mut guard = lock(&inner.recording_store);
+        let Some(store) = guard.as_mut() else {
+            return;
+        };
+        let mut next = store.clone();
+        let mut changed = false;
+        for record in &records {
+            let Some(index) = next
+                .danmaku_bindings
+                .iter()
+                .position(|binding| binding.id == record.binding_id)
+            else {
+                // Ephemeral empty-part target: no media row, no XML, no event.
+                continue;
+            };
+            if next.danmaku_bindings[index].state.is_terminal() {
+                continue;
+            }
+            let binding = next.danmaku_bindings[index].clone();
+            let sealed = record.state == SegmentXmlState::Sealed;
+            let error = if sealed {
+                None
+            } else {
+                Some(record_failure_text(record.failure.as_ref()))
+            };
+            if let Some(media) = next
+                .media_files
+                .iter_mut()
+                .find(|media| media.id == binding.xml_media_id)
+            {
+                if !media.state.is_terminal() {
+                    if matches!(media.state, MediaFileState::Opening | MediaFileState::Writing) {
+                        let _ = media.begin_finalizing();
+                    }
+                    if media.state == MediaFileState::Finalizing {
+                        if sealed {
+                            let _ = media.close(stamp, record.bytes.max(1), None);
+                        } else {
+                            let _ = media.fail(
+                                stamp,
+                                error
+                                    .clone()
+                                    .unwrap_or_else(|| "弹幕 XML 封存失败".to_string()),
+                            );
+                        }
+                    }
+                }
+            }
+            let slot = &mut next.danmaku_bindings[index];
+            slot.state = if sealed {
+                DanmakuBindingState::Sealed
+            } else {
+                DanmakuBindingState::Failed
+            };
+            slot.closed_at = Some(stamp);
+            slot.temp_path = if record.temp_retained {
+                Some(record.temp_path.to_string_lossy().into_owned())
+            } else {
+                None
+            };
+            slot.rows = record.rows;
+            slot.bytes = record.bytes;
+            slot.dropped_rows = if sealed { 0 } else { record.rows };
+            slot.from_buffer_rows = record.from_buffer_rows;
+            slot.first_event_seq = record.first_event_seq;
+            slot.last_event_seq = record.last_event_seq;
+            slot.by_kind = map_kind_counts(&record.by_kind);
+            slot.error = error.clone();
+            let event_ref = slot.clone();
+            let video_path = record.video_path.to_string_lossy().into_owned();
+            let xml_path = record.xml_path.to_string_lossy().into_owned();
+            events.push(binding_event(
+                &event_ref,
+                &video_path,
+                &xml_path,
+                record.rows,
+                if sealed { 0 } else { record.rows },
+                error.clone(),
+                stamp,
+            ));
+            if let Some(error) = &error {
+                errors.push(format!(
+                    "弹幕 XML 封存失败（视频 {} → {}）：{error}",
+                    record.video_path.display(),
+                    record.xml_path.display()
+                ));
+            }
+            changed = true;
+        }
+        if let Some(stats) = &stats {
+            if let Some(session) = next
+                .danmaku_sessions
+                .iter_mut()
+                .find(|session| session.id == danmaku_session_id)
+            {
+                if session.stats != *stats {
+                    session.stats = stats.clone();
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            match next.save(&inner.data_dir) {
+                Ok(()) => {
+                    *store = next;
+                    persisted = true;
+                }
+                Err(err) => {
+                    errors.push(format!("保存弹幕绑定终结状态失败：{err}"));
+                }
+            }
+        }
+    }
+    if persisted {
+        inner.bump();
+        for event in events {
+            let _ = inner.event_hub.publish(&LoomEvent::Danmaku(event));
+        }
+    }
+    for error in errors {
+        inner.note_error(error);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bililiveloom_danmaku::DanmakuEventKind;
+
+    fn chat(tick: u64) -> DanmakuEvent {
+        DanmakuEvent {
+            kind: DanmakuEventKind::Chat {
+                text: format!("row-{tick}"),
+                uid: 1,
+                username: "u".into(),
+                color: 0xffffff,
+                mode: 1,
+                font_size: 25,
+                sent_at_ms: Some(1_000 + tick as i64),
+            },
+            recv_tick_ms: tick,
+            recv_unix_ms: 1_000 + tick as i64,
+            server_ts_ms: Some(1_000 + tick as i64),
+            transport_epoch: 1,
+            transport_seq: tick,
+            raw: None,
+        }
+    }
+
+    #[test]
+    fn ingress_ring_is_bounded_drops_oldest_and_counts_drops() {
+        let ingress = Ingress::new(4);
+        for tick in 1..=6 {
+            assert!(ingress.push(chat(tick)));
+        }
+        assert_eq!(ingress.pending(), 4, "queue never exceeds the configured bound");
+        assert_eq!(ingress.dropped.load(Ordering::SeqCst), 2, "every overflow row is counted");
+        let popped: Vec<u64> = ingress
+            .pop_batch(10)
+            .iter()
+            .map(|event| event.recv_tick_ms)
+            .collect();
+        assert_eq!(popped, vec![3, 4, 5, 6], "oldest rows are dropped, newest kept");
+        assert!(ingress.push(chat(7)));
+        ingress.stop_accepting();
+        assert!(!ingress.push(chat(8)), "rows are refused after the transport stops");
+        assert_eq!(ingress.pending(), 1);
+    }
+}

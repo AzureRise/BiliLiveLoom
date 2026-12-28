@@ -279,6 +279,11 @@ pub struct LiveSession {
     pub media_files: Vec<String>,
     #[serde(default)]
     pub danmaku_captures: Vec<String>,
+    /// Session-bound danmaku capture child of this live session. `None` when
+    /// danmaku capture was disabled when the LiveSession started. A session
+    /// has at most one `DanmakuSession`; it may have many bindings.
+    #[serde(default)]
+    pub danmaku_session: Option<String>,
     #[serde(default = "utc_now")]
     pub created_at: DateTime<Utc>,
     #[serde(default = "utc_now")]
@@ -300,6 +305,7 @@ impl Default for LiveSession {
             attempts: Vec::new(),
             media_files: Vec::new(),
             danmaku_captures: Vec::new(),
+            danmaku_session: None,
             created_at: now,
             updated_at: now,
         }
@@ -1149,6 +1155,346 @@ impl DanmakuCapture {
         self.ended_at = Some(now);
         self.stop_reason = Some(reason);
         Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Session-bound danmaku capture
+// ---------------------------------------------------------------------------
+
+/// Frozen content switches for one session-bound `DanmakuSession`. Resolved
+/// once from the global `Settings.recorder_danmaku_*` switches at LiveSession
+/// start (R11/R12/R15). Only the enable flag is per-room; the content switches
+/// are global.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DanmakuCaptureOptions {
+    pub gift: bool,
+    pub super_chat: bool,
+    pub guard: bool,
+    pub room_changes: bool,
+    pub server_timestamp: bool,
+    pub raw: bool,
+}
+
+impl Default for DanmakuCaptureOptions {
+    /// Full-content capture: every content kind and server timestamps on; raw
+    /// JSON retention off (R15 keeps the switch but not as a default).
+    fn default() -> Self {
+        Self {
+            gift: true,
+            super_chat: true,
+            guard: true,
+            room_changes: true,
+            server_timestamp: true,
+            raw: false,
+        }
+    }
+}
+
+/// Transport health of a `DanmakuSession`. Once the transport fatally stops,
+/// the session stays `Stopped` while the actor still creates (empty) XML files
+/// for later accepted video segments until the LiveSession ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DanmakuSessionState {
+    #[default]
+    Connecting,
+    Receiving,
+    Reconnecting,
+    Stopped,
+}
+
+impl DanmakuSessionState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Connecting => "connecting",
+            Self::Receiving => "receiving",
+            Self::Reconnecting => "reconnecting",
+            Self::Stopped => "stopped",
+        }
+    }
+
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Stopped)
+    }
+}
+
+/// Why a `DanmakuSession` stopped. `SessionEnded`/`Interrupted`/`Disabled` are
+/// caused by the video LiveSession; the others are transport/writer failures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DanmakuSessionStopReason {
+    SessionEnded,
+    Disabled,
+    Interrupted,
+    AuthFailed,
+    TransportExhausted,
+    WriterFailed,
+    StartFailed,
+}
+
+impl DanmakuSessionStopReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SessionEnded => "session_ended",
+            Self::Disabled => "disabled",
+            Self::Interrupted => "interrupted",
+            Self::AuthFailed => "auth_failed",
+            Self::TransportExhausted => "transport_exhausted",
+            Self::WriterFailed => "writer_failed",
+            Self::StartFailed => "start_failed",
+        }
+    }
+}
+
+/// Where a segment's XML anchor tick came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DanmakuAnchorQuality {
+    /// An engine callback observed the file open (embedded PartOpened).
+    Callback,
+    /// The anchor came from a validated filesystem creation time.
+    FileCreation,
+    /// Only a later observation (first bytes / part close) is available.
+    #[default]
+    Observed,
+}
+
+/// Per-kind row counters persisted on bindings and sessions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct DanmakuKindCounts {
+    pub chat: u64,
+    pub gift: u64,
+    pub super_chat: u64,
+    pub guard: u64,
+    pub room_change: u64,
+}
+
+impl DanmakuKindCounts {
+    pub fn total(&self) -> u64 {
+        self.chat
+            .saturating_add(self.gift)
+            .saturating_add(self.super_chat)
+            .saturating_add(self.guard)
+            .saturating_add(self.room_change)
+    }
+}
+
+/// Checkpointed session counters. They are a snapshot of the ordered segment
+/// coordinator's counters (taken at transitions and periodically while the
+/// session runs). A crash may lose the last un-checkpointed increments.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct DanmakuSessionCounters {
+    pub events_received: u64,
+    pub accepted: u64,
+    pub duplicates_suppressed: u64,
+    pub filtered_disabled_kind: u64,
+    pub ignored_non_recordable: u64,
+    pub by_kind: DanmakuKindCounts,
+    pub written_total: u64,
+    pub bytes_written: u64,
+    pub sealed_segments: u64,
+    pub failed_segments: u64,
+    pub buffered_rows: u64,
+    pub pending_rows: u64,
+    pub dropped_buffer_overflow_rows: u64,
+    pub dropped_unassigned_at_end_rows: u64,
+    pub dropped_rejected_segment_rows: u64,
+    pub dropped_empty_segment_rows: u64,
+    pub dropped_writer_failed_rows: u64,
+    pub dropped_session_end_rows: u64,
+    /// Transport→dispatcher handoff rows dropped because the bounded ingress
+    /// ring was full while the ordered actor was busy (drop-oldest overload
+    /// policy; newest rows are kept). Runtime-only overlay, checkpointed with
+    /// the other counters.
+    pub dropped_transport_overflow_events: u64,
+}
+
+/// One danmaku transport/coordinator session, a 1:1 child of a `LiveSession`.
+/// It exists for the whole live session across all attempts and only its
+/// transport reconnects on failure (R1).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DanmakuSession {
+    pub id: String,
+    /// `LiveSession.id`; never empty.
+    pub session_id: String,
+    pub room_id: u32,
+    /// Transport health only; see [`DanmakuSessionState`].
+    pub state: DanmakuSessionState,
+    /// Frozen content switches for this LiveSession.
+    pub options: DanmakuCaptureOptions,
+    /// Non-secret auth descriptor. Phase 1 is anonymous only (R8).
+    pub auth: String,
+    pub started_at: DateTime<Utc>,
+    pub ended_at: Option<DateTime<Utc>>,
+    pub stop_reason: Option<DanmakuSessionStopReason>,
+    pub last_error: Option<String>,
+    /// Transport connections that authenticated.
+    pub connections: u32,
+    pub reconnect_count: u32,
+    /// `DanmakuBinding` ids in creation (ordinal) order.
+    pub bindings: Vec<String>,
+    pub stats: DanmakuSessionCounters,
+}
+
+impl Default for DanmakuSession {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            session_id: String::new(),
+            room_id: 0,
+            state: DanmakuSessionState::Connecting,
+            options: DanmakuCaptureOptions::default(),
+            auth: "anonymous".into(),
+            started_at: utc_now(),
+            ended_at: None,
+            stop_reason: None,
+            last_error: None,
+            connections: 0,
+            reconnect_count: 0,
+            bindings: Vec::new(),
+            stats: DanmakuSessionCounters::default(),
+        }
+    }
+}
+
+impl DanmakuSession {
+    pub fn new(
+        id: impl Into<String>,
+        session_id: impl Into<String>,
+        room_id: u32,
+        options: DanmakuCaptureOptions,
+        started_at: DateTime<Utc>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            session_id: session_id.into(),
+            room_id,
+            options,
+            started_at,
+            ..Self::default()
+        }
+    }
+
+    pub fn stop(
+        &mut self,
+        reason: DanmakuSessionStopReason,
+        now: DateTime<Utc>,
+    ) -> Result<(), TransitionError> {
+        if self.state.is_terminal() {
+            return Err(TransitionError::new(
+                "DanmakuSession",
+                self.state.as_str(),
+                "stopped",
+            ));
+        }
+        self.state = DanmakuSessionState::Stopped;
+        self.ended_at = Some(now);
+        self.stop_reason = Some(reason);
+        Ok(())
+    }
+}
+
+/// Binding lifecycle state. `Sealing` is transient (between the video close
+/// command and its terminal XML record); the store keeps it for crash audit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DanmakuBindingState {
+    #[default]
+    Open,
+    Draining,
+    Sealing,
+    Sealed,
+    Failed,
+}
+
+impl DanmakuBindingState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Draining => "draining",
+            Self::Sealing => "sealing",
+            Self::Sealed => "sealed",
+            Self::Failed => "failed",
+        }
+    }
+
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Sealed | Self::Failed)
+    }
+}
+
+/// Binds one video segment `MediaFile` to its same-base danmaku XML
+/// `MediaFile`, its attempt and its session-bound `DanmakuSession`. Ordinals
+/// are session-wide. The XML media row is owned by the attempt
+/// (`MediaFileKind::Danmaku`) and listed in the attempt/session media lists.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DanmakuBinding {
+    pub id: String,
+    /// `LiveSession.id`.
+    pub session_id: String,
+    /// `DanmakuSession.id`.
+    pub danmaku_session_id: String,
+    pub attempt_id: String,
+    pub engine: EngineKind,
+    /// 0-based, assigned at open, unique per LiveSession.
+    pub ordinal: u32,
+    pub video_media_id: String,
+    pub xml_media_id: String,
+    pub state: DanmakuBindingState,
+    pub anchor_quality: DanmakuAnchorQuality,
+    pub anchor_tick_ms: u64,
+    /// Root `recording_start_time_ms`.
+    pub anchor_unix_ms: i64,
+    pub opened_at: DateTime<Utc>,
+    pub closed_at: Option<DateTime<Utc>>,
+    /// Temp XML path while it may still exist; `None` after a successful
+    /// publish or after the temp was removed.
+    pub temp_path: Option<String>,
+    pub first_event_seq: Option<u64>,
+    pub last_event_seq: Option<u64>,
+    /// Rows in the sealed XML; rows discarded for a failed binding.
+    pub rows: u64,
+    /// Sealed XML size in bytes.
+    pub bytes: u64,
+    pub dropped_rows: u64,
+    pub from_buffer_rows: u64,
+    pub by_kind: DanmakuKindCounts,
+    pub error: Option<String>,
+}
+
+impl Default for DanmakuBinding {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            session_id: String::new(),
+            danmaku_session_id: String::new(),
+            attempt_id: String::new(),
+            engine: EngineKind::default(),
+            ordinal: 0,
+            video_media_id: String::new(),
+            xml_media_id: String::new(),
+            state: DanmakuBindingState::Open,
+            anchor_quality: DanmakuAnchorQuality::Observed,
+            anchor_tick_ms: 0,
+            anchor_unix_ms: 0,
+            opened_at: utc_now(),
+            closed_at: None,
+            temp_path: None,
+            first_event_seq: None,
+            last_event_seq: None,
+            rows: 0,
+            bytes: 0,
+            dropped_rows: 0,
+            from_buffer_rows: 0,
+            by_kind: DanmakuKindCounts::default(),
+            error: None,
+        }
     }
 }
 

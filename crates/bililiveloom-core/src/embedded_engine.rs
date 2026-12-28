@@ -692,18 +692,56 @@ impl NativeRecorder {
 
 /// Existing part files for an intended final path, sorted by part index. The
 /// embedded writer opens `<stem>_PARTnnn<ext>` instead of `final_path`.
+/// Case-folded comparison key for paths that may be reported with different
+/// casing (Windows file names are case-insensitive). Only used for duplicate
+/// detection/comparison; the stored value is always the on-disk path.
+pub fn part_path_key(path: &Path) -> String {
+    let text = path.to_string_lossy().replace('/', "\\");
+    if cfg!(windows) {
+        text.to_lowercase()
+    } else {
+        text
+    }
+}
+
+/// Resolve `path` to the directory entry's on-disk spelling (same case-folded
+/// key) when it exists; otherwise return it unchanged. Used so stored media
+/// paths always carry the real file-name casing even when a callback reports a
+/// different case variant.
+pub fn on_disk_spelling(path: &Path) -> PathBuf {
+    let Some(parent) = path.parent() else {
+        return path.to_path_buf();
+    };
+    let key = part_path_key(path);
+    let Ok(entries) = fs::read_dir(parent) else {
+        return path.to_path_buf();
+    };
+    for entry in entries.flatten() {
+        let candidate = entry.path();
+        if part_path_key(&candidate) == key {
+            return candidate;
+        }
+    }
+    path.to_path_buf()
+}
+
+/// Existing part files for an intended final path, sorted by part index. The
 pub fn part_paths(final_path: &Path) -> Vec<PathBuf> {
     let dir = final_path.parent().unwrap_or_else(|| Path::new("."));
     let stem = final_path
         .file_stem()
         .unwrap_or_default()
         .to_string_lossy()
-        .into_owned();
+        .to_lowercase();
     let ext = final_path
         .extension()
         .map(|ext| ext.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "flv".into());
-    let prefix = format!("{stem}_PART");
+        .unwrap_or_else(|| "flv".into())
+        .to_lowercase();
+    // Windows file names are case-insensitive: match the `_PART` prefix and
+    // the extension (`.flv` / `.FLV`) case-insensitively while returning the
+    // on-disk path spelling.
+    let prefix = format!("{stem}_part");
     let suffix = format!(".{ext}");
     let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
@@ -715,7 +753,8 @@ pub fn part_paths(final_path: &Path) -> Vec<PathBuf> {
             let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
                 return None;
             };
-            let Some(index) = name
+            let lowered = name.to_lowercase();
+            let Some(index) = lowered
                 .strip_prefix(&prefix)
                 .and_then(|rest| rest.strip_suffix(&suffix))
             else {
@@ -767,15 +806,17 @@ pub fn part_path(final_path: &Path, index: u32) -> PathBuf {
 /// Part ordinal parsed from a path produced by [`part_path`]. Accepts the
 /// engine's minimum three-digit rendering and larger numeric indices.
 pub fn part_index(final_path: &Path, part: &Path) -> Option<u32> {
-    let stem = final_path.file_stem()?.to_string_lossy();
+    let stem = final_path.file_stem()?.to_string_lossy().to_lowercase();
     let ext = final_path
         .extension()
         .map(|ext| ext.to_string_lossy().into_owned())
         .filter(|ext| !ext.is_empty())
-        .unwrap_or_else(|| "flv".into());
+        .unwrap_or_else(|| "flv".into())
+        .to_lowercase();
     let name = part.file_name()?.to_str()?;
-    let rest = name
-        .strip_prefix(&format!("{stem}_PART"))?
+    let lowered = name.to_lowercase();
+    let rest = lowered
+        .strip_prefix(&format!("{stem}_part"))?
         .strip_suffix(&format!(".{ext}"))?;
     if rest.len() < 3 || !rest.chars().all(|c| c.is_ascii_digit()) {
         return None;
@@ -785,17 +826,48 @@ pub fn part_index(final_path: &Path, part: &Path) -> Option<u32> {
 
 /// Collision-safe intended path. Both the final file and leftover `_PARTnnn`
 /// files reserve a name because the engine opens parts with `FileMode.Create`.
+/// Same-base per-part XML files (`<stem>_PARTnnn.xml`) reserve the name too so
+/// a new part can never collide with an existing danmaku sidecar (R7).
 pub fn unique_output_path(candidate: &Path) -> PathBuf {
-    if !candidate.exists() && part_paths(candidate).is_empty() {
+    if !candidate.exists() && part_paths(candidate).is_empty() && !part_xml_exists(candidate) {
         return candidate.to_path_buf();
     }
     for index in 2..=9999u32 {
         let next = suffixed(candidate, index);
-        if !next.exists() && part_paths(&next).is_empty() {
+        if !next.exists() && part_paths(&next).is_empty() && !part_xml_exists(&next) {
             return next;
         }
     }
     candidate.to_path_buf()
+}
+
+/// Whether any `<stem>_PART<digits>.xml` sidecar exists for an intended final
+/// path (the XML counterpart of [`part_paths`], which lists only video parts).
+fn part_xml_exists(final_path: &Path) -> bool {
+    let dir = final_path.parent().unwrap_or_else(|| Path::new("."));
+    let stem = final_path
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    let prefix = format!("{}_part", stem.to_lowercase());
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            return false;
+        };
+        let lowered = name.to_lowercase();
+        let Some(rest) = lowered.strip_prefix(&prefix) else {
+            return false;
+        };
+        let Some(index) = rest.strip_suffix(".xml") else {
+            return false;
+        };
+        index.len() >= 3 && index.chars().all(|ch| ch.is_ascii_digit())
+    })
 }
 
 #[derive(Debug, Default, Clone)]
@@ -821,12 +893,18 @@ pub fn collect_valid_parts(
 ) -> PartCollection {
     let mut merged: Vec<NativePartRecord> = Vec::new();
     for record in closed {
-        if !merged.iter().any(|known| known.path == record.path) {
+        if !merged
+            .iter()
+            .any(|known| part_path_key(&known.path) == part_path_key(&record.path))
+        {
             merged.push(record.clone());
         }
     }
     for scanned in part_paths(final_path) {
-        if !merged.iter().any(|known| known.path == scanned) {
+        if !merged
+            .iter()
+            .any(|known| part_path_key(&known.path) == part_path_key(&scanned))
+        {
             merged.push(NativePartRecord {
                 path: scanned,
                 has_media: None,
@@ -883,8 +961,12 @@ pub struct RecoveryReport {
 
 fn intended_final_path(part: &Path) -> Option<PathBuf> {
     let name = part.file_name()?.to_str()?;
-    let full_stem = name.strip_suffix(".flv")?;
-    let index = full_stem.rfind("_PART")?;
+    // Recovery only needs to recognize embedded `_PARTnnn` files; matching the
+    // `.flv`/`.FLV` extension and `_PART` marker case-insensitively is what
+    // matters on Windows.
+    let lowered = name.to_lowercase();
+    let full_stem = lowered.strip_suffix(".flv")?;
+    let index = full_stem.rfind("_part")?;
     let digits = &full_stem[index + 5..];
     if digits.len() < 3 || !digits.chars().all(|c| c.is_ascii_digit()) {
         return None;
@@ -1317,5 +1399,45 @@ mod tests {
             snapshot.fatal_error.as_deref(),
             snapshot.end_reason.as_deref()
         ));
+    }
+
+    #[test]
+    fn embedded_part_discovery_and_names_are_case_insensitive_for_windows_bases() {
+        let dir = temp_dir("case-parts");
+        fs::write(dir.join("Show_PART000.FLV"), b"part").unwrap();
+        fs::write(dir.join("show_part001.flv"), b"part").unwrap();
+        let intended = dir.join("SHOW.flv");
+        let parts = part_paths(&intended);
+        assert_eq!(parts.len(), 2, "uppercase extension and mixed-case marker are recognized: {parts:?}");
+        assert!(parts.iter().any(|p| p == &dir.join("Show_PART000.FLV")));
+        assert_eq!(part_index(&intended, &dir.join("Show_PART000.FLV")), Some(0));
+        assert_eq!(part_index(&intended, &dir.join("show_part001.flv")), Some(1));
+        // A case-variant base must not reuse the physical part names.
+        let unique = unique_output_path(&intended);
+        assert_ne!(unique, intended);
+        // XML sidecars reserve the base too.
+        let dir2 = temp_dir("case-xml");
+        fs::write(dir2.join("Show_PART000.flv"), b"part").unwrap();
+        fs::write(dir2.join("Show_PART000.xml"), b"<i/>").unwrap();
+        let unique2 = unique_output_path(&dir2.join("Show.flv"));
+        assert_ne!(unique2, dir2.join("Show.flv"));
+        assert_eq!(part_path_key(Path::new("C:/Rec/Show_PART000.FLV")), part_path_key(Path::new("c:/rec/show_part000.flv")));
+        fs::remove_dir_all(&dir).unwrap();
+        fs::remove_dir_all(&dir2).unwrap();
+    }
+
+    #[test]
+    fn leftover_part_recovery_recognizes_uppercase_part_files() {
+        let dir = temp_dir("case-recovery");
+        fs::write(dir.join("Keep_PART000.FLV"), b"media").unwrap();
+        fs::write(dir.join("Empty_PART001.flv"), Vec::<u8>::new()).unwrap();
+        fs::write(dir.join("other.flv"), b"not a part").unwrap();
+        let report = recover_leftover_parts(&dir);
+        assert_eq!(report.preserved.len(), 1, "{report:?}");
+        assert!(report.preserved[0].ends_with("Keep_PART000.FLV"));
+        assert_eq!(report.removed_empty, 1);
+        assert!(!dir.join("Empty_PART001.flv").exists());
+        assert!(dir.join("other.flv").exists(), "non-part files are untouched");
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

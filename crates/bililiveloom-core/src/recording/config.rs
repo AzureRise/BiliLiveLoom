@@ -148,9 +148,10 @@ pub struct RoomOverrides {
     /// Audio-only recording. Maps to `Settings::recorder_only_audio`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub only_audio: Option<bool>,
-    /// Independent Bilibili danmaku capture for FFmpeg-managed rooms. Inherits
-    /// the existing global `Settings::recorder_danmaku` flag. The standalone
-    /// engine starts/stops independently of video attempts.
+    /// Capture danmaku XML alongside this room's live video session (the
+    /// session-bound capture). Inherits the global `Settings::recorder_danmaku`
+    /// flag; it no longer starts an independent standalone capture. Resolved
+    /// once at LiveSession start and frozen for that session (R11).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub danmaku_enabled: Option<bool>,
     /// Custom CDN host for the resolved stream. Maps to

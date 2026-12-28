@@ -22,8 +22,10 @@ pub use config::{
 };
 pub use model::{
     AttemptEndCause, AttemptError, AttemptState, AttemptTrigger, DanmakuCapture,
-    DanmakuCaptureState, DanmakuStopReason, EngineKind, LiveEndReason, LiveSession,
-    LiveSessionState, MediaFile, MediaFileKind, MediaFileOwner, MediaFileState,
+    DanmakuAnchorQuality, DanmakuBinding, DanmakuBindingState, DanmakuCaptureOptions,
+    DanmakuCaptureState, DanmakuKindCounts, DanmakuSession, DanmakuSessionCounters,
+    DanmakuSessionState, DanmakuSessionStopReason, DanmakuStopReason, EngineKind, LiveEndReason,
+    LiveSession, LiveSessionState, MediaFile, MediaFileKind, MediaFileOwner, MediaFileState,
     RecordingAttempt, Room, TransitionError,
 };
 pub use store::{
