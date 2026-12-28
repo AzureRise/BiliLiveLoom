@@ -173,7 +173,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                                     d.recorder_stream_format = RecorderStreamFormat::Auto;
                                 }
                                 let flv_formats = [
-                                    (RecorderStreamFormat::Auto, "自动（强制 FLV）"),
+                                    (RecorderStreamFormat::Auto, "自动（FLV 优先）"),
                                     (RecorderStreamFormat::Flv, "优先 FLV"),
                                     (RecorderStreamFormat::FlvOnly, "强制 FLV"),
                                 ];
@@ -184,7 +184,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                                 };
                                 ui.select(&mut d.recorder_stream_format, formats).w(240);
                                 if flv_only {
-                                    widgets::hint(ui, "当前引擎仅支持 FLV；即使选择自动，录制时也会强制匹配 FLV 流。");
+                                    widgets::hint(ui, "当前引擎只输出 FLV；自动会优先选择 FLV 源，若只能解析到其他格式则按回退策略处理。");
                                 }
                             });
                             recorder_field(ui, "默认录制引擎", |ui| {

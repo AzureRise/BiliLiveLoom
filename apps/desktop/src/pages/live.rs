@@ -849,7 +849,7 @@ fn room_config_sheet(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                         80..=30000,
                     );
                     let mesio_formats = [
-                        (RecorderStreamFormat::Auto, "自动（强制 FLV）"),
+                        (RecorderStreamFormat::Auto, "自动（FLV 优先）"),
                         (RecorderStreamFormat::Flv, "优先 FLV"),
                         (RecorderStreamFormat::FlvOnly, "强制 FLV"),
                     ];
