@@ -1,0 +1,259 @@
+// Phase-0 hostfxr proof: a plain native C host (no .NET apphost) loads
+// BililiveFlvEngine.dll into its own process via hostfxr and calls the same
+// [UnmanagedCallersOnly] exports that a NativeAOT shared library would expose.
+//
+// It exercises two native-ABI operations:
+//   1. blf_engine_repair on the fixture (synchronous repair).
+//   2. blf_engine_start -> callback events -> blf_engine_wait -> blf_engine_release,
+//      recording from a tiny one-shot HTTP-FLV server embedded in this process.
+//
+// Build (MinGW gcc from the private toolchain):
+//   gcc -O2 -municode -I"<sdk-pack>\\runtimes\\win-x64\\native" -lpsapi -lws2_32 \
+//       -o hostfxr_host.exe hostfxr_host.c
+//
+// Run:
+//   hostfxr_host.exe <hostfxr.dll dir> <engine output dir> <fixture.flv> <outputBase>
+//
+// outputBase is a path prefix: repair writes <outputBase>.fix_pNNN.flv and the
+// recording self-test writes <outputBase>_record_PART000.flv.
+//
+// This is the fallback hosting model: the host must ship/install the .NET
+// runtime (or publish the library self-contained and point DOTNET_ROOT at it).
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <psapi.h>
+#include "hostfxr.h"
+#include "coreclr_delegates.h"
+
+typedef int(__cdecl* blf_version_fn)(void);
+typedef void(__cdecl* blf_callback_fn)(int event_type, const char* json, int json_len, void* user_data);
+typedef int(__cdecl* blf_repair_fn)(const char* input_path, const char* output_base, blf_callback_fn callback, void* user_data);
+typedef int(__cdecl* blf_start_fn)(const char* url, const char* output_base, const char* options_json, blf_callback_fn callback, void* user_data, void** out_handle);
+typedef int(__cdecl* blf_wait_fn)(void* handle, int timeout_ms);
+typedef void(__cdecl* blf_release_fn)(void* handle);
+
+static void on_event(int event_type, const char* json, int json_len, void* user_data)
+{
+    (void)user_data;
+    // EngineEvent.Message for RepairFinished holds the FixResult JSON.
+    printf("[event %d] %.*s\n", event_type, json_len, json != NULL ? json : "");
+    fflush(stdout);
+}
+
+static void hostfxr_error_writer(const char_t* message)
+{
+    fwprintf(stderr, L"[hostfxr] %ls\n", message);
+    fflush(stderr);
+}
+
+static void die(const char* step, int rc)
+{
+    fprintf(stderr, "FAILED: %s (rc=%d / 0x%08lX)\n", step, rc, (unsigned long)(unsigned int)rc);
+    exit(1);
+}
+
+static char* utf8_from_wide(const wchar_t* value)
+{
+    if (value == NULL) return NULL;
+    int len = WideCharToMultiByte(CP_UTF8, 0, value, -1, NULL, 0, NULL, NULL);
+    if (len <= 0) return NULL;
+    char* out = (char*)malloc((size_t)len);
+    if (out == NULL) return NULL;
+    WideCharToMultiByte(CP_UTF8, 0, value, -1, out, len, NULL, NULL);
+    return out;
+}
+
+static void* get_export(load_assembly_and_get_function_pointer_fn load_assembly, const wchar_t* assembly_path, const wchar_t* managed_method)
+{
+    // hostfxr resolves [UnmanagedCallersOnly] methods by their *managed* method
+    // name (which is why the engine's managed methods are named blf_engine_*).
+    void* fn = NULL;
+    int rc = load_assembly(assembly_path, L"BililiveFlvEngine.EngineNative, BililiveFlvEngine", managed_method, UNMANAGEDCALLERSONLY_METHOD, NULL, &fn);
+    if (rc != 0 || fn == NULL)
+    {
+        fprintf(stderr, "FAILED: load_assembly_and_get_function_pointer(%ls) rc=%d / 0x%08lX\n", managed_method, rc, (unsigned long)(unsigned int)rc);
+        exit(1);
+    }
+    return fn;
+}
+
+// One-shot HTTP/1.1 FLV server used by the recording self-test. The fixture is
+// small, so a single send loop without partial-write handling is sufficient.
+typedef struct
+{
+    SOCKET listener;
+    const wchar_t* fixture_path;
+} serve_args;
+
+static DWORD WINAPI serve_once(LPVOID parameter)
+{
+    serve_args* args = (serve_args*)parameter;
+    SOCKET client = accept(args->listener, NULL, NULL);
+    if (client == INVALID_SOCKET)
+        return 1;
+
+    char request[2048];
+    int received = 0;
+    while (received < (int)sizeof(request) - 1)
+    {
+        int n = recv(client, request + received, (int)sizeof(request) - 1 - received, 0);
+        if (n <= 0)
+            break;
+        received += n;
+        request[received] = 0;
+        if (strstr(request, "\r\n\r\n") != NULL)
+            break;
+    }
+
+    const char* header = "HTTP/1.1 200 OK\r\nContent-Type: video/x-flv\r\nConnection: close\r\n\r\n";
+    send(client, header, (int)strlen(header), 0);
+    FILE* file = _wfopen(args->fixture_path, L"rb");
+    if (file != NULL)
+    {
+        char chunk[16384];
+        size_t n;
+        while ((n = fread(chunk, 1, sizeof(chunk), file)) > 0)
+            send(client, chunk, (int)n, 0);
+        fclose(file);
+    }
+    shutdown(client, SD_SEND);
+    closesocket(client);
+    return 0;
+}
+
+int wmain(int argc, wchar_t** argv)
+{
+    if (argc < 5)
+    {
+        wprintf(L"usage: hostfxr_host <hostfxrDir> <engineDir> <fixture.flv> <outputBase>\n");
+        return 2;
+    }
+
+    wchar_t hostfxr_path[MAX_PATH * 2];
+    wchar_t runtimeconfig_path[MAX_PATH * 2];
+    wchar_t assembly_path[MAX_PATH * 2];
+    swprintf(hostfxr_path, MAX_PATH * 2, L"%ls\\hostfxr.dll", argv[1]);
+    swprintf(runtimeconfig_path, MAX_PATH * 2, L"%ls\\BililiveFlvEngine.runtimeconfig.json", argv[2]);
+    swprintf(assembly_path, MAX_PATH * 2, L"%ls\\BililiveFlvEngine.dll", argv[2]);
+
+    HMODULE hostfxr = LoadLibraryW(hostfxr_path);
+    if (hostfxr == NULL)
+    {
+        fprintf(stderr, "FAILED: LoadLibraryW(%ls) error=%lu\n", hostfxr_path, (unsigned long)GetLastError());
+        return 1;
+    }
+
+    hostfxr_initialize_for_runtime_config_fn init = (hostfxr_initialize_for_runtime_config_fn)GetProcAddress(hostfxr, "hostfxr_initialize_for_runtime_config");
+    hostfxr_get_runtime_delegate_fn get_delegate = (hostfxr_get_runtime_delegate_fn)GetProcAddress(hostfxr, "hostfxr_get_runtime_delegate");
+    hostfxr_close_fn close_host = (hostfxr_close_fn)GetProcAddress(hostfxr, "hostfxr_close");
+    if (init == NULL || get_delegate == NULL || close_host == NULL)
+    {
+        fprintf(stderr, "FAILED: hostfxr exports not found\n");
+        return 1;
+    }
+
+    hostfxr_set_error_writer_fn set_error_writer = (hostfxr_set_error_writer_fn)GetProcAddress(hostfxr, "hostfxr_set_error_writer");
+    if (set_error_writer != NULL)
+        set_error_writer(hostfxr_error_writer);
+
+    hostfxr_handle context = NULL;
+    int rc = init(runtimeconfig_path, NULL, &context);
+    if (rc != 0 || context == NULL)
+        die("hostfxr_initialize_for_runtime_config", rc);
+
+    load_assembly_and_get_function_pointer_fn load_assembly = NULL;
+    rc = get_delegate(context, hdt_load_assembly_and_get_function_pointer, (void**)&load_assembly);
+    if (rc != 0 || load_assembly == NULL)
+        die("hostfxr_get_runtime_delegate", rc);
+
+    blf_version_fn version = (blf_version_fn)get_export(load_assembly, assembly_path, L"blf_engine_version");
+    int abi = version();
+    printf("hostfxr_host: engine loaded in-process; blf_engine_version() = %d\n", abi);
+
+    blf_repair_fn repair = (blf_repair_fn)get_export(load_assembly, assembly_path, L"blf_engine_repair");
+    char* input = utf8_from_wide(argv[3]);
+    char* output = utf8_from_wide(argv[4]);
+    if (input == NULL || output == NULL)
+    {
+        fprintf(stderr, "FAILED: path conversion\n");
+        return 1;
+    }
+
+    printf("hostfxr_host: calling blf_engine_repair(%s, %s)\n", input, output);
+    int outputs = repair(input, output, on_event, NULL);
+    printf("hostfxr_host: blf_engine_repair returned %d output part(s)\n", outputs);
+    free(input);
+    free(output);
+
+    // --- recording through the native ABI: start -> events -> wait -> release ---
+    blf_start_fn start_recording = (blf_start_fn)get_export(load_assembly, assembly_path, L"blf_engine_start");
+    blf_wait_fn wait_recording = (blf_wait_fn)get_export(load_assembly, assembly_path, L"blf_engine_wait");
+    blf_release_fn release_recording = (blf_release_fn)get_export(load_assembly, assembly_path, L"blf_engine_release");
+
+    WSADATA winsock;
+    if (WSAStartup(MAKEWORD(2, 2), &winsock) != 0)
+    {
+        fprintf(stderr, "FAILED: WSAStartup\n");
+        return 1;
+    }
+    SOCKET listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    struct sockaddr_in address;
+    memset(&address, 0, sizeof(address));
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    address.sin_port = 0;
+    if (listener == INVALID_SOCKET || bind(listener, (struct sockaddr*)&address, sizeof(address)) != 0 || listen(listener, 1) != 0)
+    {
+        fprintf(stderr, "FAILED: local HTTP-FLV listener setup\n");
+        return 1;
+    }
+    int address_length = sizeof(address);
+    getsockname(listener, (struct sockaddr*)&address, &address_length);
+    int port = ntohs(address.sin_port);
+
+    serve_args server_args;
+    server_args.listener = listener;
+    server_args.fixture_path = argv[3];
+    HANDLE server_thread = CreateThread(NULL, 0, serve_once, &server_args, 0, NULL);
+
+    wchar_t record_base_wide[MAX_PATH * 2];
+    swprintf(record_base_wide, MAX_PATH * 2, L"%ls_record.flv", argv[4]);
+    char* record_base = utf8_from_wide(record_base_wide);
+    char url[128];
+    snprintf(url, sizeof(url), "http://127.0.0.1:%d/live.flv", port);
+
+    void* recording_handle = NULL;
+    printf("hostfxr_host: blf_engine_start(%s, %s)\n", url, record_base);
+    int start_rc = start_recording(url, record_base, NULL, on_event, NULL, &recording_handle);
+    printf("hostfxr_host: blf_engine_start returned %d, handle=%p\n", start_rc, recording_handle);
+
+    int wait_rc = (recording_handle != NULL) ? wait_recording(recording_handle, 20000) : -1;
+    printf("hostfxr_host: blf_engine_wait returned %d (0=completed, 1=timeout)\n", wait_rc);
+    if (recording_handle != NULL)
+        release_recording(recording_handle);
+
+    WaitForSingleObject(server_thread, 5000);
+    CloseHandle(server_thread);
+    closesocket(listener);
+    WSACleanup();
+    free(record_base);
+
+    wchar_t recorded_part[MAX_PATH * 2];
+    swprintf(recorded_part, MAX_PATH * 2, L"%ls_record_PART000.flv", argv[4]);
+    DWORD attributes = GetFileAttributesW(recorded_part);
+    int recording_ok = (start_rc == 0 && wait_rc == 0 && attributes != INVALID_FILE_ATTRIBUTES);
+    printf("hostfxr_host: recorded part %ls exists=%d\n", recorded_part, attributes != INVALID_FILE_ATTRIBUTES);
+
+    PROCESS_MEMORY_COUNTERS memory_counters;
+    ZeroMemory(&memory_counters, sizeof(memory_counters));
+    memory_counters.cb = sizeof(memory_counters);
+    if (GetProcessMemoryInfo(GetCurrentProcess(), &memory_counters, sizeof(memory_counters)))
+        printf("hostfxr_host: process peakWorkingSet=%.1f MiB\n", (double)memory_counters.PeakWorkingSetSize / (1024.0 * 1024.0));
+
+    close_host(context);
+    return (outputs >= 0 && recording_ok) ? 0 : 1;
+}

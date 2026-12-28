@@ -1,0 +1,14 @@
+<Project>
+  <!-- The upstream repo-level Directory.Build.props (not vendored) sets these for
+       every project. BililiveRecorder.Flv needs C# 11 + nullable enabled; PolySharp
+       provides the missing netstandard2.0 polyfills. The upstream GitVersion and
+       analyzer package references are intentionally not brought along. -->
+  <PropertyGroup>
+    <!-- Preserve upstream attribution metadata removed by our trimmed copy. -->
+    <Authors>Genteure</Authors>
+    <Company>Genteure</Company>
+    <Copyright>Copyright © 2018-2025 Genteure</Copyright>
+    <LangVersion>11.0</LangVersion>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+</Project>

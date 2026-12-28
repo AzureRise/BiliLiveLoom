@@ -1,0 +1,7 @@
+# Local build outputs (SDK, upstream snapshot projects, C host)
+**/bin/
+**/obj/
+hostfxr-harness/*.exe
+
+# Phase-0 run logs and generated FLV outputs (see PHASE0.md for captured results)
+/artifacts/

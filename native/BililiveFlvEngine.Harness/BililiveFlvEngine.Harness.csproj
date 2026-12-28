@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <LangVersion>latest</LangVersion>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>BililiveFlvEngine.Harness</AssemblyName>
+    <RootNamespace>BililiveFlvEngine.Harness</RootNamespace>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\BililiveFlvEngine\BililiveFlvEngine.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="..\fixtures\tiny.flv" Link="fixtures\tiny.flv" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\fixtures\sample20s.flv" Link="fixtures\sample20s.flv" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+</Project>
