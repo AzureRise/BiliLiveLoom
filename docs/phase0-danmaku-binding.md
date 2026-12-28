@@ -1263,6 +1263,12 @@ The BililiveRecorder v2 external recorder configuration
 (`recorder.rs` optional danmaku fields) is unchanged and independent; v2 keeps
 its own XML.
 
+> Historical note (later implementation): the built-in BililiveRecorder v2 CLI
+> and `recorder.rs` were removed in later versions; the v2-independent danmaku
+> XML described in this design section no longer exists. Danmaku is captured
+> only alongside a recording session and produces one same-base XML per
+> accepted video segment (see §11–§14 and `README.md`).
+
 ### 8.3 Danmaku crate
 
 Remove the continuous-file API/behavior (`Recorder`, `RecorderConfig`,

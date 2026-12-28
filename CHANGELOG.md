@@ -2,7 +2,26 @@
 
 所有重要更改都记录在此文件。版本号遵循工作区 `Cargo.toml` 的 `0.x` 序列。
 
+## [Unreleased]
+
+> 以下变更发生在 2026-12-27 的 alpha-1227 之后，尚未打新版本号。`0.1.0-alpha-1227` 及更早条目是历史记录，其中仍描述当时存在的内置录播姬 v2 CLI/daemon。
+
+### Changed
+- **内置录播姬 v2 CLI/daemon 与旧 fork CLI 已移除**：录制引擎现为 FFmpeg（默认）、mesio CLI（实验性）与进程内的 BililiveRecorder FLV 引擎库（NativeAOT 发布布局首选、hostfxr 开发/回退布局；无录播姬子进程 CLI/daemon）。外部运行的录播姬仍可通过 WebHook 上报录制事件。
+- **逐房间引擎与一次性 FFmpeg 回退**：房间可继承或覆盖为 FFmpeg / mesio / 内嵌录播姬；输出容器支持 Auto / FLV / TS / MKV / MP4；非 FFmpeg 引擎在资产缺失、能力不支持或直播中失败时回退一次到 FFmpeg，并保留请求/实际引擎证据。AV1→TS 在消耗回退前被拒绝。
+- **时间分段与大小分段**：FFmpeg/mesio 支持按时间分段；按大小分段由宿主 FLV 管道拆分器实现（FFmpeg `pipe:1`、mesio `-O stdout`，关键帧粒度，FLV 直写、TS/MKV/MP4 逐段复制封装）；内嵌录播姬支持录制中手动切割。
+- **统一录制存储**：会话/尝试/媒体/弹幕会话/绑定；旧 `live.json` 一次性导入并归档，旧独立弹幕/XML 记录不迁移；FLV 修复对齐 BiliLive-Tools，仅支持 FLV（内嵌库或 mesio `--fix`，FFmpeg 不参与）。
+- **监控模式与配置快照**：每房间自动监控/手动监控/监控已停、本场跳过、“停止监控（不中断录像）”、每个新会话冻结尝试配置快照，房间配置面板含独立监控方式块；没有全局默认监控方式（维持显式逐房间意图）。
+- **弹幕随录制会话采集**：FFmpeg、mesio、内嵌录播姬均支持；每个被接受的有效视频分段生成同名 `.xml`；账户凭证桥接默认匿名，可显式选择 biliup 托管账户并按房间继承/匿名/指定账户，每个连接尝试重租，不可用或刷新失败时降级为匿名并记录原因。真实登录账户 E2E 与 keyring/export/app-owned login 仍未完成。
+- **WebHook 与通知**：入站来源（外部录播姬、FFmpeg 内部、blrec、DDTV、oneLiveRec、custom）与出站通知渠道（Telegram、Server 酱、ntfy、企业微信群机器人、钉钉机器人（含加签）、Bark、SMTP、通用 WebHook，另有旧版通用出站 WebHook）。上传、自动化规则动作/通知、订阅自动处理的暂停门控默认开启且保持暂停。
+- **工具与上游**：`tools.lock.json` 固定 mesio 0.9.3 与 SHA256，`scripts/fetch-tools.ps1` 按锁下载校验；`Upstream watch` 工作流周检/手动检查 BililiveRecorder `mod` 与 mesio 的新版本（只维护跟踪 issue，不改 pin）；NativeAOT/hostfxr 原生工作流及核心后端真实网络 E2E（FFmpeg/mesio/内嵌引擎、NativeAOT 布局、HLS 长跑）。
+
+### Verified
+- 全量 workspace 测试、真实工具 size E2E、真实网络后端 E2E（三种引擎、NativeAOT 布局、180 秒 HLS 长跑）、NativeAOT CI（run 52334148342）与 Upstream watch（run 52341819731）。细节与已知限制见 `README.md` 与 `docs/engine-runtime.md`；真实登录账户 E2E、强制 HLS 断线重连、keyring/export、组合分段/进程引擎手动切割/非 FLV 崩溃救援等仍是明确记录的限制或非目标。
+
 ## [0.1.0-alpha-1227] - 2026-12-27
+
+> 历史条目：本版本仍包含内置录播姬 v2 CLI。后续变更见上方 `[Unreleased]`。
 
 ### Added
 - **B 站录制独立参数**：`bili_monitor_interval_secs`、`bili_recorder_max_concurrent`、`bili_recorder_wait_ms` 可单独覆盖录制检查间隔、并发数与等待时间（0 为继承全局），实际生效于 FFmpeg 录制循环与录播姬 v2 `optionalTimingCheckInterval`；「设置 → 直播录制 → B站」按参考图补齐画质、流格式、流编码、避免 hs 自动分段、自定义 Host 与「默认从全局继承」步进器。
