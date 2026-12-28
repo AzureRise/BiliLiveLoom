@@ -18,11 +18,14 @@
 //!   parse FFmpeg output. `-n` is passed, but the segment muxer does not honor
 //!   it for part files: callers must reserve a base whose parts do not already
 //!   exist ([`unique_segment_output_path`]).
-//! - Size limits are not implemented by this arg builder. FFmpeg's `-fs` is not
+//! - Size limits are not implemented by FFmpeg arguments either: `-fs` is not
 //!   segmentation (it truncates the file and ends the process) and the segment
-//!   muxer has no size option. [`build_record_args_for_request`] rejects
-//!   `RecorderSegmentMode::Size`; the supervisor routes size-limited rooms
-//!   through the host FLV-pipe splitter (remuxing closed parts) instead.
+//!   muxer has no size option. [`build_size_split_args`] therefore builds the
+//!   copy-recording prefix plus `-f flv -flvflags no_duration_filesize pipe:1`;
+//!   the supervisor parses that FLV pipe with the host splitter and (for
+//!   non-FLV targets) remuxes each closed part into the final container. The
+//!   splitter threshold is measured on the intermediate FLV: it is
+//!   keyframe-granular and not a hard cap on the final file.
 //! - The fallible entry points reject before spawn: AV1 video into MPEG-TS
 //!   (FFmpeg writes a private-data stream) and `only_audio` with an explicit
 //!   target container. `only_audio` with `Auto` keeps the legacy behavior of
@@ -277,13 +280,6 @@ pub fn validate_record_request(
     Ok(container)
 }
 
-/// Whether this argument builder implements the segment mode itself. `Off` and
-/// `Time` are direct FFmpeg arguments; `Size` needs the host FLV-pipe splitter
-/// (FFmpeg has no working size-segmenting mode) and is rejected here.
-pub fn supports_direct_segment_mode(mode: RecorderSegmentMode) -> bool {
-    matches!(mode, RecorderSegmentMode::Off | RecorderSegmentMode::Time)
-}
-
 fn segment_base_name(output: &Path) -> String {
     match output.file_stem() {
         Some(stem) if !stem.is_empty() => stem.to_string_lossy().into_owned(),
@@ -468,10 +464,43 @@ pub fn build_record_args_for_output(
     Ok(record_args_for_container(choice, output, only_audio, container, segment_time_secs))
 }
 
+/// Result of [`build_size_split_args`]: FFmpeg argv that streams FLV to stdout
+/// for the host splitter, and the container the split parts are published in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SizeSplitArgs {
+    pub args: Vec<String>,
+    pub container: OutputContainer,
+}
+
+/// FFmpeg argv for a size-segmented recording. It is the normal copy-recording
+/// prefix (headers, input, stream mapping, `-c copy`) followed by
+/// `-f flv -flvflags no_duration_filesize pipe:1`. The supervisor spawns it
+/// with stdin piped (for the `q` stop command) and stdout piped into
+/// [`crate::split_recording`]. The returned container is the validated final
+/// container (FLV writes parts directly; TS/MKV/MP4 parts are written as
+/// intermediate FLV files and remuxed per part). AV1 into MPEG-TS remains
+/// rejected by [`validate_record_request`].
+pub fn build_size_split_args(
+    choice: &StreamChoice,
+    only_audio: bool,
+    target: RecorderOutputFormat,
+) -> Result<SizeSplitArgs, String> {
+    let container = validate_record_request(choice, only_audio, target)?;
+    let mut args = copy_record_prefix(choice, only_audio);
+    args.extend(
+        ["-f", "flv", "-flvflags", "no_duration_filesize", "pipe:1"]
+            .iter()
+            .map(|arg| arg.to_string()),
+    );
+    Ok(SizeSplitArgs { args, container })
+}
+
 /// Settings-shaped convenience around [`build_record_args_for_output`]: `Off`
 /// writes one file; `Time` converts `segment_minutes` (validated 1–1440, as in
-/// the settings) to seconds. `Size` is rejected because FFmpeg cannot do it;
-/// the supervisor must use the host FLV-pipe splitter for that mode.
+/// the settings) to seconds. `Size` returns the stdout-pipe argv of
+/// [`build_size_split_args`] (the `output` base is passed to the supervisor's
+/// splitter plan, not to FFmpeg), so callers must use the returned container
+/// and never treat the last argument as a file path.
 pub fn build_record_args_for_request(
     choice: &StreamChoice,
     output: &Path,
@@ -494,9 +523,9 @@ pub fn build_record_args_for_request(
                 Some(u64::from(segment_minutes) * 60),
             )
         }
-        RecorderSegmentMode::Size => Err(
-            "FFmpeg 参数不能按文件大小分段：-fs 不是分段（会截断文件并结束进程），segment 复用器也没有大小选项；大小分段请走宿主 FLV 管道拆分路径".into(),
-        ),
+        RecorderSegmentMode::Size => {
+            build_size_split_args(choice, only_audio, target).map(|split| split.args)
+        }
     }
 }
 
@@ -954,7 +983,7 @@ mod tests {
     }
 
     #[test]
-    fn request_builder_maps_modes_and_rejects_size_mode() {
+    fn request_builder_maps_modes_and_size_mode_streams_flv_to_stdout() {
         let choice = avc_flv_choice();
         let output = Path::new("C:/rec/主播/2026 标题.flv");
         let off = build_record_args_for_request(&choice, output, false, RecorderOutputFormat::Auto, RecorderSegmentMode::Off, 90).unwrap();
@@ -972,12 +1001,32 @@ mod tests {
         assert!(build_record_args_for_request(&choice, output, false, RecorderOutputFormat::Auto, RecorderSegmentMode::Time, 0).is_err());
         assert!(build_record_args_for_request(&choice, output, false, RecorderOutputFormat::Auto, RecorderSegmentMode::Time, 1441).is_err());
         assert!(build_record_args_for_output(&choice, output, false, RecorderOutputFormat::Auto, Some(0)).is_err());
-        // Size mode is not an FFmpeg argument; it must be routed to the host splitter.
-        let err = build_record_args_for_request(&choice, output, false, RecorderOutputFormat::Mp4, RecorderSegmentMode::Size, 90).unwrap_err();
-        assert!(err.contains("-fs") && err.contains("宿主 FLV 管道"), "{err}");
-        assert!(!supports_direct_segment_mode(RecorderSegmentMode::Size));
-        assert!(supports_direct_segment_mode(RecorderSegmentMode::Off));
-        assert!(supports_direct_segment_mode(RecorderSegmentMode::Time));
+        // Size mode is not an FFmpeg file argument: it streams FLV to stdout
+        // for the host splitter and reports the resolved final container.
+        let size = build_size_split_args(&choice, false, RecorderOutputFormat::Mp4).unwrap();
+        assert_eq!(size.container, OutputContainer::Mp4);
+        assert!(size.args.windows(2).any(|w| w[0] == "-f" && w[1] == "flv"), "{:?}", size.args);
+        assert!(size.args.windows(2).any(|w| w[0] == "-flvflags" && w[1] == "no_duration_filesize"), "{:?}", size.args);
+        assert_eq!(size.args.last().unwrap(), "pipe:1");
+        assert!(!size.args.iter().any(|arg| arg == "segment"), "{:?}", size.args);
+        assert!(!size.args.iter().any(|arg| arg == "-fs"), "{:?}", size.args);
+        // The same pipe argv comes out of the settings-shaped request builder.
+        let via_request = build_record_args_for_request(&choice, output, false, RecorderOutputFormat::Mp4, RecorderSegmentMode::Size, 90).unwrap();
+        assert_eq!(via_request, size.args);
+        // Explicit FLV/Auto resolves accordingly; only_audio + Auto keeps the
+        // source container; only_audio + explicit target is still rejected.
+        let flv = build_size_split_args(&choice, false, RecorderOutputFormat::Auto).unwrap();
+        assert_eq!(flv.container, OutputContainer::Flv);
+        let audio = build_size_split_args(&choice, true, RecorderOutputFormat::Auto).unwrap();
+        assert_eq!(audio.container, OutputContainer::Flv);
+        assert!(audio.args.windows(2).any(|w| w[0] == "-map" && w[1] == "0:a?"));
+        assert!(!audio.args.iter().any(|a| a == "0:v?"));
+        assert!(build_size_split_args(&choice, true, RecorderOutputFormat::Mp4).is_err());
+        // AV1 -> TS stays rejected before spawn in size mode too.
+        let av1 = StreamChoice { codec: "av1".into(), ..choice.clone() };
+        assert!(build_size_split_args(&av1, false, RecorderOutputFormat::Ts).is_err());
+        // The segment base helpers still name final parts the same way.
+        assert_eq!(segment_output_path(output, OutputContainer::Mp4, 0), Path::new("C:/rec/主播/2026 标题_part000.mp4"));
         // Time mode with an explicit container + only_audio is rejected by the
         // same validation as the non-segmented request.
         let err = build_record_args_for_request(&choice, output, true, RecorderOutputFormat::Mp4, RecorderSegmentMode::Time, 90).unwrap_err();

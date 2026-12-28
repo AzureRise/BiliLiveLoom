@@ -162,9 +162,14 @@ Phase-0 measurements are in `experiments/phase0-media/REPORT.md`:
 * FFmpeg's native segment muxer handles time rotation for all four containers
   and preserves frames. `-fs` is not a size-rotation implementation.
 * Size rotation uses a host FLV-pipe splitter at keyframes with per-part remux
-  for non-FLV targets. The Rust production version must handle Enhanced-FLV
-  (HEVC/AV1), audio-only, reconnects and timestamps, not only the phase-0
-  legacy FLV prototype.
+  for non-FLV targets. The implemented Rust splitter (`flv_split.rs`) handles
+  legacy and Enhanced-FLV (HEVC/AV1) video tags, audio-only streams, pre-roll
+  audio before the first keyframe, mid-stream config/metadata updates, 32-bit
+  timestamp wrapping and reconnect/discontinuity jumps, and a truncated final
+  tag at EOF. It classifies keyframes from FLV container bits only (no NALU
+  parsing), replays the latest video/audio config prefix (plus Enhanced colour
+  metadata) in every part, and writes a fixed 1024-byte `onMetaData`
+  placeholder patched at close.
 * mesio's `-d` is keyframe-granular; `-m` is not a hard size cap. Its emitted
   names must be predictable by enumerating the configured template, not by
   parsing localized logs.
@@ -197,11 +202,56 @@ Phase-0 measurements are in `experiments/phase0-media/REPORT.md`:
   segment muxer, mesio writes `<base>_partNNN.flv` through `-d`/`--name`. Off
   remains the single-file path. The supervisor discovers parts, registers one
   MediaFile per part and emits per-part opened/closed events.
-* Size segmentation currently exists only in the embedded engine. Explicit
-  FFmpeg/mesio Size requests are rejected before spawn. If an embedded Size
-  request falls back to FFmpeg, segmentation is disabled and the fallback
-  attempt records a visible degraded-segmentation warning; the host FLV-pipe
-  size splitter is a later workstream.
+* Size segmentation is wired for every engine. FFmpeg records the existing copy
+  prefix plus `-f flv -flvflags no_duration_filesize pipe:1` (stdout piped,
+  stderr to the per-room log); mesio streams repaired FLV with `-O stdout` (logs
+  stay on stderr; no `-o/--name/-d/-m`). A phase-1 loopback spike verified
+  mesio's stdout payload (20.023 s H.264/AAC FLV, 300/863 frames, exact packet
+  parity with the source, incremental delivery, raw bytes on stdout with logs
+  only on stderr, and a valid partial FLV after a hard kill whose truncated
+  final tag the splitter discards). The supervisor's splitter runtime
+  (`split_recording.rs`) reads the pipe on a reader thread, applies updates to
+  the store on a bounded pump thread, and (for non-FLV targets) remuxes each
+  closed intermediate part on a bounded worker.
+* Size contract: the threshold is compared with the intermediate FLV bytes
+  before admitting the next keyframe (or audio media tag for audio-only
+  streams). It is keyframe-granular and therefore not a hard per-file cap; a
+  non-final part is at least the threshold and can overshoot by one GOP plus
+  the rotating keyframe tag. For TS/MKV/MP4 the threshold is measured on the
+  hidden intermediate FLV (`<dir>/.loom-split/<session>/<base>_partNNN.flv`);
+  the published container size differs (TS usually ~15% larger, MP4/MKV
+  slightly smaller). Final names are `<base>_partNNN.<ext>` for FFmpeg/mesio
+  and `<base>_PARTnnn.flv` for the embedded engine. Non-FLV parts are remuxed
+  with `-map 0:v? -map 0:a? -c copy` (MP4 gets `-movflags +faststart`) to a
+  hidden temp file and published no-clobber; the intermediate is removed after
+  success or failure. AV1 → MPEG-TS stays rejected before spawn. Manual cut is
+  not available for FFmpeg/mesio Size.
+* Size supervisor integration: each part opens a video `MediaFile` row at its
+  first media tag (with `segment_index`, real open wall time and a callback
+  anchor for the same-base danmaku XML binding), emits
+  `recording.output.opened`, and closes the row/binding only on the final
+  outcome (after the per-part remux for non-FLV). A failed remux marks that
+  part's row Failed, closes its binding as NoMedia (no XML file remains), adds
+  an attempt warning and keeps recording the remaining parts. Empty/zero-media
+  streams produce no rows, events or XML. Reap treats a Size runtime as
+  finished only when the child exited and the splitter pipeline finished; the
+  supervisor finish path waits for that drain. Stop/cancel kill or `q` the
+  child, wait a bounded time for the final part (which may remux), and fall
+  back to `stop_incomplete` with rows left to recovery on timeout.
+* Size recovery: FLV targets write final part files directly, so an open part
+  at crash time is a valid partial FLV that recovers as a Closed/partial row
+  (placeholder metadata duration may be 0). Non-FLV targets have no final file
+  for an open or queued part at crash time: that row recovers as Missing; crash
+  salvage of a leftover intermediate is not implemented. On supervisor start
+  (only while no runtime/reservation is active, at most once per process)
+  leftover `.loom-split/<session>/` intermediate trees under the global and
+  every room's effective records directory are deleted; final FLV/TS/MKV/MP4
+  parts are never touched.
+* Size capability routing: embedded Size is native; FFmpeg and mesio Size are
+  native through the host splitter; an embedded-preferred room that falls back
+  to FFmpeg keeps Size (no degraded-segmentation warning); mesio requests that
+  are outside its scope (HLS/fMP4 sources, TS/MKV/MP4 targets, audio-only) fall
+  back to FFmpeg with Size preserved; an explicit FFmpeg room never falls back.
 * Manual cut is wired only for the active embedded session
   (`Backend::cut_recording`). FFmpeg/mesio return a clear unsupported error.
 
@@ -218,9 +268,10 @@ At the time of this document:
 * execution pause gates for upload/automation/subscription — implemented;
 * full v2 CLI engine removal — implemented;
 * engine capability matrix and per-room `engine` override — implemented;
-* FFmpeg/mesio output-container and time-segment arguments — wired; the
-  supervisor uses the format-aware builders and segment naming helpers.
-  Size segmentation remains embedded-only;
+* FFmpeg/mesio output-container, time-segment and size-segment arguments and
+  runtimes are wired; the supervisor uses the format-aware builders, the host
+  FLV-pipe splitter for FFmpeg/mesio Size, per-part rows/events/XML and
+  per-part remux for non-FLV targets;
 * Rust embedded-engine host — implemented and tested via hostfxr (eight host
   tests including the product embedded adapter, embedded FLV repair task and
   manual cut); NativeAOT build/CI is wired but its first linked run remains
@@ -228,8 +279,8 @@ At the time of this document:
 * supervisor per-room selection, one-shot fallback, embedded runtime transport,
   native final-part registration/events (no rename), crash recovery,
   per-segment MediaFile rows, manual cut and start hand-off reservations —
-  implemented. Embedded→FFmpeg Time fallback is preserved; Size fallback
-  degrades with an attempt warning;
+  implemented. Embedded→FFmpeg fallback preserves both Time and Size (Size
+  continues through the host splitter);
 * full message-type danmaku protocol, optional auth helpers, and a deterministic
   segment XML coordinator/writer/actor with crash recovery — implemented in the
   danmaku crate. The core session binding is wired end to end: one recording

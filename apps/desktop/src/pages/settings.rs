@@ -212,9 +212,9 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                                         }
                                         RecorderSegmentMode::Size => {
                                             if caps.size_segmentation {
-                                                widgets::hint(ui, "内嵌录播姬按文件大小轮转；输出仍为 _PARTnnn.flv。");
+                                                widgets::hint(ui, "按大小轮转：阈值按关键帧对齐（不是硬上限——当前分段达到阈值后，在下一个关键帧才切换）；非 FLV 容器按中间 FLV 的字节衡量（TS 通常更大，MP4/MKV 略小）。FFmpeg 与 mesio 由宿主 FLV 管道拆分（mesio 经 -O stdout），输出 <base>_partNNN.<ext>；内嵌录播姬仍输出 _PARTnnn.flv。FFmpeg/mesio 没有手动切割；设置从下一次录制尝试开始生效。");
                                             } else {
-                                                widgets::hint(ui, "当前默认引擎不支持按大小分段；显式 FFmpeg/mesio 房间会在开始前报错。仅房间覆盖为内嵌录播姬时有效；内嵌→FFmpeg 回退会关闭分段并记录尝试警告。");
+                                                widgets::hint(ui, "当前引擎不支持原生按大小分段；在允许 FFmpeg 回退时会回退到 FFmpeg 并由宿主 FLV 管道继续按大小分段（Size 保留，不降级为单文件）。");
                                             }
                                         }
                                     }

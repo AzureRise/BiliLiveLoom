@@ -65,8 +65,9 @@ pub fn capabilities(engine: RecorderEngine) -> EngineCapabilities {
             in_process: false,
             manual_cut: false,
             time_segmentation: true,
-            // The host FLV-pipe size splitter is a later workstream.
-            size_segmentation: false,
+            // Host FLV-pipe splitter at keyframes, with per-part remux for
+            // non-FLV containers.
+            size_segmentation: true,
         },
         RecorderEngine::Mesio => EngineCapabilities {
             output_formats: FLV_FORMATS,
@@ -76,7 +77,9 @@ pub fn capabilities(engine: RecorderEngine) -> EngineCapabilities {
             in_process: false,
             manual_cut: false,
             time_segmentation: true,
-            size_segmentation: false,
+            // mesio streams repaired FLV to `-O stdout`; the same host
+            // splitter produces the size-limited FLV parts.
+            size_segmentation: true,
         },
         RecorderEngine::BililiveFlv => EngineCapabilities {
             output_formats: FLV_FORMATS,
@@ -250,7 +253,7 @@ mod tests {
         assert!(!ffmpeg.flv_source_only);
         assert!(!ffmpeg.manual_cut);
         assert!(ffmpeg.time_segmentation);
-        assert!(!ffmpeg.size_segmentation);
+        assert!(ffmpeg.size_segmentation);
 
         let mesio = capabilities(RecorderEngine::Mesio);
         assert_eq!(mesio.output_formats, FLV_FORMATS);
@@ -258,7 +261,7 @@ mod tests {
         assert!(mesio.flv_source_only);
         assert!(!mesio.manual_cut);
         assert!(mesio.time_segmentation);
-        assert!(!mesio.size_segmentation);
+        assert!(mesio.size_segmentation);
 
         let bililive = capabilities(RecorderEngine::BililiveFlv);
         assert_eq!(bililive.output_formats, FLV_FORMATS);

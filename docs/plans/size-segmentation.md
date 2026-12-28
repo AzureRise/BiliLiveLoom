@@ -1,11 +1,22 @@
 # FFmpeg / mesio size segmentation — implementation design
 
-Status (2026-12-28): design task `task-6`, read-only; **not implemented yet**.
-Size rotation today works only for the embedded BililiveRecorder engine. Explicit
-FFmpeg/mesio Size requests fail before start; an embedded Size attempt that falls
-back to FFmpeg degrades to no segmentation with a warning. This document is the
-recommended production design for closing that gap. Measurements behind it are
-in `experiments/phase0-media/REPORT.md` and the prototype
+Status (2026-12-28): **Round 1 implemented** as designed, with one deviation:
+the mesio `-O stdout` spike succeeded (valid live FLV on stdout, logs only on
+stderr, incremental delivery, hard-kill partial FLV whose truncated final tag
+the splitter discards), so mesio Size is native through the same host splitter
+instead of falling back to FFmpeg. FFmpeg Size covers FLV/TS/MKV/MP4; mesio
+Size covers FLV. `FFmpeg.size_segmentation` and `Mesio.size_segmentation` are
+both true. Implemented in `flv_split.rs` (pure splitter), `split_recording.rs`
+(reader/pump/remux runtime), `ffmpeg_recorder.rs`/`mesio.rs` (stdout argv),
+`backend.rs` (per-part rows/events/XML, reap/stop/finalize, startup cleanup)
+and the desktop Size hints. See the Round 1 commit and `docs/engine-runtime.md`
+§5 for the exact contract and recovery behavior.
+
+The original design text follows. Size rotation used to work only for the
+embedded BililiveRecorder engine; explicit FFmpeg/mesio Size requests failed
+before start and an embedded Size attempt that fell back to FFmpeg degraded to
+no segmentation with a warning. Measurements behind the design are in
+`experiments/phase0-media/REPORT.md` and the prototype
 `experiments/phase0-media/scripts/flv_segment_probe.py`.
 
 ## Recommendation
@@ -225,7 +236,8 @@ Integration points:
 **Round 2 (mesio native, gated on a spike):** `mesio.rs` streaming args builder,
 `size_segmentation=true`, arg/naming tests; splitter/remux untouched. If the
 spike fails, keep the Round 1 fallback and document mesio Size unsupported
-natively.
+natively. (Done in Round 1: the spike passed and mesio Size is native via
+`-O stdout`.)
 
 **Later:** manual cut via splitter; non-FLV recovery/salvage of intermediate
 parts; optional hard-cap validation; combined time+size; HLS long-run

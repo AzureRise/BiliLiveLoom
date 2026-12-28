@@ -28,11 +28,17 @@
 //!   [`existing_segment_outputs`], and reserve a collision-free base with
 //!   [`unique_segment_output_path`] (mesio otherwise renames a colliding part
 //!   by appending `-dupNNNN`, e.g. `title_part000-dup0001.flv`).
-//! - Size limits are deliberately unsupported: mesio's `-m` is not a hard cap
-//!   (a 250 KB limit produced ~402–408 KB parts in phase-0 because rotation is
-//!   keyframe-aligned and every part carries a large metadata/index area). A
-//!   `RecorderSegmentMode::Size` request is rejected; the supervisor should fall
-//!   back to FFmpeg (and its host FLV-pipe splitter) or disable segmentation.
+//! - Size limits do not use mesio's `-m`: it is not a hard cap (a 250 KB limit
+//!   produced ~402–408 KB parts in phase-0 because rotation is keyframe-aligned
+//!   and every part carries a large metadata/index area). Instead
+//!   [`record_args_streaming`] runs the repair/download pipeline with
+//!   `-O stdout` (no `-o/--name/-d/-m`), and the supervisor feeds that FLV
+//!   stream into the host FLV-pipe splitter, exactly like FFmpeg Size mode.
+//!   A phase-1 spike verified valid live FLV on stdout with logs only on
+//!   stderr (20.023 s H.264/AAC, 300/863 frames, incremental output, raw bytes
+//!   identical to the source; hard-kill output is a valid partial FLV whose
+//!   truncated final tag the splitter discards). Native mesio Size therefore
+//!   produces `<base>_partNNN.flv` parts under our naming rules.
 //! - Local-file repair ignores `--name` and writes `<input stem>_pNNN.flv`; it
 //!   is not routed through the URL-mode naming helpers.
 
@@ -296,7 +302,22 @@ fn record_args_with_name(
     name: &str,
     segment_seconds: Option<u64>,
 ) -> Vec<String> {
-    let mut args: Vec<String> = vec![
+    let mut args = base_stream_args();
+    args.push(format!("--output-dir={}", dir.to_string_lossy()));
+    args.push(format!("--name={name}"));
+    if let Some(seconds) = segment_seconds {
+        // `-d` only rotates when `--fix` is active; every invocation here has it.
+        args.extend(["-d".to_string(), format!("{seconds}s")]);
+    }
+    args.push(choice.url.clone());
+    args
+}
+
+/// Pipeline guards and request headers shared by the file and streaming modes:
+/// repair enabled, no log file, aggressive stall/startup timeouts, direct
+/// connection and Bilibili's browser headers.
+fn base_stream_args() -> Vec<String> {
+    vec![
         "--fix".into(),
         "--disable-log-file".into(),
         "--flv-stall-timeout".into(),
@@ -312,21 +333,30 @@ fn record_args_with_name(
         format!("User-Agent: {RECORD_USER_AGENT}"),
         "-H".into(),
         format!("Referer: {RECORD_REFERER}"),
-        format!("--output-dir={}", dir.to_string_lossy()),
-        format!("--name={name}"),
-    ];
-    if let Some(seconds) = segment_seconds {
-        // `-d` only rotates when `--fix` is active; every invocation here has it.
-        args.extend(["-d".to_string(), format!("{seconds}s")]);
-    }
-    args.push(choice.url.clone());
-    args
+    ]
 }
 
 /// Whether a direct mesio argument is exposed for the rotation mode. `Off` and
-/// `Time` (`-d`) yes; `Size` no (see the module docs).
+/// `Time` (`-d`) use files; `Size` streams repaired FLV to stdout for the host
+/// splitter ([`record_args_streaming`]).
 pub fn supports_segment_mode(mode: RecorderSegmentMode) -> bool {
-    matches!(mode, RecorderSegmentMode::Off | RecorderSegmentMode::Time)
+    matches!(
+        mode,
+        RecorderSegmentMode::Off | RecorderSegmentMode::Time | RecorderSegmentMode::Size
+    )
+}
+
+/// mesio argv (without the executable) for streaming repaired FLV to stdout.
+/// Used by the size splitter: no `--output-dir`, `--name`, `-d` or `-m`, so
+/// mesio writes media only to stdout; its logs stay on stderr. Only the
+/// FLV-source, non-audio-only scope of [`validate_record_request`] is accepted
+/// (pass `Auto`/`Flv` as the target). The supervisor names parts itself.
+pub fn record_args_streaming(choice: &StreamChoice) -> Result<Vec<String>, String> {
+    validate_record_request(choice, false, RecorderOutputFormat::Flv)?;
+    let mut args = base_stream_args();
+    args.extend(["-O".to_string(), "stdout".to_string()]);
+    args.push(choice.url.clone());
+    Ok(args)
 }
 
 /// Validate a mesio recording request before spawn. mesio can only produce FLV
@@ -370,9 +400,10 @@ pub fn validate_record_request(
 /// * `Time` — `--name=<base>_part%i -d <segment_minutes * 60>s`, producing the
 ///   paths from [`segment_output_path`]. `segment_minutes` must be 1–1440. The
 ///   duration threshold is keyframe-granular and therefore approximate.
-/// * `Size` — always an error: mesio's `-m` is not a hard size cap and is not
-///   exposed. Fall back to FFmpeg/the host FLV-pipe splitter or disable
-///   segmentation.
+/// * `Size` — the stdout-pipe argv of [`record_args_streaming`]: mesio writes
+///   repaired FLV to stdout for the host splitter (`output` is the base the
+///   supervisor names parts from, not an argument to mesio). `-m` is never
+///   used.
 ///
 /// Returns an error for the invalid formats/requests listed on
 /// [`validate_record_request`].
@@ -407,9 +438,7 @@ pub fn record_args_with_options(
                 Some(u64::from(segment_minutes) * 60),
             ))
         }
-        RecorderSegmentMode::Size => Err(
-            "mesio 的 -m 不是硬性文件大小上限（按关键帧切分且每段带较大的元数据区，实际文件会明显超过阈值），因此未启用按大小分段；请回退到 FFmpeg 引擎/宿主 FLV 管道拆分，或关闭分段".into(),
-        ),
+        RecorderSegmentMode::Size => record_args_streaming(choice),
     }
 }
 
@@ -600,12 +629,24 @@ mod tests {
     }
 
     #[test]
-    fn size_mode_is_rejected_and_never_presented_as_a_hard_cap() {
+    fn size_mode_streams_to_stdout_and_never_uses_the_m_flag() {
         let choice = choice();
         let output = Path::new("C:/rec/a.flv");
-        let err = record_args_with_options(&choice, output, false, RecorderOutputFormat::Flv, RecorderSegmentMode::Size, 90).unwrap_err();
-        assert!(err.contains("-m") && err.contains("硬性") && err.contains("FFmpeg"), "{err}");
-        assert!(!supports_segment_mode(RecorderSegmentMode::Size));
+        let args = record_args_with_options(&choice, output, false, RecorderOutputFormat::Flv, RecorderSegmentMode::Size, 90).unwrap();
+        assert_eq!(args, record_args_streaming(&choice).unwrap());
+        assert!(args.windows(2).any(|w| w[0] == "-O" && w[1] == "stdout"), "{args:?}");
+        assert!(args.contains(&"--fix".to_string()));
+        assert!(args.contains(&"--disable-log-file".to_string()));
+        assert!(args.windows(2).any(|w| w[0] == "--flv-stall-timeout" && w[1] == MESIO_STALL_TIMEOUT));
+        assert!(args.windows(2).any(|w| w[0] == "-H" && w[1].starts_with("User-Agent: ")));
+        assert!(!args.iter().any(|a| a == "-m" || a == "--max-size" || a == "-d" || a == "-o"), "{args:?}");
+        assert!(!args.iter().any(|a| a.starts_with("--name") || a.starts_with("--output-dir")), "{args:?}");
+        assert_eq!(args.last().unwrap(), &choice.url);
+        // A non-FLV source, HLS, or audio-only target still cannot be served by
+        // mesio's streaming mode; those requests fall back through routing.
+        let hls = StreamChoice { format: "ts".into(), protocol: "http_hls".into(), ..choice.clone() };
+        assert!(record_args_streaming(&hls).is_err());
+        assert!(supports_segment_mode(RecorderSegmentMode::Size));
         assert!(supports_segment_mode(RecorderSegmentMode::Off));
         assert!(supports_segment_mode(RecorderSegmentMode::Time));
         // Minutes follow the settings' valid range; zero is never a threshold.

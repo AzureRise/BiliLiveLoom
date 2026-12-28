@@ -531,9 +531,8 @@ pub struct RecordingAttempt {
     pub error: Option<AttemptError>,
     #[serde(default)]
     pub media_files: Vec<String>,
-    /// Non-fatal per-attempt notices, such as a requested size segmentation
-    /// that had to be disabled when falling back to an engine without a size
-    /// splitter. Empty for old records.
+    /// Non-fatal per-attempt notices, such as a failed per-part remux that
+    /// skipped one Size segment. Empty for old records.
     #[serde(default)]
     pub warnings: Vec<String>,
     #[serde(default)]

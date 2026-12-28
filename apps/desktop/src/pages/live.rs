@@ -992,10 +992,14 @@ fn room_config_sheet(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                             if !segment_caps.size_segmentation {
                                 widgets::hint(
                                     ui,
-                                    "按大小分段目前仅内嵌录播姬支持；当前引擎为 FFmpeg/mesio 时会在开始前报错。若房间选择内嵌录播姬但回退到 FFmpeg，将关闭分段并在尝试历史记录警告。",
+                                    "当前引擎不支持原生按大小分段；在允许 FFmpeg 回退时会以 FFmpeg + 宿主 FLV 管道继续按大小分段（Size 保留，不降级为单文件）。",
                                 );
+                            } else if selected_engine == RecorderEngine::BililiveFlv {
+                                widgets::hint(ui, "内嵌录播姬按大小轮转，分段文件保持最终 _PARTnnn.flv 名称；阈值按关键帧对齐，不是硬上限。");
+                            } else if selected_engine == RecorderEngine::Mesio {
+                                widgets::hint(ui, "mesio 通过 -O stdout 输出 FLV 流，由宿主按关键帧轮转并输出 <base>_partNNN.flv；阈值按中间 FLV 字节衡量，不是硬上限。HLS 源、仅音频等 mesio 能力外的请求会回退 FFmpeg 并保留 Size；不支持手动切割。");
                             } else {
-                                widgets::hint(ui, "内嵌录播姬按大小轮转，分段文件保持最终 _PARTnnn.flv 名称。");
+                                widgets::hint(ui, "FFmpeg 由宿主 FLV 管道按关键帧轮转：阈值按中间 FLV 字节衡量（不是硬上限；TS 通常更大，MP4/MKV 略小），输出 <base>_partNNN.<ext>；不支持手动切割。");
                             }
                         }
                     }
