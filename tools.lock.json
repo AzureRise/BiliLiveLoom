@@ -1,0 +1,9 @@
+{
+  "schema": 1,
+  "mesio": {
+    "version": "0.9.3",
+    "url": "https://github.com/hua0512/rust-srec/releases/download/mesio-v0.9.3/mesio-x86_64-pc-windows-msvc.exe",
+    "file": "mesio.exe",
+    "sha256": "a7c21b33bab8d4b45bbbe19754f5c510791cf3531745d9e6b91a0b048bd5b02b"
+  }
+}
