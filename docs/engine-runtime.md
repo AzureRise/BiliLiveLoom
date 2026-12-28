@@ -428,3 +428,9 @@ At the time of this document:
   `<base>_PART000.flv` part, 9 rows / 9 dialogue lines, no fallback. The real
   logged-in account path and the crate-level real-room smoke remain separate
   opt-in checks.
+* operator automation — `scripts/fetch-tools.ps1` was executed on 2026-12-29:
+  it downloaded mesio 0.9.3 from the URL in `tools.lock.json`, verified the
+  pinned SHA256 (`a7c21b33…`, 8,997,376 bytes) and the binary reports
+  `mesio 0.9.3`. The `Upstream watch` workflow was dispatched for the first
+  time on 2026-12-29 (run 52341819731) and succeeded with the pins current
+  (no tracking issue was needed).
