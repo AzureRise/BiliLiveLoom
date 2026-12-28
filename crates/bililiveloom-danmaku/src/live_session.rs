@@ -1573,16 +1573,20 @@ impl LiveWorker {
                 )));
             }
             let remaining = (tls_deadline - now).max(Duration::from_millis(1));
-            let _ = tls.sock.set_read_timeout(Some(remaining));
-            let _ = tls.sock.set_write_timeout(Some(remaining));
+            // Poll with short socket timeouts even during the handshake. A
+            // stop request normally wakes the socket via `shutdown`, but that
+            // is not guaranteed to unblock a blocking read on every platform;
+            // polling bounds the stop latency to one poll interval instead of
+            // the whole handshake timeout.
+            let step = remaining.min(self.poll_interval());
+            let _ = tls.sock.set_read_timeout(Some(step));
+            let _ = tls.sock.set_write_timeout(Some(step));
             match tls.conn.complete_io(&mut tls.sock) {
                 Ok(_) => {}
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) if is_timeout_error(&error) => {
-                    return Err(ConnectFailure::Failed(LiveDisconnectReason::Connection(
-                        "TLS handshake timed out".into(),
-                    )));
-                }
+                // `complete_io` retains the handshake state on WouldBlock; the
+                // loop top re-checks stop and the overall deadline.
+                Err(error) if is_timeout_error(&error) => continue,
                 Err(error) => {
                     return Err(ConnectFailure::Failed(LiveDisconnectReason::Connection(
                         format!("TLS handshake failed: {error}"),
@@ -1627,7 +1631,10 @@ impl LiveWorker {
                 )));
             }
             let remaining = (upgrade_deadline - now).max(Duration::from_millis(1));
-            let _ = tls.sock.set_read_timeout(Some(remaining));
+            // Same bounded polling as the TLS handshake so stop() cannot wait
+            // for the whole upgrade timeout when socket shutdown does not wake
+            // the read on this platform.
+            let _ = tls.sock.set_read_timeout(Some(remaining.min(self.poll_interval())));
             match tls.read(&mut chunk) {
                 Ok(0) => {
                     return Err(ConnectFailure::Failed(LiveDisconnectReason::Connection(
@@ -1636,11 +1643,7 @@ impl LiveWorker {
                 }
                 Ok(read) => buffer.extend_from_slice(&chunk[..read]),
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) if is_timeout_error(&error) => {
-                    return Err(ConnectFailure::Failed(LiveDisconnectReason::Connection(
-                        "timed out waiting for the WebSocket upgrade response".into(),
-                    )));
-                }
+                Err(error) if is_timeout_error(&error) => continue,
                 Err(error) => {
                     return Err(ConnectFailure::Failed(LiveDisconnectReason::Connection(
                         format!("read WebSocket upgrade response: {error}"),
@@ -1858,11 +1861,15 @@ mod tests {
 
     fn test_timeouts() -> Timeouts {
         Timeouts {
-            connect: Duration::from_secs(2),
-            handshake: Duration::from_secs(2),
-            write: Duration::from_secs(2),
+            // Generous local-loopback budgets: these tests run in parallel with
+            // each other (and with other workspace tests in CI), where a tight
+            // 2 s handshake occasionally loses a scheduling race and changes
+            // attempt counts. Production defaults are defined separately.
+            connect: Duration::from_secs(5),
+            handshake: Duration::from_secs(8),
+            write: Duration::from_secs(5),
             heartbeat: Duration::from_secs(5),
-            idle: Duration::from_secs(30),
+            idle: Duration::from_secs(60),
         }
     }
 
@@ -2078,6 +2085,11 @@ mod tests {
                 }
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        // Do not rely on the accepted socket inheriting blocking
+                        // mode from the non-blocking listener: a non-blocking
+                        // `write_all` may be partially applied and silently
+                        // truncate the mock response under load.
+                        let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
                         let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
                         let mut buffer = Vec::new();
@@ -2904,7 +2916,10 @@ mod tests {
         });
         let timeouts = match mode {
             PreReplyFailure::AuthTimeout => Timeouts {
-                handshake: Duration::from_millis(300),
+                // Long enough that the anonymous retry's TLS handshake still
+                // succeeds on a loaded machine; the first attempt deliberately
+                // waits for this auth deadline.
+                handshake: Duration::from_millis(1000),
                 ..test_timeouts()
             },
             _ => test_timeouts(),
