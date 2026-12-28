@@ -63,6 +63,7 @@ impl Page {
             Page::About => "版本、开放源码致谢，以及这一版真实支持的范围。",
         }
     }
+
 }
 
 pub struct DesktopApp {
@@ -1704,7 +1705,7 @@ impl DesktopApp {
             }
             let confirmed = ui
                 .alert_dialog("confirm.stop_room", format!("停止直播间 {room_id} 的录制？"))
-                .description("已写入的录制文件会保留，但当前这一场直播的录制会被截断；之后仍可手动重新开始。")
+                .description("已写入的录制文件会保留。本次直播结束前不会再自动录制；手动开始、重新开播或重新开启自动监控后恢复。")
                 .cancel("继续录制")
                 .confirm("停止录制")
                 .danger()
@@ -2106,5 +2107,54 @@ mod lifecycle_tests {
             assert_eq!(resolve_disabled.danmaku_enabled.value, false, "{engine:?}");
             assert_eq!(resolve_disabled.danmaku_enabled.source, ConfigSource::Room);
         }
+    }
+    #[test]
+    fn monitor_mode_projection_round_trips_and_off_hides_cached_live_state() {
+        use bililiveloom_core::models::RecorderRoom;
+        use bililiveloom_core::recording::{project_recorder_room, MonitorMode, Room, SkipMarker};
+
+        // Legacy room rows keep the old auto_record meaning; new fields are
+        // additive and round-trip for the store/mirror and UI projection.
+        let legacy: Room =
+            serde_json::from_str(r#"{"room_id":5440,"auto_record":true}"#).unwrap();
+        assert_eq!(legacy.effective_monitor_mode(), MonitorMode::Auto);
+        let manual: Room =
+            serde_json::from_str(r#"{"room_id":5441,"auto_record":false}"#).unwrap();
+        assert_eq!(manual.effective_monitor_mode(), MonitorMode::Manual);
+        let mut off = legacy.clone();
+        off.monitor_mode = Some(MonitorMode::Off);
+        off.auto_record = false;
+        off.skip_live = Some(SkipMarker {
+            live_started_at: None,
+            skipped_at: chrono::Utc::now(),
+        });
+        let round: Room =
+            serde_json::from_str(&serde_json::to_string(&off).unwrap()).unwrap();
+        assert_eq!(round.effective_monitor_mode(), MonitorMode::Off);
+        assert!(!round.auto_record);
+
+        // RecorderRoom gained monitor_mode + skip_current_live. An Off room
+        // never reports is_streaming even with a stale cached live status.
+        let mut room = RecorderRoom::default();
+        project_recorder_room(&mut room, MonitorMode::Off, false, 1);
+        assert_eq!(room.monitor_mode, MonitorMode::Off);
+        assert!(!room.auto_record && !room.is_streaming);
+        let value = serde_json::to_value(&room).unwrap();
+        assert_eq!(value["monitorMode"], "off");
+        assert_eq!(value["skipCurrentLive"], false);
+
+        project_recorder_room(&mut room, MonitorMode::Auto, true, 1);
+        assert_eq!(room.monitor_mode, MonitorMode::Auto);
+        assert!(room.auto_record && room.is_streaming && room.skip_current_live);
+        let value = serde_json::to_value(&room).unwrap();
+        assert_eq!(value["monitorMode"], "auto");
+        assert_eq!(value["skipCurrentLive"], true);
+
+        project_recorder_room(&mut room, MonitorMode::Manual, false, 1);
+        assert_eq!(room.monitor_mode, MonitorMode::Manual);
+        assert!(!room.auto_record && room.is_streaming);
+
+        // The add-room dialog switch only seeds the initial Auto/Manual mode.
+        assert!(crate::forms::LiveForm::new().auto_record);
     }
 }

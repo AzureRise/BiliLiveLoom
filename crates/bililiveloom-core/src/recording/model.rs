@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 
 use super::config::RoomOverrides;
+use super::config::AttemptConfigSnapshot;
+use super::monitor::{MonitorMode, SkipMarker};
 use crate::models::RecorderEngine;
 
 fn utc_now() -> DateTime<Utc> {
@@ -126,6 +128,9 @@ impl std::error::Error for TransitionError {}
 #[serde(default)]
 pub struct Room {
     pub room_id: u32,
+    /// Compatibility projection of `monitor_mode`: `true` only for `Auto`.
+    /// Legacy rows with no `monitor_mode` keep their old meaning
+    /// (`true` -> Auto, `false` -> Manual).
     pub auto_record: bool,
     pub name: String,
     pub title: String,
@@ -139,6 +144,15 @@ pub struct Room {
     pub cover: String,
     #[serde(default)]
     pub overrides: RoomOverrides,
+    /// Explicit monitoring intent. `None` is a legacy row whose effective
+    /// mode follows `auto_record`. This is the authoritative value in the
+    /// recording store; the managed-room mirror carries a copy for older
+    /// readers but is never read back once the store is loaded.
+    #[serde(default)]
+    pub monitor_mode: Option<MonitorMode>,
+    /// "Skip this live" marker. See [`SkipMarker`].
+    #[serde(default)]
+    pub skip_live: Option<SkipMarker>,
     #[serde(default = "utc_now")]
     pub created_at: DateTime<Utc>,
     #[serde(default = "utc_now")]
@@ -158,6 +172,8 @@ impl Default for Room {
             area: String::new(),
             cover: String::new(),
             overrides: RoomOverrides::default(),
+            monitor_mode: None,
+            skip_live: None,
             created_at: now,
             updated_at: now,
         }
@@ -173,6 +189,20 @@ impl Room {
             updated_at: now,
             ..Self::default()
         }
+    }
+
+    /// Effective monitoring mode. The store's explicit mode wins; legacy rows
+    /// fall back to `auto_record`. `auto_record: true` always means `Auto`
+    /// because it is the compatibility projection of the mode.
+    pub fn effective_monitor_mode(&self) -> MonitorMode {
+        MonitorMode::resolve(self.auto_record, self.monitor_mode)
+    }
+
+    /// Set the monitoring mode and its `auto_record` compatibility projection.
+    /// Callers own clearing/persisting the skip marker and stop barrier.
+    pub fn set_monitor_mode(&mut self, mode: MonitorMode) {
+        self.monitor_mode = Some(mode);
+        self.auto_record = mode == MonitorMode::Auto;
     }
 
     /// Refresh cached metadata and bump `updated_at` when something changed.
@@ -537,6 +567,13 @@ pub struct RecordingAttempt {
     pub warnings: Vec<String>,
     #[serde(default)]
     pub retry_of: Option<String>,
+    /// Content/recording configuration frozen when this attempt's recording
+    /// session started. Old records deserialize as `None` and are never
+    /// validated or used to resume work; it is historical evidence and UI
+    /// display only. Fallback attempts of the same session carry the parent
+    /// snapshot verbatim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<AttemptConfigSnapshot>,
 }
 
 impl Default for RecordingAttempt {
@@ -559,6 +596,7 @@ impl Default for RecordingAttempt {
             media_files: Vec::new(),
             warnings: Vec::new(),
             retry_of: None,
+            config: None,
         }
     }
 }

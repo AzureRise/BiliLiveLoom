@@ -1308,3 +1308,21 @@ mod tools_retool_tests {
         assert_eq!(form.repair_engine, RepairEngine::Bililive);
     }
 }
+
+#[cfg(test)]
+mod live_form_tests {
+    use super::*;
+
+    #[test]
+    fn add_room_switch_only_seeds_initial_mode_and_monitor_mode_is_not_an_override() {
+        // The add-room dialog keeps its "auto record" switch (default on) as
+        // the initial Auto/Manual choice. Later mode changes go through the
+        // dedicated backend API, never through RoomOverrides.
+        let form = LiveForm::new();
+        assert!(form.auto_record);
+        assert!(form.tab == LiveTab::Rooms);
+        let overrides = serde_json::to_value(RoomOverrides::default()).unwrap();
+        assert_eq!(overrides, serde_json::json!({}));
+        assert!(overrides.get("monitor_mode").is_none());
+    }
+}

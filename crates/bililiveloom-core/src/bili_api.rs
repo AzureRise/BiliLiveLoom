@@ -1,6 +1,7 @@
 //! Small read-only client for Bilibili public live-room metadata.
 
 use crate::models::LiveRoomInfo;
+use chrono::{DateTime, FixedOffset, NaiveDateTime, TimeZone, Utc};
 use serde_json::Value;
 use std::time::Duration;
 
@@ -42,6 +43,26 @@ fn as_u64(value: Option<&Value>) -> u64 {
         Some(Value::String(s)) => s.parse().unwrap_or(0),
         _ => 0,
     }
+}
+
+/// Parse Bilibili's `live_time` (`YYYY-MM-DD HH:MM:SS`, Beijing time) as a UTC
+/// instant. The API returns `0000-00-00 00:00:00` for rooms that have never
+/// gone live; zero/unparsable timestamps are treated as unknown.
+pub fn parse_live_time(raw: &str) -> Option<DateTime<Utc>> {
+    let text = raw.trim();
+    if text.is_empty() || text.starts_with("0000") {
+        return None;
+    }
+    let naive = NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S").ok()?;
+    if naive.and_utc().timestamp() <= 0 {
+        return None;
+    }
+    // Bilibili live_time is China Standard Time (UTC+08:00) with no offset.
+    let offset = FixedOffset::east_opt(8 * 3600)?;
+    offset
+        .from_local_datetime(&naive)
+        .single()
+        .map(|local| local.with_timezone(&Utc))
 }
 
 /// Normalise a user-entered live room reference. Accepts a numeric room/short
@@ -105,6 +126,10 @@ pub fn fetch_room_info(room_id: u32) -> Result<LiveRoomInfo, String> {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string(),
+        live_started_at: info
+            .get("live_time")
+            .and_then(Value::as_str)
+            .and_then(parse_live_time),
     };
     if uid > 0 {
         let url = format!(
@@ -148,5 +173,23 @@ mod tests {
         assert_eq!(parse_room_reference("https://live.bilibili.com/blanc/5440/").unwrap(), 5440);
         assert!(parse_room_reference("abc").is_err());
         assert!(parse_room_reference("0").is_err());
+    }
+
+    #[test]
+    fn live_time_is_parsed_as_beijing_time_and_invalid_values_are_unknown() {
+        let parsed = parse_live_time("2026-12-28 20:30:05").unwrap();
+        assert_eq!(parsed.to_rfc3339(), "2026-12-28T12:30:05+00:00");
+        assert_eq!(parse_live_time("2026-12-28 20:30:05").unwrap().timestamp(),
+                   chrono::Utc.with_ymd_and_hms(2026, 12, 28, 12, 30, 5).unwrap().timestamp());
+        for bad in [
+            "",
+            "0000-00-00 00:00:00",
+            "not a date",
+            "2026-12-28",
+            "2026-13-01 00:00:00",
+            "1970-01-01 00:00:00",
+        ] {
+            assert_eq!(parse_live_time(bad), None, "{bad:?} must be unknown");
+        }
     }
 }

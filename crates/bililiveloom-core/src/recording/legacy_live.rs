@@ -408,6 +408,7 @@ pub fn import_legacy_live(
             media_files: media_ids.clone(),
             warnings: vec![ENGINE_UNKNOWN_WARNING.to_string()],
             retry_of: None,
+            config: None,
         };
         candidate.sessions.push(LiveSession {
             id: session_id,

@@ -73,9 +73,9 @@ struct FfmpegActive {
     requested_engine: RecorderEngine,
     /// Why FFmpeg replaced `requested_engine`; `None` for a normal attempt.
     fallback_reason: Option<String>,
-    /// Auto/retry attempts still obey room gating (auto-record, monitor window,
-    /// title keywords) when a runtime fallback is considered; manual starts do
-    /// not.
+    /// Trigger that started the attempt. Kept as evidence and to identify
+    /// whether this is a manual chain; fallback no longer re-checks auto
+    /// record/monitor window/title keywords for an already-started chain.
     trigger: recording::AttemptTrigger,
     session_id: String,
     started_at: chrono::DateTime<chrono::Utc>,
@@ -87,6 +87,10 @@ struct FfmpegActive {
     /// Absolute output root captured when this attempt started. Events for
     /// this attempt must use it even if the room config changes meanwhile.
     records_root: PathBuf,
+    /// Content configuration frozen when this attempt's recording session
+    /// started. Runtime fallback, HTTPS->HTTP retry decisions, save_cover and
+    /// immediate-retry decisions use this snapshot, not current settings.
+    config: recording::AttemptConfigSnapshot,
     /// Facts observed from the embedded engine's event callback. `None` for
     /// external processes.
     native_report: Option<embedded_engine::NativeReportHandle>,
@@ -259,6 +263,9 @@ impl StartAttemptError {
 struct StartReservation {
     token: u64,
     cancelled: std::sync::Arc<AtomicBool>,
+    /// Whether the in-flight start belongs to an explicit manual chain.
+    /// Leaving Auto/Stop-monitoring cancels only non-manual preparations.
+    manual: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -490,6 +497,22 @@ pub(crate) struct Inner {
     /// Last live-status poll per room, used to honor longer per-room monitor
     /// intervals on top of the global supervisor cadence.
     room_last_poll: Mutex<HashMap<u32, Instant>>,
+    /// Consecutive successful non-live polls per room. Only in memory; poll
+    /// failures and missing cache entries never count. Confirmed offline after
+    /// two polls clears the transient stop barrier and skip marker.
+    offline_streak: Mutex<HashMap<u32, u32>>,
+    /// Test-only override for the live-status poll so Off/Manual/Auto mode
+    /// behavior can be exercised offline. `polled_rooms` records every room
+    /// the tick actually attempted to poll.
+    #[cfg(test)]
+    test_room_info: Mutex<Option<HashMap<u32, LiveRoomInfo>>>,
+    #[cfg(test)]
+    polled_rooms: Mutex<Vec<u32>>,
+    /// Test-only sink for cover-download jobs, so the supervisor's
+    /// save_cover decision (from the frozen snapshot) is observable without
+    /// touching the network.
+    #[cfg(test)]
+    test_cover_jobs: Mutex<Option<Vec<(String, PathBuf)>>>,
     tools: Mutex<ToolsStatus>,
     webhook: Mutex<Option<WebhookServer>>,
     webhook_stopped: Mutex<WebhookStatus>,
@@ -902,6 +925,18 @@ pub(crate) fn resolve_recorder_timing(settings: &Settings) -> EffectiveRecorderT
         } else {
             settings.recorder_max_concurrent
         },
+    }
+}
+
+/// Live pacing delay before/retrying a start. Like the platform timing
+/// overrides, `bili_recorder_wait_ms >= 1` wins over the global value. This is
+/// a scheduling setting and therefore always read live, never frozen in an
+/// attempt's configuration snapshot.
+fn wait_ms_for(settings: &Settings) -> u64 {
+    if settings.bili_recorder_wait_ms >= 1 {
+        settings.bili_recorder_wait_ms
+    } else {
+        settings.recorder_wait_ms
     }
 }
 
@@ -1321,6 +1356,13 @@ impl Backend {
             shutting_down: AtomicBool::new(false),
             room_cache: Mutex::new(HashMap::new()),
             room_last_poll: Mutex::new(HashMap::new()),
+            offline_streak: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            test_room_info: Mutex::new(None),
+            #[cfg(test)]
+            polled_rooms: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            test_cover_jobs: Mutex::new(None),
             fallback_pre_start: Mutex::new(crate::engine::FallbackTracker::default()),
             fallback_session: Mutex::new(crate::engine::FallbackTracker::default()),
             #[cfg(test)]
@@ -1485,11 +1527,12 @@ impl Backend {
         let previous = lock(&self.inner.settings).clone();
         let execution_changed = next.execution != previous.execution;
         // Recording settings never stop an active recording or restart the
-        // supervisor. Scheduling fields are read on the next tick; content/
-        // tool/engine fields are read when the next attempt starts and apply
-        // only to rooms that inherit them. The supervisor thread also
-        // re-reads its monitor interval each poll instead of capturing it at
-        // startup.
+        // supervisor. Scheduling fields, tool paths and fallback allowance are
+        // read live; content fields are frozen into the session's attempt
+        // config snapshot and apply from the next new recording session. A
+        // fallback/retry inside the current session keeps the snapshot it
+        // started with. The supervisor thread also re-reads its monitor
+        // interval each poll instead of capturing it at startup.
         for dir in [&next.output_dir, &next.records_dir, &next.downloads_dir] {
             ensure_dir(Path::new(dir)).map_err(|e| format!("无法创建目录 {dir}：{e}"))?;
         }
@@ -2064,41 +2107,172 @@ impl Backend {
         }
     }
 
-    /// Auto/retry attempts must keep obeying the room's automatic-recording
-    /// gates when a fallback is considered. Manual starts only need the live
-    /// check. Shared by start-time and runtime fallback.
-    fn auto_fallback_allowed(
-        &self,
-        effective: &recording::EffectiveConfig,
-        room_id: u32,
-        trigger: recording::AttemptTrigger,
-    ) -> bool {
-        if trigger == recording::AttemptTrigger::Manual {
-            return true;
+    /// Authoritative monitoring mode and skip marker for a room.
+    ///
+    /// The recording store's `Room` wins once loaded. Only rooms missing from
+    /// the store (or a store that failed to load) fall back to the legacy
+    /// managed-room mirror, keeping the recorder available.
+    fn room_monitor_state(&self, room_id: u32) -> (recording::MonitorMode, Option<recording::SkipMarker>) {
+        let from_store = {
+            let guard = lock(&self.inner.recording_store);
+            guard.as_ref().and_then(|store| {
+                store
+                    .rooms
+                    .iter()
+                    .find(|room| room.room_id == room_id)
+                    .map(|room| (room.effective_monitor_mode(), room.skip_live.clone()))
+            })
+        };
+        if let Some(state) = from_store {
+            return state;
         }
-        let Some(managed) = lock(&self.inner.ffmpeg_rooms)
+        lock(&self.inner.ffmpeg_rooms)
             .iter()
             .find(|room| room.room_id == room_id)
-            .cloned()
-        else {
-            return false;
-        };
-        if !managed.auto_record {
-            return false;
-        }
-        if !ffmpeg_recorder::handling_time_allows(
-            &effective.handle_time_start.value,
-            &effective.handle_time_end.value,
-            chrono::Local::now(),
-        ) {
-            return false;
-        }
-        if let Some(info) = lock(&self.inner.room_cache).get(&room_id) {
-            if ffmpeg_recorder::title_keyword_matches(&effective.title_keywords.value, &info.title) {
-                return false;
+            .map(|room| (room.effective_monitor_mode(), room.skip_live.clone()))
+            .unwrap_or((recording::MonitorMode::Manual, None))
+    }
+
+    fn room_monitor_mode(&self, room_id: u32) -> recording::MonitorMode {
+        self.room_monitor_state(room_id).0
+    }
+
+    fn store_has_room(&self, room_id: u32) -> bool {
+        lock(&self.inner.recording_store)
+            .as_ref()
+            .is_some_and(|store| store.rooms.iter().any(|room| room.room_id == room_id))
+    }
+
+    /// Persist monitoring intent into the authoritative store and project it
+    /// into the managed-room mirror. The mode/skip pair is always written
+    /// together; `auto_record` is kept as `mode == Auto`.
+    ///
+    /// Callers own barrier/pre-start-allowance side effects. Leaving `Auto`
+    /// cancels only non-manual in-flight start preparations here.
+    fn persist_room_monitor_state(
+        &self,
+        room_id: u32,
+        mode: recording::MonitorMode,
+        skip: Option<&recording::SkipMarker>,
+    ) -> Result<(), String> {
+        let previous_mode = self.room_monitor_mode(room_id);
+        let mirror_row = lock(&self.inner.ffmpeg_rooms)
+            .iter()
+            .find(|room| room.room_id == room_id)
+            .cloned();
+        {
+            let mut guard = lock(&self.inner.recording_store);
+            // When the domain store failed to load, monitoring still works on
+            // the legacy mirror + in-memory barrier; there is simply nothing
+            // durable to update. A loaded store is authoritative and must save
+            // successfully before the mutation is accepted.
+            if let Some(store) = guard.as_mut() {
+                let mut next = store.clone();
+                let stamp = now();
+                if let Some(room) = next.rooms.iter_mut().find(|room| room.room_id == room_id) {
+                    room.set_monitor_mode(mode);
+                    room.skip_live = skip.cloned();
+                    room.updated_at = stamp;
+                } else {
+                    let mut room =
+                        recording::Room::new(room_id, mode == recording::MonitorMode::Auto, stamp);
+                    room.monitor_mode = Some(mode);
+                    room.skip_live = skip.cloned();
+                    if let Some(mirror) = &mirror_row {
+                        room.name = mirror.name.clone();
+                        room.title = mirror.title.clone();
+                    }
+                    next.rooms.push(room);
+                }
+                next.save(&self.inner.data_dir).map_err(|err| err.to_string())?;
+                *store = next;
             }
         }
-        true
+        {
+            let mut rooms = lock(&self.inner.ffmpeg_rooms);
+            if let Some(room) = rooms.iter_mut().find(|room| room.room_id == room_id) {
+                room.auto_record = mode == recording::MonitorMode::Auto;
+                room.monitor_mode = Some(mode);
+                room.skip_live = skip.cloned();
+                if let Err(err) = write_json(&ffmpeg_rooms_path(&self.inner.data_dir), &*rooms) {
+                    self.inner.note_error(format!("保存录制房间镜像失败：{err}"));
+                }
+            }
+        }
+        if previous_mode == recording::MonitorMode::Auto && mode != recording::MonitorMode::Auto {
+            // Turning monitoring off/manual only cancels automatic and fallback
+            // preparations. A manual start in flight keeps its user intent, and
+            // an active runtime is never interrupted here.
+            self.cancel_non_manual_starts(room_id);
+        }
+        self.refresh_stopped_room_view(room_id);
+        Ok(())
+    }
+
+    fn offline_streak_for(&self, room_id: u32) -> u32 {
+        lock(&self.inner.offline_streak).get(&room_id).copied().unwrap_or(0)
+    }
+
+    /// Keep the cached `RecorderRoom` view in sync when the supervisor is not
+    /// running (`ffmpeg_update_cached` only refreshes while running). When it
+    /// is running that function refreshes every room instead.
+    fn refresh_stopped_room_view(&self, room_id: u32) {
+        if lock(&self.inner.recorder).cached.running {
+            return;
+        }
+        let (mode, skip) = self.room_monitor_state(room_id);
+        let live_status = lock(&self.inner.room_cache)
+            .get(&room_id)
+            .map(|info| info.live_status)
+            .unwrap_or(0);
+        let recording = lock(&self.inner.ffmpeg_active).contains_key(&room_id);
+        let mut rec = lock(&self.inner.recorder);
+        if let Some(view) = rec.cached.rooms.iter_mut().find(|room| room.room_id == room_id) {
+            recording::project_recorder_room(&mut *view, mode, skip.is_some(), live_status);
+            view.is_recording = recording;
+        }
+    }
+
+    fn set_offline_streak(&self, room_id: u32, streak: u32) {
+        let mut streaks = lock(&self.inner.offline_streak);
+        if streak == 0 {
+            streaks.remove(&room_id);
+        } else {
+            streaks.insert(room_id, streak);
+        }
+    }
+
+    /// Live-status poll source. Unit tests install a deterministic map so
+    /// Off/Manual/Auto polling behavior can be exercised without the network.
+    fn fetch_room_info_for_poll(&self, room_id: u32) -> Result<LiveRoomInfo, String> {
+        #[cfg(test)]
+        {
+            lock(&self.inner.polled_rooms).push(room_id);
+            if let Some(map) = lock(&self.inner.test_room_info).as_ref() {
+                return map
+                    .get(&room_id)
+                    .cloned()
+                    .ok_or_else(|| format!("测试未提供直播间 {room_id} 的信息"));
+            }
+        }
+        fetch_room_info(room_id)
+    }
+
+    /// Download the room cover next to the output when the recording session's
+    /// frozen snapshot (not the current room config) asked for it.
+    fn spawn_cover_download(&self, cover_url: String, cover_path: PathBuf) {
+        #[cfg(test)]
+        {
+            if let Some(jobs) = lock(&self.inner.test_cover_jobs).as_mut() {
+                jobs.push((cover_url, cover_path));
+                return;
+            }
+        }
+        let _ = thread::Builder::new()
+            .name("blt-recorder-cover".into())
+            .spawn(move || {
+                let _ = ffmpeg_recorder::download_cover(&cover_url, &cover_path);
+            });
     }
 
     /// Start the shared supervisor, which can run FFmpeg, mesio and embedded
@@ -2154,9 +2328,18 @@ impl Backend {
             .iter()
             .map(|(room_id, proc)| (*room_id, proc.engine))
             .collect();
+        let monitor_states: HashMap<u32, (recording::MonitorMode, Option<recording::SkipMarker>)> =
+            rooms
+                .iter()
+                .map(|room| (room.room_id, self.room_monitor_state(room.room_id)))
+                .collect();
         let views: Vec<RecorderRoom> = rooms.iter().map(|room| {
             let info = cache.get(&room.room_id);
             let recording = active_engines.contains_key(&room.room_id);
+            let (mode, skip) = monitor_states
+                .get(&room.room_id)
+                .cloned()
+                .unwrap_or((recording::MonitorMode::Manual, None));
             // Status/identity follows the process actually running for this
             // room, or the room's effective preference while idle. Never the
             // global default alone.
@@ -2164,15 +2347,25 @@ impl Backend {
                 .get(&room.room_id)
                 .copied()
                 .unwrap_or_else(|| self.room_engine(&settings, room.room_id));
-            RecorderRoom {
+            let mut view = RecorderRoom {
                 id: format!("{}-{}", managed_engine_prefix(engine), room.room_id), room_id: room.room_id,
                 short_id: info.map(|i| i.short_id).unwrap_or(0), uid: info.map(|i| i.uid).unwrap_or(0),
                 group_id: None,
                 name: info.map(|i| i.uname.clone()).filter(|s| !s.trim().is_empty()).unwrap_or_else(|| room.name.clone()),
                 title: info.map(|i| i.title.clone()).filter(|s| !s.trim().is_empty()).unwrap_or_else(|| room.title.clone()),
-                parent_area_name: None, area_name: None, is_streaming: info.is_some_and(|i| i.live_status == 1),
-                is_recording: recording, auto_record: room.auto_record,
-            }
+                parent_area_name: None, area_name: None, is_streaming: false,
+                is_recording: recording, auto_record: mode == recording::MonitorMode::Auto,
+                monitor_mode: mode,
+                skip_current_live: skip.is_some(),
+            };
+            // Off rooms never render a stale cached live status.
+            recording::project_recorder_room(
+                &mut view,
+                mode,
+                skip.is_some(),
+                info.map(|i| i.live_status).unwrap_or(0),
+            );
+            view
         }).collect();
         let mut rec = lock(&self.inner.recorder);
         rec.cached.rooms = views;
@@ -3423,9 +3616,12 @@ impl Backend {
     }
 
     /// Decide whether a finished preferred engine process gets the single
-    /// FFmpeg fallback. Every gate (manual stop, auto/manual window/title,
-    /// concurrency slot, live status, one-shot allowance) is evaluated before
-    /// the allowance is consumed.
+    /// FFmpeg fallback. For an already-started chain only the trigger=Manual
+    /// bypass, the stop/skip barrier, the live check and the one-shot allowance
+    /// matter. Monitoring mode, auto-record, monitor window and title keywords
+    /// are NOT re-checked here: stopping monitoring or turning auto off must
+    /// not interrupt the fallback of the recording that is already running.
+    /// The concurrency slot is reserved before the blocking live confirmation.
     fn runtime_fallback_reason_for(
         &self,
         proc: &FfmpegActive,
@@ -3443,19 +3639,13 @@ impl Backend {
         {
             return None;
         }
-        let settings = lock(&self.inner.settings).clone();
-        let effective = self.room_effective_config(&settings, proc.room_id).ok()?;
-        // Auto/retry attempts still obey the room's auto-record, monitor
-        // window and title filters when a runtime fallback is considered.
-        // Manual starts keep the user's explicit intent.
-        if !self.auto_fallback_allowed(&effective, proc.room_id, proc.trigger) {
-            return None;
-        }
         // Reserve the room's slot before the blocking live confirmation and
         // subsequent play-info fetch. Stop/remove/shutdown can now see this
         // fallback preparation and cancel it; the reservation also counts
         // toward concurrency.
-        let guard = self.begin_start(proc.room_id).ok()?;
+        let guard = self
+            .begin_start(proc.room_id, proc.trigger == recording::AttemptTrigger::Manual)
+            .ok()?;
         #[cfg(test)]
         {
             // Drop the lock guard before blocking in the test seam; otherwise
@@ -3543,7 +3733,8 @@ impl Backend {
         }
         let count = finished.len();
         let mut retry_ids: Vec<(u32, FfmpegActive)> = Vec::new();
-        let mut closed_ids = Vec::new();
+        // (room id, content snapshot frozen at that session's start)
+        let mut closed_ids: Vec<(u32, recording::AttemptConfigSnapshot)> = Vec::new();
         for (id, mut proc, mut success, mut runtime_error) in finished {
             // Fold a splitter failure (malformed FLV pipe, disk error, pump
             // panic) into the runtime result before the attempt is finalized.
@@ -3620,34 +3811,18 @@ impl Backend {
                     );
                 }
                 let settings = lock(&self.inner.settings).clone();
-                let effective = match self.room_effective_config(&settings, id) {
-                    Ok(config) => config,
-                    Err(err) => {
-                        let message = format!("无法解析 FFmpeg 回退配置：{err}");
-                        self.recording_record_failed_attempt(
-                            id,
-                            Some(&proc.session_id),
-                            RecorderEngine::Ffmpeg,
-                            proc.requested_engine,
-                            recording::AttemptTrigger::Fallback,
-                            Some(reason.text()),
-                            &message,
-                        );
-                        lock(&self.inner.recorder).cached.error = Some(format!(
-                            "{} 回退到 FFmpeg 失败：直播间 {id}：{message}（原因：{}）",
-                            managed_engine_label(proc.engine),
-                            reason.text()
-                        ));
-                        continue;
-                    }
-                };
+                // A fallback continues the same recording session, so it keeps
+                // the parent's frozen content snapshot verbatim. Content
+                // settings changed after the session started only apply to the
+                // next new session.
+                let config = proc.config.clone();
                 if let Err(err) = self.start_fallback_attempt(
                     id,
                     Some(&proc.session_id),
                     proc.requested_engine,
                     &reason.text(),
                     &settings,
-                    &effective,
+                    &config,
                     proc.http_fallback,
                     &mut guard,
                     None,
@@ -3693,7 +3868,7 @@ impl Backend {
                 ));
                 continue;
             }
-            closed_ids.push(id);
+            closed_ids.push((id, proc.config.clone()));
             if !part_layout
                 && bytes > 0
                 && !self.inner.shutting_down.load(Ordering::SeqCst)
@@ -3703,7 +3878,9 @@ impl Backend {
         }
         for (id, proc) in retry_ids {
             // HTTPS -> HTTP retry keeps the actual engine (FFmpeg) and the
-            // original requested-engine/fallback evidence.
+            // original requested-engine/fallback evidence. It creates a new
+            // recording session (session_id None) and therefore resolves a
+            // fresh content snapshot from current settings.
             let settings = lock(&self.inner.settings).clone();
             let effective = match self.room_effective_config(&settings, id) {
                 Ok(config) => config,
@@ -3712,6 +3889,7 @@ impl Backend {
                     continue;
                 }
             };
+            let snapshot = recording::AttemptConfigSnapshot::from_effective(&effective);
             let route = AttemptRoute {
                 engine: RecorderEngine::Ffmpeg,
                 requested_engine: proc.requested_engine,
@@ -3720,7 +3898,7 @@ impl Backend {
                 trigger: recording::AttemptTrigger::Fallback,
                 prefetched_choice: None,
             };
-            let mut guard = match self.begin_start(id) {
+            let mut guard = match self.begin_start(id, false) {
                 Ok(guard) => guard,
                 Err(_) => {
                     lock(&self.inner.recorder).cached.error = Some(format!(
@@ -3730,7 +3908,7 @@ impl Backend {
                 }
             };
             if let Err(err) =
-                self.start_engine_attempt(id, &settings, &effective, &route, true, &mut guard)
+                self.start_engine_attempt(id, &settings, &snapshot, &route, true, &mut guard)
             {
                 lock(&self.inner.recorder).cached.error = Some(format!(
                     "HTTPS 直播流失败，HTTP 回退也未成功：直播间 {id}：{}",
@@ -3739,19 +3917,21 @@ impl Backend {
             }
         }
         if !closed_ids.is_empty() {
-            let settings = lock(&self.inner.settings).clone();
-            let managed = lock(&self.inner.ffmpeg_rooms).clone();
             let cache = lock(&self.inner.room_cache).clone();
-            for id in closed_ids {
-                let retry_immediately = recording::EffectiveConfig::resolve(
-                    &settings,
-                    &self.inner.recording_room_overrides(id),
-                )
-                .map(|config| config.record_retry_immediately.value)
-                .unwrap_or(false);
-                if !retry_immediately { continue; }
-                let auto = managed.iter().any(|r| r.room_id == id && r.auto_record);
-                if !auto || lock(&self.inner.ffmpeg_manual_stop).contains_key(&id) || !cache.get(&id).is_some_and(|i| i.live_status == 1) {
+            for (id, attempt_config) in closed_ids {
+                // The retry decision comes from the ended attempt's frozen
+                // snapshot. "Retry immediately" itself is a new auto chain, so
+                // it additionally requires the room to be Auto and not skipped
+                // at this moment (and a still-live, un-stopped room).
+                if !attempt_config.record_retry_immediately { continue; }
+                if self.room_monitor_mode(id) != recording::MonitorMode::Auto { continue; }
+                let info = cache.get(&id);
+                if !info.is_some_and(|i| i.live_status == 1) { continue; }
+                let skip = self.room_monitor_state(id).1;
+                if skip.as_ref().is_some_and(|marker| info.is_some_and(|i| marker.applies(i))) {
+                    continue;
+                }
+                if lock(&self.inner.ffmpeg_manual_stop).contains_key(&id) {
                     continue;
                 }
                 // "立即重试" still needs a small backoff if FFmpeg keeps
@@ -3794,7 +3974,7 @@ impl Backend {
         self.ffmpeg_reap_finished();
         {
             let mut active = lock(&self.inner.ffmpeg_active);
-            let mut ready: Vec<(u32, String, std::path::PathBuf, String, std::path::PathBuf)> = Vec::new();
+            let mut ready: Vec<(u32, String, std::path::PathBuf, String, std::path::PathBuf, bool)> = Vec::new();
             for (id, proc) in active.iter_mut() {
                 let started_now = match &proc.runtime {
                     ActiveRuntime::Embedded(_) => {
@@ -3807,27 +3987,28 @@ impl Backend {
                 };
                 if !proc.started_emitted && started_now {
                     proc.started_emitted = true;
-                    ready.push((*id, proc.session_id.clone(), proc.output.clone(), proc.media_id.clone(), proc.records_root.clone()));
+                    ready.push((
+                        *id,
+                        proc.session_id.clone(),
+                        proc.output.clone(),
+                        proc.media_id.clone(),
+                        proc.records_root.clone(),
+                        // save_cover is a content option frozen per recording
+                        // session; it must not follow a mid-session setting change.
+                        proc.config.save_cover,
+                    ));
                 }
             }
             drop(active);
-            for (id, session_id, output, media_id, records_root) in ready {
+            for (id, session_id, output, media_id, records_root, save_cover) in ready {
                 if !media_id.is_empty() {
                     self.recording_mark_ffmpeg_writing(&media_id);
                 }
                 self.ffmpeg_emit_event(id, "recording.started", &session_id, &records_root, None, None, None);
-                let save_cover = recording::EffectiveConfig::resolve(
-                    &settings,
-                    &self.inner.recording_room_overrides(id),
-                )
-                .map(|config| config.save_cover.value)
-                .unwrap_or(false);
                 if save_cover {
                     if let Some(cover_url) = lock(&self.inner.room_cache).get(&id).map(|info| info.cover.clone()).filter(|u| !u.trim().is_empty()) {
                         let cover_path = output.with_extension("cover.jpg");
-                        let _ = thread::Builder::new().name("blt-recorder-cover".into()).spawn(move || {
-                            let _ = ffmpeg_recorder::download_cover(&cover_url, &cover_path);
-                        });
+                        self.spawn_cover_download(cover_url, cover_path);
                     }
                 }
             }
@@ -3847,7 +4028,15 @@ impl Backend {
         let poll_started = Instant::now();
         let previous_polls = lock(&self.inner.room_last_poll).clone();
         let mut polled_now = Vec::new();
+        let mut polled_ok = Vec::new();
         for room in &managed {
+            let mode = self.room_monitor_mode(room.room_id);
+            if mode == recording::MonitorMode::Off {
+                // Stop monitoring: no poll, no cache update, no live-start
+                // notification, and no interval state so resuming polls
+                // immediately. An active recording keeps being reaped above.
+                continue;
+            }
             let interval = recording::EffectiveConfig::resolve(
                 &settings,
                 &self.inner.recording_room_overrides(room.room_id),
@@ -3860,19 +4049,51 @@ impl Backend {
                 continue;
             }
             polled_now.push(room.room_id);
-            match fetch_room_info(room.room_id) {
-                Ok(info) => { cache.insert(room.room_id, info); }
+            match self.fetch_room_info_for_poll(room.room_id) {
+                Ok(info) => { cache.insert(room.room_id, info); polled_ok.push(room.room_id); }
                 Err(err) => fetch_errors.push(format!("直播间 {}：{err}", room.room_id)),
             }
         }
         {
             let mut last = lock(&self.inner.room_last_poll);
-            last.retain(|room_id, _| managed.iter().any(|room| room.room_id == *room_id));
+            last.retain(|room_id, _| {
+                managed.iter().any(|room| room.room_id == *room_id)
+                    && self.room_monitor_mode(*room_id) != recording::MonitorMode::Off
+            });
             for room_id in polled_now {
                 last.insert(room_id, poll_started);
             }
         }
         *lock(&self.inner.room_cache) = cache.clone();
+        // Apply the identity / confirmed-offline rules for every successful
+        // poll. Failed polls and missing cache entries never count; Off rooms
+        // were not polled. A single transient non-live poll must not un-skip
+        // the same live.
+        for room_id in &polled_ok {
+            let Some(info) = cache.get(room_id).cloned() else { continue };
+            let (mode, marker) = self.room_monitor_state(*room_id);
+            if mode == recording::MonitorMode::Off {
+                continue;
+            }
+            let observation =
+                recording::observe_poll(marker.as_ref(), &info, self.offline_streak_for(*room_id));
+            self.set_offline_streak(*room_id, observation.offline_streak);
+            if observation.clear_skip {
+                // New broadcast identity, or confirmed offline: clear the
+                // persisted marker and the transient stop barrier together.
+                if marker.is_some() {
+                    if let Err(err) = self.persist_room_monitor_state(*room_id, mode, None) {
+                        self.inner.note_error(format!(
+                            "清除直播间 {room_id} 的本场跳过标记失败：{err}"
+                        ));
+                    }
+                }
+                lock(&self.inner.ffmpeg_manual_stop).remove(room_id);
+            } else if observation.confirmed_offline {
+                // No marker, but a barrier from a legacy stop may still exist.
+                lock(&self.inner.ffmpeg_manual_stop).remove(room_id);
+            }
+        }
         let mut metadata_changed = false;
         {
             let mut rooms = lock(&self.inner.ffmpeg_rooms);
@@ -3887,7 +4108,17 @@ impl Backend {
         if metadata_changed {
             self.recording_adopt_engine_rooms();
         }
-        let transitions = live_start_transitions(&previous, &cache);
+        let mut previous_live = previous;
+        previous_live.retain(|room_id, _| {
+            managed.iter().any(|room| room.room_id == *room_id)
+                && self.room_monitor_mode(*room_id) != recording::MonitorMode::Off
+        });
+        let mut cache_live = cache.clone();
+        cache_live.retain(|room_id, _| {
+            managed.iter().any(|room| room.room_id == *room_id)
+                && self.room_monitor_mode(*room_id) != recording::MonitorMode::Off
+        });
+        let transitions = live_start_transitions(&previous_live, &cache_live);
         if settings.notify_live_start && !transitions.is_empty() { self.notify_live_start(&transitions, &settings); }
         let max_concurrent = timing.max_concurrent.max(1) as usize;
         let mut active_count = {
@@ -3903,10 +4134,24 @@ impl Backend {
         };
         let mut start_errors = Vec::new();
         for room in &managed {
-            if !room.auto_record { continue; }
-            if !cache.get(&room.room_id).is_some_and(|i| i.live_status == 1) {
-                lock(&self.inner.ffmpeg_manual_stop).remove(&room.room_id);
-                self.clear_pre_start_fallback(room.room_id);
+            // New automatic chains require Auto. Manual rooms are polled and
+            // notified but never auto-start; Off rooms were not polled at all.
+            if self.room_monitor_mode(room.room_id) != recording::MonitorMode::Auto {
+                continue;
+            }
+            let info = cache.get(&room.room_id);
+            if !info.is_some_and(|i| i.live_status == 1) {
+                // Offline/unknown state is handled by observe_poll's confirmed-
+                // offline rule; a transient non-live poll keeps the barrier.
+                continue;
+            }
+            // A persisted keyed skip survives restarts: the same live must not
+            // auto-start just because the in-memory barrier is gone.
+            let skip = self.room_monitor_state(room.room_id).1;
+            if skip
+                .as_ref()
+                .is_some_and(|marker| info.is_some_and(|i| marker.applies(i)))
+            {
                 continue;
             }
             if lock(&self.inner.ffmpeg_manual_stop).contains_key(&room.room_id) { continue; }
@@ -3986,7 +4231,7 @@ impl Backend {
     /// Reserve the room's recording slot before any blocking start/fallback
     /// preparation. Stop/remove/shutdown can cancel this reservation and the
     /// final commit revalidates under the same lock.
-    fn begin_start(&self, room_id: u32) -> Result<StartGuard, StartAcquireError> {
+    fn begin_start(&self, room_id: u32, manual: bool) -> Result<StartGuard, StartAcquireError> {
         if self.inner.recorder_stopping.load(Ordering::SeqCst) > 0
             || self.inner.shutting_down.load(Ordering::SeqCst)
         {
@@ -4012,6 +4257,7 @@ impl Backend {
             StartReservation {
                 token,
                 cancelled: cancelled.clone(),
+                manual,
             },
         );
         Ok(StartGuard {
@@ -4040,6 +4286,18 @@ impl Backend {
         let reservations = lock(&self.inner.start_reservations);
         for reservation in reservations.values() {
             reservation.cancelled.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Cancel only in-flight starts that do not belong to an explicit manual
+    /// chain. Used when Auto monitoring is left (`Manual`/`Off`): a manual start
+    /// racing with the mode change keeps its user intent.
+    fn cancel_non_manual_starts(&self, room_id: u32) {
+        let reservations = lock(&self.inner.start_reservations);
+        if let Some(reservation) = reservations.get(&room_id) {
+            if !reservation.manual {
+                reservation.cancelled.store(true, Ordering::SeqCst);
+            }
         }
     }
 
@@ -4124,6 +4382,7 @@ impl Backend {
         drop(active_map);
         drop(reservations);
         self.ffmpeg_update_cached();
+        self.refresh_stopped_room_view(room_id);
         self.inner.bump();
         Ok(())
     }
@@ -4134,6 +4393,18 @@ impl Backend {
         trigger: recording::AttemptTrigger,
         http_fallback: bool,
     ) -> Result<(), String> {
+        // A supervisor/retry start (Auto/Retry) only begins while the room is
+        // still Auto. This closes the race where the tick observed Auto and the
+        // user switches to Manual/Off before the reservation is created. It
+        // never gates explicit manual starts, and a fallback that continues an
+        // already-started chain goes through start_fallback_attempt instead.
+        if matches!(
+            trigger,
+            recording::AttemptTrigger::Auto | recording::AttemptTrigger::Retry
+        ) && self.room_monitor_mode(room_id) != recording::MonitorMode::Auto
+        {
+            return Ok(());
+        }
         // Only a new manual start is a user intent that overrides a previous
         // "stop / skip this live session" marker. Automatic/retry starts must
         // never clear it: a tick that already passed its "not manually stopped"
@@ -4141,8 +4412,20 @@ impl Backend {
         // stop_room_recording just installed while it waits for the old runtime.
         if !http_fallback && trigger == recording::AttemptTrigger::Manual {
             lock(&self.inner.ffmpeg_manual_stop).remove(&room_id);
+            if self.room_monitor_state(room_id).1.is_some() {
+                // Explicit manual start clears the persisted "skip this live"
+                // marker too (a manual start while Off is allowed and leaves the
+                // mode Off; the user's explicit start is the override).
+                let mode = self.room_monitor_mode(room_id);
+                if let Err(err) = self.persist_room_monitor_state(room_id, mode, None) {
+                    self.inner.note_error(format!(
+                        "清除直播间 {room_id} 的本场跳过标记失败：{err}"
+                    ));
+                }
+                self.set_offline_streak(room_id, 0);
+            }
         }
-        let mut guard = match self.begin_start(room_id) {
+        let mut guard = match self.begin_start(room_id, trigger == recording::AttemptTrigger::Manual) {
             Ok(guard) => guard,
             // Idempotent: an active recording or another start/fallback
             // preparation already owns this room.
@@ -4153,7 +4436,11 @@ impl Backend {
         };
         let settings = lock(&self.inner.settings).clone();
         let effective = self.room_effective_config(&settings, room_id)?;
-        let preferred = effective.engine.value;
+        // Freeze the content configuration for this new recording session.
+        // Fallback/HTTPS retry/retry/save_cover decisions of this chain reuse
+        // this snapshot; fallback attempts of the same session copy it.
+        let snapshot = recording::AttemptConfigSnapshot::from_effective(&effective);
+        let preferred = snapshot.engine;
         let route = AttemptRoute {
             engine: preferred,
             requested_engine: preferred,
@@ -4162,7 +4449,7 @@ impl Backend {
             trigger,
             prefetched_choice: None,
         };
-        match self.start_engine_attempt(room_id, &settings, &effective, &route, http_fallback, &mut guard) {
+        match self.start_engine_attempt(room_id, &settings, &snapshot, &route, http_fallback, &mut guard) {
             Ok(()) => Ok(()),
             Err(StartAttemptError::Fatal(message)) => {
                 if preferred == RecorderEngine::Ffmpeg {
@@ -4177,6 +4464,7 @@ impl Backend {
                         trigger,
                         None,
                         &message,
+                        Some(snapshot.clone()),
                     );
                 }
                 Err(message)
@@ -4186,12 +4474,11 @@ impl Backend {
                 if preferred == RecorderEngine::Ffmpeg {
                     return Err(reason.text());
                 }
-                if !self.auto_fallback_allowed(&effective, room_id, trigger) {
-                    return Err(format!(
-                        "{}（房间当前不满足自动录制/监控时段/标题过滤条件，未执行 FFmpeg 回退）",
-                        reason.message
-                    ));
-                }
+                // The auto-record / monitor-window / title-keyword gates were
+                // already applied when this chain was started (or the user
+                // explicitly started it). They are not re-checked here: turning
+                // auto monitoring off after the chain started must not block
+                // its one-time fallback.
                 if !self.confirm_room_live_for_fallback(room_id) {
                     return Err(format!("{}（直播间未在直播，未执行 FFmpeg 回退）", reason.message));
                 }
@@ -4203,14 +4490,14 @@ impl Backend {
                 // are handled by their runtime argument builder as before.
                 let mut prefetched = None;
                 if matches!(
-                    effective.output_format.value,
+                    snapshot.output_format,
                     RecorderOutputFormat::Ts | RecorderOutputFormat::Auto
                 ) {
-                    if let Ok(choice) = self.fetch_choice_for_start(room_id, &effective) {
+                    if let Ok(choice) = self.fetch_choice_for_start(room_id, &snapshot, wait_ms_for(&settings)) {
                         if let Err(err) = ffmpeg_recorder::validate_record_request(
                             &choice,
-                            effective.only_audio.value,
-                            effective.output_format.value,
+                            snapshot.only_audio,
+                            snapshot.output_format,
                         ) {
                             return Err(format!(
                                 "{}；FFmpeg 无法处理该请求，未使用本次 FFmpeg 回退：{err}",
@@ -4230,7 +4517,7 @@ impl Backend {
                     preferred,
                     &reason.text(),
                     &settings,
-                    &effective,
+                    &snapshot,
                     http_fallback,
                     &mut guard,
                     prefetched,
@@ -4253,7 +4540,7 @@ impl Backend {
         requested_engine: RecorderEngine,
         reason: &str,
         settings: &Settings,
-        effective: &recording::EffectiveConfig,
+        config: &recording::AttemptConfigSnapshot,
         http_fallback: bool,
         guard: &mut StartGuard,
         prefetched_choice: Option<ffmpeg_recorder::StreamChoice>,
@@ -4266,7 +4553,7 @@ impl Backend {
             trigger: recording::AttemptTrigger::Fallback,
             prefetched_choice,
         };
-        match self.start_engine_attempt(room_id, settings, effective, &route, http_fallback, guard) {
+        match self.start_engine_attempt(room_id, settings, config, &route, http_fallback, guard) {
             Ok(()) => Ok(()),
             Err(StartAttemptError::Cancelled) => {
                 // The preferred attempt was already closed with the session
@@ -4287,6 +4574,7 @@ impl Backend {
                     recording::AttemptTrigger::Fallback,
                     Some(reason.to_string()),
                     &message,
+                    Some(config.clone()),
                 );
                 Err(message)
             }
@@ -4300,7 +4588,8 @@ impl Backend {
     fn fetch_choice_for_start(
         &self,
         room_id: u32,
-        effective: &recording::EffectiveConfig,
+        config: &recording::AttemptConfigSnapshot,
+        wait_ms: u64,
     ) -> Result<ffmpeg_recorder::StreamChoice, StartAttemptError> {
         #[cfg(test)]
         {
@@ -4309,18 +4598,18 @@ impl Backend {
                 gate.block();
             }
         }
-        let retries = effective.quality_retry.value.min(10);
+        let retries = config.quality_retry.min(10);
         let mut choice_result: Result<ffmpeg_recorder::StreamChoice, String> =
             Err("未尝试获取直播流".into());
         for attempt in 0..=retries {
             choice_result = self
-                .fetch_play_info_for_start(room_id, effective.quality.value)
+                .fetch_play_info_for_start(room_id, config.quality)
                 .and_then(|data| {
                     ffmpeg_recorder::parse_stream_choice(
                         &data,
-                        effective.quality.value,
-                        effective.stream_format.value,
-                        effective.stream_codec.value,
+                        config.quality,
+                        config.stream_format,
+                        config.stream_codec,
                     )
                 });
             if choice_result.is_ok() {
@@ -4328,7 +4617,7 @@ impl Backend {
             }
             if attempt < retries {
                 thread::sleep(Duration::from_millis(
-                    effective.wait_ms.value.clamp(100, 5000),
+                    wait_ms.clamp(100, 5000),
                 ));
             }
         }
@@ -4339,7 +4628,7 @@ impl Backend {
         &self,
         room_id: u32,
         settings: &Settings,
-        effective: &recording::EffectiveConfig,
+        config: &recording::AttemptConfigSnapshot,
         route: &AttemptRoute,
         http_fallback: bool,
         guard: &mut StartGuard,
@@ -4355,14 +4644,14 @@ impl Backend {
             return Err(StartAttemptError::Fatal("已达到并发录制上限".into()));
         }
         if let Some(reason) =
-            engine_routing::capability_reason(engine, effective.output_format.value, effective.only_audio.value)
+            engine_routing::capability_reason(engine, config.output_format, config.only_audio)
         {
             return Err(StartAttemptError::Fallback(reason));
         }
         // Every engine now supports Size: embedded natively, FFmpeg and mesio
         // through the host FLV-pipe splitter (mesio via `-O stdout`). A room
         // that falls back to FFmpeg therefore keeps Size instead of degrading.
-        let segment_mode = effective.segment_mode.value;
+        let segment_mode = config.segment_mode;
         if route.session_id.is_some() && engine != RecorderEngine::Ffmpeg {
             return Err(StartAttemptError::Fatal(
                 "只有 FFmpeg 可以接续同一录制会话进行回退".into(),
@@ -4406,21 +4695,21 @@ impl Backend {
         };
 
         let info = lock(&self.inner.room_cache).get(&room_id).cloned().unwrap_or_default();
-        let managed = lock(&self.inner.ffmpeg_rooms).iter().find(|r| r.room_id == room_id).cloned().unwrap_or(FfmpegManagedRoom { room_id, auto_record: false, name: info.uname.clone(), title: info.title.clone() });
+        let managed = lock(&self.inner.ffmpeg_rooms).iter().find(|r| r.room_id == room_id).cloned().unwrap_or(FfmpegManagedRoom { room_id, auto_record: false, name: info.uname.clone(), title: info.title.clone(), ..Default::default() });
         let mut choice = match route.prefetched_choice.clone() {
             Some(choice) => choice,
-            None => self.fetch_choice_for_start(room_id, effective)?,
+            None => self.fetch_choice_for_start(room_id, config, wait_ms_for(settings))?,
         };
         if let Some(reason) = engine_routing::source_reason(
             engine,
-            effective.output_format.value,
+            config.output_format,
             &choice.format,
-            effective.only_audio.value,
+            config.only_audio,
         ) {
             return Err(StartAttemptError::Fallback(reason));
         }
-        if !effective.custom_host.value.trim().is_empty() {
-            choice.url = ffmpeg_recorder::apply_custom_host(&choice.url, &effective.custom_host.value);
+        if !config.custom_host.trim().is_empty() {
+            choice.url = ffmpeg_recorder::apply_custom_host(&choice.url, &config.custom_host);
         }
         if http_fallback {
             if let Some(rest) = choice.url.strip_prefix("https://") {
@@ -4430,9 +4719,9 @@ impl Backend {
         let output_container = if is_embedded {
             ffmpeg_recorder::OutputContainer::Flv
         } else {
-            ffmpeg_recorder::resolve_output_container(&choice, effective.output_format.value)
+            ffmpeg_recorder::resolve_output_container(&choice, config.output_format)
         };
-        let ext = crate::engine::output_extension(engine, effective.output_format.value, &choice.format)
+        let ext = crate::engine::output_extension(engine, config.output_format, &choice.format)
             .map_err(|incompat| StartAttemptError::fallback(incompat.reason.as_str(), incompat.message()))?;
         let ctx = RecordingNameContext {
             room_id,
@@ -4440,9 +4729,9 @@ impl Backend {
             title: if info.title.trim().is_empty() { managed.title.clone() } else { info.title.clone() },
             remarks: managed.name.clone(),
         };
-        let configured_base = PathBuf::from(&effective.records_dir.value);
+        let configured_base = PathBuf::from(&config.records_dir);
         let records_root = std::path::absolute(&configured_base).unwrap_or(configured_base);
-        let candidate = ffmpeg_recorder::recording_output_path(&records_root, &effective.name_rule.value, &ctx, chrono::Local::now(), ext);
+        let candidate = ffmpeg_recorder::recording_output_path(&records_root, &config.name_rule, &ctx, chrono::Local::now(), ext);
         // Time and Size segmentation reserve a collision-free *base*; predicted
         // part paths then carry `_partNNN` (Size parts come from the host
         // splitter and use the same helpers/naming as Time). Off keeps the
@@ -4498,7 +4787,7 @@ impl Backend {
                 return Err(StartAttemptError::Fatal("内嵌录播姬引擎未加载".into()));
             };
             let request =
-                embedded_engine::RecordingRequest::from_effective(&choice, &output, effective);
+                embedded_engine::RecordingRequest::from_snapshot(&choice, &output, config);
             let (recorder, report) = embedded.start(&request).map_err(|err| {
                 StartAttemptError::fallback(
                     "native_start_failed",
@@ -4518,8 +4807,8 @@ impl Backend {
                     RecorderEngine::Ffmpeg => {
                         let split = ffmpeg_recorder::build_size_split_args(
                             &choice,
-                            effective.only_audio.value,
-                            effective.output_format.value,
+                            config.only_audio,
+                            config.output_format,
                         )
                         .map_err(StartAttemptError::Fatal)?;
                         debug_assert_eq!(split.container, output_container);
@@ -4538,19 +4827,19 @@ impl Backend {
                     RecorderEngine::Mesio => crate::mesio::record_args_with_options(
                         &choice,
                         &output,
-                        effective.only_audio.value,
-                        effective.output_format.value,
+                        config.only_audio,
+                        config.output_format,
                         segment_mode,
-                        effective.segment_minutes.value,
+                        config.segment_minutes,
                     )
                     .map_err(StartAttemptError::Fatal)?,
                     RecorderEngine::Ffmpeg => ffmpeg_recorder::build_record_args_for_request(
                         &choice,
                         &output,
-                        effective.only_audio.value,
-                        effective.output_format.value,
+                        config.only_audio,
+                        config.output_format,
                         segment_mode,
-                        effective.segment_minutes.value,
+                        config.segment_minutes,
                     )
                     .map_err(StartAttemptError::Fatal)?,
                     RecorderEngine::BililiveFlv => {
@@ -4611,9 +4900,10 @@ impl Backend {
                 started_at,
                 route.requested_engine,
                 route.fallback_reason.clone().unwrap_or_else(|| "fallback".into()),
+                Some(config.clone()),
             )
         } else {
-            self.recording_begin_ffmpeg_attempt(
+            self.recording_begin_ffmpeg_attempt_with_config(
                 room_id,
                 &session_id,
                 &output,
@@ -4626,6 +4916,7 @@ impl Backend {
                 engine,
                 route.requested_engine,
                 route.fallback_reason.clone(),
+                Some(config.clone()),
             )
         };
         let (attempt_id, media_id) = match begin {
@@ -4658,6 +4949,7 @@ impl Backend {
                 attempt_id,
                 media_id,
                 records_root,
+                config: config.clone(),
                 native_report,
                 stop_incomplete: false,
                 split: None,
@@ -4668,10 +4960,7 @@ impl Backend {
         // pipe-reader thread) and applies updates through the same idempotent
         // per-part reconcile path as tick/finalize.
         if let Some(stdout) = split_stdout {
-            let target_bytes = effective
-                .segment_size_mb
-                .value
-                .saturating_mul(1024 * 1024);
+            let target_bytes = config.segment_size_mb.saturating_mul(1024 * 1024);
             let started = (|| -> Result<crate::split_recording::SplitRecording, String> {
                 let policy = crate::flv_split::SplitPolicy::new(target_bytes)?;
                 let plan = crate::flv_split::SplitPlan::new(
@@ -4898,13 +5187,13 @@ impl Backend {
         self.refresh_ffmpeg_recorder()
     }
 
-    /// Mirror a room mutation into the new domain store. The managed-process
-    /// supervisor is the scheduler; this keeps the pool, overrides and
-    /// identity coherent while the supervisor is migrated incrementally.
+    /// Insert a newly added room (or explicit re-add) into the domain store
+    /// with its chosen monitoring mode and metadata, persisted with the
+    /// mirror. Existing rooms are handled by `set_room_monitor_mode`.
     fn recording_upsert_room(
         &self,
         room_id: u32,
-        auto_record: bool,
+        mode: recording::MonitorMode,
         name: Option<&str>,
         title: Option<&str>,
     ) {
@@ -4914,7 +5203,10 @@ impl Backend {
             let mut next = store.clone();
             let stamp = now();
             if let Some(room) = next.rooms.iter_mut().find(|room| room.room_id == room_id) {
-                room.auto_record = auto_record;
+                room.set_monitor_mode(mode);
+                if mode == recording::MonitorMode::Auto {
+                    room.skip_live = None;
+                }
                 if let Some(name) = name.filter(|name| !name.trim().is_empty()) {
                     room.name = name.to_string();
                 }
@@ -4923,11 +5215,54 @@ impl Backend {
                 }
                 room.updated_at = stamp;
             } else {
-                let mut room = recording::Room::new(room_id, auto_record, stamp);
+                let mut room = recording::Room::new(room_id, mode == recording::MonitorMode::Auto, stamp);
+                room.monitor_mode = Some(mode);
                 room.name = name.unwrap_or_default().to_string();
                 room.title = title.unwrap_or_default().to_string();
                 next.rooms.push(room);
             }
+            match next.save(&self.inner.data_dir) {
+                Ok(()) => {
+                    *store = next;
+                    None
+                }
+                Err(err) => Some(err.to_string()),
+            }
+        };
+        if let Some(err) = persist_error {
+            self.inner.note_error(format!("保存录制房间池失败：{err}"));
+        }
+    }
+
+    /// Update only cached display metadata in the domain store. Monitoring
+    /// mode, skip marker and auto_record are store-authoritative and must not
+    /// be clobbered by a name/title refresh or adoption pass.
+    fn recording_update_room_metadata(&self, room_id: u32, name: Option<&str>, title: Option<&str>) {
+        let persist_error = {
+            let mut guard = lock(&self.inner.recording_store);
+            let Some(store) = guard.as_mut() else { return };
+            let mut next = store.clone();
+            let stamp = now();
+            let Some(room) = next.rooms.iter_mut().find(|room| room.room_id == room_id) else {
+                return;
+            };
+            let mut changed = false;
+            if let Some(name) = name.filter(|name| !name.trim().is_empty()) {
+                if room.name != name {
+                    room.name = name.to_string();
+                    changed = true;
+                }
+            }
+            if let Some(title) = title.filter(|title| !title.trim().is_empty()) {
+                if room.title != title {
+                    room.title = title.to_string();
+                    changed = true;
+                }
+            }
+            if !changed {
+                return;
+            }
+            room.updated_at = stamp;
             match next.save(&self.inner.data_dir) {
                 Ok(()) => {
                     *store = next;
@@ -4966,15 +5301,64 @@ impl Backend {
 
     /// Adopt the managed room pool into the recording-domain store. All
     /// selectable engines share this per-room pool.
+    ///
+    /// Merge rule: rooms missing from the store are created with the mirror's
+    /// legacy mode and skip marker; existing store rooms only refresh their
+    /// name/title. Once loaded, the store is authoritative for
+    /// `monitor_mode`/`skip_live`/`auto_record`, so a stale mirror, an engine
+    /// switch or a metadata refresh can never silently re-enable monitoring.
     fn recording_adopt_engine_rooms(&self) {
         let rooms = lock(&self.inner.ffmpeg_rooms).clone();
-        for room in rooms {
-            self.recording_upsert_room(
-                room.room_id,
-                room.auto_record,
-                (!room.name.trim().is_empty()).then_some(room.name.as_str()),
-                (!room.title.trim().is_empty()).then_some(room.title.as_str()),
-            );
+        let persist_error = {
+            let mut guard = lock(&self.inner.recording_store);
+            let Some(store) = guard.as_mut() else { return };
+            let mut next = store.clone();
+            let stamp = now();
+            let mut changed = false;
+            for mirror in rooms {
+                if let Some(room) = next.rooms.iter_mut().find(|room| room.room_id == mirror.room_id) {
+                    let mut touched = false;
+                    if !mirror.name.trim().is_empty() && room.name != mirror.name {
+                        room.name = mirror.name.clone();
+                        touched = true;
+                    }
+                    if !mirror.title.trim().is_empty() && room.title != mirror.title {
+                        room.title = mirror.title.clone();
+                        touched = true;
+                    }
+                    if touched {
+                        room.updated_at = stamp;
+                        changed = true;
+                    }
+                    // Existing store rooms keep mode/skip/auto_record verbatim.
+                    continue;
+                }
+                let mode = mirror.effective_monitor_mode();
+                let mut room = recording::Room::new(
+                    mirror.room_id,
+                    mode == recording::MonitorMode::Auto,
+                    stamp,
+                );
+                room.monitor_mode = Some(mode);
+                room.skip_live = mirror.skip_live.clone();
+                room.name = mirror.name;
+                room.title = mirror.title;
+                next.rooms.push(room);
+                changed = true;
+            }
+            if !changed {
+                return;
+            }
+            match next.save(&self.inner.data_dir) {
+                Ok(()) => {
+                    *store = next;
+                    None
+                }
+                Err(err) => Some(err.to_string()),
+            }
+        };
+        if let Some(err) = persist_error {
+            self.inner.note_error(format!("保存录制房间池失败：{err}"));
         }
     }
 
@@ -4986,8 +5370,16 @@ impl Backend {
     }
 
     /// Replace one room's override layer. Fields left `None` inherit; the
-    /// merged result is validated with the same rules as global settings and
-    /// takes effect at the next recording start.
+    /// merged result is validated with the same rules as global settings.
+    ///
+    /// Content fields (engine, paths, format, segments, naming, retries,
+    /// cover, only-audio, danmaku enable) are frozen into the recording
+    /// session's `AttemptConfigSnapshot`: they take effect from the next new
+    /// recording session, and a fallback / HTTPS retry / retry inside the same
+    /// session keeps the session's snapshot. Scheduling fields (monitor
+    /// interval, handle-time window, title keywords) continue to gate new auto
+    /// starts as live settings. Danmaku content options additionally stay
+    /// frozen on `DanmakuSession`.
     pub fn set_room_overrides(
         &self,
         room_id: u32,
@@ -5043,6 +5435,8 @@ impl Backend {
             return Err(format!("保存房间配置失败：{err}"));
         }
         // The room's config changed: a new fault chain may use its fallback.
+        // Fallback/retry allowance remains a live setting, not part of the
+        // frozen content snapshot.
         self.clear_pre_start_fallback(room_id);
         let new_engine = new_override_engine.unwrap_or(settings.recorder_engine);
         if new_engine != previous_engine {
@@ -5092,7 +5486,7 @@ impl Backend {
     /// The legacy supervisor still owns scheduling/events; these entities give
     /// sessions, attempts and media a durable, validated representation.
     #[allow(clippy::too_many_arguments)]
-    fn recording_begin_ffmpeg_attempt(
+    fn recording_begin_ffmpeg_attempt_with_config(
         &self,
         room_id: u32,
         session_id: &str,
@@ -5106,6 +5500,7 @@ impl Backend {
         engine: RecorderEngine,
         requested_engine: RecorderEngine,
         fallback_reason: Option<String>,
+        config: Option<recording::AttemptConfigSnapshot>,
     ) -> Result<(String, String), String> {
         // Session-bound danmaku capture options are frozen at LiveSession start
         // (R11/R12): resolve the room's effective enable flag and the global
@@ -5174,6 +5569,7 @@ impl Backend {
         );
         attempt.requested_engine = Some(recording::EngineKind::from(requested_engine));
         attempt.fallback_reason = fallback_reason;
+        attempt.config = config;
         attempt.mark_running(started_at).map_err(|err| err.to_string())?;
         let mut media = None;
         if let Some(path) = initial_media {
@@ -5233,6 +5629,42 @@ impl Backend {
         Ok((attempt_id, media_id))
     }
 
+    /// Test helper preserving the pre-snapshot call shape. The attempt is
+    /// recorded without a configuration snapshot (old-record behavior).
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    fn recording_begin_ffmpeg_attempt(
+        &self,
+        room_id: u32,
+        session_id: &str,
+        output: &Path,
+        initial_media: Option<&Path>,
+        records_root: &Path,
+        room_name: &str,
+        title: &str,
+        trigger: recording::AttemptTrigger,
+        started_at: chrono::DateTime<chrono::Utc>,
+        engine: RecorderEngine,
+        requested_engine: RecorderEngine,
+        fallback_reason: Option<String>,
+    ) -> Result<(String, String), String> {
+        self.recording_begin_ffmpeg_attempt_with_config(
+            room_id,
+            session_id,
+            output,
+            initial_media,
+            records_root,
+            room_name,
+            title,
+            trigger,
+            started_at,
+            engine,
+            requested_engine,
+            fallback_reason,
+            None,
+        )
+    }
+
     /// Begin the one-time FFmpeg fallback attempt inside the existing
     /// LiveSession. The failed preferred attempt stays terminal in history.
     #[allow(clippy::too_many_arguments)]
@@ -5248,6 +5680,7 @@ impl Backend {
         started_at: chrono::DateTime<chrono::Utc>,
         requested_engine: RecorderEngine,
         fallback_reason: String,
+        config: Option<recording::AttemptConfigSnapshot>,
     ) -> Result<(String, String), String> {
         let mut guard = lock(&self.inner.recording_store);
         let Some(store) = guard.as_mut() else {
@@ -5291,6 +5724,7 @@ impl Backend {
         );
         attempt.requested_engine = Some(recording::EngineKind::from(requested_engine));
         attempt.fallback_reason = Some(fallback_reason);
+        attempt.config = config;
         attempt.mark_running(started_at).map_err(|err| err.to_string())?;
         let mut media = None;
         if let Some(path) = initial_media {
@@ -5362,6 +5796,7 @@ impl Backend {
         trigger: recording::AttemptTrigger,
         fallback_reason: Option<String>,
         message: &str,
+        config: Option<recording::AttemptConfigSnapshot>,
     ) {
         let stamp = now();
         let info = lock(&self.inner.room_cache).get(&room_id).cloned();
@@ -5479,6 +5914,7 @@ impl Backend {
         );
         attempt.requested_engine = Some(recording::EngineKind::from(requested_engine));
         attempt.fallback_reason = fallback_reason;
+        attempt.config = config;
         if let Err(err) = attempt.fail(
             recording::AttemptEndCause::StartFailed,
             recording::AttemptError::new(message, false),
@@ -5861,29 +6297,55 @@ impl Backend {
         if let Some(info) = &info {
             lock(&self.inner.room_cache).insert(info.room_id, info.clone());
         }
-        {
+        let initial_mode = if auto_record {
+            recording::MonitorMode::Auto
+        } else {
+            recording::MonitorMode::Manual
+        };
+        let existed = {
             let mut rooms = lock(&self.inner.ffmpeg_rooms);
             if let Some(existing) = rooms.iter_mut().find(|r| r.room_id == room_id) {
-                existing.auto_record = auto_record;
                 if let Some(info) = &info {
                     if !info.uname.trim().is_empty() { existing.name = info.uname.clone(); }
                     if !info.title.trim().is_empty() { existing.title = info.title.clone(); }
                 }
+                let _ = write_json(&ffmpeg_rooms_path(&self.inner.data_dir), &*rooms);
+                true
             } else {
                 rooms.push(FfmpegManagedRoom {
                     room_id, auto_record,
                     name: info.as_ref().map(|i| i.uname.clone()).unwrap_or_default(),
                     title: info.as_ref().map(|i| i.title.clone()).unwrap_or_default(),
+                    monitor_mode: Some(initial_mode),
+                    skip_live: None,
                 });
+                let _ = write_json(&ffmpeg_rooms_path(&self.inner.data_dir), &*rooms);
+                false
             }
-            let _ = write_json(&ffmpeg_rooms_path(&self.inner.data_dir), &*rooms);
+        };
+        if existed {
+            // Re-adding an existing room applies the dialog's Auto/Manual
+            // choice through the same central mode mutation used by the card
+            // switch (Auto also clears any skip/barrier).
+            self.recording_update_room_metadata(
+                room_id,
+                info.as_ref().map(|info| info.uname.as_str()),
+                info.as_ref().map(|info| info.title.as_str()),
+            );
+            self.set_room_monitor_mode(room_id, initial_mode)?;
+            // Leaving Off clears the stale cache inside the mode mutation; this
+            // add just fetched fresh metadata, so keep it as the new baseline.
+            if let Some(info) = &info {
+                lock(&self.inner.room_cache).insert(info.room_id, info.clone());
+            }
+        } else {
+            self.recording_upsert_room(
+                room_id,
+                initial_mode,
+                info.as_ref().map(|info| info.uname.as_str()),
+                info.as_ref().map(|info| info.title.as_str()),
+            );
         }
-        self.recording_upsert_room(
-            room_id,
-            auto_record,
-            info.as_ref().map(|info| info.uname.as_str()),
-            info.as_ref().map(|info| info.title.as_str()),
-        );
         self.clear_pre_start_fallback(room_id);
         let settings = lock(&self.inner.settings).clone();
         if lock(&self.inner.recorder).cached.running {
@@ -5897,15 +6359,25 @@ impl Backend {
             let views: Vec<RecorderRoom> = rooms.iter().map(|room| {
                 let info = cache.get(&room.room_id);
                 let engine = self.room_engine(&settings, room.room_id);
-                RecorderRoom {
+                let (mode, skip) = self.room_monitor_state(room.room_id);
+                let mut view = RecorderRoom {
                     id: format!("{}-{}", managed_engine_prefix(engine), room.room_id), room_id: room.room_id,
                     short_id: info.map(|i| i.short_id).unwrap_or(0), uid: info.map(|i| i.uid).unwrap_or(0),
                     group_id: None,
                     name: info.map(|i| i.uname.clone()).filter(|s| !s.trim().is_empty()).unwrap_or_else(|| room.name.clone()),
                     title: info.map(|i| i.title.clone()).filter(|s| !s.trim().is_empty()).unwrap_or_else(|| room.title.clone()),
-                    parent_area_name: None, area_name: None, is_streaming: info.is_some_and(|i| i.live_status == 1),
-                    is_recording: false, auto_record: room.auto_record,
-                }
+                    parent_area_name: None, area_name: None, is_streaming: false,
+                    is_recording: false, auto_record: mode == recording::MonitorMode::Auto,
+                    monitor_mode: mode,
+                    skip_current_live: skip.is_some(),
+                };
+                recording::project_recorder_room(
+                    &mut view,
+                    mode,
+                    skip.is_some(),
+                    info.map(|i| i.live_status).unwrap_or(0),
+                );
+                view
             }).collect();
             let mut rec = lock(&self.inner.recorder);
             rec.cached.rooms = views;
@@ -5932,21 +6404,8 @@ impl Backend {
         let _ = self.ffmpeg_stop_active(Some(room_id));
         lock(&self.inner.ffmpeg_manual_stop).remove(&room_id);
         lock(&self.inner.room_cache).remove(&room_id);
-        self.ffmpeg_update_cached();
-        self.inner.bump();
-        Ok(())
-    }
-
-    fn ffmpeg_set_room_auto(&self, room_id: u32, auto_record: bool) -> Result<(), String> {
-        {
-            let mut rooms = lock(&self.inner.ffmpeg_rooms);
-            let Some(room) = rooms.iter_mut().find(|r| r.room_id == room_id) else { return Err(format!("录制池中没有直播间 {room_id}")); };
-            room.auto_record = auto_record;
-            let _ = write_json(&ffmpeg_rooms_path(&self.inner.data_dir), &*rooms);
-        }
-        if auto_record { lock(&self.inner.ffmpeg_manual_stop).remove(&room_id); }
-        if auto_record { self.clear_pre_start_fallback(room_id); }
-        self.recording_upsert_room(room_id, auto_record, None, None);
+        lock(&self.inner.room_last_poll).remove(&room_id);
+        self.set_offline_streak(room_id, 0);
         self.ffmpeg_update_cached();
         self.inner.bump();
         Ok(())
@@ -5961,7 +6420,132 @@ impl Backend {
     }
 
     pub fn set_room_auto_record(&self, room_id: u32, auto_record: bool) -> Result<(), String> {
-        self.ffmpeg_set_room_auto(room_id, auto_record)
+        // Compatibility projection: true -> Auto; false -> Manual, except that
+        // an explicitly stopped (Off) room stays Off. The card switch uses
+        // `set_room_monitor_mode` directly.
+        if auto_record {
+            self.set_room_monitor_mode(room_id, recording::MonitorMode::Auto)
+        } else if self.room_monitor_mode(room_id) == recording::MonitorMode::Off {
+            if lock(&self.inner.ffmpeg_rooms).iter().any(|r| r.room_id == room_id) {
+                Ok(())
+            } else {
+                Err(format!("录制池中没有直播间 {room_id}"))
+            }
+        } else {
+            self.set_room_monitor_mode(room_id, recording::MonitorMode::Manual)
+        }
+    }
+
+    /// Set the authoritative per-room monitoring mode. Persists the store and
+    /// mirror in the same mutation and bumps the revision. Never stops an
+    /// active runtime: Off only stops new automatic chains.
+    pub fn set_room_monitor_mode(
+        &self,
+        room_id: u32,
+        mode: recording::MonitorMode,
+    ) -> Result<(), String> {
+        if !lock(&self.inner.ffmpeg_rooms).iter().any(|r| r.room_id == room_id) {
+            return Err(format!("录制池中没有直播间 {room_id}"));
+        }
+        let previous_mode = self.room_monitor_mode(room_id);
+        // Auto (re-)enables automatic monitoring: clear the skip marker and
+        // barrier. Manual/Off keep any existing marker (Manual has no auto
+        // start anyway; the next Auto enable clears it).
+        let skip = if mode == recording::MonitorMode::Auto {
+            None
+        } else {
+            self.room_monitor_state(room_id).1
+        };
+        self.persist_room_monitor_state(room_id, mode, skip.as_ref())?;
+        match mode {
+            recording::MonitorMode::Auto => {
+                lock(&self.inner.ffmpeg_manual_stop).remove(&room_id);
+                self.clear_pre_start_fallback(room_id);
+                self.set_offline_streak(room_id, 0);
+            }
+            recording::MonitorMode::Manual => {}
+            recording::MonitorMode::Off => {
+                // Stop polling now: drop the interval state so resuming polls
+                // immediately. Cached metadata is kept, but projection and the
+                // UI derive liveness from Off and never show it as live.
+                lock(&self.inner.room_last_poll).remove(&room_id);
+                self.set_offline_streak(room_id, 0);
+            }
+        }
+        if previous_mode == recording::MonitorMode::Off && mode != recording::MonitorMode::Off {
+            // The cache may be stale from before monitoring was stopped. Require
+            // a fresh poll (and a fresh live-start transition) before this room
+            // can be treated as live again.
+            lock(&self.inner.room_cache).remove(&room_id);
+            lock(&self.inner.room_last_poll).remove(&room_id);
+            self.set_offline_streak(room_id, 0);
+        }
+        self.ffmpeg_update_cached();
+        self.refresh_stopped_room_view(room_id);
+        self.inner.bump();
+        Ok(())
+    }
+
+    /// Skip auto-recording for the current live only.
+    ///
+    /// Preconditions: a store room with mode Auto, a cached live status, and no
+    /// active runtime (use stop-recording for that). Cancels an in-flight start
+    /// and installs the transient stop barrier so a late commit/spawn cannot
+    /// succeed. The marker is keyed by the cached live start time when known and
+    /// survives restarts.
+    pub fn skip_current_live(&self, room_id: u32) -> Result<(), String> {
+        if !self.store_has_room(room_id) {
+            return Err(format!(
+                "录制房间池中没有直播间 {room_id} 的可持久化记录，无法跳过本场"
+            ));
+        }
+        let (mode, _) = self.room_monitor_state(room_id);
+        if mode != recording::MonitorMode::Auto {
+            return Err("只有自动监控的直播间可以跳过本场".into());
+        }
+        let Some(info) = lock(&self.inner.room_cache).get(&room_id).cloned() else {
+            return Err("直播间当前未开播，无法跳过本场".into());
+        };
+        if info.live_status != 1 {
+            return Err("直播间当前未开播，无法跳过本场".into());
+        }
+        if lock(&self.inner.ffmpeg_active).contains_key(&room_id) {
+            return Err("正在录制，请使用停止录制".into());
+        }
+        let marker = recording::SkipMarker::for_live(&info, now());
+        // Install the barrier BEFORE cancelling/committing so a start already
+        // past its checks cannot create a runtime, then cancel any in-flight
+        // preparation.
+        let had_barrier = lock(&self.inner.ffmpeg_manual_stop).contains_key(&room_id);
+        lock(&self.inner.ffmpeg_manual_stop).insert(room_id, ());
+        self.cancel_start(room_id);
+        if let Err(err) = self.persist_room_monitor_state(room_id, mode, Some(&marker)) {
+            if !had_barrier {
+                lock(&self.inner.ffmpeg_manual_stop).remove(&room_id);
+            }
+            return Err(err);
+        }
+        self.clear_pre_start_fallback(room_id);
+        self.set_offline_streak(room_id, 0);
+        self.ffmpeg_update_cached();
+        self.inner.bump();
+        Ok(())
+    }
+
+    /// Clear the skip marker and stop barrier without starting anything.
+    pub fn clear_skip_current_live(&self, room_id: u32) -> Result<(), String> {
+        if !self.store_has_room(room_id) {
+            return Err(format!(
+                "录制房间池中没有直播间 {room_id} 的可持久化记录，无法恢复本场"
+            ));
+        }
+        let (mode, _) = self.room_monitor_state(room_id);
+        self.persist_room_monitor_state(room_id, mode, None)?;
+        lock(&self.inner.ffmpeg_manual_stop).remove(&room_id);
+        self.set_offline_streak(room_id, 0);
+        self.ffmpeg_update_cached();
+        self.inner.bump();
+        Ok(())
     }
 
     pub fn refresh_room(&self, room_id: u32) -> Result<(), String> {
@@ -5972,14 +6556,9 @@ impl Backend {
             }
             Err(err) => return Err(err),
         };
-        let auto = lock(&self.inner.ffmpeg_rooms)
-            .iter()
-            .find(|room| room.room_id == room_id)
-            .map(|room| room.auto_record);
-        if let Some(auto) = auto {
-            self.recording_upsert_room(
+        if lock(&self.inner.ffmpeg_rooms).iter().any(|room| room.room_id == room_id) {
+            self.recording_update_room_metadata(
                 room_id,
-                auto,
                 (!info.uname.trim().is_empty()).then_some(info.uname.as_str()),
                 (!info.title.trim().is_empty()).then_some(info.title.as_str()),
             );
@@ -6043,9 +6622,28 @@ impl Backend {
             }
             return Err(format!("直播间 {room_id} 当前没有在录制"));
         }
-        // Do not immediately auto-restart while the same stream is still
-        // live; clearing happens when it goes offline or the user starts
-        // recording / re-enables auto-record.
+        // Stop recording also means "skip the rest of this live": persist a
+        // marker keyed by the cached live start time (or an unkeyed one when
+        // unknown) together with the in-memory stop barrier. It clears on a new
+        // broadcast, confirmed offline, an explicit manual start, or when Auto
+        // monitoring is (re-)enabled. The monitoring mode itself is unchanged.
+        let (mode, _) = self.room_monitor_state(room_id);
+        let marker = lock(&self.inner.room_cache)
+            .get(&room_id)
+            .cloned()
+            .map(|info| recording::SkipMarker::for_live(&info, now()))
+            .unwrap_or_else(|| recording::SkipMarker {
+                live_started_at: None,
+                skipped_at: now(),
+            });
+        if self.store_has_room(room_id) {
+            if let Err(err) = self.persist_room_monitor_state(room_id, mode, Some(&marker)) {
+                self.inner.note_error(format!(
+                    "直播间 {room_id} 已停止录制，但保存本场跳过标记失败：{err}"
+                ));
+            }
+        }
+        self.set_offline_streak(room_id, 0);
         self.clear_pre_start_fallback(room_id);
         self.ffmpeg_update_cached();
         self.inner.bump();
@@ -8353,6 +8951,7 @@ mod tests {
             auto_record,
             name: "主播".into(),
             title: "标题".into(),
+            ..Default::default()
         });
         b.recording_adopt_engine_rooms();
         if let Some(engine) = engine {
@@ -8925,6 +9524,7 @@ mod tests {
             attempt_id: attempt_id.clone(),
             media_id: media_id.clone(),
             records_root: records.clone(),
+            config: recording::AttemptConfigSnapshot::default(),
             native_report: None,
             stop_incomplete: false,
             split: None,
@@ -8989,6 +9589,7 @@ mod tests {
             attempt_id: failed_attempt.clone(),
             media_id: failed_media.clone(),
             records_root: records.clone(),
+            config: recording::AttemptConfigSnapshot::default(),
             native_report: None,
             stop_incomplete: false,
             split: None,
@@ -9038,6 +9639,7 @@ mod tests {
             auto_record: true,
             name: "managed room".into(),
             title: "title".into(),
+            ..Default::default()
         });
         *lock(&b.inner.recording_store) = Some(recording::RecordingStore::default());
         b.recording_adopt_engine_rooms();
@@ -9048,6 +9650,7 @@ mod tests {
             auto_record: false,
             name: "mesio room".into(),
             title: "title".into(),
+            ..Default::default()
         });
         b.recording_adopt_engine_rooms();
         let snap = b.snapshot();
@@ -9694,16 +10297,16 @@ mod tests {
         settings.recorder_max_concurrent = 1;
         b.save_settings(settings).unwrap();
 
-        let first = b.begin_start(7605).unwrap();
+        let first = b.begin_start(7605, false).unwrap();
         assert!(b.start_in_flight(7605));
-        assert_eq!(b.begin_start(7605).err(), Some(StartAcquireError::Busy));
+        assert_eq!(b.begin_start(7605, false).err(), Some(StartAcquireError::Busy));
         assert_eq!(
-            b.begin_start(7606).err(),
+            b.begin_start(7606, false).err(),
             Some(StartAcquireError::Concurrency(1))
         );
         drop(first);
         assert!(!b.start_in_flight(7605));
-        let second = b.begin_start(7606).unwrap();
+        let second = b.begin_start(7606, false).unwrap();
         assert!(b.start_in_flight(7606));
         drop(second);
         b.shutdown();
@@ -9785,6 +10388,7 @@ mod tests {
                 attempt_id: String::new(),
                 media_id: String::new(),
                 records_root: records.to_path_buf(),
+                config: recording::AttemptConfigSnapshot::default(),
                 native_report: None,
                 stop_incomplete: false,
                 split: None,
@@ -9800,7 +10404,7 @@ mod tests {
         settings.ffmpeg_path = fake_recorder_binary().to_string_lossy().into_owned();
         b.save_settings(settings).unwrap();
         let room = 7610;
-        add_live_room(&b, room, Some(RecorderEngine::Ffmpeg), false);
+        add_live_room(&b, room, Some(RecorderEngine::Ffmpeg), true);
         install_play_info_seam(&b);
         let records = dir.join("stop-barrier");
         std::fs::create_dir_all(&records).unwrap();
@@ -9839,6 +10443,18 @@ mod tests {
         stopper.join().unwrap().unwrap();
         assert!(lock(&b.inner.ffmpeg_manual_stop).contains_key(&room));
         assert!(lock(&b.inner.ffmpeg_active).is_empty());
+        // Stop recording also persists "skip the rest of this live": the
+        // marker is keyed by the cached live start time when it is known.
+        let snap = b.snapshot();
+        let stored = snap.recording.rooms.iter().find(|r| r.room_id == room).unwrap();
+        let marker = stored.skip_live.as_ref().expect("stop_recording persists the skip marker");
+        assert_eq!(
+            marker.live_started_at,
+            snap.room_cache
+                .iter()
+                .find(|(id, _)| *id == room)
+                .and_then(|(_, info)| info.live_started_at)
+        );
 
         b.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
@@ -9852,7 +10468,7 @@ mod tests {
         settings.ffmpeg_path = fake_recorder_binary().to_string_lossy().into_owned();
         b.save_settings(settings).unwrap();
         let room = 7611;
-        add_live_room(&b, room, Some(RecorderEngine::Ffmpeg), false);
+        add_live_room(&b, room, Some(RecorderEngine::Ffmpeg), true);
         install_play_info_seam(&b);
         let records = dir.join("global-stop");
         std::fs::create_dir_all(&records).unwrap();
@@ -10201,6 +10817,7 @@ mod tests {
             attempt_id: attempt_id.clone(),
             media_id: media_id.clone(),
             records_root: records.clone(),
+            config: recording::AttemptConfigSnapshot::default(),
             native_report: Some(embedded_engine::NativeReportHandle::new(
                 embedded_engine::NativeReport {
                     started: true,
@@ -10340,6 +10957,7 @@ mod tests {
             attempt_id: attempt_id.clone(),
             media_id,
             records_root: records.clone(),
+            config: recording::AttemptConfigSnapshot::default(),
             native_report: Some(embedded_engine::NativeReportHandle::new(
                 embedded_engine::NativeReport {
                     started: true,
@@ -10486,17 +11104,19 @@ mod tests {
         let mut settings = b.snapshot().settings;
         settings.mesio_path = fake_recorder_binary().to_string_lossy().into_owned();
         b.save_settings(settings).unwrap();
-        add_live_room(&b, 7701, Some(RecorderEngine::Mesio), false);
+        add_live_room(&b, 7701, Some(RecorderEngine::Mesio), true);
         let mut overrides = b.room_overrides(7701).unwrap();
         overrides.segment_mode = Some(RecorderSegmentMode::Time);
         overrides.segment_minutes = Some(45);
         b.set_room_overrides(7701, overrides).unwrap();
         install_play_info_seam(&b);
 
-        // Auto trigger + auto_record=false keeps the runtime fallback gate
-        // closed, so the fake process can exit without starting FFmpeg.
+        // Fallback of an already-started chain is not gated by auto_record.
+        // Install the stop barrier before reaping so this segmentation test
+        // does not also spawn an FFmpeg fallback process.
         b.ffmpeg_start_recording(7701, recording::AttemptTrigger::Auto)
             .unwrap();
+        lock(&b.inner.ffmpeg_manual_stop).insert(7701, ());
         let base = {
             let active = lock(&b.inner.ffmpeg_active);
             let proc = active.get(&7701).expect("mesio Time runtime is active");
@@ -11242,6 +11862,7 @@ mod tests {
         let room = |id: u32, live_status: u8| LiveRoomInfo {
             room_id: id, short_id: 0, uid: 100 + id as u64, uname: format!("主播{id}"),
             title: format!("标题{id}"), area: "电台".into(), live_status, online: 1, cover: String::new(),
+            live_started_at: None,
         };
         let mut previous = HashMap::new();
         previous.insert(1, room(1, 0)); // round/off -> live below: notify
@@ -11333,6 +11954,7 @@ mod tests {
                 auto_record: true,
                 name: "旧版录播姬房间".into(),
                 title: "标题".into(),
+                ..Default::default()
             }],
         )
         .unwrap();
@@ -12257,7 +12879,7 @@ mod tests {
         settings.auto_start_webhook = false;
         settings.recorder_engine = RecorderEngine::Ffmpeg;
         write_json(&settings_path(&dir), &settings).unwrap();
-        write_json(&ffmpeg_rooms_path(&dir), &vec![FfmpegManagedRoom { room_id: 7777, auto_record: true, name: "主播".into(), title: "原标题".into() }]).unwrap();
+        write_json(&ffmpeg_rooms_path(&dir), &vec![FfmpegManagedRoom { room_id: 7777, auto_record: true, name: "主播".into(), title: "原标题".into(), ..Default::default() }]).unwrap();
         let b = Backend::open(&dir).unwrap();
         assert_eq!(b.recorder_engine(), RecorderEngine::Ffmpeg);
         b.set_room_auto_record(7777, false).unwrap();
@@ -12410,6 +13032,7 @@ mod tests {
             attempt_id: attempt_id.to_string(),
             media_id: media_id.to_string(),
             records_root: records.to_path_buf(),
+            config: recording::AttemptConfigSnapshot::default(),
             native_report,
             stop_incomplete: false,
             split: None,
@@ -12543,6 +13166,7 @@ mod tests {
             attempt_id: attempt_id.clone(),
             media_id,
             records_root: records.clone(),
+            config: recording::AttemptConfigSnapshot::default(),
             native_report: None,
             stop_incomplete: false,
             split: None,
@@ -13564,6 +14188,7 @@ mod tests {
             .recording_begin_fallback_attempt(
                 5445, "dm-fallback", &output2, Some(&output2), &records, "主播", "标题",
                 now(), RecorderEngine::BililiveFlv, "engine failed".into(),
+                None,
             )
             .unwrap();
         let snap = b.snapshot();
@@ -13708,6 +14333,7 @@ mod tests {
             auto_record: false,
             name: "主播".into(),
             title: "标题".into(),
+            ..Default::default()
         });
         b.recording_adopt_engine_rooms();
         let mut overrides = b.room_overrides(8801).unwrap_or_default();
@@ -15089,6 +15715,167 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // ---- Per-room monitor modes, skip-current-live and config snapshots ----
+
+    fn install_poll_seam(b: &Backend, rooms: Vec<LiveRoomInfo>) {
+        *lock(&b.inner.test_room_info) =
+            Some(rooms.into_iter().map(|info| (info.room_id, info)).collect());
+    }
+
+    fn live_poll_info(room_id: u32, live_started_at: Option<chrono::DateTime<chrono::Utc>>) -> LiveRoomInfo {
+        LiveRoomInfo {
+            room_id,
+            live_status: 1,
+            uname: format!("主播{room_id}"),
+            title: format!("标题{room_id}"),
+            live_started_at,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn tick_polls_manual_rooms_notifies_but_never_auto_starts_and_skips_off_rooms() {
+        let (b, dir) = backend();
+        let mut settings = b.snapshot().settings;
+        settings.ffmpeg_path = fake_recorder_binary().to_string_lossy().into_owned();
+        settings.notify_live_start = true;
+        settings.notify_webhook_url.clear();
+        settings.notification_channels.clear();
+        b.save_settings(settings).unwrap();
+        add_live_room(&b, 7701, Some(RecorderEngine::Ffmpeg), false); // Manual
+        add_live_room(&b, 7702, Some(RecorderEngine::Ffmpeg), true); // Auto -> Off
+        add_live_room(&b, 7703, Some(RecorderEngine::Ffmpeg), true); // Auto
+        install_play_info_seam(&b);
+        b.set_room_monitor_mode(7702, recording::MonitorMode::Off).unwrap();
+        // Start from an all-offline baseline so poll-to-live transitions are
+        // observable for the rooms that are actually polled.
+        {
+            let mut cache = lock(&b.inner.room_cache);
+            for id in [7701u32, 7702, 7703] {
+                let info = cache.get_mut(&id).unwrap();
+                info.live_status = 0;
+                info.live_started_at = None;
+            }
+        }
+        install_poll_seam(
+            &b,
+            vec![
+                live_poll_info(7701, Some(now())),
+                live_poll_info(7702, Some(now())),
+                live_poll_info(7703, Some(now())),
+            ],
+        );
+        lock(&b.inner.polled_rooms).clear();
+        lock(&b.inner.recorder).cached.running = true;
+        b.ffmpeg_tick().unwrap();
+
+        let polled = lock(&b.inner.polled_rooms).clone();
+        assert!(polled.contains(&7701), "Manual rooms are still polled: {polled:?}");
+        assert!(polled.contains(&7703), "Auto rooms are polled: {polled:?}");
+        assert!(!polled.contains(&7702), "Off rooms must not be polled: {polled:?}");
+
+        let snap = b.snapshot();
+        assert!(snap.recording.attempts.iter().all(|a| a.room_id != 7701), "Manual must not auto-start");
+        assert!(snap.recording.attempts.iter().all(|a| a.room_id != 7702), "Off must not auto-start");
+        let active = lock(&b.inner.ffmpeg_active);
+        assert!(active.get(&7703).is_some_and(|p| p.trigger == recording::AttemptTrigger::Auto));
+        assert!(!active.contains_key(&7701) && !active.contains_key(&7702));
+        drop(active);
+
+        // The skipped Off room's cache entry is left untouched (still offline).
+        let cached = b.snapshot().room_cache;
+        assert_eq!(
+            cached.iter().find(|(id, _)| *id == 7702).unwrap().1.live_status,
+            0,
+            "Off rooms must not be re-polled/updated"
+        );
+        let inbox = b.snapshot().inbox.items;
+        assert!(
+            inbox.iter().any(|item| item.body.contains("7701")),
+            "Manual live starts are still notified: {:?}",
+            inbox.iter().map(|item| &item.body).collect::<Vec<_>>()
+        );
+        assert!(
+            !inbox.iter().any(|item| item.body.contains("7702")),
+            "Off rooms must not produce live-start notifications"
+        );
+
+        // RecorderRoom projection is store-authoritative and hides liveness for
+        // Off rooms while the supervisor is running.
+        let rooms = b.snapshot().recorder.rooms;
+        let manual = rooms.iter().find(|r| r.room_id == 7701).unwrap();
+        assert_eq!(manual.monitor_mode, recording::MonitorMode::Manual);
+        assert!(!manual.auto_record && manual.is_streaming);
+        let off = rooms.iter().find(|r| r.room_id == 7702).unwrap();
+        assert_eq!(off.monitor_mode, recording::MonitorMode::Off);
+        assert!(!off.auto_record && !off.is_streaming, "Off must not show stale cached live");
+        let auto = rooms.iter().find(|r| r.room_id == 7703).unwrap();
+        assert_eq!(auto.monitor_mode, recording::MonitorMode::Auto);
+        assert!(auto.auto_record && auto.is_streaming);
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn skip_and_monitor_mode_apis_follow_identity_barrier_and_auto_clear_rules() {
+        let (b, dir) = backend();
+        add_live_room(&b, 7707, Some(RecorderEngine::Ffmpeg), true);
+        let live_start = now() - chrono::Duration::minutes(10);
+        lock(&b.inner.room_cache).get_mut(&7707).unwrap().live_started_at = Some(live_start);
+
+        // Skip is only valid for Auto rooms.
+        b.set_room_monitor_mode(7707, recording::MonitorMode::Manual).unwrap();
+        let err = b.skip_current_live(7707).unwrap_err();
+        assert!(err.contains("自动监控"), "{err}");
+        b.set_room_monitor_mode(7707, recording::MonitorMode::Auto).unwrap();
+
+        b.skip_current_live(7707).unwrap();
+        {
+            let snap = b.snapshot();
+            let room = snap.recording.rooms.iter().find(|r| r.room_id == 7707).unwrap();
+            assert_eq!(room.effective_monitor_mode(), recording::MonitorMode::Auto);
+            let marker = room.skip_live.clone().expect("skip marker persisted");
+            assert_eq!(marker.live_started_at, Some(live_start));
+            assert!(lock(&b.inner.ffmpeg_manual_stop).contains_key(&7707));
+            let mirror: Vec<FfmpegManagedRoom> = read_json_or_default(&ffmpeg_rooms_path(&dir));
+            let mirror_room = mirror.iter().find(|r| r.room_id == 7707).unwrap();
+            assert_eq!(
+                mirror_room.skip_live.as_ref().unwrap().live_started_at,
+                Some(live_start)
+            );
+            assert!(mirror_room.auto_record);
+            assert_eq!(mirror_room.monitor_mode, Some(recording::MonitorMode::Auto));
+        }
+
+        b.clear_skip_current_live(7707).unwrap();
+        assert!(b.snapshot().recording.rooms.iter().find(|r| r.room_id == 7707).unwrap().skip_live.is_none());
+        assert!(!lock(&b.inner.ffmpeg_manual_stop).contains_key(&7707));
+
+        // Leaving Auto keeps the marker; re-enabling Auto clears marker+barrier.
+        b.skip_current_live(7707).unwrap();
+        b.set_room_monitor_mode(7707, recording::MonitorMode::Manual).unwrap();
+        assert!(b.snapshot().recording.rooms.iter().find(|r| r.room_id == 7707).unwrap().skip_live.is_some());
+        b.set_room_monitor_mode(7707, recording::MonitorMode::Auto).unwrap();
+        assert!(b.snapshot().recording.rooms.iter().find(|r| r.room_id == 7707).unwrap().skip_live.is_none());
+        assert!(!lock(&b.inner.ffmpeg_manual_stop).contains_key(&7707));
+
+        // Compatibility projection: true -> Auto; false -> Manual unless Off.
+        b.set_room_auto_record(7707, false).unwrap();
+        assert_eq!(b.room_monitor_mode(7707), recording::MonitorMode::Manual);
+        b.set_room_monitor_mode(7707, recording::MonitorMode::Off).unwrap();
+        b.set_room_auto_record(7707, false).unwrap();
+        assert_eq!(b.room_monitor_mode(7707), recording::MonitorMode::Off);
+        b.set_room_auto_record(7707, true).unwrap();
+        assert_eq!(b.room_monitor_mode(7707), recording::MonitorMode::Auto);
+
+        // Without a cached live observation there is nothing to skip.
+        lock(&b.inner.room_cache).remove(&7707);
+        let err = b.skip_current_live(7707).unwrap_err();
+        assert!(err.contains("未开播"), "{err}");
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn size_split_remux_failure_marks_part_failed_without_xml() {
         let (b, dir) = backend();
@@ -15171,6 +15958,34 @@ mod tests {
             .collect();
         assert!(xml_rows.iter().all(|media| media.state == recording::MediaFileState::Failed));
         assert!(snap.recording.validate().is_empty(), "{:?}", snap.recording.validate());
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn one_offline_poll_keeps_skip_and_two_confirmed_offline_polls_clear_it() {
+        let (b, dir) = backend();
+        add_live_room(&b, 7708, Some(RecorderEngine::Ffmpeg), true);
+        lock(&b.inner.room_cache).get_mut(&7708).unwrap().live_started_at = Some(now());
+        b.skip_current_live(7708).unwrap();
+        lock(&b.inner.recorder).cached.running = true;
+        install_poll_seam(
+            &b,
+            vec![LiveRoomInfo { room_id: 7708, live_status: 0, ..Default::default() }],
+        );
+
+        // One transient non-live poll must not un-skip the same live.
+        b.ffmpeg_tick().unwrap();
+        assert!(b.snapshot().recording.rooms.iter().find(|r| r.room_id == 7708).unwrap().skip_live.is_some());
+        assert!(lock(&b.inner.ffmpeg_manual_stop).contains_key(&7708));
+        assert!(b.snapshot().recording.attempts.iter().all(|a| a.room_id != 7708));
+
+        // The second consecutive successful non-live poll confirms the end.
+        lock(&b.inner.room_last_poll).clear();
+        b.ffmpeg_tick().unwrap();
+        let snap = b.snapshot();
+        assert!(snap.recording.rooms.iter().find(|r| r.room_id == 7708).unwrap().skip_live.is_none());
+        assert!(!lock(&b.inner.ffmpeg_manual_stop).contains_key(&7708));
+        assert_eq!(b.room_monitor_mode(7708), recording::MonitorMode::Auto);
         b.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -15385,6 +16200,7 @@ mod tests {
             StartReservation {
                 token: 1,
                 cancelled: Arc::new(AtomicBool::new(false)),
+                manual: false,
             },
         );
         b2.recover_split_intermediates(&settings2);
@@ -15609,5 +16425,520 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
         }
         let _ = std::fs::remove_dir_all(&source_dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn skip_current_live_cancels_blocked_inflight_start_and_manual_starts_clear_skip() {
+        let (b, dir) = backend();
+        let mut settings = b.snapshot().settings;
+        settings.ffmpeg_path = fake_recorder_binary().to_string_lossy().into_owned();
+        b.save_settings(settings).unwrap();
+        add_live_room(&b, 7604, Some(RecorderEngine::Ffmpeg), true);
+        install_play_info_seam(&b);
+        lock(&b.inner.room_cache).get_mut(&7604).unwrap().live_started_at =
+            Some(now() - chrono::Duration::minutes(5));
+
+        let gate = StartProbe::new();
+        *lock(&b.inner.test_start_gate) = Some(gate.clone());
+        let starter = {
+            let worker = b.clone();
+            thread::spawn(move || {
+                worker.ffmpeg_start_recording(7604, recording::AttemptTrigger::Auto)
+            })
+        };
+        gate.wait_entered();
+        assert!(b.start_in_flight(7604));
+        b.skip_current_live(7604).unwrap();
+        assert!(lock(&b.inner.ffmpeg_manual_stop).contains_key(&7604));
+        *lock(&b.inner.test_start_gate) = None;
+        gate.release();
+
+        let err = starter.join().unwrap().unwrap_err();
+        assert!(err.contains("取消"), "{err}");
+        assert!(!b.start_in_flight(7604));
+        assert!(lock(&b.inner.ffmpeg_active).is_empty());
+        let snap = b.snapshot();
+        assert!(
+            snap.recording.attempts.iter().all(|a| a.room_id != 7604),
+            "a skip-cancelled start must not fabricate an attempt"
+        );
+        let room = snap.recording.rooms.iter().find(|r| r.room_id == 7604).unwrap();
+        assert!(room.skip_live.is_some());
+        assert_eq!(room.effective_monitor_mode(), recording::MonitorMode::Auto);
+
+        // Explicit manual start clears the persisted skip, keeps Auto, records.
+        b.start_room_recording(7604).unwrap();
+        let snap = b.snapshot();
+        assert!(snap.recording.rooms.iter().find(|r| r.room_id == 7604).unwrap().skip_live.is_none());
+        assert!(!lock(&b.inner.ffmpeg_manual_stop).contains_key(&7604));
+        assert!(lock(&b.inner.ffmpeg_active).contains_key(&7604));
+
+        // Explicit manual start is allowed while Off and leaves mode Off.
+        add_live_room(&b, 7605, Some(RecorderEngine::Ffmpeg), true);
+        b.set_room_monitor_mode(7605, recording::MonitorMode::Off).unwrap();
+        b.start_room_recording(7605).unwrap();
+        assert_eq!(b.room_monitor_mode(7605), recording::MonitorMode::Off);
+        assert!(lock(&b.inner.ffmpeg_active).contains_key(&7605));
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn skip_marker_survives_restart_and_a_new_live_clears_it() {
+        let (b, dir) = backend();
+        let mut settings = b.snapshot().settings;
+        settings.ffmpeg_path = fake_recorder_binary().to_string_lossy().into_owned();
+        b.save_settings(settings).unwrap();
+        add_live_room(&b, 7706, Some(RecorderEngine::Ffmpeg), true);
+        let live_start = now() - chrono::Duration::minutes(30);
+        lock(&b.inner.room_cache).get_mut(&7706).unwrap().live_started_at = Some(live_start);
+        b.skip_current_live(7706).unwrap();
+        let skipped_at = b
+            .snapshot()
+            .recording
+            .rooms
+            .iter()
+            .find(|r| r.room_id == 7706)
+            .unwrap()
+            .skip_live
+            .as_ref()
+            .unwrap()
+            .skipped_at;
+        b.shutdown();
+        drop(b);
+
+        let b = Backend::open(&dir).unwrap();
+        lock(&b.inner.recorder).cached.running = true;
+        install_play_info_seam(&b);
+        // Same live after restart: the keyed marker still applies even though
+        // the in-memory barrier did not survive.
+        install_poll_seam(&b, vec![live_poll_info(7706, Some(live_start))]);
+        lock(&b.inner.polled_rooms).clear();
+        b.ffmpeg_tick().unwrap();
+        assert!(lock(&b.inner.polled_rooms).contains(&7706));
+        let snap = b.snapshot();
+        assert!(snap.recording.rooms.iter().find(|r| r.room_id == 7706).unwrap().skip_live.is_some());
+        assert!(snap.recording.attempts.iter().all(|a| a.room_id != 7706));
+        assert!(lock(&b.inner.ffmpeg_active).is_empty());
+
+        // A new broadcast (start time after the skip) clears the marker and
+        // resumes automatic monitoring.
+        lock(&b.inner.room_last_poll).clear();
+        install_poll_seam(
+            &b,
+            vec![live_poll_info(7706, Some(skipped_at + chrono::Duration::seconds(1)))],
+        );
+        b.ffmpeg_tick().unwrap();
+        let snap = b.snapshot();
+        assert!(snap.recording.rooms.iter().find(|r| r.room_id == 7706).unwrap().skip_live.is_none());
+        assert!(lock(&b.inner.ffmpeg_active).contains_key(&7706));
+        let attempt = snap.recording.attempts.iter().find(|a| a.room_id == 7706).unwrap();
+        assert_eq!(attempt.trigger, recording::AttemptTrigger::Auto);
+        assert!(attempt.config.is_some());
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn off_keeps_active_recording_completes_it_on_reap_and_still_allows_runtime_fallback() {
+        let (b, dir) = backend();
+        let mut settings = b.snapshot().settings;
+        settings.ffmpeg_path = fake_recorder_binary().to_string_lossy().into_owned();
+        settings.mesio_path = fake_recorder_binary().to_string_lossy().into_owned();
+        b.save_settings(settings).unwrap();
+        add_live_room(&b, 7560, Some(RecorderEngine::Mesio), true);
+        add_live_room(&b, 7561, Some(RecorderEngine::Ffmpeg), true);
+        install_play_info_seam(&b);
+        b.ffmpeg_start_recording(7560, recording::AttemptTrigger::Auto).unwrap();
+        b.ffmpeg_start_recording(7561, recording::AttemptTrigger::Auto).unwrap();
+        let (out_mesio, session_id, out_ffmpeg) = {
+            let active = lock(&b.inner.ffmpeg_active);
+            (
+                active.get(&7560).unwrap().output.clone(),
+                active.get(&7560).unwrap().session_id.clone(),
+                active.get(&7561).unwrap().output.clone(),
+            )
+        };
+
+        // Stop monitoring both while their attempts are active.
+        b.set_room_monitor_mode(7560, recording::MonitorMode::Off).unwrap();
+        b.set_room_monitor_mode(7561, recording::MonitorMode::Off).unwrap();
+        {
+            let active = lock(&b.inner.ffmpeg_active);
+            assert!(active.contains_key(&7560) && active.contains_key(&7561), "Off must not stop active attempts");
+        }
+        assert_eq!(b.room_monitor_mode(7560), recording::MonitorMode::Off);
+        let stored: Vec<FfmpegManagedRoom> = read_json_or_default(&ffmpeg_rooms_path(&dir));
+        let mirror = stored.iter().find(|r| r.room_id == 7560).unwrap();
+        assert!(!mirror.auto_record);
+        assert_eq!(mirror.monitor_mode, Some(recording::MonitorMode::Off));
+        assert_eq!(
+            b.snapshot().recording.attempts.iter().filter(|a| !a.state.is_terminal()).count(),
+            2
+        );
+
+        std::fs::write(&out_mesio, vec![7u8; 256]).unwrap();
+        std::fs::write(&out_ffmpeg, vec![8u8; 128]).unwrap();
+        wait_until_child_exited(&b, 7560);
+        wait_until_child_exited(&b, 7561);
+        b.ffmpeg_reap_finished();
+
+        let snap = b.snapshot();
+        let primary = snap.recording.attempts.iter().find(|a| a.room_id == 7560 && a.session_id == session_id).unwrap();
+        assert_eq!(primary.state, recording::AttemptState::Completed);
+        let fallback = snap
+            .recording
+            .attempts
+            .iter()
+            .find(|a| a.room_id == 7560 && a.trigger == recording::AttemptTrigger::Fallback)
+            .expect("the one-shot runtime fallback still runs while Off");
+        assert_eq!(fallback.engine, recording::EngineKind::Ffmpeg);
+        assert_eq!(fallback.session_id, session_id);
+        assert_eq!(fallback.config, primary.config, "fallback copies the parent snapshot");
+        {
+            let active = lock(&b.inner.ffmpeg_active);
+            let proc = active.get(&7560).expect("fallback process is active");
+            assert_eq!(proc.engine, RecorderEngine::Ffmpeg);
+            assert_eq!(proc.requested_engine, RecorderEngine::Mesio);
+            assert_eq!(proc.trigger, recording::AttemptTrigger::Fallback);
+        }
+
+        // An explicit-FFmpeg room finishes Completed under Off and gets no
+        // fallback; automatic retry is also blocked (mode is Off).
+        let completed = snap.recording.attempts.iter().find(|a| a.room_id == 7561).unwrap();
+        assert_eq!(completed.state, recording::AttemptState::Completed);
+        assert_eq!(snap.recording.attempts.iter().filter(|a| a.room_id == 7561).count(), 1);
+        assert!(!lock(&b.inner.ffmpeg_active).contains_key(&7561));
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn immediate_retry_requires_current_auto_without_skip_and_snapshots_fresh_settings() {
+        let (b, dir) = backend();
+        let fresh_dir = dir.join("retry-fresh");
+        let fresh_dir_2 = dir.join("retry-fresh-2");
+        let mut settings = b.snapshot().settings;
+        settings.ffmpeg_path = fake_recorder_binary().to_string_lossy().into_owned();
+        settings.recorder_quality = 8000;
+        settings.recorder_output_format = RecorderOutputFormat::Mkv;
+        settings.recorder_segment_mode = RecorderSegmentMode::Time;
+        settings.recorder_segment_minutes = 45;
+        settings.recorder_save_cover = true;
+        settings.recorder_record_retry_immediately = true;
+        settings.records_dir = fresh_dir.to_string_lossy().into_owned();
+        b.save_settings(settings).unwrap();
+        add_live_room(&b, 7720, Some(RecorderEngine::Ffmpeg), true); // Auto: retry allowed
+        add_live_room(&b, 7721, Some(RecorderEngine::Ffmpeg), true); // switched Manual
+        add_live_room(&b, 7722, Some(RecorderEngine::Ffmpeg), true); // skipped
+        install_play_info_seam(&b);
+        for id in [7720u32, 7721, 7722] {
+            b.ffmpeg_start_recording(id, recording::AttemptTrigger::Auto).unwrap();
+        }
+        let outputs: Vec<(PathBuf, ffmpeg_recorder::OutputContainer)> = {
+            let active = lock(&b.inner.ffmpeg_active);
+            [7720u32, 7721, 7722]
+                .iter()
+                .map(|id| {
+                    let proc = active.get(id).unwrap();
+                    // The primary snapshot requests Time segments, so the fake
+                    // process's media is the first part file, not the base.
+                    (
+                        ffmpeg_recorder::segment_output_path(
+                            &proc.output,
+                            proc.output_container,
+                            0,
+                        ),
+                        proc.output_container,
+                    )
+                })
+                .collect()
+        };
+        for (output, _) in &outputs {
+            std::fs::write(output, vec![6u8; 128]).unwrap();
+        }
+        for id in [7720u32, 7721, 7722] {
+            wait_until_child_exited(&b, id);
+        }
+
+        // Change both scheduling (mode/skip) and content settings after the
+        // attempts started but before they are reaped.
+        b.set_room_monitor_mode(7721, recording::MonitorMode::Manual).unwrap();
+        let marker = recording::SkipMarker::for_live(
+            &lock(&b.inner.room_cache).get(&7722).unwrap().clone(),
+            now(),
+        );
+        b.persist_room_monitor_state(7722, recording::MonitorMode::Auto, Some(&marker)).unwrap();
+        let mut next = b.snapshot().settings.clone();
+        next.recorder_quality = 9000;
+        next.recorder_output_format = RecorderOutputFormat::Flv;
+        next.recorder_segment_mode = RecorderSegmentMode::Off;
+        next.recorder_segment_minutes = 15;
+        next.recorder_save_cover = false;
+        next.recorder_quality_retry = 2;
+        next.records_dir = fresh_dir_2.to_string_lossy().into_owned();
+        b.save_settings(next).unwrap();
+
+        b.ffmpeg_reap_finished();
+        let snap = b.snapshot();
+        let attempts_for = |id: u32| -> Vec<&recording::RecordingAttempt> {
+            snap.recording.attempts.iter().filter(|a| a.room_id == id).collect()
+        };
+
+        let retry_room = attempts_for(7720);
+        assert_eq!(
+            retry_room.len(),
+            2,
+            "Auto + no skip retries immediately: attempts={:?}; supervisor_error={:?}",
+            snap.recording.attempts,
+            b.recorder_cached().error
+        );
+        let primary = retry_room.iter().find(|a| a.trigger == recording::AttemptTrigger::Auto).unwrap();
+        let retry = retry_room.iter().find(|a| a.trigger == recording::AttemptTrigger::Retry).unwrap();
+        let primary_config = primary.config.as_ref().expect("primary snapshot");
+        assert_eq!(primary_config.quality, 8000);
+        assert_eq!(primary_config.records_dir, fresh_dir.to_string_lossy());
+        assert_eq!(primary_config.output_format, RecorderOutputFormat::Mkv);
+        assert_eq!(primary_config.segment_minutes, 45);
+        assert!(primary_config.save_cover);
+        let retry_config = retry.config.as_ref().expect("retry snapshots fresh settings");
+        assert_eq!(retry_config.quality, 9000, "retry is a new session with fresh settings");
+        assert_eq!(retry_config.records_dir, fresh_dir_2.to_string_lossy());
+        assert_eq!(retry_config.output_format, RecorderOutputFormat::Flv);
+        assert_eq!(retry_config.segment_mode, RecorderSegmentMode::Off);
+        assert_eq!(retry_config.segment_minutes, 15);
+        assert!(!retry_config.save_cover);
+        assert_eq!(retry_config.quality_retry, 2);
+        assert_ne!(retry.session_id, primary.session_id);
+        {
+            let active = lock(&b.inner.ffmpeg_active);
+            let proc = active.get(&7720).expect("retry is running");
+            assert_eq!(proc.trigger, recording::AttemptTrigger::Retry);
+            assert!(proc.records_root.starts_with(&fresh_dir_2), "{:?}", proc.records_root);
+            assert_eq!(proc.segment_mode, RecorderSegmentMode::Off);
+        }
+        assert_eq!(attempts_for(7721).len(), 1, "Manual at reap time blocks retry");
+        assert_eq!(attempts_for(7722).len(), 1, "skip at reap time blocks retry");
+        assert!(!lock(&b.inner.ffmpeg_active).contains_key(&7721));
+        assert!(!lock(&b.inner.ffmpeg_active).contains_key(&7722));
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn runtime_fallback_uses_the_parent_session_snapshot_after_content_changes() {
+        let (b, dir) = backend();
+        let old_dir = dir.join("snapshot-old");
+        let new_dir = dir.join("snapshot-new");
+        let mut settings = b.snapshot().settings;
+        settings.ffmpeg_path = fake_recorder_binary().to_string_lossy().into_owned();
+        settings.mesio_path = fake_recorder_binary().to_string_lossy().into_owned();
+        settings.recorder_record_retry_immediately = false;
+        b.save_settings(settings).unwrap();
+        add_live_room(&b, 7730, Some(RecorderEngine::Mesio), true);
+        install_play_info_seam(&b);
+        let mut overrides = b.room_overrides(7730).unwrap();
+        overrides.engine = Some(RecorderEngine::Mesio);
+        overrides.records_dir = Some(old_dir.to_string_lossy().into_owned());
+        overrides.segment_mode = Some(RecorderSegmentMode::Time);
+        overrides.segment_minutes = Some(30);
+        overrides.save_cover = Some(true);
+        overrides.quality = Some(10000);
+        b.set_room_overrides(7730, overrides).unwrap();
+        b.ffmpeg_start_recording(7730, recording::AttemptTrigger::Auto).unwrap();
+        let (base, session_id, old_root, old_snapshot) = {
+            let active = lock(&b.inner.ffmpeg_active);
+            let proc = active.get(&7730).expect("Mesio attempt active");
+            assert_eq!(proc.engine, RecorderEngine::Mesio);
+            assert_eq!(proc.config.records_dir, old_dir.to_string_lossy());
+            (
+                proc.output.clone(),
+                proc.session_id.clone(),
+                proc.records_root.clone(),
+                proc.config.clone(),
+            )
+        };
+        assert_eq!(old_snapshot.save_cover, true);
+        assert_eq!(old_snapshot.segment_minutes, 30);
+        assert_eq!(old_snapshot.only_audio, false);
+        assert_eq!(old_snapshot.quality, 10000);
+        // A valid Time segment makes the fake exit a mid-run failure while live.
+        let part0 = crate::mesio::segment_output_path(&base, 0);
+        std::fs::write(&part0, vec![9u8; 40]).unwrap();
+        wait_until_child_exited(&b, 7730);
+
+        // Change every content field after the session started.
+        let mut changed = b.room_overrides(7730).unwrap();
+        changed.records_dir = Some(new_dir.to_string_lossy().into_owned());
+        changed.segment_mode = Some(RecorderSegmentMode::Off);
+        changed.segment_minutes = Some(5);
+        changed.save_cover = Some(false);
+        changed.quality = Some(8000);
+        changed.only_audio = Some(true);
+        b.set_room_overrides(7730, changed).unwrap();
+
+        b.ffmpeg_reap_finished();
+        let snap = b.snapshot();
+        let attempts: Vec<_> = snap.recording.attempts.iter().filter(|a| a.room_id == 7730).collect();
+        assert_eq!(attempts.len(), 2, "{attempts:?}");
+        let primary = attempts.iter().find(|a| a.trigger == recording::AttemptTrigger::Auto).unwrap();
+        let fallback = attempts.iter().find(|a| a.trigger == recording::AttemptTrigger::Fallback).unwrap();
+        assert_eq!(primary.config, Some(old_snapshot.clone()));
+        assert_eq!(fallback.config, primary.config, "fallback copies parent snapshot verbatim");
+        {
+            let active = lock(&b.inner.ffmpeg_active);
+            let proc = active.get(&7730).expect("FFmpeg fallback active");
+            assert_eq!(proc.engine, RecorderEngine::Ffmpeg);
+            assert_eq!(proc.requested_engine, RecorderEngine::Mesio);
+            assert_eq!(proc.session_id, session_id);
+            assert_eq!(proc.segment_mode, RecorderSegmentMode::Time, "segment mode from snapshot");
+            assert_eq!(proc.records_root, old_root, "records root from snapshot");
+            assert!(proc.output.starts_with(&old_root), "{:?}", proc.output);
+            assert!(!proc.output.starts_with(&new_dir), "mid-session records_dir must not move the fallback");
+            assert_eq!(proc.config, old_snapshot);
+            assert_eq!(proc.config.segment_minutes, 30);
+            assert_eq!(proc.config.only_audio, false);
+            assert_eq!(proc.config.save_cover, true);
+            assert_eq!(proc.config.quality, 10000);
+        }
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn started_event_save_cover_reads_the_frozen_snapshot_not_current_overrides() {
+        let (b, dir) = backend();
+        let records = dir.join("cover-records");
+        std::fs::create_dir_all(&records).unwrap();
+        add_live_room(&b, 7740, Some(RecorderEngine::Ffmpeg), true);
+        add_live_room(&b, 7741, Some(RecorderEngine::Ffmpeg), true);
+        // Current room overrides say the opposite of each frozen snapshot.
+        for (id, save) in [(7740u32, false), (7741, true)] {
+            let mut overrides = b.room_overrides(id).unwrap();
+            overrides.save_cover = Some(save);
+            b.set_room_overrides(id, overrides).unwrap();
+            lock(&b.inner.room_cache).get_mut(&id).unwrap().cover =
+                format!("https://example.invalid/{id}.jpg");
+        }
+        for (id, save_cover) in [(7740u32, true), (7741, false)] {
+            let output = records.join(format!("cover-{id}.flv"));
+            std::fs::write(&output, vec![5u8; 32]).unwrap();
+            let mut command = Command::new("cmd");
+            command
+                .args(["/C", "ping -n 30 127.0.0.1 >nul"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            let child = command.spawn().unwrap();
+            lock(&b.inner.ffmpeg_active).insert(
+                id,
+                FfmpegActive {
+                    runtime: ActiveRuntime::Process(child),
+                    room_id: id,
+                    output,
+                    segment_mode: RecorderSegmentMode::Off,
+                    output_container: ffmpeg_recorder::OutputContainer::Flv,
+                    engine: RecorderEngine::Ffmpeg,
+                    requested_engine: RecorderEngine::Ffmpeg,
+                    fallback_reason: None,
+                    trigger: recording::AttemptTrigger::Auto,
+                    session_id: format!("cover-{id}"),
+                    started_at: now(),
+                    http_fallback: false,
+                    started_emitted: false,
+                    attempt_id: String::new(),
+                    media_id: String::new(),
+                    records_root: records.clone(),
+                    config: recording::AttemptConfigSnapshot {
+                        save_cover,
+                        ..Default::default()
+                    },
+                    native_report: None,
+                    stop_incomplete: false,
+                    split: None,
+                },
+            );
+        }
+        *lock(&b.inner.test_cover_jobs) = Some(Vec::new());
+        lock(&b.inner.recorder).cached.running = true;
+        install_poll_seam(
+            &b,
+            [7740u32, 7741]
+                .into_iter()
+                .map(|id| {
+                    let mut info = LiveRoomInfo::default();
+                    info.room_id = id;
+                    info.live_status = 0;
+                    info.cover = format!("https://example.invalid/{id}.jpg");
+                    info
+                })
+                .collect(),
+        );
+        b.ffmpeg_tick().unwrap();
+        let jobs = lock(&b.inner.test_cover_jobs).clone().unwrap();
+        assert_eq!(jobs.len(), 1, "only the snapshot-enabled room saves its cover: {jobs:?}");
+        assert_eq!(jobs[0].0, "https://example.invalid/7740.jpg");
+        assert_eq!(jobs[0].1, records.join("cover-7740.cover.jpg"));
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn room_adoption_is_store_authoritative_and_never_clobbers_mode_or_skip() {
+        let (b, dir) = backend();
+        add_live_room(&b, 7750, Some(RecorderEngine::Ffmpeg), true);
+        lock(&b.inner.room_cache).get_mut(&7750).unwrap().live_started_at = Some(now());
+        b.skip_current_live(7750).unwrap();
+        b.set_room_monitor_mode(7750, recording::MonitorMode::Off).unwrap();
+        {
+            // Simulate a stale mirror written by an older reader: Auto and no
+            // skip, which must not win over the loaded store.
+            let mut rooms = lock(&b.inner.ffmpeg_rooms);
+            let mirror = rooms.iter_mut().find(|room| room.room_id == 7750).unwrap();
+            mirror.auto_record = true;
+            mirror.monitor_mode = Some(recording::MonitorMode::Auto);
+            mirror.skip_live = None;
+            write_json(&ffmpeg_rooms_path(&dir), &*rooms).unwrap();
+        }
+        b.recording_adopt_engine_rooms();
+        let room = b
+            .snapshot()
+            .recording
+            .rooms
+            .into_iter()
+            .find(|room| room.room_id == 7750)
+            .unwrap();
+        assert_eq!(room.effective_monitor_mode(), recording::MonitorMode::Off, "store wins");
+        assert!(room.skip_live.is_some(), "adoption must not clobber the skip marker");
+        assert!(!room.auto_record);
+
+        // A mirror-only room missing from the store is still adopted with its
+        // legacy/explicit mode, so an existing roster cannot lose rooms.
+        lock(&b.inner.ffmpeg_rooms).push(FfmpegManagedRoom {
+            room_id: 7751,
+            auto_record: false,
+            name: "mirror only".into(),
+            title: "标题".into(),
+            monitor_mode: Some(recording::MonitorMode::Off),
+            skip_live: None,
+        });
+        b.recording_adopt_engine_rooms();
+        let adopted = b
+            .snapshot()
+            .recording
+            .rooms
+            .into_iter()
+            .find(|room| room.room_id == 7751)
+            .unwrap();
+        assert_eq!(adopted.effective_monitor_mode(), recording::MonitorMode::Off);
+        assert!(!adopted.auto_record);
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

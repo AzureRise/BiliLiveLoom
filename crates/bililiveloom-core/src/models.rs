@@ -2790,6 +2790,11 @@ pub struct RecorderRoom {
     pub is_streaming: bool,
     pub is_recording: bool,
     pub auto_record: bool,
+    /// Effective per-room monitoring mode projected from the recording store.
+    /// `Off` rooms are not polled and always report `is_streaming: false`.
+    pub monitor_mode: crate::recording::MonitorMode,
+    /// The persisted "skip this live" marker is present for this room.
+    pub skip_current_live: bool,
 }
 
 impl RecorderRoom {
@@ -2809,9 +2814,25 @@ impl RecorderRoom {
 #[serde(default)]
 pub struct FfmpegManagedRoom {
     pub room_id: u32,
+    /// Compatibility projection of `monitor_mode` (`true` only for Auto).
     pub auto_record: bool,
     pub name: String,
     pub title: String,
+    /// Mirror of the store-authoritative monitoring intent. Older readers
+    /// ignore it and only see `auto_record`.
+    #[serde(default)]
+    pub monitor_mode: Option<crate::recording::MonitorMode>,
+    /// Mirror of the store-authoritative skip marker.
+    #[serde(default)]
+    pub skip_live: Option<crate::recording::SkipMarker>,
+}
+
+impl FfmpegManagedRoom {
+    /// Effective mode carried by this mirror row (legacy rows follow
+    /// `auto_record`).
+    pub fn effective_monitor_mode(&self) -> crate::recording::MonitorMode {
+        crate::recording::MonitorMode::resolve(self.auto_record, self.monitor_mode)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -2841,6 +2862,11 @@ pub struct LiveRoomInfo {
     pub live_status: u8,
     pub online: u64,
     pub cover: String,
+    /// Bilibili `live_time` parsed as the broadcast start (Beijing time, UTC
+    /// stored). `None` when the API returned a zero/unparsable value. Used
+    /// only to key "skip this live" across polls/restarts.
+    #[serde(default)]
+    pub live_started_at: Option<DateTime<Utc>>,
 }
 
 impl LiveRoomInfo {

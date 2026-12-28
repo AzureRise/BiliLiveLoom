@@ -12,6 +12,7 @@ pub mod config;
 pub mod history;
 pub mod legacy_live;
 pub mod model;
+pub mod monitor;
 pub mod store;
 
 pub use bililive::{
@@ -20,7 +21,8 @@ pub use bililive::{
     normalize_relative_path,
 };
 pub use config::{
-    ConfigError, ConfigSource, EffectiveConfig, Resolved, RoomOverrides, resolve_effective_config,
+    AttemptConfigSnapshot, ConfigError, ConfigSource, EffectiveConfig, Resolved, RoomOverrides,
+    resolve_effective_config,
 };
 pub use model::{
     AttemptEndCause, AttemptError, AttemptState, AttemptTrigger, DANMAKU_AUTH_DEGRADED_AUTH_FAILED,
@@ -29,6 +31,10 @@ pub use model::{
     DanmakuKindCounts, DanmakuSession, DanmakuSessionCounters, DanmakuSessionState,
     DanmakuSessionStopReason, EngineKind, LiveEndReason, LiveSession, LiveSessionState, MediaFile,
     MediaFileKind, MediaFileOwner, MediaFileState, RecordingAttempt, Room, TransitionError,
+};
+pub use monitor::{
+    CONFIRMED_OFFLINE_POLLS, MonitorMode, PollObservation, SkipMarker, observe_poll,
+    project_recorder_room,
 };
 pub use store::{
     FFMPEG_ROOMS_FILE, FileObservation, ImportReport, LegacyManagedRoom, LoadOutcome, OpenOutcome,

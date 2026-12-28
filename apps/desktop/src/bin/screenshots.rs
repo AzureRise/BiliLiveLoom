@@ -26,9 +26,9 @@ use chrono::{Duration as ChronoDuration, Utc};
 use cpui::{Context, Offscreen, Theme};
 use forms::*;
 use bililiveloom_core::recording::{
-    self, AttemptEndCause, AttemptState, AttemptTrigger, EngineKind, LiveEndReason,
-    LiveSession, LiveSessionState, MediaFileKind, MediaFileOwner, MediaFileState,
-    RecordingAttempt, RecordingStore, Room,
+    self, AttemptConfigSnapshot, AttemptEndCause, AttemptState, AttemptTrigger, EngineKind,
+    LiveEndReason, LiveSession, LiveSessionState, MediaFileKind, MediaFileOwner, MediaFileState,
+    MonitorMode, RecordingAttempt, RecordingStore, Room,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -241,6 +241,12 @@ fn run() -> Result<(), String> {
         app.snapshot = light_snap;
         app.applied_appearance = AppearancePref::Light;
         app.settings.draft.appearance = AppearancePref::Light;
+        // Keep the deterministic synthetic room fixture (Auto+skip, Off while
+        // recording, Manual) instead of letting the first frame refresh from the
+        // real backend and hide the mode-monitor states. The backend revision
+        // advances while earlier screenshots are captured (supervisor ticks), so
+        // resync to its *current* revision.
+        app.last_rev = app.backend.revision();
         app.async_rt.last_live_sync = Instant::now();
         capture(&mut app, light, &out_dir.join("07-live-monitor-light.png"))?;
 
@@ -699,12 +705,30 @@ fn synthetic_recorder(base: &RecorderCached) -> RecorderCached {
             name: "阿岚的测试频道".into(), title: "晚安，明天见".into(),
             parent_area_name: Some("生活".into()), area_name: Some("电台".into()),
             is_streaming: false, is_recording: false, auto_record: true,
+            monitor_mode: MonitorMode::Auto, skip_current_live: false,
         },
         RecorderRoom {
             id: "01KFR7A3".into(), room_id: 223344, short_id: 0, uid: 778899, group_id: None,
             name: "星野记录员".into(), title: "周五夜谈 · 读评论".into(),
             parent_area_name: Some("虚拟主播".into()), area_name: Some("杂谈".into()),
             is_streaming: true, is_recording: true, auto_record: true,
+            monitor_mode: MonitorMode::Auto, skip_current_live: false,
+        },
+        // Auto + skip: this live is skipped until it ends / manual start.
+        RecorderRoom {
+            id: "01KFR7A4".into(), room_id: 334455, short_id: 0, uid: 334455, group_id: None,
+            name: "已跳过本场的频道".into(), title: "今天先不录这一场".into(),
+            parent_area_name: Some("游戏".into()), area_name: Some("单机".into()),
+            is_streaming: true, is_recording: false, auto_record: true,
+            monitor_mode: MonitorMode::Auto, skip_current_live: true,
+        },
+        // Off while recording: the active attempt keeps running; no polling.
+        RecorderRoom {
+            id: "01KFR7A5".into(), room_id: 445566, short_id: 0, uid: 445566, group_id: None,
+            name: "后台收尾的频道".into(), title: "停止监控后当前录像仍在继续".into(),
+            parent_area_name: Some("生活".into()), area_name: Some("户外".into()),
+            is_streaming: false, is_recording: true, auto_record: false,
+            monitor_mode: MonitorMode::Off, skip_current_live: false,
         },
     ];
     if base.rooms.iter().any(|r| r.room_id == 5440) {
@@ -719,8 +743,12 @@ fn synthetic_recorder(base: &RecorderCached) -> RecorderCached {
 
 fn synthetic_rooms() -> Vec<(u32, LiveRoomInfo)> {
     vec![
-        (5440, LiveRoomInfo { room_id: 5440, short_id: 5440, uid: 123456, uname: "阿岚的测试频道".into(), title: "晚安，明天见".into(), area: "生活 · 电台".into(), live_status: 0, online: 0, cover: String::new() }),
-        (223344, LiveRoomInfo { room_id: 223344, short_id: 0, uid: 778899, uname: "星野记录员".into(), title: "周五夜谈 · 读评论，以及一些没来得及回答的问题".into(), area: "虚拟主播 · 杂谈".into(), live_status: 1, online: 18420, cover: String::new() }),
+        (5440, LiveRoomInfo { room_id: 5440, short_id: 5440, uid: 123456, uname: "阿岚的测试频道".into(), title: "晚安，明天见".into(), area: "生活 · 电台".into(), live_status: 0, online: 0, cover: String::new(), live_started_at: None }),
+        (223344, LiveRoomInfo { room_id: 223344, short_id: 0, uid: 778899, uname: "星野记录员".into(), title: "周五夜谈 · 读评论，以及一些没来得及回答的问题".into(), area: "虚拟主播 · 杂谈".into(), live_status: 1, online: 18420, cover: String::new(), live_started_at: Some(Utc::now() - ChronoDuration::minutes(75)) }),
+        (334455, LiveRoomInfo { room_id: 334455, short_id: 0, uid: 334455, uname: "已跳过本场的频道".into(), title: "今天先不录这一场".into(), area: "游戏 · 单机".into(), live_status: 1, online: 2310, cover: String::new(), live_started_at: Some(Utc::now() - ChronoDuration::minutes(28)) }),
+        // Stale cached live for an Off room: the UI must show 未监控 / 未开播-like
+        // state rather than rendering this cached live status.
+        (445566, LiveRoomInfo { room_id: 445566, short_id: 0, uid: 445566, uname: "后台收尾的频道".into(), title: "停止监控后当前录像仍在继续".into(), area: "生活 · 户外".into(), live_status: 1, online: 980, cover: String::new(), live_started_at: Some(Utc::now() - ChronoDuration::minutes(140)) }),
     ]
 }
 
@@ -814,6 +842,19 @@ fn synthetic_recording(records: &Path) -> RecordingStore {
         room.title = title.into();
         store.rooms.push(room);
     }
+    // Content snapshot frozen at the recording session start. The second
+    // attempt below is a Retry/new session and carries the same snapshot; the
+    // ended-session attempt is left without one to show the old-record label.
+    let attempt_snapshot = AttemptConfigSnapshot {
+        captured_at: now - ChronoDuration::minutes(126),
+        engine: RecorderEngine::BililiveFlv,
+        records_dir: rec.clone(),
+        quality: 10000,
+        segment_mode: RecorderSegmentMode::Time,
+        segment_minutes: 120,
+        danmaku_enabled: true,
+        ..Default::default()
+    };
 
     // Live session: attempt 1 completed when the segment rotated; attempt 2 is
     // still running and owns one closed part plus one part being written.
@@ -835,6 +876,7 @@ fn synthetic_recording(records: &Path) -> RecordingStore {
     first_attempt.started_at = Some(now - ChronoDuration::minutes(126));
     first_attempt.ended_at = Some(now - ChronoDuration::minutes(42));
     first_attempt.end_cause = Some(AttemptEndCause::OutputRotated);
+    first_attempt.config = Some(attempt_snapshot.clone());
     add_video(
         &mut store,
         &mut live,
@@ -863,6 +905,7 @@ fn synthetic_recording(records: &Path) -> RecordingStore {
     second_attempt.state = AttemptState::Running;
     second_attempt.started_at = Some(now - ChronoDuration::minutes(42));
     second_attempt.retry_of = Some("sess-live-1226:attempt:1".into());
+    second_attempt.config = Some(attempt_snapshot);
     add_video(
         &mut store,
         &mut live,

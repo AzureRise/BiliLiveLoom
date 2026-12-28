@@ -3832,4 +3832,93 @@ mod tests {
         // sweep would no longer have found the temp; pruning did.
         fs::remove_dir_all(dir.path()).unwrap();
     }
+
+    #[test]
+    fn monitor_fields_and_attempt_snapshot_round_trip_without_schema_bump() {
+        use crate::recording::{AttemptConfigSnapshot, MonitorMode, SkipMarker};
+
+        let dir = TempDir::new();
+        let mut store = sample_store();
+        store.rooms[0].set_monitor_mode(MonitorMode::Off);
+        store.rooms[0].skip_live = Some(SkipMarker {
+            live_started_at: Some(at(10)),
+            skipped_at: at(20),
+        });
+        // Deliberately invalid content values: a snapshot is immutable
+        // historical evidence, never validated or used to resume work.
+        let snapshot = AttemptConfigSnapshot {
+            quality: 0,
+            records_dir: String::new(),
+            segment_mode: crate::models::RecorderSegmentMode::Time,
+            segment_minutes: 0,
+            save_cover: true,
+            ..Default::default()
+        };
+        store.attempts[0].config = Some(snapshot.clone());
+        assert!(
+            store.validate().is_empty(),
+            "config snapshot values must not be validated: {:?}",
+            store.validate()
+        );
+        store.save(dir.path()).unwrap();
+
+        let saved: Value =
+            serde_json::from_str(&fs::read_to_string(store_path(dir.path())).unwrap()).unwrap();
+        assert_eq!(saved["schema_version"], 2, "monitor fields are additive");
+        assert_eq!(saved["rooms"][0]["monitor_mode"], "off");
+        assert_eq!(saved["rooms"][0]["auto_record"], false);
+        assert_eq!(saved["rooms"][0]["skip_live"]["skipped_at"].is_string(), true);
+        assert_eq!(saved["attempts"][0]["config"]["save_cover"], true);
+
+        let loaded = RecordingStore::load(dir.path(), EngineKind::Ffmpeg)
+            .unwrap()
+            .store;
+        let room = &loaded.rooms[0];
+        assert_eq!(room.effective_monitor_mode(), MonitorMode::Off);
+        assert_eq!(room.monitor_mode, Some(MonitorMode::Off));
+        assert_eq!(room.skip_live, store.rooms[0].skip_live);
+        assert_eq!(loaded.attempts[0].config, Some(snapshot));
+        assert!(loaded.validate().is_empty(), "{:?}", loaded.validate());
+    }
+
+    #[test]
+    fn schema_one_store_keeps_attempt_config_and_normalizes_to_schema_two() {
+        use crate::recording::AttemptConfigSnapshot;
+
+        let dir = TempDir::new();
+        let mut store = sample_store();
+        let snapshot = AttemptConfigSnapshot {
+            quality: 8000,
+            records_dir: "D:/rec".into(),
+            save_cover: true,
+            ..Default::default()
+        };
+        store.attempts[0].config = Some(snapshot.clone());
+        let mut value = serde_json::to_value(&store).unwrap();
+        value["schema_version"] = serde_json::json!(1);
+        write_raw_store(dir.path(), &value.to_string());
+
+        let outcome = RecordingStore::load(dir.path(), EngineKind::Ffmpeg).unwrap();
+        assert_eq!(outcome.store.schema_version, SCHEMA_VERSION);
+        assert_eq!(outcome.store.attempts[0].config, Some(snapshot.clone()));
+        let saved: Value =
+            serde_json::from_str(&fs::read_to_string(store_path(dir.path())).unwrap()).unwrap();
+        assert_eq!(saved["schema_version"], 2);
+        assert_eq!(saved["attempts"][0]["config"]["quality"], 8000);
+        assert_eq!(saved["attempts"][0]["config"]["records_dir"], "D:/rec");
+    }
+
+    #[test]
+    fn old_attempt_rows_without_config_load_none() {
+        let dir = TempDir::new();
+        let mut value = serde_json::to_value(sample_store()).unwrap();
+        value["schema_version"] = serde_json::json!(SCHEMA_VERSION);
+        let attempts = value["attempts"].as_array_mut().unwrap();
+        attempts[0].as_object_mut().unwrap().remove("config");
+        write_raw_store(dir.path(), &value.to_string());
+        let loaded = RecordingStore::load(dir.path(), EngineKind::Ffmpeg)
+            .unwrap()
+            .store;
+        assert!(loaded.attempts[0].config.is_none());
+    }
 }

@@ -16,7 +16,7 @@
 
 use crate::ffmpeg_recorder::{StreamChoice, RECORD_REFERER, RECORD_USER_AGENT};
 use crate::models::{RecorderSegmentMode, Settings};
-use crate::recording::EffectiveConfig;
+use crate::recording::AttemptConfigSnapshot;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -328,10 +328,15 @@ pub struct RecordingRequest {
 }
 
 impl RecordingRequest {
-    /// Build the request for the chosen Bilibili stream and effective room
-    /// configuration. Bilibili live playback headers match FFmpeg's recording
-    /// path; cookies are not held by the recording settings.
-    pub fn from_effective(choice: &StreamChoice, output: &Path, effective: &EffectiveConfig) -> Self {
+    /// Build the request for the chosen Bilibili stream and the recording
+    /// session's frozen configuration snapshot. Bilibili live playback headers
+    /// match FFmpeg's recording path; cookies are not held by the recording
+    /// settings.
+    pub fn from_snapshot(
+        choice: &StreamChoice,
+        output: &Path,
+        config: &AttemptConfigSnapshot,
+    ) -> Self {
         Self {
             url: choice.url.clone(),
             output_path: output.to_path_buf(),
@@ -341,10 +346,10 @@ impl RecordingRequest {
                 format!("Referer: {RECORD_REFERER}"),
                 "Origin: https://live.bilibili.com".into(),
             ],
-            segment_mode: effective.segment_mode.value,
-            segment_minutes: Some(effective.segment_minutes.value),
-            segment_size_mb: Some(effective.segment_size_mb.value),
-            only_audio: effective.only_audio.value,
+            segment_mode: config.segment_mode,
+            segment_minutes: Some(config.segment_minutes),
+            segment_size_mb: Some(config.segment_size_mb),
+            only_audio: config.only_audio,
             // Upstream's default split policy is kept: Loom's explicit segment
             // settings drive time/size rotation, not these two internal rules.
             split_on_script_tag: false,
@@ -1218,9 +1223,12 @@ mod tests {
     #[test]
     fn effective_request_uses_bilibili_headers_and_engine_defaults() {
         let settings = Settings::for_dir(Path::new("C:/blt-embedded-test"));
-        let effective =
-            EffectiveConfig::resolve(&settings, &crate::recording::RoomOverrides::default())
-                .unwrap();
+        let effective = crate::recording::EffectiveConfig::resolve(
+            &settings,
+            &crate::recording::RoomOverrides::default(),
+        )
+        .unwrap();
+        let config = AttemptConfigSnapshot::from_effective(&effective);
         let choice = StreamChoice {
             url: "https://a.example/live/avc.flv".into(),
             protocol: "http_stream".into(),
@@ -1229,7 +1237,7 @@ mod tests {
             qn: 10000,
         };
         let output = PathBuf::from("C:/blt-embedded-test/recordings/主播.flv");
-        let request = RecordingRequest::from_effective(&choice, &output, &effective);
+        let request = RecordingRequest::from_snapshot(&choice, &output, &config);
         assert_eq!(request.url, choice.url);
         assert_eq!(request.output_path, output);
         assert_eq!(request.cookie, None);

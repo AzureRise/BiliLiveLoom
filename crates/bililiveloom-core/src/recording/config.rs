@@ -16,6 +16,7 @@
 //! corresponding `Settings` fields and never returns a configuration with
 //! validation errors.
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use super::model::Room;
@@ -41,6 +42,7 @@ impl ConfigSource {
             Self::Room => "room",
         }
     }
+
 }
 
 impl std::fmt::Display for ConfigSource {
@@ -484,6 +486,131 @@ pub fn resolve_effective_config(
     overrides: &RoomOverrides,
 ) -> Result<EffectiveConfig, Vec<ConfigError>> {
     EffectiveConfig::resolve(settings, overrides)
+}
+
+/// Content/recording configuration frozen when one recording session starts.
+///
+/// This is a plain-value copy of the resolved content fields. Scheduling
+/// fields (`monitor_interval_secs`, `handle_time_*`, `title_keywords`,
+/// `max_concurrent`, `wait_ms`, fallback allowance, tool paths) are
+/// deliberately absent: they stay live settings. Danmaku content options
+/// remain frozen on `DanmakuSession`; only the enable flag is recorded here.
+///
+/// `Default` mirrors `Settings::default()` so an old or hand-edited snapshot
+/// with missing fields degrades to the documented defaults. The snapshot is
+/// historical evidence only: it is never validated and never drives resume.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AttemptConfigSnapshot {
+    pub captured_at: DateTime<Utc>,
+    /// Preferred recording engine at session start.
+    pub engine: RecorderEngine,
+    pub records_dir: String,
+    pub quality: u32,
+    pub stream_format: RecorderStreamFormat,
+    pub stream_codec: RecorderStreamCodec,
+    pub output_format: RecorderOutputFormat,
+    pub segment_mode: RecorderSegmentMode,
+    pub segment_minutes: u32,
+    pub segment_size_mb: u64,
+    pub name_rule: String,
+    pub save_cover: bool,
+    pub quality_retry: u32,
+    pub record_retry_immediately: bool,
+    pub only_audio: bool,
+    pub custom_host: String,
+    pub danmaku_enabled: bool,
+}
+
+impl Default for AttemptConfigSnapshot {
+    fn default() -> Self {
+        let settings = Settings::default();
+        Self {
+            captured_at: Utc::now(),
+            engine: settings.recorder_engine,
+            records_dir: settings.records_dir,
+            quality: settings.recorder_quality,
+            stream_format: settings.recorder_stream_format,
+            stream_codec: settings.recorder_stream_codec,
+            output_format: settings.recorder_output_format,
+            segment_mode: settings.recorder_segment_mode,
+            segment_minutes: settings.recorder_segment_minutes,
+            segment_size_mb: settings.recorder_segment_size_mb,
+            name_rule: settings.recorder_name_rule,
+            save_cover: settings.recorder_save_cover,
+            quality_retry: settings.recorder_quality_retry,
+            record_retry_immediately: settings.recorder_record_retry_immediately,
+            only_audio: settings.recorder_only_audio,
+            custom_host: settings.recorder_custom_host.trim().to_string(),
+            danmaku_enabled: settings.recorder_danmaku,
+        }
+    }
+}
+
+impl AttemptConfigSnapshot {
+    /// Freeze an already-resolved effective configuration at this instant.
+    pub fn from_effective(effective: &EffectiveConfig) -> Self {
+        Self {
+            captured_at: Utc::now(),
+            engine: effective.engine.value,
+            records_dir: effective.records_dir.value.clone(),
+            quality: effective.quality.value,
+            stream_format: effective.stream_format.value,
+            stream_codec: effective.stream_codec.value,
+            output_format: effective.output_format.value,
+            segment_mode: effective.segment_mode.value,
+            segment_minutes: effective.segment_minutes.value,
+            segment_size_mb: effective.segment_size_mb.value,
+            name_rule: effective.name_rule.value.clone(),
+            save_cover: effective.save_cover.value,
+            quality_retry: effective.quality_retry.value,
+            record_retry_immediately: effective.record_retry_immediately.value,
+            only_audio: effective.only_audio.value,
+            custom_host: effective.custom_host.value.clone(),
+            danmaku_enabled: effective.danmaku_enabled.value,
+        }
+    }
+
+    /// Compact Chinese summary for attempt history (also used by the desktop
+    /// attempts tab). Formatted here so any future history/UI redesign reuses
+    /// one rendering.
+    pub fn summary(&self) -> String {
+        let engine = match self.engine {
+            RecorderEngine::Ffmpeg => "FFmpeg",
+            RecorderEngine::Mesio => "mesio",
+            RecorderEngine::BililiveFlv => "内嵌录播姬",
+        };
+        let container = match self.output_format {
+            RecorderOutputFormat::Auto => "自动容器".to_string(),
+            other => other.label().to_string(),
+        };
+        let segment = match self.segment_mode {
+            RecorderSegmentMode::Off => "不分段".to_string(),
+            RecorderSegmentMode::Time => format!("按时间 {} 分钟", self.segment_minutes),
+            RecorderSegmentMode::Size => format!("按大小 {} MiB", self.segment_size_mb),
+        };
+        let yes_no = |value: bool| if value { "是" } else { "否" };
+        let mut text = format!(
+            "配置快照：{engine} · {container} · {segment} · 画质 {} · 仅音频{} · 弹幕{} · 保存到 {}",
+            self.quality,
+            yes_no(self.only_audio),
+            yes_no(self.danmaku_enabled),
+            self.records_dir,
+        );
+        if self.save_cover {
+            text.push_str(" · 保存封面");
+        }
+        if self.quality_retry > 0 {
+            text.push_str(&format!(" · 取流重试 {} 次", self.quality_retry));
+        }
+        if !self.record_retry_immediately {
+            text.push_str(" · 结束后不立即重试");
+        }
+        if !self.custom_host.trim().is_empty() {
+            text.push_str(&format!(" · 自定义 CDN {}", self.custom_host));
+        }
+        text
+    }
 }
 
 impl Room {
@@ -1030,5 +1157,94 @@ mod tests {
                 "{engine:?} rooms can explicitly enable session-bound capture"
             );
         }
+    }
+    #[test]
+    fn attempt_config_snapshot_defaults_mirror_settings_and_round_trip() {
+        let defaults = Settings::default();
+        let snapshot = AttemptConfigSnapshot::default();
+        assert_eq!(snapshot.engine, defaults.recorder_engine);
+        assert_eq!(snapshot.records_dir, defaults.records_dir);
+        assert_eq!(snapshot.quality, defaults.recorder_quality);
+        assert_eq!(snapshot.stream_format, defaults.recorder_stream_format);
+        assert_eq!(snapshot.stream_codec, defaults.recorder_stream_codec);
+        assert_eq!(snapshot.output_format, defaults.recorder_output_format);
+        assert_eq!(snapshot.segment_mode, defaults.recorder_segment_mode);
+        assert_eq!(snapshot.segment_minutes, defaults.recorder_segment_minutes);
+        assert_eq!(snapshot.segment_size_mb, defaults.recorder_segment_size_mb);
+        assert_eq!(snapshot.name_rule, defaults.recorder_name_rule);
+        assert_eq!(snapshot.save_cover, defaults.recorder_save_cover);
+        assert_eq!(snapshot.quality_retry, defaults.recorder_quality_retry);
+        assert_eq!(
+            snapshot.record_retry_immediately,
+            defaults.recorder_record_retry_immediately
+        );
+        assert_eq!(snapshot.only_audio, defaults.recorder_only_audio);
+        assert_eq!(snapshot.danmaku_enabled, defaults.recorder_danmaku);
+        assert_eq!(snapshot.custom_host, defaults.recorder_custom_host.trim());
+
+        // An old/hand-edited snapshot with missing fields uses the same
+        // defaults; unknown future fields are ignored.
+        let partial: AttemptConfigSnapshot =
+            serde_json::from_str(r#"{"quality":8000,"future_field":true}"#).unwrap();
+        assert_eq!(partial.quality, 8000);
+        assert_eq!(partial.engine, defaults.recorder_engine);
+        assert_eq!(partial.only_audio, defaults.recorder_only_audio);
+        assert_eq!(partial.record_retry_immediately, defaults.recorder_record_retry_immediately);
+        let round: AttemptConfigSnapshot =
+            serde_json::from_str(&serde_json::to_string(&snapshot).unwrap()).unwrap();
+        let mut expected = snapshot.clone();
+        expected.captured_at = round.captured_at;
+        assert_eq!(round, expected);
+    }
+
+    #[test]
+    fn attempt_config_snapshot_from_effective_freezes_content_fields_and_summarizes() {
+        let mut settings = Settings::default();
+        settings.records_dir = "D:/rec".into();
+        settings.recorder_engine = RecorderEngine::Ffmpeg;
+        settings.recorder_output_format = RecorderOutputFormat::Mkv;
+        settings.recorder_segment_mode = RecorderSegmentMode::Time;
+        settings.recorder_segment_minutes = 120;
+        settings.recorder_quality = 10_000;
+        settings.recorder_only_audio = false;
+        settings.recorder_danmaku = false;
+        settings.recorder_save_cover = false;
+        settings.recorder_quality_retry = 0;
+        settings.recorder_record_retry_immediately = true;
+        let effective = EffectiveConfig::resolve(&settings, &RoomOverrides::default()).unwrap();
+        let snapshot = AttemptConfigSnapshot::from_effective(&effective);
+        assert_eq!(snapshot.engine, RecorderEngine::Ffmpeg);
+        assert_eq!(snapshot.records_dir, "D:/rec");
+        assert_eq!(snapshot.output_format, RecorderOutputFormat::Mkv);
+        assert_eq!(snapshot.segment_mode, RecorderSegmentMode::Time);
+        assert_eq!(snapshot.segment_minutes, 120);
+        assert_eq!(snapshot.quality, 10_000);
+        assert!(!snapshot.only_audio);
+        assert!(!snapshot.danmaku_enabled);
+        assert_eq!(
+            snapshot.summary(),
+            "配置快照：FFmpeg · MKV · 按时间 120 分钟 · 画质 10000 · 仅音频否 · 弹幕否 · 保存到 D:/rec"
+        );
+
+        // Optional details are appended only when they differ from the common
+        // case, keeping the base line stable for the attempts tab.
+        let mut detailed = snapshot.clone();
+        detailed.save_cover = true;
+        detailed.only_audio = true;
+        detailed.danmaku_enabled = true;
+        detailed.quality_retry = 3;
+        detailed.record_retry_immediately = false;
+        detailed.custom_host = "cdn.example".into();
+        detailed.output_format = RecorderOutputFormat::Auto;
+        detailed.segment_mode = RecorderSegmentMode::Size;
+        detailed.segment_size_mb = 2048;
+        let summary = detailed.summary();
+        assert!(summary.starts_with(
+            "配置快照：FFmpeg · 自动容器 · 按大小 2048 MiB · 画质 10000 · 仅音频是 · 弹幕是 · 保存到 D:/rec"
+        ), "{summary}");
+        assert!(summary.contains("保存封面"), "{summary}");
+        assert!(summary.contains("取流重试 3 次"), "{summary}");
+        assert!(summary.contains("结束后不立即重试"), "{summary}");
+        assert!(summary.contains("自定义 CDN cdn.example"), "{summary}");
     }
 }
