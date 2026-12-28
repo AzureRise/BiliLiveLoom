@@ -8,6 +8,10 @@
 #![cfg(windows)]
 
 use bililiveloom_core::native_engine::{self, NativeRecording, RecordingOptions};
+use bililiveloom_core::embedded_engine::{
+    self, AssetSource, EmbeddedEngine, EngineAssets, EngineLayout, RecordingRequest,
+};
+use bililiveloom_core::models::RecorderSegmentMode;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -340,6 +344,80 @@ fn worker_callback_panic_is_contained_and_still_completes() {
     assert!(error.contains("panic"), "unexpected worker error: {error}");
     drop(release_server);
     server.join().unwrap();
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+#[test]
+fn product_embedded_adapter_records_and_finalizes_parts() {
+    let Some(dir) = engine_dir() else {
+        eprintln!("skipped: native engine artifacts not built");
+        return;
+    };
+    let hostfxr = dir.join("BililiveFlvEngine.runtimeconfig.json").is_file();
+    let assets = EngineAssets {
+        engine_dir: dir,
+        runtime_root: if hostfxr { runtime_root() } else { None },
+        layout: if hostfxr {
+            EngineLayout::HostFxr
+        } else {
+            EngineLayout::NativeAot
+        },
+        source: AssetSource::Environment,
+    };
+    let engine = EmbeddedEngine::load(&assets).unwrap();
+    let scratch = scratch("adapter");
+    let (port, _finished) = serve_once(fixture("sample20s.flv"));
+    let output = scratch.join("capture.flv");
+    let request = RecordingRequest {
+        url: format!("http://127.0.0.1:{port}/live.flv"),
+        output_path: output.clone(),
+        cookie: None,
+        headers: Vec::new(),
+        segment_mode: RecorderSegmentMode::Off,
+        segment_minutes: None,
+        segment_size_mb: None,
+        only_audio: false,
+        split_on_script_tag: false,
+        disable_split_on_h264_annex_b: false,
+        use_system_proxy: false,
+        proxy: None,
+        timeout_watchdog_ms: Some(5_000),
+        connect_timeout_ms: Some(5_000),
+    };
+    let (recorder, report) = engine.start(&request).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !recorder.is_finished() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "embedded product adapter did not complete"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let snapshot = report.snapshot();
+    assert!(snapshot.started(), "native report never reported recording/started");
+    assert_eq!(snapshot.state, "stopped");
+    assert_eq!(snapshot.end_reason.as_deref(), Some("upstream-ended"));
+    assert!(snapshot.fatal_error.is_none(), "{:?}", snapshot.fatal_error);
+    assert!(
+        snapshot
+            .closed_parts
+            .iter()
+            .any(|part| part.has_media == Some(true)),
+        "native report did not include a media part: {:?}",
+        snapshot.closed_parts
+    );
+    let worker_error = recorder
+        .join_within(Duration::from_secs(5))
+        .expect("worker did not join");
+    assert!(worker_error.is_none(), "{worker_error:?}");
+
+    let finalized = embedded_engine::finalize_parts(&output, &snapshot.closed_parts).unwrap();
+    assert!(!finalized.targets.is_empty(), "no valid native part finalized");
+    assert!(finalized.warnings.is_empty(), "{:?}", finalized.warnings);
+    let first = &finalized.targets[0];
+    assert!(first.exists());
+    assert_eq!(first, &output);
+    assert!(std::fs::metadata(first).unwrap().len() > 0);
     let _ = std::fs::remove_dir_all(&scratch);
 }
 
