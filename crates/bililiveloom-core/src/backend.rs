@@ -191,6 +191,7 @@ impl StartGuard {
     fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::SeqCst)
             || self.backend.inner.shutting_down.load(Ordering::SeqCst)
+            || self.backend.inner.recorder_stopping.load(Ordering::SeqCst) > 0
             || self.backend.inner.engine_generation.load(Ordering::SeqCst) != self.generation
             || lock(&self.backend.inner.ffmpeg_manual_stop).contains_key(&self.room_id)
             || !lock(&self.backend.inner.ffmpeg_rooms)
@@ -216,6 +217,24 @@ impl StartGuard {
 impl Drop for StartGuard {
     fn drop(&mut self) {
         self.release();
+    }
+}
+
+/// Keeps the whole supervisor in a "stopping" state while stop_recorder_inner
+/// waits for active runtimes. A tick that already passed the running/generation
+/// checks must not begin or commit a new start during that wait.
+struct RecorderStoppingGuard<'a>(&'a std::sync::atomic::AtomicUsize);
+
+impl<'a> RecorderStoppingGuard<'a> {
+    fn new(counter: &'a std::sync::atomic::AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Self(counter)
+    }
+}
+
+impl Drop for RecorderStoppingGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -374,6 +393,10 @@ pub(crate) struct Inner {
     /// Incremented whenever the selected recorder engine is stopped/switched;
     /// supervisor threads exit when it no longer matches their generation.
     engine_generation: AtomicU64,
+    /// Non-zero while the supervisor is stopping active runtimes. Start
+    /// preparation/commit and ticks must not create a new runtime in that
+    /// window, even if they captured the new generation.
+    recorder_stopping: std::sync::atomic::AtomicUsize,
     /// Set by the desktop app after open; when true, settings changes restart
     /// the selected recording engine automatically.
     auto_engine: AtomicBool,
@@ -1126,6 +1149,7 @@ impl Backend {
             ffmpeg_retry_at: Mutex::new(HashMap::new()),
             ffmpeg_tick_lock: Mutex::new(()),
             engine_generation: AtomicU64::new(0),
+            recorder_stopping: std::sync::atomic::AtomicUsize::new(0),
             auto_engine: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
             room_cache: Mutex::new(HashMap::new()),
@@ -2060,6 +2084,19 @@ impl Backend {
     /// writer's part suffix. Checks the global and every room's effective
     /// records directory.
     fn recover_embedded_parts(&self, settings: &Settings) {
+        // Only scan while the supervisor is not running. Scanning during a
+        // live supervisor could rename `_PARTnnn` files that an active
+        // embedded session is still writing (upstream opens parts with
+        // FILE_SHARE_DELETE, so Windows allows the rename). Such a rename
+        // would leave callbacks/finalization looking for missing paths and
+        // corrupt attribution of the recording. Leftovers from an active-session
+        // crash are recovered at the next supervisor start, after shutdown has
+        // drained every runtime.
+        if lock(&self.inner.recorder).cached.running
+            || self.inner.recorder_stopping.load(Ordering::SeqCst) > 0
+        {
+            return;
+        }
         let mut roots = vec![PathBuf::from(&settings.records_dir)];
         for room in lock(&self.inner.ffmpeg_rooms).clone() {
             if let Ok(config) = recording::EffectiveConfig::resolve(
@@ -2545,6 +2582,11 @@ impl Backend {
 
     fn ffmpeg_tick(&self) -> Result<(), String> {
         let _tick = lock(&self.inner.ffmpeg_tick_lock);
+        if self.inner.recorder_stopping.load(Ordering::SeqCst) > 0 {
+            // A stop is draining active runtimes. Do not reap/auto-start into
+            // that window; the stop path finalizes its own runtimes.
+            return Ok(());
+        }
         let settings = lock(&self.inner.settings).clone();
         self.ffmpeg_reap_finished();
         {
@@ -2739,6 +2781,11 @@ impl Backend {
     /// preparation. Stop/remove/shutdown can cancel this reservation and the
     /// final commit revalidates under the same lock.
     fn begin_start(&self, room_id: u32) -> Result<StartGuard, StartAcquireError> {
+        if self.inner.recorder_stopping.load(Ordering::SeqCst) > 0
+            || self.inner.shutting_down.load(Ordering::SeqCst)
+        {
+            return Err(StartAcquireError::Busy);
+        }
         let max_concurrent = {
             let settings = lock(&self.inner.settings).clone();
             resolve_recorder_timing(&settings).max_concurrent.max(1) as usize
@@ -2820,6 +2867,7 @@ impl Backend {
             .is_some_and(|reservation| reservation.token == guard.token);
         let cancelled = guard.cancelled.load(Ordering::SeqCst)
             || self.inner.shutting_down.load(Ordering::SeqCst)
+            || self.inner.recorder_stopping.load(Ordering::SeqCst) > 0
             || self.inner.engine_generation.load(Ordering::SeqCst) != guard.generation
             || lock(&self.inner.ffmpeg_manual_stop).contains_key(&room_id)
             || !lock(&self.inner.ffmpeg_rooms)
@@ -2866,7 +2914,12 @@ impl Backend {
         trigger: recording::AttemptTrigger,
         http_fallback: bool,
     ) -> Result<(), String> {
-        if !http_fallback {
+        // Only a new manual start is a user intent that overrides a previous
+        // "stop / skip this live session" marker. Automatic/retry starts must
+        // never clear it: a tick that already passed its "not manually stopped"
+        // check can otherwise erase the barrier that a concurrent
+        // stop_room_recording just installed while it waits for the old runtime.
+        if !http_fallback && trigger == recording::AttemptTrigger::Manual {
             lock(&self.inner.ffmpeg_manual_stop).remove(&room_id);
         }
         let mut guard = match self.begin_start(room_id) {
@@ -2922,13 +2975,17 @@ impl Backend {
                 if !self.confirm_room_live_for_fallback(room_id) {
                     return Err(format!("{}（直播间未在直播，未执行 FFmpeg 回退）", reason.message));
                 }
-                // AV1 cannot be muxed into MPEG-TS. Fetch and validate that
-                // fallback target *before* consuming the one-shot allowance, so
+                // AV1 cannot be muxed into MPEG-TS. Fetch and validate an
+                // explicit TS target or an Auto target (which may resolve to a
+                // TS HLS source) *before* consuming the one-shot allowance, so
                 // an unservable request fails plainly instead of burning the
-                // fallback on FFmpeg argument rejection. Other containers are
-                // preflighted by their runtime argument builder as before.
+                // fallback on FFmpeg argument rejection. FLV/MKV/MP4 targets
+                // are handled by their runtime argument builder as before.
                 let mut prefetched = None;
-                if effective.output_format.value == RecorderOutputFormat::Ts {
+                if matches!(
+                    effective.output_format.value,
+                    RecorderOutputFormat::Ts | RecorderOutputFormat::Auto
+                ) {
                     if let Ok(choice) = self.fetch_choice_for_start(room_id, &effective) {
                         if let Err(err) = ffmpeg_recorder::validate_record_request(
                             &choice,
@@ -3401,6 +3458,11 @@ impl Backend {
     }
 
     fn stop_recorder_inner(&self, emit_events: bool, stop_danmaku: bool) -> RecorderCached {
+        // Install the "supervisor is stopping" gate before waiting for any
+        // runtime. A tick that already passed its generation/running checks,
+        // or a start that captured the bumped generation, must not begin or
+        // commit while the old runtime is draining.
+        let _stopping = RecorderStoppingGuard::new(&self.inner.recorder_stopping);
         // Cancel every start/fallback preparation first; shutdown, settings
         // restart and explicit stop must not race one into a late spawn.
         self.cancel_all_starts();
@@ -3985,6 +4047,12 @@ impl Backend {
         }
         if end_session {
             lock(&self.inner.fallback_session).finish(&proc.session_id);
+            // A pre-start fallback chain ends with the session it started. If
+            // that session ends while the room is still live (for example the
+            // fallback process exits after producing some media), the next
+            // fresh auto attempt is a new fault chain and must not be denied
+            // its one fallback because the old room-keyed allowance leaked.
+            lock(&self.inner.fallback_pre_start).finish(&format!("room:{}", proc.room_id));
         }
         let stamp = now();
         let size = fs::metadata(&proc.output).ok().map(|meta| meta.len()).unwrap_or(0);
@@ -4874,15 +4942,25 @@ impl Backend {
         // A start or fallback may be in flight with no active runtime yet. Its
         // reservation is the room's visible slot; cancel it and remember the
         // manual stop so no late commit/spawn can succeed.
+        //
+        // Install the manual-stop barrier BEFORE waiting for the active runtime
+        // to exit. ffmpeg_stop_active may block for seconds while an embedded
+        // session drains; without this ordering the background tick could pass
+        // its "not manually stopped" check and start a fresh recording during
+        // the wait, defeating the user's stop.
+        let had_manual_stop = lock(&self.inner.ffmpeg_manual_stop).contains_key(&room_id);
+        lock(&self.inner.ffmpeg_manual_stop).insert(room_id, ());
         let cancelled_pending = self.cancel_start(room_id);
         let stopped_active = self.ffmpeg_stop_active(Some(room_id));
         if stopped_active == 0 && !cancelled_pending {
+            if !had_manual_stop {
+                lock(&self.inner.ffmpeg_manual_stop).remove(&room_id);
+            }
             return Err(format!("直播间 {room_id} 当前没有在录制"));
         }
         // Do not immediately auto-restart while the same stream is still
         // live; clearing happens when it goes offline or the user starts
         // recording / re-enables auto-record.
-        lock(&self.inner.ffmpeg_manual_stop).insert(room_id, ());
         self.clear_pre_start_fallback(room_id);
         self.ffmpeg_update_cached();
         self.inner.bump();
@@ -8396,6 +8474,140 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Insert an active runtime whose child ignores the `q` stop command so
+    /// stop_recorder_inner/stop_room_recording has a real wait window in which
+    /// tests can attempt another start. The empty attempt/media ids keep the
+    /// recording-domain finalizer out of this synchronization test.
+    #[cfg(windows)]
+    fn install_active_stop_sentinel(b: &Backend, room_id: u32, records: &Path) {
+        let mut command = std::process::Command::new("cmd");
+        command
+            .args(["/C", "ping -n 3 127.0.0.1 >nul"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let child = command.spawn().unwrap();
+        let output = records.join("stop-sentinel.flv");
+        lock(&b.inner.ffmpeg_active).insert(
+            room_id,
+            FfmpegActive {
+                runtime: ActiveRuntime::Process(child),
+                room_id,
+                output,
+                engine: RecorderEngine::Ffmpeg,
+                requested_engine: RecorderEngine::Ffmpeg,
+                fallback_reason: None,
+                trigger: recording::AttemptTrigger::Auto,
+                session_id: "stop-sentinel".into(),
+                started_at: now(),
+                http_fallback: false,
+                started_emitted: true,
+                attempt_id: String::new(),
+                media_id: String::new(),
+                records_root: records.to_path_buf(),
+                native_report: None,
+                stop_incomplete: false,
+            },
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn stop_room_installs_manual_barrier_before_waiting_for_active_runtime() {
+        let (b, dir) = backend();
+        let mut settings = b.snapshot().settings;
+        settings.ffmpeg_path = fake_recorder_binary().to_string_lossy().into_owned();
+        b.save_settings(settings).unwrap();
+        let room = 7610;
+        add_live_room(&b, room, Some(RecorderEngine::Ffmpeg), false);
+        install_play_info_seam(&b);
+        let records = dir.join("stop-barrier");
+        std::fs::create_dir_all(&records).unwrap();
+        install_active_stop_sentinel(&b, room, &records);
+
+        let stopper = {
+            let worker = b.clone();
+            thread::spawn(move || worker.stop_room_recording(room))
+        };
+        // The marker must be visible while the old child is still being waited
+        // on; this is the window in which an auto tick used to start a new run.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if lock(&b.inner.ffmpeg_manual_stop).contains_key(&room) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "manual-stop barrier was not installed before the runtime wait"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            !stopper.is_finished(),
+            "test needs the stop wait to overlap the automatic start attempt"
+        );
+
+        // Simulate a tick that already passed its manual-stop check and reached
+        // the start path: the automatic trigger must not clear the barrier and
+        // must not create a second active runtime.
+        let _ = b.ffmpeg_start_recording(room, recording::AttemptTrigger::Auto);
+        assert!(
+            !lock(&b.inner.ffmpeg_active).contains_key(&room),
+            "an automatic start replaced the runtime while the user stop was draining it"
+        );
+        stopper.join().unwrap().unwrap();
+        assert!(lock(&b.inner.ffmpeg_manual_stop).contains_key(&room));
+        assert!(lock(&b.inner.ffmpeg_active).is_empty());
+
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn global_recorder_stop_blocks_automatic_starts_while_draining() {
+        let (b, dir) = backend();
+        let mut settings = b.snapshot().settings;
+        settings.ffmpeg_path = fake_recorder_binary().to_string_lossy().into_owned();
+        b.save_settings(settings).unwrap();
+        let room = 7611;
+        add_live_room(&b, room, Some(RecorderEngine::Ffmpeg), false);
+        install_play_info_seam(&b);
+        let records = dir.join("global-stop");
+        std::fs::create_dir_all(&records).unwrap();
+        install_active_stop_sentinel(&b, room, &records);
+        lock(&b.inner.recorder).cached.running = true;
+
+        let stopper = {
+            let worker = b.clone();
+            thread::spawn(move || worker.stop_recorder())
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if b.inner.recorder_stopping.load(Ordering::SeqCst) > 0 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "supervisor stopping gate was not installed before the runtime wait"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!stopper.is_finished());
+        let _ = b.ffmpeg_start_recording(room, recording::AttemptTrigger::Auto);
+        assert!(
+            !lock(&b.inner.ffmpeg_active).contains_key(&room),
+            "a new runtime started while the supervisor was stopping"
+        );
+        assert!(!b.start_in_flight(room));
+        let _ = stopper.join().unwrap();
+        assert_eq!(b.inner.recorder_stopping.load(Ordering::SeqCst), 0);
+        assert!(lock(&b.inner.ffmpeg_active).is_empty());
+
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn failed_prestart_fallback_does_not_attach_to_an_external_webhook_session() {
         let (b, dir) = backend();
@@ -8516,6 +8728,66 @@ mod tests {
             .as_deref()
             .is_some_and(|reason| reason.starts_with("output_format:")));
         assert!(lock(&b.inner.ffmpeg_active).contains_key(&7602));
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn av1_auto_output_with_ts_source_preflight_does_not_consume_fallback() {
+        let (b, dir) = backend();
+        let mut settings = b.snapshot().settings;
+        settings.ffmpeg_path = fake_recorder_binary().to_string_lossy().into_owned();
+        settings.mesio_path = fake_recorder_binary().to_string_lossy().into_owned();
+        b.save_settings(settings).unwrap();
+        add_live_room(&b, 7604, Some(RecorderEngine::Mesio), false);
+        // Auto output resolves to TS for this source; AV1 cannot be muxed into
+        // MPEG-TS, so the fallback must be refused before its allowance is used.
+        let mut info = fake_play_info();
+        info["playurl_info"]["playurl"]["stream"][0]["protocol_name"] = json!("http_hls");
+        info["playurl_info"]["playurl"]["stream"][0]["format"][0]["format_name"] = json!("ts");
+        info["playurl_info"]["playurl"]["stream"][0]["format"][0]["codec"][0]["base_url"] =
+            json!("/live/fake.m3u8");
+        info["playurl_info"]["playurl"]["stream"][0]["format"][0]["codec"][0]["codec_name"] =
+            json!("av1");
+        *lock(&b.inner.test_play_info) = Some(info);
+
+        let err = b
+            .ffmpeg_start_recording(7604, recording::AttemptTrigger::Manual)
+            .unwrap_err();
+        assert!(err.contains("AV1") || err.contains("MPEG-TS"), "{err}");
+        assert!(err.contains("未使用本次 FFmpeg 回退"), "{err}");
+        let snap = b.snapshot();
+        assert!(snap
+            .recording
+            .attempts
+            .iter()
+            .all(|attempt| attempt.room_id != 7604));
+        assert!(lock(&b.inner.ffmpeg_active).is_empty());
+
+        // With an FFmpeg-servable codec the still-unused fallback works once.
+        let mut info = fake_play_info();
+        info["playurl_info"]["playurl"]["stream"][0]["protocol_name"] = json!("http_hls");
+        info["playurl_info"]["playurl"]["stream"][0]["format"][0]["format_name"] = json!("ts");
+        info["playurl_info"]["playurl"]["stream"][0]["format"][0]["codec"][0]["base_url"] =
+            json!("/live/fake.m3u8");
+        *lock(&b.inner.test_play_info) = Some(info);
+        b.ffmpeg_start_recording(7604, recording::AttemptTrigger::Manual)
+            .unwrap();
+        let snap = b.snapshot();
+        let attempt = snap
+            .recording
+            .attempts
+            .iter()
+            .find(|attempt| attempt.room_id == 7604)
+            .unwrap();
+        assert_eq!(attempt.engine, recording::EngineKind::Ffmpeg);
+        assert_eq!(attempt.requested_engine, Some(recording::EngineKind::Mesio));
+        assert!(attempt
+            .fallback_reason
+            .as_deref()
+            .is_some_and(|reason| reason.starts_with("source_format:")));
+        assert!(lock(&b.inner.ffmpeg_active).contains_key(&7604));
         b.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -8653,6 +8925,35 @@ mod tests {
         let first = snap.recording.media_files.iter().find(|media| media.id == media_id).unwrap();
         assert_eq!(first.size_bytes, 32);
         assert_eq!(first.state, recording::MediaFileState::Closed);
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn embedded_recovery_is_skipped_while_the_supervisor_is_running() {
+        let (b, dir) = backend();
+        let records = dir.join("embedded-recovery");
+        std::fs::create_dir_all(&records).unwrap();
+        let part = records.join("live_PART000.flv");
+        let final_path = records.join("live.flv");
+        std::fs::write(&part, vec![3u8; 64]).unwrap();
+        let mut settings = b.snapshot().settings;
+        settings.records_dir = records.to_string_lossy().into_owned();
+
+        // A running supervisor may have an embedded writer actively appending
+        // this part. The scan must not rename it mid-write, even though the
+        // file is visible on disk.
+        lock(&b.inner.recorder).cached.running = true;
+        b.recover_embedded_parts(&settings);
+        assert!(part.exists(), "active part was renamed during recovery");
+        assert!(!final_path.exists(), "active part was promoted during recovery");
+
+        // Once the supervisor is stopped every runtime is drained; the same
+        // leftover is safe to recover on the next start.
+        lock(&b.inner.recorder).cached.running = false;
+        b.recover_embedded_parts(&settings);
+        assert!(!part.exists(), "leftover part was not finalized after stop");
+        assert!(final_path.exists(), "leftover part was not recovered after stop");
         b.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
