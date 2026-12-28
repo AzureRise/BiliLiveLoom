@@ -399,9 +399,16 @@ At the time of this document:
   `live_time`, Off keeps the active attempt and its one-shot fallback,
   stop-monitoring without stopping recording, frozen `AttemptConfigSnapshot`
   per new LiveSession copied to fallback attempts, desktop badges/menu/monitor
-  tab/attempt summaries. Remaining: no global default mode or room-config-sheet
-  mode field, no dedicated HTTPS→HTTP snapshot test, screenshots to be
-  regenerated. Design record: `docs/plans/monitor-modes.md`;
+  tab/attempt summaries. Phase 3 adds a "监控方式" block in the room config
+  sheet (saved as a separate `set_room_monitor_mode` call, not a RoomOverride),
+  applied immediately: Off keeps the active recording, Auto clears the
+  current-live skip, Manual still polls and notifies. A dedicated backend test
+  covers the fresh HTTPS→HTTP retry snapshot
+  (`https_http_retry_snapshots_fresh_settings_and_keeps_parent_snapshot`).
+  A global default mode is deliberately not added (design decision 3: mode is
+  explicit per-room intent; changing a default must not silently re-enable
+  recording). Screenshots 34/07 were regenerated for the new block. Design
+  record: `docs/plans/monitor-modes.md`;
 * real-network backend E2E (supervisor + recording store + live anonymous
   danmaku rows + sealed same-base XML + no FFmpeg fallback) — implemented as
   the opt-in `crates/bililiveloom-core/tests/real_backend_e2e.rs`
