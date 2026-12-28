@@ -1,9 +1,11 @@
 # Per-room monitor modes and attempt configuration snapshots — design
 
-Status (2026-12-28): design task `task-13`, read-only; **not implemented**.
-Evidence is from main around `4eed736` (session-bound danmaku merged, legacy
-LiveStore removal and legacy danmaku removal in progress). Re-check line
-numbers after those land; the decisions below are meant to survive them.
+Status (2026-12-28): design task `task-13`; **Phase 1 + Phase 2 implemented**
+in commit `9ba8e77` on `feat/monitor-modes` (merged on main). Evidence below is
+from main around `4eed736` (session-bound danmaku merged, legacy LiveStore
+removal and legacy danmaku removal in progress); line numbers may have shifted
+after those merges. Remaining gaps are listed at the end under "Implementation
+record".
 
 ## Current behavior (summary)
 
@@ -261,3 +263,29 @@ record_retry_immediately, only_audio, custom_host, danmaku_enabled`.
    removed by unified storage; optional "监控方式" block in the room config
    sheet via a separate `set_room_monitor_mode` call (not overrides); optional
    `Settings.default_room_monitor_mode` at add time; diagnostics/screenshots.
+
+## Implementation record (commit `9ba8e77`)
+
+Shipped Phase 1 + Phase 2: `recording/monitor.rs` (`MonitorMode { Auto, Manual,
+Off }`, `SkipMarker`, `observe_poll`, `project_recorder_room`); Room and
+`FfmpegManagedRoom` optional `monitor_mode`/`skip_live` (schema stays 2;
+`auto_record` is the compatibility projection); `LiveRoomInfo.live_started_at`
+from `live_time`; backend `set_room_monitor_mode` / `skip_current_live` /
+`clear_skip_current_live`; tick/auto-start/skip/offline logic; Off keeps active
+attempts and runtime fallback; fallback no longer re-checks Auto/monitor
+window/title gates for an already-started chain; `AttemptConfigSnapshot` on
+`RecordingAttempt.config` frozen at each new LiveSession and copied to runtime
+fallback attempts; `FfmpegActive.config` drives fallback/HTTPS-retry/save-cover/
+retry decisions; tools, scheduling, concurrency, title keywords remain live.
+Desktop: card mode badges/switch/menu, monitor tab labels, stop dialog copy,
+attempts snapshot summary, screenshot fixtures for Auto+skip and Off-while-
+recording. Tests: pure mode/skip/identity/parse/store round-trips, backend
+tick/Off/Manual/skip/in-flight cancellation/restart/retry/snapshot immutability
+tests, desktop form/projection tests. Full workspace was green on the branch
+(core 411, desktop 9+9) before the later size/auth merges.
+
+Still open: HTTPS→HTTP fresh-snapshot path has no dedicated backend test;
+history tab still shows video rows only; mode selection is not in the room
+config sheet by design; no global default mode; per-room mode is not available
+via the overrides JSON (explicit Backend API only). Screenshot files in
+`docs/screenshots` must be regenerated after merge for the new UI.

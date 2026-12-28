@@ -284,14 +284,15 @@ At the time of this document:
 * full message-type danmaku protocol, optional auth helpers, and a deterministic
   segment XML coordinator/writer/actor with crash recovery — implemented in the
   danmaku crate. The core session binding is wired end to end: one recording
-  `LiveSession` owns one `DanmakuSession`, one anonymous WebSocket and one
-  ordered actor; every accepted non-empty video segment gets a same-base XML
+  `LiveSession` owns one `DanmakuSession`, one WebSocket (anonymous by default;
+  an explicit biliup account lease can supply credentials) and one ordered
+  actor; every accepted non-empty video segment gets a same-base XML
   through a persisted `DanmakuBinding`; segment switches, retries and engine
   fallback reuse the same connection. The store is schema 2 and normalizes
   schema-1 files by dropping legacy standalone capture rows while preserving
   video history. The legacy standalone `Recorder`/`DanmakuCapture` code, manual
-  APIs and UI are removed. Real-network backend E2E pairing and logged-in
-  capture were not verified here;
+  APIs and UI are removed. Real-network backend E2E pairing and a real
+  logged-in account run were not verified here;
 * FLV repair aligned with BiliLive-Tools — FLV-only input/output, selectable
   embedded BililiveRecorder fixer or mesio `--fix`, per-run UUID workspace,
   full structural FLV validation, primary-only overwrite with secondary-first /
@@ -309,11 +310,28 @@ At the time of this document:
   the recording domain store, and an existing `live.json` is imported once as
   ended history and archived as `live.legacy-*.json` (see
   `docs/webhook-ingress.md`). The store schema is 2 with schema-1 normalization;
-* FFmpeg/mesio size segmentation — **not implemented yet** (embedded only);
-  design and phasing are in `docs/plans/size-segmentation.md`;
-* recording-account credential bridge/Provider boundary, per-room monitor modes
-  and the complete UI — pending or partially present; designs are in
-  `docs/plans/danmaku-account-bridge.md` and `docs/plans/monitor-modes.md`;
+* FFmpeg/mesio size segmentation — implemented through the host FLV-pipe
+  splitter (FFmpeg `pipe:1`, mesio `-O stdout`); keyframe-granular threshold on
+  intermediate FLV bytes, FLV direct and TS/MKV/MP4 per-part remux via FFmpeg,
+  per-part MediaFile/event/XML binding, fallback preserves Size. Remaining:
+  manual cut for FFmpeg/mesio, combined time+size, crash salvage of non-FLV
+  intermediates, real-network HLS reconnect long run;
+* recording-account credential bridge — Phase 0+1 implemented: explicit global
+  `recorder_danmaku_account_id` selecting a biliup managed account (never
+  `biliup_account` or biliup's active account), read-only
+  `accounts/<name>.json` provider with UID/size/symlink checks, one in-memory
+  lease per LiveSession, anonymous fallback, persisted non-secret auth status,
+  settings picker/delete warning/live badges. Remaining: per-room selection,
+  per-attempt re-lease, refresh/revocation, keyring/export, and a real-account
+  authenticated run. Design record: `docs/plans/danmaku-account-bridge.md`;
+* per-room monitor modes and configuration snapshots — implemented:
+  Auto/Manual/Off modes, persisted skip-current-live keyed by Bilibili
+  `live_time`, Off keeps the active attempt and its one-shot fallback,
+  stop-monitoring without stopping recording, frozen `AttemptConfigSnapshot`
+  per new LiveSession copied to fallback attempts, desktop badges/menu/monitor
+  tab/attempt summaries. Remaining: no global default mode or room-config-sheet
+  mode field, no dedicated HTTPS→HTTP snapshot test, screenshots to be
+  regenerated. Design record: `docs/plans/monitor-modes.md`;
 * real-network backend E2E (supervisor + recording store + live danmaku rows)
   and a DanmakuFactory conversion run — not yet executed; the crate-level
   opt-in real-room smoke test exists.
