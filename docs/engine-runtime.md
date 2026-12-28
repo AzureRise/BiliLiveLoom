@@ -1,8 +1,9 @@
 # Recording engine runtime and fallback contract
 
-Status: embedded recording engine, supervisor wiring and session-bound danmaku
-capture implemented (2026-12-28). This document records the runtime contract;
-remaining unified-store items are listed in section 6.
+Status: embedded recording engine, supervisor wiring, session-bound danmaku
+capture and the unified recording store (legacy `live.json` removed) are
+implemented (2026-12-28). This document records the runtime contract; remaining
+items are listed in section 6.
 
 ## 1. Engine family
 
@@ -250,6 +251,18 @@ At the time of this document:
   mesio repair test with no-skip enforcement;
 * WebHook inbound DDTV/oneLiveRec adapters — implemented (see
   `docs/webhook-ingress.md`); outbound WebHook deliveries remain limited;
-* recording-account credential bridge/Provider boundary, per-room monitor modes,
-  remaining unified-store legacy removal and complete UI — pending or partially
-  present.
+* unified recording storage — implemented: the legacy `live.json` store,
+  `AppSnapshot.live` and `apply_event_to_live_store` are removed; WebHook
+  idempotency uses a bounded metadata-only `webhook-ledger.json` (raw payloads
+  stay in memory), the History tab/room "last recorded"/dashboard stats read
+  the recording domain store, and an existing `live.json` is imported once as
+  ended history and archived as `live.legacy-*.json` (see
+  `docs/webhook-ingress.md`). The store schema is 2 with schema-1 normalization;
+* FFmpeg/mesio size segmentation — **not implemented yet** (embedded only);
+  design and phasing are in `docs/plans/size-segmentation.md`;
+* recording-account credential bridge/Provider boundary, per-room monitor modes
+  and the complete UI — pending or partially present; designs are in
+  `docs/plans/danmaku-account-bridge.md` and `docs/plans/monitor-modes.md`;
+* real-network backend E2E (supervisor + recording store + live danmaku rows)
+  and a DanmakuFactory conversion run — not yet executed; the crate-level
+  opt-in real-room smoke test exists.
