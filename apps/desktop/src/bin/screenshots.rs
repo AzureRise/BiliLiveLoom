@@ -49,7 +49,6 @@ fn run() -> Result<(), String> {
     let mut settings = Settings::for_dir(&data_dir);
     settings.auto_start_webhook = false;
     settings.max_concurrent = 2;
-    settings.recorder_api_port = 23971;
     settings.webhook_port = 23972;
     settings.appearance = AppearancePref::Light;
     fs::write(data_dir.join("settings.json"), serde_json::to_vec_pretty(&settings).unwrap()).map_err(|e| e.to_string())?;
@@ -599,10 +598,6 @@ fn apply_display(
     snap.recorder = synthetic_recorder(recorder);
     snap.stats = dashboard_stats(&snap);
     snap.state_error = None;
-    snap.recorder_log = vec![
-        "[INF] WebHook endpoint configured: http://127.0.0.1:23972/webhook/biloliverecorder".into(),
-        "[INF] Room 5440 refreshed".into(),
-    ];
 }
 
 fn synthetic_notification_channels() -> Vec<NotificationChannel> {
@@ -690,7 +685,7 @@ fn synthetic_recorder(base: &RecorderCached) -> RecorderCached {
     let mut rec = base.clone();
     rec.running = true;
     rec.pid = rec.pid.or(Some(48216));
-    rec.version = if rec.version.trim().is_empty() { "BililiveRecorder.Cli 0.0.0".into() } else { rec.version.clone() };
+    rec.version = if rec.version.trim().is_empty() { "FFmpeg 直播录制".into() } else { rec.version.clone() };
     let mut rooms = vec![
         RecorderRoom {
             id: "01KFR7A2".into(), room_id: 5440, short_id: 5440, uid: 123456, group_id: None,

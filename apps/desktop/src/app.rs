@@ -582,7 +582,7 @@ impl DesktopApp {
         if let Some(p) = one("tools.input") {
             self.tools.input = p.to_string_lossy().into_owned();
             if self.tools.tab == ToolsTab::Repair && extension_lower(&self.tools.input) != "flv" {
-                self.toast("FLV 修复只接受 .flv 输入", "请选择录播姬生成的 FLV 文件", ToastTone::Warning);
+                self.toast("FLV 修复只接受 .flv 输入", "请选择 FLV 录播文件", ToastTone::Warning);
             }
             self.tools.sync_output(&self.backend);
         }
@@ -667,7 +667,6 @@ impl DesktopApp {
         if let Some(p) = one("settings.ffmpeg") { d.ffmpeg_path = p.to_string_lossy().into_owned(); }
         if let Some(p) = one("settings.ffprobe") { d.ffprobe_path = p.to_string_lossy().into_owned(); }
         if let Some(p) = one("settings.danmaku") { d.danmaku_factory_path = p.to_string_lossy().into_owned(); }
-        if let Some(p) = one("settings.recorder") { d.recorder_path = p.to_string_lossy().into_owned(); }
         if let Some(p) = one("settings.biliup") { d.biliup_path = p.to_string_lossy().into_owned(); }
         if let Some(p) = one("settings.output_dir") { d.output_dir = p.to_string_lossy().into_owned(); }
         if let Some(p) = one("settings.records_dir") { d.records_dir = p.to_string_lossy().into_owned(); }
@@ -1194,9 +1193,6 @@ impl DesktopApp {
         self.tools.output_edited = false;
         self.tools.output.clear();
         self.tools.overwrite = false;
-        if tab == ToolsTab::Repair && self.tools.repair_prefer_bililive {
-            self.tools.repair_prefer_bililive = extension_lower(input) == "flv";
-        }
         self.tools.sync_output(&self.backend);
         self.navigate(Page::Tools);
     }
@@ -1699,7 +1695,7 @@ impl DesktopApp {
                 ui.open_dialog("confirm.room_remove");
             }
             let confirmed = ui
-                .alert_dialog("confirm.room_remove", format!("从录播姬移除直播间 {room_id}？"))
+                .alert_dialog("confirm.room_remove", format!("从录制池移除直播间 {room_id}？"))
                 .description("不会删除已录制文件与直播记录。之后如需继续录制，可以重新添加。")
                 .cancel("保留")
                 .confirm("移除直播间")

@@ -9,7 +9,7 @@
 | 模块 | 你能做什么 |
 | --- | --- |
 | 概览 | 只读查看任务队列统计（运行中/排队/完成/失败）与直播间状态，不展示执行中任务 |
-| 直播录制 | 选择 **FFmpeg**、**mesio**（实验性，需自备 mesio CLI）、**录播姬 FLV CLI**（renmu123 fork，需自备可执行文件）或 **录播姬 v2** 引擎并自动运行；筛选条 + 直播间卡片墙、录制尝试视图与房间配置面板；逐字段继承全局设置，可按房间覆盖输出目录、画质、格式、编码、命名、封面、重试、监控时段/检查间隔等；FFmpeg 房间可独立录制弹幕 XML；统一会话/尝试/媒体存储、自动录制、手动启停、历史、监控室、WebHook 事件与黑名单 |
+| 直播录制 | 选择 **FFmpeg**（默认）、**mesio**（实验性，需自备 mesio CLI）或 **录播姬 FLV CLI**（renmu123 fork，需自备可执行文件）引擎并自动运行；筛选条 + 直播间卡片墙、录制尝试视图与房间配置面板；逐字段继承全局设置，可按房间覆盖输出目录、画质、格式、编码、命名、封面、重试、监控时段/检查间隔等；FFmpeg 房间可独立录制弹幕 XML；统一会话/尝试/媒体存储、自动录制、手动启停、历史、监控室、外部录播姬 WebHook 事件与黑名单 |
 | 工作台 | 视频 + XML/ASS/SSA/SRT 弹幕压制 MP4；多选文件拖放；基础/上传/弹幕/ffmpeg 四页签；编码与弹幕预设；单帧画面预览；完成后自动创建投稿任务 |
 | 媒体处理 | 切片、转码（CPU / Intel QSV / NVIDIA NVENC / AMD AMF / 仅封装）、视频合并、FLV 修复、弹幕转换（XML→ASS）、音频提取、高能进度 PNG |
 | 工具 | B站上传、视频下载、视频订阅（合集/系列新稿检查，可配置间隔）、文件同步、WebDAV 同步；扫码登录、投稿模板、预检/上传/定时发布/追加分 P |
@@ -33,15 +33,12 @@
      mesio.exe                    ← 可选：mesio CLI（启用 mesio 引擎时）
      bililive-flv/                ← 可选：含 downloader 命令的 renmu123 fork CLI
        BililiveRecorder.Cli.exe
-     bililive-v2/                 ← 录播姬 v2 CLI，整个目录都需要
-       BililiveRecorder.Cli.exe
-       ...
    ```
 
 3. 双击运行。便携版默认以应用文件夹作为数据目录：`settings.json`、`downloads/`、`output/`、`recordings/`、`logs/` 均在 `BiliLiveLoom.exe` 同目录内（`BLT_DATA_DIR` 可覆盖）；未按便携布局放置（如同目录无 `tools/`）时使用 `%APPDATA%\BiliLiveLoom`。
 
 外部工具也可以不放进 `tools/`，而在设置页指定，或使用环境变量：
-`BLT_FFMPEG`、`BLT_FFPROBE`、`BLT_DANMAKU`、`BLT_BILIREC_V2`、`BLT_BILIUP`、`BLT_MESIO`、`BLT_BILILIVE_FLV`。
+`BLT_FFMPEG`、`BLT_FFPROBE`、`BLT_DANMAKU`、`BLT_BILIUP`、`BLT_MESIO`、`BLT_BILILIVE_FLV`。
 `BLT_DATA_DIR` 可覆盖数据目录。
 
 
@@ -66,17 +63,16 @@ cargo test -p bililiveloom-desktop --bin BiliLiveLoom
 cargo check -p bililiveloom-desktop --bins
 ```
 
-可选的集成测试需要本机有 FFmpeg / FFprobe / DanmakuFactory / 录播姬 v2 CLI / biliup，且显式开启：
+可选的集成测试需要本机有 FFmpeg / FFprobe / DanmakuFactory / biliup，且显式开启：
 
 ```powershell
 $env:BLT_E2E="1"
 $env:BLT_E2E_NETWORK="1"   # 需要联网（下载、订阅、直播探针）
 cargo test -p bililiveloom-core --test e2e_tools -- --test-threads=1 --nocapture
-cargo test -p bililiveloom-core --test bililive_v2_probe -- --nocapture
 cargo test -p bililiveloom-core --test ffmpeg_engine_probe -- --nocapture
 ```
 
-`ffmpeg_engine_probe` 与 `bililive_v2_probe` 依赖当时 B 站有直播间开播/可访问，不是离线确定性测试；`BLT_E2E_NETWORK=1` 才会真正访问网络。
+`ffmpeg_engine_probe` 依赖当时 B 站有直播间开播/可访问，不是离线确定性测试；`BLT_E2E_NETWORK=1` 才会真正访问网络。
 
 离屏重新渲染 34 张界面截图（写入 `docs/screenshots`）：
 
@@ -105,7 +101,8 @@ scripts/             打包与本地验证脚本
 ## 已知限制
 
 - 目标对齐 BiliLive-Tools，但**尚未实现全部功能**；当前重点在 B 站直播录制与统一录制参数，其它平台的录制器、录制账号/批量查询接口、部分高级后处理/通知模板等未覆盖。
-- FFmpeg 房间可独立录制普通聊天弹幕为 DanmakuFactory 兼容 XML；礼物/SC/上舰等完整弹幕事件仍由录播姬引擎录制。
+- FFmpeg 房间可独立录制普通聊天弹幕为 DanmakuFactory 兼容 XML；礼物/SC/上舰等完整弹幕事件需由外部录播姬录制。
+- 内置的录播姬 v2 CLI/daemon 引擎（本地 HTTP/GraphQL 子进程）与配套的录播姬 FLV 修复已移除；默认录制引擎为 FFmpeg。外部运行的录播姬仍可通过本机 WebHook 上报录制事件并进入统一录制存储与自动化。以嵌入式 Bililive 库取代录播姬 FLV CLI 引擎的计划尚未完成。
 - **mesio 引擎为实验性**：需自备 mesio CLI（0.9.x）并在“设置 → 工具与引擎”配置路径；当前仅支持 FLV 直播流，房间的视频格式覆盖需为自动或 FLV，不支持“仅音频”。mesio 与 FFmpeg、录播姬 FLV CLI 共用常驻房间池和逐房间配置，因此在这三个引擎之间切换时房间列表保留。本次改动未随附 mesio 可执行文件，未做真实直播间录制验证。
 - **录播姬 FLV CLI 引擎**需要 renmu123 fork 中带 `downloader` 命令的 `BililiveRecorder.Cli.exe`；官方 BililiveRecorder v2 CLI 不含该命令，选择后会在启动前明确报错。该引擎只录制 FLV，不支持“仅音频”与独立弹幕，使用与 FFmpeg 相同的房间配置面板。fork 会先写 `_PART000.flv` 等分段文件，Loom 在进程结束/停止后把它们改名为最终输出路径；若一次会话产生多个分段则全部保留，并登记为同一录制尝试的媒体文件（应用退出过程中产生的额外分段只改名保留，不发送事件）。引擎启动时会有限扫描全局与各房间录制目录，把上次异常退出遗留的 `_PARTnnn` 文件改名恢复并提示，这些文件不关联录制尝试。未随包提供 fork 可执行文件，本轮只对参数、分段文件改名、崩溃恢复与官方 v2 的拒绝路径做了离线验证，未做真实直播间录制验证。
 - 分段与标题变更分段、录制完成后自动转封装 MP4 已从录制配置移除；转封装类处理请使用自动化规则或媒体处理工具。

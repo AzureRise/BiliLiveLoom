@@ -7,9 +7,9 @@ $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
 
-# Real-tool tests need FFmpeg/FFprobe, DanmakuFactory, BililiveRecorder v2 CLI
-# and biliup. Put them in .\tools\ next to the built exe, or set BLT_FFMPEG,
-# BLT_FFPROBE, BLT_DANMAKU, BLT_BILIREC_V2, BLT_BILIUP in the environment.
+# Real-tool tests need FFmpeg/FFprobe, DanmakuFactory and biliup. Put them in
+# .\tools\ next to the built exe, or set BLT_FFMPEG, BLT_FFPROBE, BLT_DANMAKU,
+# BLT_BILIUP in the environment.
 Write-Host "== core unit tests ==" -ForegroundColor Cyan
 cargo test -p bililiveloom-core --lib
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

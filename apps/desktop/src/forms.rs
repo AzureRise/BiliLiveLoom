@@ -249,7 +249,7 @@ impl ToolsTab {
         (ToolsTab::Clip, "切片", "快切复制码流，或精确重编码一个片段"),
         (ToolsTab::Transcode, "转码", "换编码、压体积或调整分辨率"),
         (ToolsTab::Merge, "视频合并", "按列表顺序拼接多段同参数视频"),
-        (ToolsTab::Repair, "FLV修复", "录播姬工具优先，失败可改用 FFmpeg 重封装"),
+        (ToolsTab::Repair, "FLV修复", "用 FFmpeg 无损重封装修复损坏的 FLV，可输出 FLV 或 MP4"),
         (ToolsTab::Danmaku, "弹幕转换", "用 DanmakuFactory 把 B 站 XML 转成可编辑字幕"),
         (ToolsTab::Audio, "音频提取", "从视频中导出 MP3 / AAC / Opus / FLAC"),
         (ToolsTab::HotProgress, "高能进度", "按弹幕密度画透明 PNG 曲线，无需打开播放器"),
@@ -291,7 +291,6 @@ pub struct ToolsForm {
     pub merge_inputs: Vec<String>,
     pub merge_reencode: bool,
     pub merge_encode: EncodeOptions,
-    pub repair_prefer_bililive: bool,
 }
 
 impl ToolsForm {
@@ -325,7 +324,6 @@ impl ToolsForm {
             merge_inputs: Vec::new(),
             merge_reencode: false,
             merge_encode: EncodeOptions::default(),
-            repair_prefer_bililive: true,
         }
     }
 
@@ -362,7 +360,7 @@ impl ToolsForm {
             ToolsTab::HotProgress => ("-高能进度", "png"),
             ToolsTab::Clip => ("-切片", "mp4"),
             ToolsTab::Merge => ("-合并", "mp4"),
-            ToolsTab::Repair => ("-修复", if self.repair_prefer_bililive { "flv" } else { "mp4" }),
+            ToolsTab::Repair => ("-修复", "flv"),
         };
         self.output = backend.suggest_output(input, suffix, ext);
     }
@@ -420,7 +418,6 @@ impl ToolsForm {
             ToolsTab::Repair => TaskSpec::Repair(RepairSpec {
                 input,
                 output,
-                prefer_bililive: self.repair_prefer_bililive,
                 overwrite: self.overwrite,
             }),
         };

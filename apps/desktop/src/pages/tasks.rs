@@ -60,7 +60,6 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
     let mut retool: Option<(ToolsTab, String)> = None;
     let mut retool_encode: Option<EncodeOptions> = None;
     let mut retool_clip_copy = false;
-    let mut retool_repair_prefer: Option<bool> = None;
     let mut copy_logs: Option<String> = None;
     let mut copy_path: Option<String> = None;
     let paused = app.backend.queue_paused();
@@ -302,7 +301,6 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                             TaskSpec::Repair(spec) => {
                                 if ui.button("用相同素材再修复").icon(IconName::Wrench).outline().small().clicked() {
                                     retool = Some((ToolsTab::Repair, spec.input.clone()));
-                                    retool_repair_prefer = Some(spec.prefer_bililive);
                                 }
                             }
                             TaskSpec::Download(_) | TaskSpec::Sync(_) => {
@@ -395,12 +393,6 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                 }
                 _ => {}
             }
-        }
-        if let Some(prefer) = retool_repair_prefer {
-            app.tools.repair_prefer_bililive = prefer;
-            app.tools.output_edited = false;
-            app.tools.output.clear();
-            app.tools.sync_output(&app.backend);
         }
     }
     if let Some(outputs) = upload_files {

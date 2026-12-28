@@ -61,7 +61,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                     ui.row().w_fill().gap(10).items_center().children(|ui| {
                         let t = ui.theme();
                         widgets::dot(ui, if webhook.running { t.success } else { t.warning }, 8.0);
-                        ui.text(if webhook.running { format!("WebHook 正在监听 {} · 已接收 {} 个事件", webhook.address, webhook.received) } else { "WebHook 接收器未监听：录播姬与 FFmpeg 录制事件不会进入规则".into() }).text_sm();
+                        ui.text(if webhook.running { format!("WebHook 正在监听 {} · 已接收 {} 个事件", webhook.address, webhook.received) } else { "WebHook 接收器未监听：外部录播姬与 FFmpeg 录制事件不会进入规则".into() }).text_sm();
                         ui.spacer();
                         if ui.button("查看事件").ghost().small().clicked() {
                             app.automation.tab = AutomationTab::Events;
@@ -74,7 +74,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                             ui,
                             IconName::Zap,
                             "还没有自动化规则",
-                            "例如：录播姬 FileClosed 后，把录播转成 MP4；或者把带 XML 的录播压制后自动投稿。先建立一条“完成后转码”的规则即可开始。",
+                            "例如：外部录播姬 FileClosed 后，把录播转成 MP4；或者把带 XML 的录播压制后自动投稿。先建立一条“完成后转码”的规则即可开始。",
                             Some("新建规则"),
                         ) {
                             new_rule = true;
@@ -331,7 +331,7 @@ fn rule_sheet(app: &mut DesktopApp, ui: &mut Ui<'_>) {
     let mut cancel = false;
     ui.sheet("rule.edit")
         .title(title)
-        .description("规则响应录播姬与 FFmpeg 内部 WebHook 事件；不会扫描已存在的文件。")
+        .description("规则响应外部录播姬与 FFmpeg 内部 WebHook 事件；不会扫描已存在的文件。")
         .size(560.0)
         .children(|ui| {
             ui.scroll().fill().children(|ui| {

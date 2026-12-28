@@ -23,7 +23,6 @@ pub mod native_engine;
 pub mod notifications;
 pub mod process;
 pub mod preview;
-pub mod recorder;
 pub mod recording;
 pub mod subscription;
 pub mod sync;

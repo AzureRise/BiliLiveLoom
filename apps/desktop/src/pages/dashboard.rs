@@ -51,7 +51,6 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
         RecorderEngine::Ffmpeg => "FFmpeg",
         RecorderEngine::Mesio => "mesio",
         RecorderEngine::BililiveFlv => "录播姬 FLV",
-        RecorderEngine::Bililive => "录播姬",
     };
 
     pages::page_scroll(ui, |ui| {

@@ -860,14 +860,6 @@ fn run_repair(inner: &Arc<Inner>, id: &str, spec: &RepairSpec, cancel: &CancelTo
     check_destination(dest, spec.overwrite)?;
     let settings = inner.settings.lock().unwrap_or_else(|p| p.into_inner()).clone();
     let resolved = tools::resolve(&settings);
-    if spec.prefer_bililive {
-        if let Some(v2) = resolved.recorder.as_deref() {
-            return run_repair_bililive(inner, id, spec, v2, cancel);
-        }
-    }
-    if spec.prefer_bililive {
-        inner.log_task(id, "[提示] 未找到 BililiveRecorder v2 CLI，改用 FFmpeg 无损重封装。");
-    }
     let ffmpeg = resolved.ffmpeg().map_err(|e| ExecError::Failed(e))?.to_path_buf();
     let ffprobe = resolved.ffprobe.as_deref();
     let total = duration_of(ffprobe, input);
@@ -888,97 +880,6 @@ fn run_repair(inner: &Arc<Inner>, id: &str, spec: &RepairSpec, cancel: &CancelTo
         Err(err) => { let _ = fs::remove_file(&temp); return Err(ExecError::Failed(err)); }
     };
     Ok((vec![published], "已完成".into()))
-}
-
-fn run_repair_bililive(inner: &Arc<Inner>, id: &str, spec: &RepairSpec, v2: &Path, cancel: &CancelToken) -> Result<(Vec<String>, String), ExecError> {
-    if extension_lower(&spec.output) != "flv" {
-        return Err(ExecError::Failed(
-            "BililiveRecorder 修复工具输出的是 FLV 分片，请把输出扩展名改为 .flv；若要生成 MP4，请关闭“优先使用 BililiveRecorder 修复”后使用 FFmpeg 重封装。".into(),
-        ));
-    }
-    let dest = Path::new(&spec.output);
-    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
-    ensure_dir(parent)?;
-    let stem = dest.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "repaired".into());
-    let ext = dest.extension().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "flv".into());
-    // The v2 tool derives its output name from the base file name. A leading
-    // dot makes it interpret the remainder as an extension and produce
-    // `.fix_p001.flv`, so use a plain temporary base without extra dots.
-    let prefix = format!("blt_fix_{}", &id.replace('-', "")[..8.min(id.replace('-', "").len())]);
-    let base = parent.join(&prefix);
-    // Remove stale parts from an earlier crashed attempt with the same task id.
-    cleanup_fix_parts(parent, &prefix);
-    inner.progress_task(id, 0.1, "使用 BililiveRecorder 修复 FLV");
-    let mut cmd = Command::new(v2);
-    cmd.args(["tool", "fix", &spec.input, &base.to_string_lossy()]);
-    let outcome = run_streaming(cmd, cancel, |line, _| {
-        if !line.trim().is_empty() { inner.log_task(id, line); }
-    }).map_err(ExecError::Failed)?;
-    if outcome.cancelled || cancel.is_cancelled() {
-        cleanup_fix_parts(parent, &prefix);
-        return Err(cancelled());
-    }
-    if !outcome.success {
-        cleanup_fix_parts(parent, &prefix);
-        return Err(ExecError::Failed(format!(
-            "BililiveRecorder 修复工具失败（退出码 {:?}）。若文件损坏严重，可尝试关闭“优先使用 BililiveRecorder 修复”以改用 FFmpeg 重封装。",
-            outcome.code
-        )));
-    }
-    let mut parts: Vec<PathBuf> = fs::read_dir(parent)
-        .map_err(|e| ExecError::Failed(format!("无法读取修复输出目录：{e}")))?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| {
-            p.file_name()
-                .map(|n| {
-                    let n = n.to_string_lossy();
-                    n.starts_with(&format!("{prefix}.fix_p")) && n.to_ascii_lowercase().ends_with(".flv")
-                })
-                .unwrap_or(false)
-        })
-        .collect();
-    parts.sort();
-    if parts.is_empty() {
-        cleanup_fix_parts(parent, &prefix);
-        return Err(ExecError::Failed("BililiveRecorder 报告成功，但未生成修复文件".into()));
-    }
-    // Preflight all final destinations before touching any of them.
-    let mut planned: Vec<(PathBuf, PathBuf)> = Vec::new();
-    for (idx, part) in parts.iter().enumerate() {
-        let target = if idx == 0 {
-            dest.to_path_buf()
-        } else {
-            parent.join(format!("{stem}.part{:03}.{ext}", idx + 1))
-        };
-        if target.exists() && !spec.overwrite {
-            cleanup_fix_parts(parent, &prefix);
-            return Err(ExecError::Failed(format!("修复输出目标已存在：{}，未覆盖。", target.display())));
-        }
-        planned.push((part.clone(), target));
-    }
-    inner.progress_task(id, 0.9, "校验并发布修复文件");
-    let mut outputs = Vec::new();
-    for (part, target) in planned {
-        match verify_output(&part).and_then(|_| replace_file(&part, &target).map_err(|e| format!("发布修复文件失败：{e}")).map(|_| target)) {
-            Ok(path) => outputs.push(output_text(&path)),
-            Err(err) => {
-                cleanup_fix_parts(parent, &prefix);
-                return Err(ExecError::Failed(err));
-            }
-        }
-    }
-    Ok((outputs, "已完成".into()))
-}
-
-fn cleanup_fix_parts(parent: &Path, prefix: &str) {
-    if let Ok(entries) = fs::read_dir(parent) {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().to_string();
-            if name.starts_with(&format!("{prefix}.fix_p")) {
-                let _ = fs::remove_file(entry.path());
-            }
-        }
-    }
 }
 
 fn run_hot_progress(inner: &Arc<Inner>, id: &str, spec: &HotProgressSpec, cancel: &CancelToken) -> Result<(Vec<String>, String), ExecError> {
@@ -1399,7 +1300,7 @@ mod tests {
             input: "in.mp4".into(), output: "out.ogg".into(), format: AudioFormat::Mp3, bitrate_kbps: Some(192), overwrite: false,
         });
         assert!(validate_spec(&spec).is_err());
-        let spec = TaskSpec::Repair(RepairSpec { input: "a.mp4".into(), output: "b.flv".into(), prefer_bililive: false, overwrite: false });
+        let spec = TaskSpec::Repair(RepairSpec { input: "a.mp4".into(), output: "b.flv".into(), overwrite: false });
         // Spec validation allows the file name here; the worker checks the .flv input extension.
         assert!(validate_spec(&spec).is_ok());
         let _ = stamp();

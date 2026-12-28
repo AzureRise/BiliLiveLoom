@@ -12,7 +12,6 @@ use crate::media::MediaInfo;
 use crate::models::*;
 use crate::notifications;
 use crate::process::CancelToken;
-use crate::recorder::{self, RecorderClient};
 use crate::recording;
 use crate::tasks::{run_task, validate_io_targets, TaskRunResult};
 use crate::tools::{self, ResolvedTools};
@@ -30,9 +29,10 @@ use std::time::{Duration, Instant};
 
 type Notifier = Arc<dyn Fn() + Send + Sync>;
 
-/// Grace period after a BililiveRecorder SessionEnded while waiting for late
-/// FileClosed events. BiliLiveRecorder documents that event order is not
-/// guaranteed; a missing close settles through this timer or recovery.
+/// Grace period after an external BililiveRecorder WebHook SessionEnded while
+/// waiting for late FileClosed events. BililiveRecorder documents that event
+/// order is not guaranteed; a missing close settles through this timer or
+/// recovery.
 const BILILIVE_END_GRACE: Duration = Duration::from_secs(120);
 const RECORDING_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(15);
 
@@ -42,7 +42,6 @@ pub(crate) struct TasksState {
 }
 
 struct RecorderRuntime {
-    child: Option<Child>,
     cached: RecorderCached,
 }
 
@@ -121,7 +120,6 @@ impl Drop for AutomationClaim<'_> {
 impl Default for RecorderRuntime {
     fn default() -> Self {
         Self {
-            child: None,
             cached: RecorderCached::default(),
         }
     }
@@ -166,10 +164,6 @@ pub(crate) struct Inner {
     /// the unreadable file. The supervisor writes through this handle as the
     /// engine is migrated onto the new entity model.
     recording_store: Mutex<Option<recording::RecordingStore>>,
-    /// App-side mirror of rooms managed by the 录播姬 v2 engine. Re-applied
-    /// after every engine start so room state survives even if v2's own
-    /// config.json cannot be replaced (e.g. restricted filesystem).
-    v2_rooms: Mutex<Vec<FfmpegManagedRoom>>,
     ffmpeg_active: Mutex<HashMap<u32, FfmpegActive>>,
     ffmpeg_manual_stop: Mutex<HashMap<u32, ()>>,
     ffmpeg_retry_at: Mutex<HashMap<u32, chrono::DateTime<chrono::Utc>>>,
@@ -302,7 +296,6 @@ fn managed_engine_label(engine: RecorderEngine) -> &'static str {
         RecorderEngine::Ffmpeg => "FFmpeg",
         RecorderEngine::Mesio => "mesio",
         RecorderEngine::BililiveFlv => "录播姬 FLV",
-        _ => "录播姬",
     }
 }
 
@@ -431,7 +424,10 @@ fn automation_path(data_dir: &Path) -> PathBuf { data_dir.join("automation.json"
 fn inbox_path(data_dir: &Path) -> PathBuf { data_dir.join("inbox.json") }
 fn subscriptions_path(data_dir: &Path) -> PathBuf { data_dir.join("subscriptions.json") }
 fn ffmpeg_rooms_path(data_dir: &Path) -> PathBuf { data_dir.join("ffmpeg-rooms.json") }
-fn v2_rooms_path(data_dir: &Path) -> PathBuf { data_dir.join("v2-rooms.json") }
+/// Legacy room mirror written by the removed built-in BililiveRecorder v2
+/// engine. Read at startup only to migrate its rooms into the managed room
+/// pool; the file itself is left untouched for downgrade safety.
+fn legacy_v2_rooms_path(data_dir: &Path) -> PathBuf { data_dir.join("v2-rooms.json") }
 
 /// Resolve the application data directory.
 ///
@@ -484,7 +480,6 @@ pub fn default_data_dir() -> PathBuf {
 pub(crate) struct EffectiveRecorderTiming {
     pub interval_secs: u64,
     pub max_concurrent: u32,
-    pub wait_ms: u64,
 }
 
 pub(crate) fn resolve_recorder_timing(settings: &Settings) -> EffectiveRecorderTiming {
@@ -499,11 +494,6 @@ pub(crate) fn resolve_recorder_timing(settings: &Settings) -> EffectiveRecorderT
         } else {
             settings.recorder_max_concurrent
         },
-        wait_ms: if settings.bili_recorder_wait_ms >= 1 {
-            settings.bili_recorder_wait_ms
-        } else {
-            settings.recorder_wait_ms
-        },
     }
 }
 
@@ -517,13 +507,8 @@ pub fn validate_settings(settings: &Settings) -> Result<(), String> {
     if !(1..=16).contains(&settings.max_concurrent) {
         return Err("并发任务数需在 1–16 之间".into());
     }
-    if !(1024..=65535).contains(&settings.recorder_api_port)
-        || !(1024..=65535).contains(&settings.webhook_port)
-    {
-        return Err("本地端口需在 1024–65535 之间".into());
-    }
-    if settings.recorder_api_port == settings.webhook_port {
-        return Err("录播姬接口端口与 WebHook 端口不能相同".into());
+    if !(1024..=65535).contains(&settings.webhook_port) {
+        return Err("本地 WebHook 端口需在 1024–65535 之间".into());
     }
     if !(5..=3600).contains(&settings.monitor_interval_secs) {
         return Err("直播间监控间隔需在 5–3600 秒之间".into());
@@ -557,9 +542,6 @@ pub fn validate_settings(settings: &Settings) -> Result<(), String> {
     }
     if !(16..=1_048_576).contains(&settings.recorder_segment_size_mb) {
         return Err("录制分段的大小阈值需在 16–1048576 MiB 之间".into());
-    }
-    if !matches!(settings.recorder_record_mode.as_str(), "standard" | "raw") {
-        return Err("录播姬 v2 记录模式只支持 standard 或 raw".into());
     }
     let start = settings.recorder_handle_time_start.trim();
     let end = settings.recorder_handle_time_end.trim();
@@ -733,8 +715,36 @@ impl Backend {
         automation.runs.truncate(500);
         let inbox: InboxStore = read_json_or_default(&inbox_path(&data_dir));
         let subscriptions: SubscriptionStore = read_json_or_default(&subscriptions_path(&data_dir));
-        let ffmpeg_rooms: Vec<FfmpegManagedRoom> = read_json_or_default(&ffmpeg_rooms_path(&data_dir));
-        let v2_rooms: Vec<FfmpegManagedRoom> = read_json_or_default(&v2_rooms_path(&data_dir));
+        let mut ffmpeg_rooms: Vec<FfmpegManagedRoom> = read_json_or_default(&ffmpeg_rooms_path(&data_dir));
+        // Upgrade path: the removed built-in BililiveRecorder v2 engine kept its
+        // rooms in v2-rooms.json. Carry those rows into the shared managed room
+        // pool exactly once so rooms survive the engine removal. The legacy file
+        // is read-only here and never deleted; a marker stops a later restart
+        // from resurrecting rooms the user removed after the upgrade.
+        let legacy_v2_rooms_file = legacy_v2_rooms_path(&data_dir);
+        let v2_rooms_migrated_marker = data_dir.join("v2-rooms.migrated");
+        if legacy_v2_rooms_file.is_file() && !v2_rooms_migrated_marker.exists() {
+            let legacy_v2_rooms = fs::read_to_string(&legacy_v2_rooms_file)
+                .ok()
+                .and_then(|text| serde_json::from_str::<Vec<FfmpegManagedRoom>>(&text).ok());
+            if let Some(legacy_v2_rooms) = legacy_v2_rooms {
+                let mut migrated = false;
+                for legacy in legacy_v2_rooms {
+                    if !ffmpeg_rooms.iter().any(|room| room.room_id == legacy.room_id) {
+                        ffmpeg_rooms.push(legacy);
+                        migrated = true;
+                    }
+                }
+                let persisted = if migrated {
+                    write_json(&ffmpeg_rooms_path(&data_dir), &ffmpeg_rooms).is_ok()
+                } else {
+                    true
+                };
+                if persisted {
+                    let _ = fs::write(&v2_rooms_migrated_marker, b"1");
+                }
+            }
+        }
         let tools_status = tools::probe(&settings);
         let mut accounts: AccountStore = read_json_or_default(&accounts_path(&data_dir));
         let has_legacy_refs = tasks.iter().any(|task| {
@@ -836,7 +846,6 @@ impl Backend {
             recorder_op_lock: Mutex::new(()),
             ffmpeg_rooms: Mutex::new(ffmpeg_rooms),
             recording_store: Mutex::new(recording_store),
-            v2_rooms: Mutex::new(v2_rooms),
             ffmpeg_active: Mutex::new(HashMap::new()),
             ffmpeg_manual_stop: Mutex::new(HashMap::new()),
             ffmpeg_retry_at: Mutex::new(HashMap::new()),
@@ -871,8 +880,7 @@ impl Backend {
         if let Some(note) = recording_recovery_note {
             backend.inner.push_notification("录制历史已恢复", &note, "info");
         }
-        let active_engine = lock(&backend.inner.settings).recorder_engine;
-        backend.recording_adopt_engine_rooms(active_engine);
+        backend.recording_adopt_engine_rooms();
         spawn_recording_maintenance(Arc::downgrade(&backend.inner));
         let auto_webhook = lock(&backend.inner.settings).auto_start_webhook;
         if auto_webhook {
@@ -952,7 +960,6 @@ impl Backend {
             webhook: self.webhook_status(),
             stats,
             room_cache,
-            recorder_log: recorder::read_log_tail(&inner.data_dir.join("logs/recorder-engine.log"), 24),
             state_error,
         }
     }
@@ -1006,7 +1013,6 @@ impl Backend {
         let auto_engine = self.inner.auto_engine.load(Ordering::SeqCst);
         let engine_restart_needed = next.recorder_engine != previous.recorder_engine
             || next.records_dir.trim() != previous.records_dir.trim()
-            || next.recorder_api_port != previous.recorder_api_port
             || next.monitor_interval_secs != previous.monitor_interval_secs
             || next.bili_monitor_interval_secs != previous.bili_monitor_interval_secs
             || next.bili_recorder_max_concurrent != previous.bili_recorder_max_concurrent
@@ -1014,7 +1020,6 @@ impl Backend {
             || next.ffmpeg_path != previous.ffmpeg_path
             || next.mesio_path != previous.mesio_path
             || next.bililive_flv_path != previous.bililive_flv_path
-            || next.recorder_path != previous.recorder_path
             || next.recorder_quality != previous.recorder_quality
             || next.recorder_stream_format != previous.recorder_stream_format
             || next.recorder_stream_codec != previous.recorder_stream_codec
@@ -1025,32 +1030,16 @@ impl Backend {
             || next.recorder_quality_retry != previous.recorder_quality_retry
             || next.recorder_record_retry_immediately != previous.recorder_record_retry_immediately
             || next.recorder_danmaku != previous.recorder_danmaku
-            || next.recorder_danmaku_raw != previous.recorder_danmaku_raw
-            || next.recorder_danmaku_superchat != previous.recorder_danmaku_superchat
-            || next.recorder_danmaku_gift != previous.recorder_danmaku_gift
-            || next.recorder_danmaku_guard != previous.recorder_danmaku_guard
             || next.recorder_only_audio != previous.recorder_only_audio
             || next.recorder_custom_host != previous.recorder_custom_host
             || next.recorder_title_keywords != previous.recorder_title_keywords
             || next.recorder_handle_time_start != previous.recorder_handle_time_start
-            || next.recorder_handle_time_end != previous.recorder_handle_time_end
-            || next.recorder_record_mode != previous.recorder_record_mode
-            || next.recorder_flv_split_on_script_tag != previous.recorder_flv_split_on_script_tag
-            || next.recorder_flv_disable_split_annex_b != previous.recorder_flv_disable_split_annex_b
-            || next.recorder_flv_write_metadata != previous.recorder_flv_write_metadata
-            || (next.webhook_port != previous.webhook_port && next.recorder_engine == RecorderEngine::Bililive);
+            || next.recorder_handle_time_end != previous.recorder_handle_time_end;
         if auto_engine && engine_restart_needed {
             // Engine options are live-applied: stop the old engine with the old
             // settings, persist, then start the selected engine again below.
             let stop_danmaku = next.recorder_engine != previous.recorder_engine;
             self.stop_recorder_inner(true, stop_danmaku);
-        } else if lock(&self.inner.recorder).cached.running {
-            if next.recorder_api_port != previous.recorder_api_port {
-                return Err("录播姬正在运行，请先停止录播姬再修改接口端口".into());
-            }
-            if next.records_dir.trim() != previous.records_dir.trim() {
-                return Err("录播姬正在运行，请先停止录播姬再修改录制工作目录；否则引擎仍会写入旧目录，而事件会在新目录里找不到文件。".into());
-            }
         }
         for dir in [&next.output_dir, &next.records_dir, &next.downloads_dir] {
             ensure_dir(Path::new(dir)).map_err(|e| format!("无法创建目录 {dir}：{e}"))?;
@@ -1064,20 +1053,16 @@ impl Backend {
         let tools_changed = next.ffmpeg_path != previous.ffmpeg_path
             || next.ffprobe_path != previous.ffprobe_path
             || next.danmaku_factory_path != previous.danmaku_factory_path
-            || next.recorder_path != previous.recorder_path
-            || next.recorder_v2_path != previous.recorder_v2_path
             || next.mesio_path != previous.mesio_path
             || next.bililive_flv_path != previous.bililive_flv_path
             || next.biliup_path != previous.biliup_path;
         *lock(&self.inner.settings) = next.clone();
-        if next.recorder_engine != previous.recorder_engine
-            && previous.recorder_engine.is_managed_process()
-        {
+        if next.recorder_engine != previous.recorder_engine {
             self.request_stop_all_danmaku(recording::DanmakuStopReason::Disabled);
             lock(&self.inner.danmaku_manual_stop).clear();
         }
         if next.recorder_engine != previous.recorder_engine {
-            self.recording_adopt_engine_rooms(next.recorder_engine);
+            self.recording_adopt_engine_rooms();
         }
         if tools_changed {
             let status = tools::probe(&next);
@@ -1556,27 +1541,6 @@ impl Backend {
         lock(&self.inner.recorder).cached.clone()
     }
 
-    fn check_recorder_process(&self) -> bool {
-        let mut guard = lock(&self.inner.recorder);
-        let mut exited = None;
-        if let Some(child) = guard.child.as_mut() {
-            match child.try_wait() {
-                Ok(Some(status)) => exited = Some(status.to_string()),
-                Ok(None) => {}
-                Err(err) => exited = Some(err.to_string()),
-            }
-        }
-        if exited.is_some() {
-            guard.child = None;
-            guard.cached.running = false;
-            guard.cached.pid = None;
-            guard.cached.rooms.clear();
-            guard.cached.error = Some(format!("录播姬进程已退出：{}", exited.unwrap_or_default()));
-            return false;
-        }
-        guard.cached.running
-    }
-
     fn recorder_engine(&self) -> RecorderEngine {
         lock(&self.inner.settings).recorder_engine
     }
@@ -1600,12 +1564,7 @@ impl Backend {
         if other_running {
             self.stop_recorder();
         }
-        let result = match engine {
-            RecorderEngine::Bililive => self.start_bililive_recorder(),
-            RecorderEngine::Ffmpeg => self.start_ffmpeg_recorder(),
-            RecorderEngine::Mesio => self.start_ffmpeg_recorder(),
-            RecorderEngine::BililiveFlv => self.start_ffmpeg_recorder(),
-        };
+        let result = self.start_ffmpeg_recorder();
         if let Err(err) = &result {
             let mut rec = lock(&self.inner.recorder);
             rec.cached.running = false;
@@ -1618,146 +1577,12 @@ impl Backend {
         result
     }
 
-    fn start_bililive_recorder(&self) -> Result<RecorderCached, String> {
-        let _op = lock(&self.inner.recorder_op_lock);
-        if self.check_recorder_process() {
-            return Ok(self.recorder_cached());
-        }
-        let settings = lock(&self.inner.settings).clone();
-        lock(&self.inner.recorder).cached.engine = RecorderEngine::Bililive;
-        let tools = tools::resolve(&settings);
-        let binary = match tools.recorder() {
-            Ok(p) => p.to_path_buf(),
-            Err(err) => {
-                let mut rec = lock(&self.inner.recorder);
-                rec.cached.running = false;
-                rec.cached.error = Some(err.clone());
-                drop(rec);
-                self.inner.bump();
-                return Err(err);
-            }
-        };
-        // Recorder events are part of the recording workflow; ensure our receiver
-        // is actually listening before starting the engine (the old project had
-        // a gap here when its receiver was not auto-started).
-        let hook = match self.start_webhook() {
-            Ok(status) => status,
-            Err(err) => {
-                let msg = format!("无法启动 WebHook 接收器，录制未启动：{err}");
-                lock(&self.inner.recorder).cached.error = Some(msg.clone());
-                self.inner.bump();
-                return Err(msg);
-            }
-        };
-        let workspace = PathBuf::from(&settings.records_dir);
-        fs::create_dir_all(&workspace).map_err(|e| format!("无法创建录制工作目录：{e}"))?;
-        let log_path = self.inner.data_dir.join("logs/recorder-engine.log");
-        let mut child = match recorder::spawn_recorder(&binary, &workspace, settings.recorder_api_port, &log_path) {
-            Ok(c) => c,
-            Err(err) => {
-                lock(&self.inner.recorder).cached.error = Some(err.clone());
-                self.inner.bump();
-                return Err(err);
-            }
-        };
-        let pid = child.id();
-        let client = RecorderClient::new(settings.recorder_api_port);
-        let mut ready = false;
-        let ready_started = Instant::now();
-        while ready_started.elapsed() < Duration::from_secs(15) {
-            if self.inner.shutting_down.load(Ordering::SeqCst) {
-                // Do not leave a just-spawned v2 CLI behind when the user
-                // closes the window during engine startup.
-                recorder::stop_child_tree(&mut child);
-                return Err("应用正在退出，已取消启动录播姬 v2".into());
-            }
-            if client.ping() {
-                ready = true;
-                break;
-            }
-            thread::sleep(Duration::from_millis(120));
-        }
-        if !ready {
-            recorder::stop_child_tree(&mut child);
-            let tail = recorder::read_log_tail(&log_path, 4).join(" | ");
-            let msg = format!(
-                "录播姬 v2 未能在 127.0.0.1:{} 就绪。请确认使用 BililiveRecorder v2 CLI（BililiveRecorder.Cli.exe）、端口未被占用、工作区可写。日志：{}",
-                settings.recorder_api_port,
-                if tail.is_empty() { "（无日志）".into() } else { tail }
-            );
-            let mut rec = lock(&self.inner.recorder);
-            rec.cached.running = false;
-            rec.cached.pid = None;
-            rec.cached.error = Some(msg.clone());
-            drop(rec);
-            self.inner.bump();
-            return Err(msg);
-        }
-        if self.inner.shutting_down.load(Ordering::SeqCst) {
-            recorder::stop_child_tree(&mut child);
-            return Err("应用正在退出，已取消启动录播姬 v2".into());
-        }
-        let version = client.version().unwrap_or_else(|| "录播姬 v2".into());
-        if let Err(err) = client.apply_global_config(&settings) {
-            recorder::stop_child_tree(&mut child);
-            let msg = format!("录播姬 v2 已启动，但应用统一录制参数失败：{err}");
-            let mut rec = lock(&self.inner.recorder);
-            rec.cached.running = false;
-            rec.cached.pid = None;
-            rec.cached.error = Some(msg.clone());
-            drop(rec);
-            self.inner.bump();
-            return Err(msg);
-        }
-        let mut warning = None;
-        if let Err(err) = client.configure_webhook(&hook.address) {
-            warning = Some(format!("录播姬 v2 已启动，但自动配置 WebHook 失败：{err}。可在录播姬设置中手动填入 {}。", hook.address));
-        }
-        {
-            let existing = client.rooms().unwrap_or_default();
-            let mut mirrors = lock(&self.inner.v2_rooms).clone();
-            for r in &existing {
-                if !mirrors.iter().any(|m| m.room_id == r.room_id) {
-                    mirrors.push(FfmpegManagedRoom { room_id: r.room_id, auto_record: r.auto_record, name: r.name.clone(), title: r.title.clone() });
-                }
-            }
-            for m in &mut mirrors {
-                if let Some(r) = existing.iter().find(|r| r.room_id == m.room_id) {
-                    if !r.name.trim().is_empty() { m.name = r.name.clone(); }
-                    if !r.title.trim().is_empty() { m.title = r.title.clone(); }
-                }
-                if let Err(err) = client.add_or_update_room(m.room_id, m.auto_record) {
-                    warning = Some(format!("录播姬 v2 已启动，但恢复托管直播间 {} 失败：{err}", m.room_id));
-                    break;
-                }
-            }
-            let _ = write_json(&v2_rooms_path(&self.inner.data_dir), &mirrors);
-            *lock(&self.inner.v2_rooms) = mirrors;
-        }
-        self.recording_adopt_engine_rooms(RecorderEngine::Bililive);
-        let rooms = client.rooms().unwrap_or_default();
-        let cached = RecorderCached {
-            running: true,
-            engine: RecorderEngine::Bililive,
-            pid: Some(pid),
-            binary_path: binary.to_string_lossy().into_owned(),
-            version,
-            error: warning,
-            rooms,
-            last_sync: Some(now()),
-        };
-        {
-            let mut rec = lock(&self.inner.recorder);
-            rec.child = Some(child);
-            rec.cached = cached.clone();
-        }
-        self.inner.bump();
-        Ok(cached)
-    }
-
     fn ffmpeg_update_cached(&self) {
-        let engine = lock(&self.inner.recorder).cached.engine;
-        if !lock(&self.inner.recorder).cached.running || !engine.is_managed_process() {
+        let (running, engine) = {
+            let rec = lock(&self.inner.recorder);
+            (rec.cached.running, rec.cached.engine)
+        };
+        if !running {
             return;
         }
         let rooms = lock(&self.inner.ffmpeg_rooms).clone();
@@ -2080,7 +1905,7 @@ impl Backend {
                 }
             }
         }
-        if !settings.recorder_engine.is_managed_process() || !lock(&self.inner.recorder).cached.running {
+        if !lock(&self.inner.recorder).cached.running {
             return Ok(());
         }
         let managed = lock(&self.inner.ffmpeg_rooms).clone();
@@ -2129,7 +1954,7 @@ impl Backend {
             if metadata_changed { let _ = write_json(&ffmpeg_rooms_path(&self.inner.data_dir), &*rooms); }
         }
         if metadata_changed {
-            self.recording_adopt_engine_rooms(settings.recorder_engine);
+            self.recording_adopt_engine_rooms();
         }
         let transitions = live_start_transitions(&previous, &cache);
         if settings.notify_live_start && !transitions.is_empty() { self.notify_live_start(&transitions, &settings); }
@@ -2214,9 +2039,6 @@ impl Backend {
         lock(&self.inner.ffmpeg_manual_stop).remove(&room_id);
         let settings = lock(&self.inner.settings).clone();
         let engine = settings.recorder_engine;
-        if !engine.is_managed_process() {
-            return Err("当前录制引擎不是进程录制器".into());
-        }
         let is_mesio = engine == RecorderEngine::Mesio;
         let is_flv_only = engine.is_flv_only();
         let engine_label = managed_engine_label(engine);
@@ -2332,7 +2154,8 @@ impl Backend {
         ) {
             Ok(ids) => ids,
             Err(err) => {
-                recorder::stop_child_tree(&mut child);
+                crate::process::kill_tree(&mut child);
+                let _ = child.wait();
                 return Err(format!("无法创建录制领域会话，已停止录制进程：{err}"));
             }
         };
@@ -2384,9 +2207,6 @@ impl Backend {
     fn start_ffmpeg_recorder(&self) -> Result<RecorderCached, String> {
         let _op = lock(&self.inner.recorder_op_lock);
         let engine = self.recorder_engine();
-        if !engine.is_managed_process() {
-            return Err("当前选择的录制引擎不是进程录制器".into());
-        }
         if lock(&self.inner.recorder).cached.running && lock(&self.inner.recorder).cached.engine == engine {
             return Ok(self.recorder_cached());
         }
@@ -2427,7 +2247,6 @@ impl Backend {
                 }
             }
         }
-        if let Some(mut child) = lock(&self.inner.recorder).child.take() { recorder::stop_child_tree(&mut child); }
         if settings.auto_start_webhook && lock(&self.inner.webhook).is_none() {
             if let Err(err) = self.start_webhook() { self.inner.note_error(format!("启动 WebHook 失败：{err}")); }
         }
@@ -2444,7 +2263,6 @@ impl Backend {
         };
         {
             let mut rec = lock(&self.inner.recorder);
-            rec.child = None;
             rec.cached = cached.clone();
         }
         self.ffmpeg_update_cached();
@@ -2499,9 +2317,6 @@ impl Backend {
         }
         let _op = lock(&self.inner.recorder_op_lock);
         let mut rec = lock(&self.inner.recorder);
-        if let Some(mut child) = rec.child.take() {
-            recorder::stop_child_tree(&mut child);
-        }
         rec.cached.running = false;
         rec.cached.pid = None;
         rec.cached.rooms.clear();
@@ -2518,81 +2333,16 @@ impl Backend {
             self.request_stop_all_danmaku(reason);
             lock(&self.inner.danmaku_manual_stop).clear();
         }
-        if engine == RecorderEngine::Bililive {
-            let reason = if self.inner.shutting_down.load(Ordering::SeqCst) {
-                recording::LiveEndReason::Interrupted
-            } else {
-                recording::LiveEndReason::UserStopped
-            };
-            if let Err(err) = self.recording_finish_open_sessions_now(reason) {
-                self.inner.note_error(err);
-            }
-        }
         self.inner.bump();
         cached
     }
 
     pub fn refresh_recorder(&self) -> Result<RecorderCached, String> {
-        if self.recorder_engine().is_managed_process() {
-            return self.refresh_ffmpeg_recorder();
-        }
-        if !self.check_recorder_process() {
-            let cached = self.recorder_cached();
-            if cached.error.is_some() {
-                self.inner.bump();
-            }
-            return Ok(cached);
-        }
-        let port = lock(&self.inner.settings).recorder_api_port;
-        let client = RecorderClient::new(port);
-        let result = client.rooms();
-        let mut rec = lock(&self.inner.recorder);
-        match result {
-            Ok(mut rooms) => {
-                // v2's own room metadata may still be empty while its network
-                // refresh is pending/failing; fall back to the app-side mirror
-                // populated from public Bilibili metadata.
-                let mirrors = lock(&self.inner.v2_rooms).clone();
-                for room in &mut rooms {
-                    if let Some(m) = mirrors.iter().find(|m| m.room_id == room.room_id) {
-                        if room.name.trim().is_empty() { room.name = m.name.clone(); }
-                        if room.title.trim().is_empty() { room.title = m.title.clone(); }
-                    }
-                }
-                rec.cached.rooms = rooms;
-                rec.cached.last_sync = Some(now());
-                // Keep a WebHook configuration warning if one was recorded at start.
-                if rec.cached.error.as_deref().is_some_and(|e| e.starts_with("录播姬接口")) {
-                    rec.cached.error = None;
-                }
-                let cached = rec.cached.clone();
-                drop(rec);
-                self.inner.bump();
-                Ok(cached)
-            }
-            Err(err) => {
-                rec.cached.error = Some(err.clone());
-                drop(rec);
-                self.inner.bump();
-                Err(err)
-            }
-        }
+        self.refresh_ffmpeg_recorder()
     }
 
-    fn ensure_recorder_client(&self) -> Result<RecorderClient, String> {
-        if !self.check_recorder_process() {
-            let cached = self.recorder_cached();
-            return Err(cached
-                .error
-                .filter(|e| !e.trim().is_empty())
-                .unwrap_or_else(|| "录播姬引擎尚未就绪；应用会自动启动，请查看错误提示或检查引擎路径".into()));
-        }
-        let port = lock(&self.inner.settings).recorder_api_port;
-        Ok(RecorderClient::new(port))
-    }
-
-    /// Mirror a room mutation into the new domain store. The legacy engine
-    /// remains the scheduler for now; this keeps the pool, overrides and
+    /// Mirror a room mutation into the new domain store. The managed-process
+    /// supervisor is the scheduler; this keeps the pool, overrides and
     /// identity coherent while the supervisor is migrated incrementally.
     fn recording_upsert_room(
         &self,
@@ -2657,14 +2407,10 @@ impl Backend {
         }
     }
 
-    /// When the globally selected engine changes, the new engine's existing
-    /// legacy rooms become active for the first time. Adopt those rows now;
-    /// inactive-engine rooms are never imported at startup.
-    fn recording_adopt_engine_rooms(&self, engine: RecorderEngine) {
-        let rooms = match engine {
-            RecorderEngine::Ffmpeg | RecorderEngine::Mesio | RecorderEngine::BililiveFlv => lock(&self.inner.ffmpeg_rooms).clone(),
-            RecorderEngine::Bililive => lock(&self.inner.v2_rooms).clone(),
-        };
+    /// Adopt the managed room pool into the recording-domain store. All
+    /// selectable engines share this per-room pool.
+    fn recording_adopt_engine_rooms(&self) {
+        let rooms = lock(&self.inner.ffmpeg_rooms).clone();
         for room in rooms {
             self.recording_upsert_room(
                 room.room_id,
@@ -2956,9 +2702,10 @@ impl Backend {
         }
     }
 
-    /// Persist expiry of BililiveRecorder sessions stuck in `Ending` after the
-    /// grace period for late FileClosed events.
-    fn recording_expire_bililive_sessions(&self) -> Result<usize, String> {
+    /// Persist expiry of external BililiveRecorder WebHook sessions stuck in
+    /// `Ending` after the grace period for late FileClosed events. This runs
+    /// regardless of which local recording engine is selected.
+    fn recording_expire_external_sessions(&self) -> Result<usize, String> {
         let stamp = now();
         let count = {
             let mut guard = lock(&self.inner.recording_store);
@@ -2974,32 +2721,13 @@ impl Backend {
                 candidate.prune_finished_sessions(recording::store::FINISHED_SESSION_HISTORY_LIMIT);
                 candidate
                     .save(&self.inner.data_dir)
-                    .map_err(|err| format!("保存收尾后的弹幕/录播姬会话失败：{err}"))?;
+                    .map_err(|err| format!("保存收尾后的外部录播姬会话失败：{err}"))?;
                 *store = candidate;
             }
             count
         };
         if count > 0 {
             self.inner.bump();
-        }
-        Ok(count)
-    }
-
-    /// Finalize all domain sessions when an engine stops or switches. FFmpeg
-    /// attempts are already closed by their supervisor; this primarily closes
-    /// self-scheduling BililiveRecorder sessions that will send no further
-    /// events once the daemon is gone.
-    fn recording_finish_open_sessions_now(&self, reason: recording::LiveEndReason) -> Result<usize, String> {
-        let mut guard = lock(&self.inner.recording_store);
-        let Some(store) = guard.as_mut() else { return Ok(0) };
-        let mut candidate = store.clone();
-        let count = recording::bililive::finish_open_sessions_now(&mut candidate, now(), reason)?;
-        if count > 0 {
-            candidate.prune_finished_sessions(recording::store::FINISHED_SESSION_HISTORY_LIMIT);
-            candidate
-                .save(&self.inner.data_dir)
-                .map_err(|err| format!("保存引擎停止前的会话收尾失败：{err}"))?;
-            *store = candidate;
         }
         Ok(count)
     }
@@ -3022,11 +2750,11 @@ impl Backend {
         }
     }
 
-    /// Public manual start. The selected engine must be FFmpeg; v2 owns its
-    /// own danmaku capture and must not be doubled by the independent engine.
+    /// Public manual start. The selected engine must be FFmpeg; mesio and the
+    /// FLV CLI do not support the independent danmaku capture.
     pub fn start_danmaku_capture(&self, room_id: u32) -> Result<String, String> {
         if self.recorder_engine() != RecorderEngine::Ffmpeg {
-            return Err("独立弹幕引擎当前用于 FFmpeg 录制房间；录播姬请在引擎设置中启用其自带弹幕".into());
+            return Err("独立弹幕引擎仅用于 FFmpeg 录制房间；请先切换到 FFmpeg 引擎".into());
         }
         self.reap_danmaku();
         if let Err(err) = self.recording_reconcile_orphaned_danmaku() {
@@ -3631,9 +3359,7 @@ impl Backend {
             removed
         };
         if !removed { return Err(format!("{} 录制引擎中没有直播间 {room_id}", self.process_engine_name())); }
-        if !lock(&self.inner.v2_rooms).iter().any(|room| room.room_id == room_id) {
-            self.recording_remove_room(room_id);
-        }
+        self.recording_remove_room(room_id);
         let _ = self.request_stop_danmaku(room_id, recording::DanmakuStopReason::Disabled);
         lock(&self.inner.danmaku_manual_stop).remove(&room_id);
         let _ = self.ffmpeg_stop_active(Some(room_id));
@@ -3660,139 +3386,57 @@ impl Backend {
     }
 
     pub fn add_room(&self, reference: &str, auto_record: bool) -> Result<RecorderRoom, String> {
-        if self.recorder_engine().is_managed_process() { return self.ffmpeg_add_room(reference, auto_record); }
-        let room_id = parse_room_reference(reference)?;
-        let client = self.ensure_recorder_client()?;
-        client.add_or_update_room(room_id, auto_record)?;
-        let (room_name, room_title) = {
-            let info = fetch_room_info(room_id).ok();
-            let mut rooms = lock(&self.inner.v2_rooms);
-            let name = info.as_ref().map(|i| i.uname.clone()).unwrap_or_default();
-            let title = info.as_ref().map(|i| i.title.clone()).unwrap_or_default();
-            if let Some(room) = rooms.iter_mut().find(|r| r.room_id == room_id) {
-                room.auto_record = auto_record;
-                if !name.trim().is_empty() { room.name = name.clone(); }
-                if !title.trim().is_empty() { room.title = title.clone(); }
-            } else {
-                rooms.push(FfmpegManagedRoom { room_id, auto_record, name: name.clone(), title: title.clone() });
-            }
-            let _ = write_json(&v2_rooms_path(&self.inner.data_dir), &*rooms);
-            (name, title)
-        };
-        self.recording_upsert_room(
-            room_id,
-            auto_record,
-            (!room_name.is_empty()).then_some(room_name.as_str()),
-            (!room_title.is_empty()).then_some(room_title.as_str()),
-        );
-        let _ = self.refresh_recorder();
-        if let Ok(info) = fetch_room_info(room_id) {
-            lock(&self.inner.room_cache).insert(info.room_id, info.clone());
-            if let Some(room) = lock(&self.inner.room_cache).get(&info.room_id) {
-                let _ = room;
-            }
-        }
-        self.inner.bump();
-        lock(&self.inner.recorder)
-            .cached
-            .rooms
-            .iter()
-            .find(|r| r.room_id == room_id)
-            .cloned()
-            .ok_or_else(|| format!("录播姬未返回直播间 {room_id}"))
+        self.ffmpeg_add_room(reference, auto_record)
     }
 
     pub fn remove_room(&self, room_id: u32) -> Result<(), String> {
-        if self.recorder_engine().is_managed_process() { return self.ffmpeg_remove_room(room_id); }
-        let client = self.ensure_recorder_client()?;
-        client.remove_room(room_id)?;
-        {
-            let mut rooms = lock(&self.inner.v2_rooms);
-            rooms.retain(|r| r.room_id != room_id);
-            let _ = write_json(&v2_rooms_path(&self.inner.data_dir), &*rooms);
-        }
-        if !lock(&self.inner.ffmpeg_rooms).iter().any(|room| room.room_id == room_id) {
-            self.recording_remove_room(room_id);
-        }
-        lock(&self.inner.room_cache).remove(&room_id);
-        let _ = self.refresh_recorder();
-        Ok(())
+        self.ffmpeg_remove_room(room_id)
     }
 
     pub fn set_room_auto_record(&self, room_id: u32, auto_record: bool) -> Result<(), String> {
-        if self.recorder_engine().is_managed_process() { return self.ffmpeg_set_room_auto(room_id, auto_record); }
-        let client = self.ensure_recorder_client()?;
-        client.set_auto_record(room_id, auto_record)?;
-        {
-            let mut rooms = lock(&self.inner.v2_rooms);
-            if let Some(room) = rooms.iter_mut().find(|r| r.room_id == room_id) {
-                room.auto_record = auto_record;
-                let _ = write_json(&v2_rooms_path(&self.inner.data_dir), &*rooms);
-            }
-        }
-        self.recording_upsert_room(room_id, auto_record, None, None);
-        let _ = self.refresh_recorder();
-        Ok(())
+        self.ffmpeg_set_room_auto(room_id, auto_record)
     }
 
     pub fn refresh_room(&self, room_id: u32) -> Result<(), String> {
-        if self.recorder_engine().is_managed_process() {
-            let info = match fetch_room_info(room_id) {
-                Ok(info) => {
-                    lock(&self.inner.room_cache).insert(room_id, info.clone());
-                    info
-                }
-                Err(err) => return Err(err),
-            };
-            let auto = lock(&self.inner.ffmpeg_rooms)
-                .iter()
-                .find(|room| room.room_id == room_id)
-                .map(|room| room.auto_record);
-            if let Some(auto) = auto {
-                self.recording_upsert_room(
-                    room_id,
-                    auto,
-                    (!info.uname.trim().is_empty()).then_some(info.uname.as_str()),
-                    (!info.title.trim().is_empty()).then_some(info.title.as_str()),
-                );
+        let info = match fetch_room_info(room_id) {
+            Ok(info) => {
+                lock(&self.inner.room_cache).insert(room_id, info.clone());
+                info
             }
-            self.ffmpeg_update_cached();
-            self.inner.bump();
-            return Ok(());
+            Err(err) => return Err(err),
+        };
+        let auto = lock(&self.inner.ffmpeg_rooms)
+            .iter()
+            .find(|room| room.room_id == room_id)
+            .map(|room| room.auto_record);
+        if let Some(auto) = auto {
+            self.recording_upsert_room(
+                room_id,
+                auto,
+                (!info.uname.trim().is_empty()).then_some(info.uname.as_str()),
+                (!info.title.trim().is_empty()).then_some(info.title.as_str()),
+            );
         }
-        let client = self.ensure_recorder_client()?;
-        client.refresh_room(room_id)?;
-        let _ = self.refresh_recorder();
+        self.ffmpeg_update_cached();
+        self.inner.bump();
         Ok(())
     }
 
     pub fn start_room_recording(&self, room_id: u32) -> Result<(), String> {
-        if self.recorder_engine().is_managed_process() {
-            if !lock(&self.inner.ffmpeg_rooms).iter().any(|r| r.room_id == room_id) {
-                return Err(format!("{} 录制引擎中没有直播间 {room_id}", self.process_engine_name()));
-            }
-            return self.ffmpeg_start_recording(room_id, recording::AttemptTrigger::Manual);
+        if !lock(&self.inner.ffmpeg_rooms).iter().any(|r| r.room_id == room_id) {
+            return Err(format!("{} 录制引擎中没有直播间 {room_id}", self.process_engine_name()));
         }
-        let client = self.ensure_recorder_client()?;
-        client.start_recording(room_id)?;
-        let _ = self.refresh_recorder();
-        Ok(())
+        self.ffmpeg_start_recording(room_id, recording::AttemptTrigger::Manual)
     }
 
     pub fn stop_room_recording(&self, room_id: u32) -> Result<(), String> {
-        if self.recorder_engine().is_managed_process() {
-            if self.ffmpeg_stop_active(Some(room_id)) == 0 { return Err(format!("直播间 {room_id} 当前没有在录制")); }
-            // Do not immediately auto-restart while the same stream is still
-            // live; clearing happens when it goes offline or the user starts
-            // recording / re-enables auto-record.
-            lock(&self.inner.ffmpeg_manual_stop).insert(room_id, ());
-            self.ffmpeg_update_cached();
-            self.inner.bump();
-            return Ok(());
-        }
-        let client = self.ensure_recorder_client()?;
-        client.stop_recording(room_id)?;
-        let _ = self.refresh_recorder();
+        if self.ffmpeg_stop_active(Some(room_id)) == 0 { return Err(format!("直播间 {room_id} 当前没有在录制")); }
+        // Do not immediately auto-restart while the same stream is still
+        // live; clearing happens when it goes offline or the user starts
+        // recording / re-enables auto-record.
+        lock(&self.inner.ffmpeg_manual_stop).insert(room_id, ());
+        self.ffmpeg_update_cached();
+        self.inner.bump();
         Ok(())
     }
 
@@ -3800,50 +3444,10 @@ impl Backend {
     /// monitored room. Designed for a background worker, not the render thread.
     pub fn sync_live(&self) -> Result<String, String> {
         let _sync_guard = lock(&self.inner.live_sync_lock);
-        if self.recorder_engine() == RecorderEngine::Bililive {
-            if let Err(err) = self.recording_expire_bililive_sessions() {
-                self.inner.note_error(err);
-            }
-        }
-        if self.recorder_engine().is_managed_process() {
-            self.ffmpeg_tick()?;
-            let cached = self.recorder_cached();
-            if !cached.running { return Ok("FFmpeg 录制引擎尚未就绪".into()); }
-            return if let Some(err) = cached.error { Err(err) } else { Ok(format!("已检查 {} 个直播间", cached.rooms.len())) };
-        }
-        let cached = self.refresh_recorder()?;
-        if !cached.running {
-            return Ok("录播姬未运行".into());
-        }
-        let mut failures = 0usize;
-        let mut last_error = String::new();
-        let previous = lock(&self.inner.room_cache).clone();
-        let mut cache = previous.clone();
-        for room in cached.rooms.iter().take(40) {
-            match fetch_room_info(room.room_id) {
-                Ok(info) => {
-                    cache.insert(room.room_id, info);
-                }
-                Err(err) => {
-                    failures += 1;
-                    last_error = err;
-                }
-            }
-        }
-        let transitions = live_start_transitions(&previous, &cache);
-        *lock(&self.inner.room_cache) = cache;
-        let settings = lock(&self.inner.settings).clone();
-        if settings.notify_live_start && !transitions.is_empty() {
-            self.notify_live_start(&transitions, &settings);
-        }
-        self.inner.bump();
-        if failures == 0 {
-            Ok(format!("已刷新 {} 个直播间", cached.rooms.len()))
-        } else {
-            Err(format!(
-                "已刷新录播姬房间；B 站资料有 {failures} 个失败：{last_error}"
-            ))
-        }
+        self.ffmpeg_tick()?;
+        let cached = self.recorder_cached();
+        if !cached.running { return Ok("FFmpeg 录制引擎尚未就绪".into()); }
+        return if let Some(err) = cached.error { Err(err) } else { Ok(format!("已检查 {} 个直播间", cached.rooms.len())) };
     }
 
     fn notify_live_start(&self, rooms: &[LiveRoomInfo], settings: &Settings) {
@@ -5441,20 +5045,16 @@ impl Inner {
         if lock(&self.live).events.iter().any(|existing| existing.id == event.id) {
             return Ok("重复事件，已幂等忽略".into());
         }
-        // The 录播姬 daemon is self-scheduling and only reports progress through
-        // its webhook endpoints. Route only events from the running, selected
-        // BililiveRecorder engine into the unified recording store. A stop or
-        // engine switch force-finalizes its open sessions before the flag
-        // drops, so late in-flight events cannot create new sessions that
-        // would block FFmpeg. FFmpeg attempts are recorded by the supervisor
-        // directly and must never be fed through this adapter.
+        // External BililiveRecorder is self-scheduling and reports progress
+        // through its WebHook endpoints. Always route those events into the
+        // unified recording store, regardless of which local recording engine
+        // is selected or whether it is running. FFmpeg attempts are recorded by
+        // the supervisor directly and must never be fed through this adapter.
         let source = crate::webhook::ingest_source(path).unwrap_or(EventSource::External);
-        let bililive_event = settings.recorder_engine == RecorderEngine::Bililive
-            && lock(&self.recorder).cached.running
-            && source == EventSource::BililiveRecorder;
+        let bililive_event = source == EventSource::BililiveRecorder;
         if bililive_event {
             let backend = Backend { inner: self.clone() };
-            if let Err(err) = backend.recording_expire_bililive_sessions() {
+            if let Err(err) = backend.recording_expire_external_sessions() {
                 self.note_error(err);
             }
             let (changed, domain_error) = {
@@ -5689,8 +5289,9 @@ impl Inner {
 }
 
 /// Lightweight timer independent of the desktop page/recorder poll cadence.
-/// It only settles BililiveRecorder sessions left in `Ending` after the grace
-/// period for missing FileClosed events, then exits promptly on shutdown.
+/// It only settles external BililiveRecorder WebHook sessions left in `Ending`
+/// after the grace period for missing FileClosed events, regardless of the
+/// selected local engine, then exits promptly on shutdown.
 fn spawn_recording_maintenance(weak: std::sync::Weak<Inner>) {
     spawn_recording_maintenance_with_interval(weak, RECORDING_MAINTENANCE_INTERVAL);
 }
@@ -5707,11 +5308,9 @@ fn spawn_recording_maintenance_with_interval(
             if inner.shutting_down.load(Ordering::SeqCst) {
                 return;
             }
-            let active = lock(&inner.settings).recorder_engine == RecorderEngine::Bililive
-                && lock(&inner.recorder).cached.running;
-            if active {
+            {
                 let backend = Backend { inner: inner.clone() };
-                if let Err(err) = backend.recording_expire_bililive_sessions() {
+                if let Err(err) = backend.recording_expire_external_sessions() {
                     inner.note_error(err);
                 }
             }
@@ -6508,38 +6107,27 @@ mod tests {
             )
             .expect("legacy recorder should continue without the additive store");
         assert!(attempt_id.is_empty() && media_id.is_empty());
-        // Mode switches adopt the newly active engine's pre-existing rooms.
-        lock(&b.inner.v2_rooms).push(FfmpegManagedRoom {
+        // FFmpeg, mesio and the 录播姬 FLV CLI share one per-room pool; adopting
+        // it keeps the recording-domain rooms in sync across engine switches.
+        lock(&b.inner.ffmpeg_rooms).push(FfmpegManagedRoom {
             room_id: 7777,
             auto_record: true,
-            name: "V2 room".into(),
+            name: "managed room".into(),
             title: "title".into(),
         });
         *lock(&b.inner.recording_store) = Some(recording::RecordingStore::default());
-        b.recording_adopt_engine_rooms(RecorderEngine::Bililive);
+        b.recording_adopt_engine_rooms();
         let snap = b.snapshot();
         assert!(snap.recording.rooms.iter().any(|room| room.room_id == 7777 && room.auto_record));
-        // mesio reuses the managed room pool, so switching to it adopts the
-        // same rows the FFmpeg supervisor uses.
         lock(&b.inner.ffmpeg_rooms).push(FfmpegManagedRoom {
             room_id: 8888,
             auto_record: false,
             name: "mesio room".into(),
             title: "title".into(),
         });
-        b.recording_adopt_engine_rooms(RecorderEngine::Mesio);
+        b.recording_adopt_engine_rooms();
         let snap = b.snapshot();
         assert!(snap.recording.rooms.iter().any(|room| room.room_id == 8888 && !room.auto_record));
-        // 录播姬 FLV CLI is also a managed per-room process engine.
-        lock(&b.inner.ffmpeg_rooms).push(FfmpegManagedRoom {
-            room_id: 9999,
-            auto_record: true,
-            name: "flv room".into(),
-            title: "title".into(),
-        });
-        b.recording_adopt_engine_rooms(RecorderEngine::BililiveFlv);
-        let snap = b.snapshot();
-        assert!(snap.recording.rooms.iter().any(|room| room.room_id == 9999 && room.auto_record));
         b.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -6766,16 +6354,11 @@ mod tests {
     }
 
     #[test]
-    fn bililive_webhook_events_populate_the_same_recording_domain_store() {
+    fn external_bililive_webhook_events_populate_the_domain_store_without_a_local_engine() {
         let (b, dir) = backend();
-        let mut settings = b.snapshot().settings;
-        settings.recorder_engine = RecorderEngine::Bililive;
-        b.save_settings(settings).unwrap();
-        {
-            let mut runtime = lock(&b.inner.recorder);
-            runtime.cached.running = true;
-            runtime.cached.engine = RecorderEngine::Bililive;
-        }
+        let before = b.snapshot();
+        assert_eq!(before.settings.recorder_engine, RecorderEngine::Ffmpeg);
+        assert!(!before.recorder.running, "external events must not require a local recording engine");
         let event = |id: &str, kind: &str, relative: Option<&str>| {
             let mut data = serde_json::Map::new();
             data.insert("SessionId".into(), json!("v2-domain-session"));
@@ -6823,28 +6406,21 @@ mod tests {
             .clone()
             .ingest_webhook(crate::webhook::LEGACY_WEBHOOK_PATH, legacy_event)
             .unwrap();
-        assert_eq!(b.snapshot().recording.sessions.len(), 2, "legacy recorder endpoints also feed the v2 adapter");
+        assert_eq!(b.snapshot().recording.sessions.len(), 2, "legacy recorder endpoints also feed the external webhook adapter");
         b.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn stopping_the_bililive_recorder_finalizes_its_open_domain_sessions() {
+    fn stopping_the_local_engine_does_not_finalize_external_webhook_sessions() {
         let (b, dir) = backend();
-        let mut settings = b.snapshot().settings;
-        settings.recorder_engine = RecorderEngine::Bililive;
-        b.save_settings(settings).unwrap();
-        {
-            let mut runtime = lock(&b.inner.recorder);
-            runtime.cached.running = true;
-            runtime.cached.engine = RecorderEngine::Bililive;
-        }
+        assert_eq!(b.snapshot().settings.recorder_engine, RecorderEngine::Ffmpeg);
         let payload = json!({
             "version": 3,
-            "id": "v2-stop-domain-start",
+            "id": "external-stop-domain-start",
             "type": "recording.started",
             "room": {"number": 5440, "name": "主播", "title": "标题"},
-            "data": {"SessionId": "v2-stop-domain-session"},
+            "data": {"SessionId": "external-stop-domain-session"},
         });
         b.inner
             .clone()
@@ -6856,9 +6432,8 @@ mod tests {
         b.stop_recorder();
         let after = b.snapshot();
         let session = after.recording.sessions.iter().find(|session| session.room_id == 5440).unwrap();
-        assert_eq!(session.state, recording::LiveSessionState::Ended);
-        assert_eq!(session.end_reason, Some(recording::LiveEndReason::UserStopped));
-        assert!(after.recording.attempts.iter().all(|attempt| attempt.state.is_terminal()));
+        assert_eq!(session.state, recording::LiveSessionState::Live);
+        assert_eq!(after.recording.attempts[0].state, recording::AttemptState::Running);
         let sessions_after_stop = after.recording.sessions.len();
         b.inner
             .clone()
@@ -6875,8 +6450,8 @@ mod tests {
             .unwrap();
         assert_eq!(
             b.snapshot().recording.sessions.len(),
-            sessions_after_stop,
-            "a stopped BililiveRecorder must not create new domain sessions from late webhook events"
+            sessions_after_stop + 1,
+            "stopping the local engine must not stop external BililiveRecorder event ingestion"
         );
         b.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
@@ -6885,14 +6460,7 @@ mod tests {
     #[test]
     fn maintenance_timer_settles_a_stale_ending_session_without_more_webhooks() {
         let (b, dir) = backend();
-        let mut settings = b.snapshot().settings;
-        settings.recorder_engine = RecorderEngine::Bililive;
-        b.save_settings(settings).unwrap();
-        {
-            let mut runtime = lock(&b.inner.recorder);
-            runtime.cached.running = true;
-            runtime.cached.engine = RecorderEngine::Bililive;
-        }
+        assert_eq!(b.snapshot().settings.recorder_engine, RecorderEngine::Ffmpeg);
         let payload = |id: &str, kind: &str, relative: Option<&str>| json!({
             "version": 3,
             "id": id,
@@ -7027,7 +6595,7 @@ mod tests {
     fn independent_danmaku_start_is_guarded_by_engine_room_and_live_state() {
         let (b, dir) = backend();
         let mut settings = b.snapshot().settings;
-        settings.recorder_engine = RecorderEngine::Bililive;
+        settings.recorder_engine = RecorderEngine::Mesio;
         b.save_settings(settings.clone()).unwrap();
         let err = b.start_danmaku_capture(5440).unwrap_err();
         assert!(err.contains("FFmpeg"), "{err}");
@@ -7582,6 +7150,79 @@ mod tests {
     }
 
     #[test]
+    fn legacy_bililive_engine_setting_maps_to_ffmpeg_and_removed_fields_are_ignored() {
+        let old: Settings = serde_json::from_str(
+            r#"{
+                "output_dir":"C:/out","records_dir":"C:/rec","downloads_dir":"C:/dl",
+                "recorder_engine":"bililive",
+                "recorder_path":"C:/old/BililiveRecorder.Cli.exe",
+                "recorder_v2_path":"C:/old/v2/BililiveRecorder.Cli.exe",
+                "recorder_api_port":23571,
+                "recorder_record_mode":"raw",
+                "recorder_flv_split_on_script_tag":false,
+                "recorder_flv_disable_split_annex_b":true,
+                "recorder_flv_write_metadata":false,
+                "recorder_danmaku_raw":true,
+                "recorder_danmaku_superchat":false,
+                "recorder_danmaku_gift":true,
+                "recorder_danmaku_guard":false
+            }"#,
+        )
+        .expect("old settings with removed v2 fields must still load");
+        assert_eq!(old.recorder_engine, RecorderEngine::Ffmpeg, "old 'bililive' engine must map to FFmpeg");
+        assert_eq!(old.recorder_engine.label(), "FFmpeg 内置录制器");
+        assert_eq!(Settings::default().recorder_engine, RecorderEngine::Ffmpeg);
+        assert_eq!(RecorderEngine::ALL.len(), 3);
+        // The legacy engine family still tags external BililiveRecorder
+        // attempts and historical domain records.
+        assert_eq!(crate::recording::EngineKind::from(RecorderEngine::Ffmpeg), crate::recording::EngineKind::Ffmpeg);
+    }
+
+    #[test]
+    fn legacy_bililive_v2_room_mirror_is_migrated_into_the_managed_pool() {
+        let dir = std::env::temp_dir().join(format!("blt-v2-room-migration-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut settings = Settings::for_dir(&dir);
+        settings.auto_start_webhook = false;
+        write_json(&settings_path(&dir), &settings).unwrap();
+        write_json(
+            &legacy_v2_rooms_path(&dir),
+            &vec![FfmpegManagedRoom {
+                room_id: 5440,
+                auto_record: true,
+                name: "旧版录播姬房间".into(),
+                title: "标题".into(),
+            }],
+        )
+        .unwrap();
+        let b = Backend::open(&dir).unwrap();
+        let snap = b.snapshot();
+        assert_eq!(snap.settings.recorder_engine, RecorderEngine::Ffmpeg);
+        assert!(
+            snap.recording.rooms.iter().any(|room| room.room_id == 5440 && room.auto_record),
+            "legacy v2 rooms must survive the engine removal"
+        );
+        let migrated: Vec<FfmpegManagedRoom> = read_json_or_default(&ffmpeg_rooms_path(&dir));
+        assert!(migrated.iter().any(|room| room.room_id == 5440 && room.auto_record));
+        assert!(legacy_v2_rooms_path(&dir).is_file(), "the legacy file must not be deleted on upgrade");
+        // Removing a migrated room must stick: the untouched legacy file must
+        // not be re-imported on the next launch.
+        b.remove_room(5440).unwrap();
+        b.shutdown();
+        drop(b);
+        let reopened = Backend::open(&dir).unwrap();
+        assert!(
+            reopened.snapshot().recording.rooms.iter().all(|room| room.room_id != 5440),
+            "a removed migrated room must not be resurrected from the legacy mirror"
+        );
+        let migrated: Vec<FfmpegManagedRoom> = read_json_or_default(&ffmpeg_rooms_path(&dir));
+        assert!(migrated.iter().all(|room| room.room_id != 5440));
+        assert!(legacy_v2_rooms_path(&dir).is_file(), "the legacy file must not be deleted on upgrade");
+        reopened.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn subscription_new_items_notification_lists_titles_and_is_capped() {
         let (b, dir) = backend();
         let mut settings = b.snapshot().settings;
@@ -7780,7 +7421,6 @@ mod tests {
         let repair = TaskSpec::Repair(RepairSpec {
             input: "a.flv".into(),
             output: "b.flv".into(),
-            prefer_bililive: false,
             overwrite: false,
         });
         let manual = TaskSnapshot::new(repair.clone(), false);
@@ -8232,7 +7872,6 @@ mod tests {
         let timing = resolve_recorder_timing(&restored);
         assert_eq!(timing.interval_secs, restored.monitor_interval_secs);
         assert_eq!(timing.max_concurrent, restored.recorder_max_concurrent);
-        assert_eq!(timing.wait_ms, restored.recorder_wait_ms);
 
         restored.bili_monitor_interval_secs = 7;
         restored.bili_recorder_max_concurrent = 2;
@@ -8243,7 +7882,9 @@ mod tests {
         assert_eq!(restored.bili_recorder_max_concurrent, 2);
         assert_eq!(restored.bili_recorder_wait_ms, 250);
         let timing = resolve_recorder_timing(&restored);
-        assert_eq!((timing.interval_secs, timing.max_concurrent, timing.wait_ms), (7, 2, 250));
+        assert_eq!((timing.interval_secs, timing.max_concurrent), (7, 2));
+        let effective = recording::EffectiveConfig::resolve(&restored, &recording::RoomOverrides::default()).unwrap();
+        assert_eq!(effective.wait_ms.value, 250);
 
         for (field, value) in [
             ("bili_monitor_interval_secs", json!(4)),

@@ -21,7 +21,9 @@ fn utc_now() -> DateTime<Utc> {
 #[serde(rename_all = "snake_case")]
 pub enum EngineKind {
     Ffmpeg,
-    /// BililiveRecorder CLI (the engine currently selected by default).
+    /// BililiveRecorder-sourced attempts: external BililiveRecorder WebHook
+    /// events and historical records from the removed built-in v2 engine. Also
+    /// the historical default for records that omit `engine`.
     #[default]
     Bililive,
     Mesio,
@@ -43,7 +45,6 @@ impl EngineKind {
 impl From<RecorderEngine> for EngineKind {
     fn from(value: RecorderEngine) -> Self {
         match value {
-            RecorderEngine::Bililive => Self::Bililive,
             RecorderEngine::BililiveFlv => Self::BililiveFlv,
             RecorderEngine::Ffmpeg => Self::Ffmpeg,
             RecorderEngine::Mesio => Self::Mesio,

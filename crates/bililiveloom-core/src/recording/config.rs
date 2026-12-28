@@ -91,8 +91,8 @@ impl std::error::Error for ConfigError {}
 /// Every field is optional and defaults to `None` ("inherit"). The fields map
 /// to the existing `Settings` fields named in their docs. A room may override
 /// the engine; the global `recorder_engine` is the default for rooms that do
-/// not override it. BililiveRecorder-only knobs (`recorder_record_mode`, FLV
-/// repair switches, ...) and danmaku options are also intentionally absent.
+/// not override it. Engine-specific knobs that are not part of the unified
+/// recording contract, and danmaku options, are also intentionally absent.
 ///
 /// Unknown fields are rejected instead of silently inheriting: a typo must not
 /// turn an intended override into "use the global value". Serialization skips

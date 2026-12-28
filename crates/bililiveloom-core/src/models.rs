@@ -82,7 +82,10 @@ impl MinimizeBehavior {
 #[serde(rename_all = "snake_case")]
 pub enum RecorderEngine {
     #[default]
-    Bililive,
+    /// Older settings wrote `"bililive"` for the removed built-in
+    /// BililiveRecorder v2 CLI engine. Map that value to the FFmpeg engine
+    /// instead of failing to load or keeping a dead engine selectable.
+    #[serde(alias = "bililive")]
     Ffmpeg,
     /// mesio CLI (rust-srec): recorded as FLV by the in-process supervisor.
     Mesio,
@@ -92,20 +95,13 @@ pub enum RecorderEngine {
 }
 
 impl RecorderEngine {
-    pub const ALL: [(RecorderEngine, &'static str); 4] = [
+    pub const ALL: [(RecorderEngine, &'static str); 3] = [
         (RecorderEngine::Ffmpeg, "FFmpeg 内置录制器"),
         (RecorderEngine::Mesio, "mesio CLI（FLV，需配置可执行文件）"),
         (RecorderEngine::BililiveFlv, "录播姬 FLV CLI（renmu123 fork，需配置可执行文件）"),
-        (RecorderEngine::Bililive, "录播姬 v2（BililiveRecorder CLI）"),
     ];
     pub fn label(self) -> &'static str {
-        Self::ALL.iter().find(|(v, _)| *v == self).map(|(_, l)| *l).unwrap_or("录播姬引擎")
-    }
-    /// Engines run by our per-room process supervisor. They share the managed
-    /// room pool, per-room configuration and independent danmaku support
-    /// (independent danmaku itself is currently FFmpeg-only).
-    pub fn is_managed_process(self) -> bool {
-        matches!(self, Self::Ffmpeg | Self::Mesio | Self::BililiveFlv)
+        Self::ALL.iter().find(|(v, _)| *v == self).map(|(_, l)| *l).unwrap_or("FFmpeg 内置录制器")
     }
     /// Engines whose only supported container is FLV.
     pub fn is_flv_only(self) -> bool {
@@ -235,7 +231,6 @@ pub fn default_recorder_name_rule() -> String {
 }
 fn default_recorder_max_concurrent() -> u32 { 3 }
 fn default_recorder_wait_ms() -> u64 { 500 }
-fn default_recorder_record_mode() -> String { "standard".into() }
 fn default_segment_minutes() -> u32 { 90 }
 fn default_segment_size_mb() -> u64 { 2048 }
 
@@ -253,14 +248,12 @@ pub struct Settings {
     pub minimize_behavior: MinimizeBehavior,
     /// Root for generated non-recording outputs.
     pub output_dir: String,
-    /// Recorder workspace; BililiveRecorder writes its recordings here.
+    /// Recorder workspace; the recording engines write their output here.
     pub records_dir: String,
     pub downloads_dir: String,
     pub ffmpeg_path: String,
     pub ffprobe_path: String,
     pub danmaku_factory_path: String,
-    /// BililiveRecorder v3 CLI (`brec`).
-    pub recorder_path: String,
     /// Live-recording engine. Selecting an engine auto-starts it; there is no
     /// separate global start switch.
     #[serde(default)]
@@ -290,7 +283,7 @@ pub struct Settings {
     /// {title}, {year}...). `/` separates subdirectories.
     #[serde(default = "default_recorder_name_rule")]
     pub recorder_name_rule: String,
-    /// Unified recording options shared by both engines where supported.
+    /// Unified recording options shared by the recording engines where supported.
     #[serde(default = "default_recorder_max_concurrent")]
     pub recorder_max_concurrent: u32,
     #[serde(default = "default_recorder_wait_ms")]
@@ -301,16 +294,9 @@ pub struct Settings {
     pub recorder_quality_retry: u32,
     #[serde(default = "default_true")]
     pub recorder_record_retry_immediately: bool,
+    /// Record chat danmaku XML alongside FFmpeg recordings.
     #[serde(default)]
     pub recorder_danmaku: bool,
-    #[serde(default)]
-    pub recorder_danmaku_raw: bool,
-    #[serde(default = "default_true")]
-    pub recorder_danmaku_superchat: bool,
-    #[serde(default)]
-    pub recorder_danmaku_gift: bool,
-    #[serde(default = "default_true")]
-    pub recorder_danmaku_guard: bool,
     #[serde(default)]
     pub recorder_only_audio: bool,
     #[serde(default)]
@@ -321,23 +307,12 @@ pub struct Settings {
     pub recorder_handle_time_start: String,
     #[serde(default)]
     pub recorder_handle_time_end: String,
-    /// 录播姬 v2 RecordMode: "standard" (FLV cleanup) or "raw".
-    #[serde(default = "default_recorder_record_mode")]
-    pub recorder_record_mode: String,
-    #[serde(default = "default_true")]
-    pub recorder_flv_split_on_script_tag: bool,
-    #[serde(default)]
-    pub recorder_flv_disable_split_annex_b: bool,
-    #[serde(default = "default_true")]
-    pub recorder_flv_write_metadata: bool,
     /// Send an inbox/channel notification when the recorder reports a started
     /// session or a closed output file.
     #[serde(default)]
     pub recorder_notify_start: bool,
     #[serde(default)]
     pub recorder_notify_end: bool,
-    /// Optional official BililiveRecorder v2 CLI, used for its FLV repair tool.
-    pub recorder_v2_path: String,
     /// mesio CLI (rust-srec) executable for the FLV recorder engine.
     #[serde(default)]
     pub mesio_path: String,
@@ -347,7 +322,6 @@ pub struct Settings {
     pub biliup_path: String,
     pub biliup_account: String,
     pub max_concurrent: usize,
-    pub recorder_api_port: u16,
     pub webhook_port: u16,
     pub auto_start_webhook: bool,
     /// Allow custom/blrec WebHook events to reference absolute files outside
@@ -474,9 +448,6 @@ impl Settings {
         if self.max_concurrent == 0 {
             self.max_concurrent = 2;
         }
-        if self.recorder_api_port < 1024 {
-            self.recorder_api_port = 23571;
-        }
         if self.webhook_port < 1024 {
             self.webhook_port = 23572;
         }
@@ -497,9 +468,6 @@ impl Settings {
         }
         if self.recorder_wait_ms == 0 {
             self.recorder_wait_ms = default_recorder_wait_ms();
-        }
-        if self.recorder_record_mode.trim().is_empty() {
-            self.recorder_record_mode = default_recorder_record_mode();
         }
         // `bili_*` overrides default to 0 (inherit global settings) via serde
         // `#[serde(default)]`; leave any configured value untouched.
@@ -543,8 +511,7 @@ impl Default for Settings {
             ffmpeg_path: String::new(),
             ffprobe_path: String::new(),
             danmaku_factory_path: String::new(),
-            recorder_path: String::new(),
-            recorder_engine: RecorderEngine::Bililive,
+            recorder_engine: RecorderEngine::Ffmpeg,
             recorder_quality: default_recorder_quality(),
             recorder_stream_format: RecorderStreamFormat::Auto,
             recorder_stream_codec: RecorderStreamCodec::Auto,
@@ -559,28 +526,18 @@ impl Default for Settings {
             recorder_quality_retry: 0,
             recorder_record_retry_immediately: true,
             recorder_danmaku: false,
-            recorder_danmaku_raw: false,
-            recorder_danmaku_superchat: true,
-            recorder_danmaku_gift: false,
-            recorder_danmaku_guard: true,
             recorder_only_audio: false,
             recorder_custom_host: String::new(),
             recorder_title_keywords: String::new(),
             recorder_handle_time_start: String::new(),
             recorder_handle_time_end: String::new(),
-            recorder_record_mode: default_recorder_record_mode(),
-            recorder_flv_split_on_script_tag: true,
-            recorder_flv_disable_split_annex_b: false,
-            recorder_flv_write_metadata: true,
             recorder_notify_start: false,
             recorder_notify_end: false,
-            recorder_v2_path: String::new(),
             mesio_path: String::new(),
             bililive_flv_path: String::new(),
             biliup_path: String::new(),
             biliup_account: String::new(),
             max_concurrent: 2,
-            recorder_api_port: 23571,
             webhook_port: 23572,
             auto_start_webhook: true,
             webhook_allow_external_files: false,
@@ -1507,8 +1464,6 @@ pub struct MergeSpec {
 pub struct RepairSpec {
     pub input: String,
     pub output: String,
-    #[serde(default)]
-    pub prefer_bililive: bool,
     #[serde(default)]
     pub overwrite: bool,
 }
@@ -3125,7 +3080,6 @@ pub struct AppSnapshot {
     pub webhook: WebhookStatus,
     pub stats: DashboardStats,
     pub room_cache: Vec<(u32, LiveRoomInfo)>,
-    pub recorder_log: Vec<String>,
     #[serde(default)]
     pub state_error: Option<String>,
 }

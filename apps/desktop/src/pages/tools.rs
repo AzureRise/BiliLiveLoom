@@ -177,18 +177,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                         }
                         ToolsTab::Repair => {
                             widgets::section_header(ui, "修复方式", "");
-                            let v2_available = tool_info.available("recorder");
-                            let mut prefer = app.tools.repair_prefer_bililive;
-                            if ui.switch(&mut prefer, if v2_available { "优先使用 BililiveRecorder v2 修复工具" } else { "优先使用 BililiveRecorder v2 工具（当前未配置，将退回 FFmpeg）" }).changed() {
-                                app.tools.repair_prefer_bililive = prefer;
-                                if !app.tools.output_edited {
-                                    app.tools.output.clear();
-                                    app.tools.sync_output(&app.backend);
-                                }
-                            }
-                            if app.tools.repair_prefer_bililive && v2_available && extension_lower(&app.tools.output) != "flv" {
-                                ui.alert("使用 BililiveRecorder 修复时，输出请使用 .flv；若需要 MP4，请关闭此开关改用 FFmpeg 重封装。").warning();
-                            }
+                            widgets::hint(ui, "使用 FFmpeg 无损重封装（-fflags +genpts -err_detect ignore_err -c copy）修复损坏的 FLV；输出扩展名可选 .flv 或 .mp4。");
                         }
                     }
                 });
@@ -342,7 +331,7 @@ fn drop_zone_for_tab(tab: ToolsTab) -> (&'static str, &'static str, &'static str
         ),
         ToolsTab::Repair => (
             "点击或拖拽 FLV 录播到该区域",
-            "录播姬工具优先，失败可改用 FFmpeg 重封装",
+            "用 FFmpeg 无损重封装修复损坏的 FLV，可输出 FLV 或 MP4",
             "FLV 视频",
             &["flv"],
         ),

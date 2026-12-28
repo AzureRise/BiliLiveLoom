@@ -375,7 +375,6 @@ fn rooms_tab(
                     }
                     // FFmpeg, mesio and 录播姬 FLV all use the per-room managed
                     // supervisor, so inherited room configuration applies.
-                    let supports_room_config = recorder.engine.is_managed_process();
                     let more = ui
                         .button("更多")
                         .icon(IconName::More)
@@ -387,12 +386,7 @@ fn rooms_tab(
                     let menu_action = ui.dropdown_menu(&more).children(|ui| {
                         if ui
                             .menu_item("房间录制配置")
-                            .disabled(!supports_room_config)
-                            .description(if supports_room_config {
-                                "逐字段继承全局设置，可按房间覆盖"
-                            } else {
-                                "仅 FFmpeg / mesio / 录播姬 FLV 引擎支持逐房间配置；录播姬 v2 继续使用全局设置"
-                            })
+                            .description("逐字段继承全局设置，可按房间覆盖")
                             .clicked()
                         {
                             return Some(LiveAct::ConfigRoom(room.room_id));
@@ -610,7 +604,7 @@ fn attempts_tab(ui: &mut Ui<'_>, app: &mut DesktopApp, act: &mut LiveAct) {
                 ui,
                 IconName::Play,
                 "还没有录制尝试",
-                "FFmpeg、mesio 与录播姬 FLV 每次启动录制都会在这里留下会话、尝试与文件记录；录播姬 v2 的事件也会汇总到同一份录制存储。",
+                "FFmpeg、mesio 与录播姬 FLV 每次启动录制都会在这里留下会话、尝试与文件记录；外部录播姬通过 WebHook 上报的事件也会汇总到同一份录制存储。",
                 None,
             );
         });

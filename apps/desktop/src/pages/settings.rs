@@ -202,16 +202,12 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                             widgets::section_header(ui, "弹幕", "");
                             let d = &mut app.settings.draft;
                             recorder_field(ui, "弹幕录制", |ui| { ui.switch(&mut d.recorder_danmaku, ""); });
-                            recorder_field(ui, "保存礼物", |ui| { ui.switch(&mut d.recorder_danmaku_gift, ""); });
-                            recorder_field(ui, "高能弹幕(SC)", |ui| { ui.switch(&mut d.recorder_danmaku_superchat, ""); });
                         });
 
                         widgets::card(ui, |ui| {
                             widgets::section_header(ui, "弹幕与内容", "");
                             let d = &mut app.settings.draft;
                             ui.column().w_fill().gap(8).children(|ui| {
-                                ui.switch(&mut d.recorder_danmaku_raw, "保存原始弹幕");
-                                ui.switch(&mut d.recorder_danmaku_guard, "保存上舰弹幕");
                                 ui.switch(&mut d.recorder_only_audio, "仅录制音频（FFmpeg）");
                             });
                             recorder_field(ui, "禁止自动录制的标题关键词", |ui| {
@@ -231,23 +227,6 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                             });
                             recorder_field(ui, "自定义 CDN Host（FFmpeg / mesio / 录播姬 FLV）", |ui| {
                                 ui.text_input(&mut d.recorder_custom_host).w_fill().placeholder("例如：cn-jsyz-ct-03-32.bilivideo.com");
-                            });
-                        });
-                        widgets::card(ui, |ui| {
-                            widgets::section_header(ui, "引擎高级", "");
-                            let d = &mut app.settings.draft;
-                            ui.grid(240.0).w_fill().gap(12).children(|ui| {
-                                recorder_field(ui, "录播姬 v2 本地接口端口", |ui| {
-                                    ui.number_input(&mut d.recorder_api_port, 1024_u16..=65535).w_fill();
-                                });
-                                recorder_field(ui, "录播姬 v2 记录模式", |ui| {
-                                    ui.select(&mut d.recorder_record_mode, &[("standard".to_string(), "标准（自动修复 FLV）"), ("raw".to_string(), "原始数据")]).w_fill();
-                                });
-                            });
-                            ui.column().w_fill().gap(8).children(|ui| {
-                                ui.switch(&mut d.recorder_flv_split_on_script_tag, "遇到 Script Tag 时修复 FLV");
-                                ui.switch(&mut d.recorder_flv_disable_split_annex_b, "禁用 H.264 Annex B 分段修复");
-                                ui.switch(&mut d.recorder_flv_write_metadata, "写入 FLV 元数据");
                             });
                         });
                         widgets::card(ui, |ui| {
@@ -273,9 +252,6 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                             });
                             recorder_field(ui, "流编码", |ui| {
                                 ui.select(&mut d.recorder_stream_codec, &RecorderStreamCodec::ALL).w(280);
-                            });
-                            recorder_field(ui, "避免 hs 自动分段", |ui| {
-                                ui.switch(&mut d.recorder_flv_split_on_script_tag, "");
                             });
                             recorder_field(ui, "自定义Host", |ui| {
                                 ui.text_input(&mut d.recorder_custom_host).w(280).placeholder("例如：cn-jsyz-ct-03-32.bilivideo.com");
@@ -320,7 +296,6 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                     ("ffmpeg", "FFmpeg", "settings.ffmpeg", "转码、压制、音频、切片、合并、修复重封装"),
                     ("ffprobe", "FFprobe", "settings.ffprobe", "读取时长、编码、分辨率等媒体信息"),
                     ("danmaku", "DanmakuFactory", "settings.danmaku", "XML 弹幕转 ASS 与压制前转换"),
-                    ("recorder", "录播姬 v2 CLI（BililiveRecorder）", "settings.recorder", "直播录制（本地 GraphQL/HTTP）与 FLV 修复；必须是 v2 CLI，v3 brec 已移除"),
                     ("mesio", "mesio CLI", "settings.mesio", "直播 FLV 录制（实验性引擎）；需配置 mesio 0.9.x 可执行文件"),
                     ("bililive_flv", "录播姬 FLV CLI", "settings.bililive_flv", "直播 FLV 录制；必须是含 downloader 命令的 renmu123 fork，官方 v2 构建不适用"),
                     ("biliup", "biliup CLI", "settings.biliup", "B 站账户登录、上传、下载"),
@@ -331,7 +306,6 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                         "ffmpeg" => &mut app.settings.draft.ffmpeg_path,
                         "ffprobe" => &mut app.settings.draft.ffprobe_path,
                         "danmaku" => &mut app.settings.draft.danmaku_factory_path,
-                        "recorder" => &mut app.settings.draft.recorder_path,
                         "mesio" => &mut app.settings.draft.mesio_path,
                         "bililive_flv" => &mut app.settings.draft.bililive_flv_path,
                         _ => &mut app.settings.draft.biliup_path,

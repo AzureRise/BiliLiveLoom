@@ -104,7 +104,7 @@ pub fn init_process_tree_cleanup() -> bool {
     }
 }
 
-fn kill_tree(child: &mut std::process::Child) {
+pub fn kill_tree(child: &mut std::process::Child) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

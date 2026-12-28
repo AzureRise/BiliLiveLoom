@@ -42,7 +42,6 @@ fn test_backend(name: &str) -> (Backend, PathBuf) {
     };
     settings.max_concurrent = 1;
     settings.webhook_port = free_port();
-    settings.recorder_api_port = free_port();
     fsutil::write_json(&root.join("settings.json"), &settings).unwrap();
     let backend = Backend::open(&root).unwrap();
     (backend, root)
@@ -468,20 +467,11 @@ fn real_ffmpeg_danmaku_and_queue_pipeline() {
     assert_ne!(shifted_early, shifted_blank, "1.8s should show the 0.3–2.8s subtitle on a non-zero start_time source");
     assert_eq!(shifted_late, shifted_blank, "10s container offset must not make the 10.3s subtitle appear at 1.8s");
 
-    // 8a. FLV repair via BililiveRecorder v2 tool fix (when present).
-    let repaired_flv = assets.join("修复 录播姬.flv");
-    let t = submit_and_wait(&backend, TaskSpec::Repair(RepairSpec {
-        input: flv.to_string_lossy().into(), output: repaired_flv.to_string_lossy().into(),
-        prefer_bililive: true, overwrite: false,
-    }), Duration::from_secs(60));
-    assert_eq!(t.status, TaskStatus::Succeeded);
-    assert!(!t.outputs.is_empty());
-    assert!(fs::metadata(&repaired_flv).unwrap().len() > 0);
-    // 8b. FFmpeg remux fallback.
+    // 8. FLV repair via FFmpeg lossless remux.
     let repaired_mp4 = assets.join("修复 FFmpeg.mp4");
     submit_and_wait(&backend, TaskSpec::Repair(RepairSpec {
         input: flv.to_string_lossy().into(), output: repaired_mp4.to_string_lossy().into(),
-        prefer_bililive: false, overwrite: false,
+        overwrite: false,
     }), Duration::from_secs(45));
     assert!(probe(&backend, &repaired_mp4).duration_seconds.unwrap_or(0.0) > 1.0);
 
@@ -511,7 +501,7 @@ fn real_ffmpeg_danmaku_and_queue_pipeline() {
 }
 
 #[test]
-fn real_recorder_process_webhook_and_automation_loop() {
+fn real_managed_recorder_webhook_and_automation_loop() {
     if !enabled() {
         eprintln!("skip: set BLT_E2E=1 to run real-tool tests");
         return;
@@ -534,21 +524,15 @@ fn real_recorder_process_webhook_and_automation_loop() {
         created_at: chrono::Utc::now(),
     }).unwrap();
 
-    // Start receiver + real BililiveRecorder v2 process.
+    // Start the receiver and the in-process managed supervisor (FFmpeg engine).
     let hook = backend.start_webhook().unwrap();
     assert!(hook.running, "webhook did not start: {hook:?}");
     let rec = backend.start_recorder().expect("recorder should start");
     assert!(rec.running);
-    assert!(rec.pid.is_some());
-    assert!(rec.version.contains("录播姬 v2") || rec.version.to_lowercase().contains("bililive"), "version was {}", rec.version);
-    // While the engine is running, its workspace (records_dir) cannot be moved
-    // underneath it; otherwise events would be resolved against the wrong root.
-    let mut moved = backend.snapshot().settings;
-    moved.records_dir = root.join("another-workspace").to_string_lossy().into_owned();
-    let err = backend.save_settings(moved).unwrap_err();
-    assert!(err.contains("录制工作目录"), "unexpected guard error: {err}");
+    assert_eq!(rec.engine, RecorderEngine::Ffmpeg);
+    assert!(rec.version.contains("FFmpeg"), "version was {}", rec.version);
 
-    // Recorder v2 GraphQL/HTTP CRUD and action endpoints via our Rust client.
+    // Room CRUD and actions on the shared managed room pool.
     let added = backend.add_room("5440", true).expect("add room");
     assert_eq!(added.room_id, 5440);
     assert!(backend.recorder_cached().rooms.iter().any(|r| r.room_id == 5440 && r.auto_record));
@@ -617,12 +601,12 @@ fn real_recorder_process_webhook_and_automation_loop() {
     assert_eq!(snap.live.events.iter().filter(|e| e.id == "e2e-file-closed-1").count(), 1);
     assert!(snap.live.sessions.iter().any(|s| s.room_id == 5440 && s.files.iter().any(|f| f.status == "closed")));
 
-    // Stop/restart lifecycle and removal.
+    // Stop/restart lifecycle and removal. Rooms live in the shared managed pool.
     let stopped = backend.stop_recorder();
     assert!(!stopped.running);
     let restarted = backend.start_recorder().expect("restart recorder");
     assert!(restarted.running);
-    assert!(backend.recorder_cached().rooms.iter().any(|r| r.room_id == 5440), "engine should restore its rooms from the app-side mirror after restart");
+    assert!(backend.recorder_cached().rooms.iter().any(|r| r.room_id == 5440), "managed rooms should survive an engine restart");
     backend.remove_room(5440).unwrap();
     assert!(backend.recorder_cached().rooms.iter().all(|r| r.room_id != 5440));
     backend.shutdown();
