@@ -18,9 +18,10 @@
 //!   only after the channel closes and every update has been applied.
 //! * Remux worker: one FFmpeg copy remux per closed intermediate
 //!   (`-map 0:v? -map 0:a? -c copy`), bounded stderr tail, timeout, write to a
-//!   hidden temp file beside the final path, then no-clobber publish. The
-//!   intermediate is removed after success or failure; the hidden session
-//!   directory is removed when the worker drains.
+//!   hidden temp file inside the private session directory, then no-clobber
+//!   publish. The intermediate is removed after success or failure; the hidden
+//!   session directory (including any temp left by a killed remux) is removed
+//!   when the worker drains, or by startup cleanup after a process crash.
 //! * Errors: a parser/disk error emits `Fatal` and ends the reader (dropping
 //!   the pipe read end makes the encoder see EPIPE and exit). A remux failure is
 //!   per-part: `Failed` is emitted, the recording continues.
@@ -53,6 +54,9 @@ const STDERR_TAIL_LIMIT: usize = 4096;
 #[derive(Debug, Clone)]
 pub enum SplitUpdate {
     /// A part's first media tag was written; create its video row/binding.
+    /// `opened_at_unix_ms` is the wall time of the part's relative PTS 0
+    /// (callback time minus the media offset), so it includes any pre-rolled
+    /// audio before the first video keyframe.
     Opened {
         index: u32,
         final_path: PathBuf,
@@ -388,11 +392,16 @@ impl Forwarder {
 }
 
 impl SplitObserver for Forwarder {
-    fn part_opened(&mut self, index: u32, final_path: &Path) -> Result<(), String> {
+    fn part_opened(
+        &mut self,
+        index: u32,
+        final_path: &Path,
+        media_start_unix_ms: i64,
+    ) -> Result<(), String> {
         self.send(SplitUpdate::Opened {
             index,
             final_path: final_path.to_path_buf(),
-            opened_at_unix_ms: Utc::now().timestamp_millis(),
+            opened_at_unix_ms: media_start_unix_ms,
         })
     }
 
@@ -460,6 +469,7 @@ impl RemuxWorker {
                 &self.ffmpeg,
                 &job.intermediate_path,
                 &job.final_path,
+                &self.intermediate_dir,
                 self.container,
             );
             // The intermediate is never kept after its job finishes (success
@@ -609,14 +619,18 @@ fn remux_part(
     ffmpeg: &Path,
     source: &Path,
     final_path: &Path,
+    temp_dir: &Path,
     container: OutputContainer,
 ) -> Result<u64, String> {
-    let parent = final_path.parent().unwrap_or_else(|| Path::new("."));
     let file_name = final_path
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "part".into());
-    let temp_path = parent.join(format!(
+    // The temp lives inside the private session directory, not beside the
+    // final: a killed remux then leaves its temp where startup cleanup (and
+    // the worker's own drain) already remove intermediates, and the visible
+    // records directory never gains an orphaned hidden partial container.
+    let temp_path = temp_dir.join(format!(
         ".{file_name}.{}.tmp",
         uuid::Uuid::new_v4()
     ));

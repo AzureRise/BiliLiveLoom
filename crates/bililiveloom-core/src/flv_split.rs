@@ -107,9 +107,17 @@ impl SplitPlan {
     }
 
     /// Reject plans that could never produce a valid placeholder metadata tag.
+    ///
+    /// The minimum reserve is derived from the encoder itself with both codec
+    /// properties populated: a fixed constant such as 128 bytes was too small
+    /// once `videocodecid` and `audiocodecid` were included, so a stream could
+    /// fail only when its first part was created.
     pub fn validate(&self) -> Result<(), String> {
-        if self.metadata_reserve < 128 {
-            return Err("FLV 分段元数据预留过小".into());
+        let minimum = minimum_metadata_reserve();
+        if self.metadata_reserve < minimum {
+            return Err(format!(
+                "FLV 分段元数据预留过小（至少需要 {minimum} 字节）"
+            ));
         }
         if self.metadata_reserve > u16::MAX as usize {
             return Err("FLV 分段元数据预留过大".into());
@@ -142,6 +150,20 @@ impl SplitPlan {
             .unwrap_or(&name);
         self.intermediate_dir.join(format!("{stem}.flv"))
     }
+}
+
+/// Smallest `onMetaData` reserve that fits every value [`build_metadata`] can
+/// encode (largest timestamps/filesize and both codec ids present).
+pub fn minimum_metadata_reserve() -> usize {
+    encode_on_metadata(
+        MAX_TIMESTAMP_MS,
+        u64::MAX,
+        0x05,
+        Some(u32::MAX),
+        Some(u32::MAX),
+        "",
+    )
+    .len()
 }
 
 /// Rotation policy. `target_bytes` is compared with the current part's FLV
@@ -183,8 +205,18 @@ pub struct ClosedPart {
 pub trait SplitObserver {
     /// The part's first media tag was fully written. Called once per part,
     /// after the file exists with a complete first GOP-opener, so an empty or
-    /// failed part never registers.
-    fn part_opened(&mut self, index: u32, final_path: &Path) -> Result<(), String>;
+    /// failed part never registers. `media_start_unix_ms` is the wall-clock
+    /// time of the part's relative timestamp 0: the callback time minus the
+    /// output timestamp of the first announced media tag. For the first video
+    /// part that is earlier than the keyframe callback by any pre-rolled audio
+    /// duration, so a row's `opened_at` and the danmaku XML anchor describe the
+    /// actual start of the part's media timeline, not the keyframe arrival.
+    fn part_opened(
+        &mut self,
+        index: u32,
+        final_path: &Path,
+        media_start_unix_ms: i64,
+    ) -> Result<(), String>;
     /// A media-bearing part was closed and its placeholder metadata patched.
     fn part_closed(&mut self, closed: &ClosedPart) -> Result<(), String>;
     /// Progress hint: FLV bytes written so far for the part being written.
@@ -280,6 +312,10 @@ fn classify_video(first: &[u8], data_size: u32) -> TagKind {
             // Colour-info/stream metadata (frame type 5 + packet type 4).
             (_, 4) => TagKind::VideoMetadata { codec },
             (1, 1 | 3) => TagKind::VideoKeyframe { codec },
+            // Enhanced frame type 4 ("generated keyframe" in some FFmpeg
+            // builds) is deliberately treated as inter, not a split anchor:
+            // FFmpeg does not emit it for these streams, and an unknown frame
+            // type must never open a part that cannot be decoded on its own.
             (2..=4, 1 | 3) => TagKind::VideoInter { codec },
             // Command frames (frame type 5) with other packet types and
             // reserved packet types never open or rotate a part.
@@ -505,6 +541,7 @@ struct TimestampCalc {
     clamped: bool,
 }
 
+#[derive(Debug)]
 struct PartWriter {
     index: u32,
     final_path: PathBuf,
@@ -538,30 +575,8 @@ impl PartWriter {
     ) -> Result<Self, String> {
         let final_path = plan.final_path(index);
         let work_path = plan.work_path(index);
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&work_path)
-            .map_err(|err| {
-                format!(
-                    "无法创建 FLV 分段文件 {}：{err}",
-                    work_path.display()
-                )
-            })?;
-        let mut writer = BufWriter::with_capacity(64 * 1024, file);
-        // Header: flags are a placeholder (`expected_flags`) patched at close
-        // from the tag types actually observed.
-        let mut header = [0u8; FLV_HEADER_LEN];
-        header[0] = b'F';
-        header[1] = b'L';
-        header[2] = b'V';
-        header[3] = 1;
-        header[4] = expected_flags;
-        header[5..9].copy_from_slice(&(FLV_HEADER_LEN as u32).to_be_bytes());
-        writer.write_all(&header).map_err(write_error)?;
-        writer.write_all(&0u32.to_be_bytes()).map_err(write_error)?;
-        let mut bytes_written = (FLV_HEADER_LEN + 4) as u64;
-        // Placeholder metadata (duration/filesize 0), exactly reserve bytes.
+        // Build the placeholder before creating the file. A bad reserve or
+        // codec-aware metadata must never leave an unregistered part file.
         let placeholder = build_metadata(
             0,
             0,
@@ -572,51 +587,84 @@ impl PartWriter {
         )?;
         let meta_size = u32::try_from(placeholder.len())
             .map_err(|_| "FLV 元数据过大".to_string())?;
-        write_tag_header(&mut writer, 18, 0, meta_size).map_err(write_error)?;
-        writer.write_all(&placeholder).map_err(write_error)?;
-        writer
-            .write_all(&(FLV_TAG_HEADER_LEN as u32 + meta_size).to_be_bytes())
-            .map_err(write_error)?;
-        bytes_written += (FLV_TAG_HEADER_LEN + placeholder.len() + 4) as u64;
-        let mut part = Self {
-            index,
-            final_path,
-            work_path,
-            writer,
-            bytes_written,
-            tags_written: 0,
-            media_tags: 0,
-            has_video: false,
-            has_audio: false,
-            last_rel_ms: 0,
-            start_source,
-            last_source: start_source,
-            have_source: false,
-            prev_out: 0,
-            clamped_tags: 0,
-            discontinuities: 0,
-            metadata_reserve: plan.metadata_reserve,
-            video_codec: prefix.video_codec,
-            audio_codec: prefix.audio_codec,
-        };
-        // Prefix tags are written with timestamp 0; they are not media tags.
-        for (tag_type, payload) in prefix.tags() {
-            let data_size = u32::try_from(payload.len())
-                .map_err(|_| "FLV 配置标签过大".to_string())?;
-            write_tag_header(&mut part.writer, tag_type, 0, data_size).map_err(write_error)?;
-            part.writer.write_all(payload).map_err(write_error)?;
-            part.writer
-                .write_all(&(FLV_TAG_HEADER_LEN as u32 + data_size).to_be_bytes())
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&work_path)
+            .map_err(|err| {
+                format!(
+                    "无法创建 FLV 分段文件 {}：{err}",
+                    work_path.display()
+                )
+            })?;
+        let created = (|| -> Result<Self, String> {
+            let mut writer = BufWriter::with_capacity(64 * 1024, file);
+            // Header: flags are a placeholder (`expected_flags`) patched at close
+            // from the tag types actually observed.
+            let mut header = [0u8; FLV_HEADER_LEN];
+            header[0] = b'F';
+            header[1] = b'L';
+            header[2] = b'V';
+            header[3] = 1;
+            header[4] = expected_flags;
+            header[5..9].copy_from_slice(&(FLV_HEADER_LEN as u32).to_be_bytes());
+            writer.write_all(&header).map_err(write_error)?;
+            writer.write_all(&0u32.to_be_bytes()).map_err(write_error)?;
+            let mut bytes_written = (FLV_HEADER_LEN + 4) as u64;
+            // Placeholder metadata (duration/filesize 0), exactly reserve bytes.
+            write_tag_header(&mut writer, 18, 0, meta_size).map_err(write_error)?;
+            writer.write_all(&placeholder).map_err(write_error)?;
+            writer
+                .write_all(&(FLV_TAG_HEADER_LEN as u32 + meta_size).to_be_bytes())
                 .map_err(write_error)?;
-            part.bytes_written += (FLV_TAG_HEADER_LEN + payload.len() + 4) as u64;
-            part.tags_written += 1;
-            if tag_type == 9 {
-                part.has_video = true;
-            } else if tag_type == 8 {
-                part.has_audio = true;
+            bytes_written += (FLV_TAG_HEADER_LEN + placeholder.len() + 4) as u64;
+            let mut part = Self {
+                index,
+                final_path: final_path.clone(),
+                work_path: work_path.clone(),
+                writer,
+                bytes_written,
+                tags_written: 0,
+                media_tags: 0,
+                has_video: false,
+                has_audio: false,
+                last_rel_ms: 0,
+                start_source,
+                last_source: start_source,
+                have_source: false,
+                prev_out: 0,
+                clamped_tags: 0,
+                discontinuities: 0,
+                metadata_reserve: plan.metadata_reserve,
+                video_codec: prefix.video_codec,
+                audio_codec: prefix.audio_codec,
+            };
+            // Prefix tags are written with timestamp 0; they are not media tags.
+            for (tag_type, payload) in prefix.tags() {
+                let data_size = u32::try_from(payload.len())
+                    .map_err(|_| "FLV 配置标签过大".to_string())?;
+                write_tag_header(&mut part.writer, tag_type, 0, data_size).map_err(write_error)?;
+                part.writer.write_all(payload).map_err(write_error)?;
+                part.writer
+                    .write_all(&(FLV_TAG_HEADER_LEN as u32 + data_size).to_be_bytes())
+                    .map_err(write_error)?;
+                part.bytes_written += (FLV_TAG_HEADER_LEN + payload.len() + 4) as u64;
+                part.tags_written += 1;
+                if tag_type == 9 {
+                    part.has_video = true;
+                } else if tag_type == 8 {
+                    part.has_audio = true;
+                }
             }
+            Ok(part)
+        })();
+        if created.is_err() {
+            // Every handle is closed when the closure returns; a failed create
+            // must not leave a partial `<base>_partNNN.flv` behind that no row
+            // or event references.
+            let _ = std::fs::remove_file(&work_path);
         }
-        Ok(part)
+        created
     }
 
     fn final_path(&self) -> &Path {
@@ -1083,7 +1131,13 @@ impl<'a, R: Read> Splitter<'a, R> {
             }
             TagKind::VideoMetadata { .. } => {
                 self.prefix.video_meta = Some(payload);
-                if codec.is_some() {
+                // Enhanced colour metadata carries a FourCC in its tag, but it
+                // must not replace an already-known video codec id: a legacy
+                // AVC stream that also carries an enhanced colour tag would
+                // otherwise write "avc1" (a FourCC) as videocodecid instead of
+                // the legacy codec id 7. Only use it as a fallback when no
+                // sequence header has named the codec yet.
+                if codec.is_some() && self.prefix.video_codec.is_none() {
                     self.prefix.video_codec = codec;
                 }
             }
@@ -1150,8 +1204,18 @@ impl<'a, R: Read> Splitter<'a, R> {
         if self.current.is_some() {
             let codec = match kind {
                 TagKind::VideoConfig { codec }
-                | TagKind::VideoMetadata { codec }
                 | TagKind::AudioConfig { codec } => codec,
+                TagKind::VideoMetadata { codec } => {
+                    if self
+                        .current
+                        .as_ref()
+                        .is_some_and(|current| current.video_codec.is_some())
+                    {
+                        None
+                    } else {
+                        codec
+                    }
+                }
                 _ => None,
             };
             self.write_buffered_tag(tag_type, timestamp, &payload, true, codec)?;
@@ -1370,8 +1434,19 @@ impl<'a, R: Read> Splitter<'a, R> {
             if !self.current_announced {
                 let observer_error = {
                     let current = self.current.as_ref().unwrap();
+                    // The tag just written arrived "now". Its output timestamp
+                    // is relative to the part's PTS 0, so subtract that media
+                    // offset from the callback wall time to report when the
+                    // part's timeline actually started (pre-roll included).
+                    let media_start_unix_ms = chrono::Utc::now()
+                        .timestamp_millis()
+                        .saturating_sub(current.last_rel_ms.min(i64::MAX as u64) as i64);
                     self.observer
-                        .part_opened(current.index, current.final_path())
+                        .part_opened(
+                            current.index,
+                            current.final_path(),
+                            media_start_unix_ms,
+                        )
                         .err()
                 };
                 if let Some(err) = observer_error {
@@ -1542,12 +1617,18 @@ mod tests {
 
     #[derive(Default)]
     struct Collector {
-        opened: Vec<(u32, PathBuf)>,
+        opened: Vec<(u32, PathBuf, i64)>,
         closed: Vec<ClosedPart>,
     }
     impl SplitObserver for Collector {
-        fn part_opened(&mut self, index: u32, final_path: &Path) -> Result<(), String> {
-            self.opened.push((index, final_path.to_path_buf()));
+        fn part_opened(
+            &mut self,
+            index: u32,
+            final_path: &Path,
+            media_start_unix_ms: i64,
+        ) -> Result<(), String> {
+            self.opened
+                .push((index, final_path.to_path_buf(), media_start_unix_ms));
             Ok(())
         }
         fn part_closed(&mut self, closed: &ClosedPart) -> Result<(), String> {
@@ -1664,6 +1745,51 @@ mod tests {
     }
 
     #[test]
+    fn metadata_reserve_is_validated_before_any_part_file_is_created() {
+        let dir = temp_dir("reserve");
+        let minimum = minimum_metadata_reserve();
+        assert!(minimum > 128, "both codec ids need more than the old fixed 128 bytes: {minimum}");
+        let mut plan = SplitPlan::new(dir.join("show.flv"), OutputContainer::Flv, dir.join("unused"));
+        plan.metadata_reserve = minimum - 1;
+        assert!(plan.validate().unwrap_err().contains("过小"));
+        plan.metadata_reserve = 128;
+        assert!(plan.validate().is_err(), "128 bytes cannot carry both codec ids");
+        plan.metadata_reserve = minimum;
+        assert!(plan.validate().is_ok(), "the derived minimum must be accepted");
+        let meta = build_metadata(
+            MAX_TIMESTAMP_MS,
+            u64::MAX,
+            0x05,
+            Some(u32::MAX),
+            Some(u32::MAX),
+            minimum,
+        )
+        .unwrap();
+        assert_eq!(meta.len(), minimum);
+
+        // PartWriter::create builds the codec-aware placeholder before opening
+        // the file. A reserve that is too small for the prefix codec ids must
+        // fail without leaving an unregistered `<base>_partNNN.flv` behind.
+        let prefix = Prefix {
+            video_codec: Some(7),
+            audio_codec: Some(10),
+            ..Default::default()
+        };
+        plan.metadata_reserve = minimum - 1;
+        let err = PartWriter::create(&plan, 0, 0, &prefix, 0x05).unwrap_err();
+        assert!(err.contains("预留") && err.contains("不足"), "{err}");
+        assert!(
+            !plan.work_path(0).exists(),
+            "a metadata build failure must not leave a partial part file"
+        );
+        // The same plan with the derived minimum creates the part normally.
+        plan.metadata_reserve = minimum;
+        drop(PartWriter::create(&plan, 0, 0, &prefix, 0x05).unwrap());
+        assert!(plan.work_path(0).exists());
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn enhanced_and_legacy_tag_classification_uses_container_bits_only() {
         let hvc = *b"hvc1";
         let mut config = vec![0x90];
@@ -1715,6 +1841,56 @@ mod tests {
         // audio tag. Packet type 0 is config, 1 is a raw frame.
         assert!(matches!(classify_audio(&[0xAF, 0x00, 0x12, 0x10], 4), TagKind::AudioConfig { .. }));
         assert!(matches!(classify_audio(&[0xAF, 0x01, 0x11], 3), TagKind::AudioFrame { .. }));
+    }
+
+    #[test]
+    fn enhanced_colour_metadata_cannot_overwrite_legacy_avc_codec_id() {
+        let mut colour = vec![0xd4];
+        colour.extend_from_slice(b"avc1"); // enhanced colour/stream metadata FourCC
+        colour.extend_from_slice(&[1, 2, 3]);
+        // Case 0: metadata before the first keyframe (becomes prefix state).
+        // Case 1: metadata mid-part after the video row/part already exists.
+        let cases: Vec<Vec<Vec<u8>>> = vec![
+            vec![
+                tag(9, 0, &avc_config()),
+                tag(8, 0, &aac_config()),
+                tag(9, 10, &colour),
+                tag(9, 1000, &avc_keyframe(0)),
+                tag(9, 1040, &avc_inter(1)),
+            ],
+            vec![
+                tag(9, 0, &avc_config()),
+                tag(8, 0, &aac_config()),
+                tag(9, 1000, &avc_keyframe(0)),
+                tag(9, 1040, &avc_inter(1)),
+                tag(9, 1060, &colour),
+                tag(9, 1080, &avc_inter(2)),
+            ],
+        ];
+        for (case, tags) in cases.into_iter().enumerate() {
+            let dir = temp_dir(&format!("codec-meta-{case}"));
+            let plan = SplitPlan::new(dir.join("show.flv"), OutputContainer::Flv, dir.join("unused"));
+            let input = flv_stream(0x05, &tags);
+            let mut observer = Collector::default();
+            let summary = run(
+                &mut input.as_slice(),
+                &plan,
+                SplitPolicy::new(64 * 1024).unwrap(),
+                &mut observer,
+            );
+            assert!(summary.error.is_none(), "case {case}: {:?}", summary.error);
+            let parsed = parse_flv(&fs::read(&observer.closed[0].flv_path).unwrap());
+            assert_eq!(
+                amf_u32(&parsed.metadata, "videocodecid", true),
+                Some(7),
+                "case {case}: the legacy AVC codec id must not become the enhanced colour FourCC"
+            );
+            assert!(
+                parsed.tags.iter().any(|(t, _, p)| *t == 9 && p == &colour),
+                "case {case}: the enhanced colour metadata tag is still preserved"
+            );
+            fs::remove_dir_all(&dir).ok();
+        }
     }
 
     #[test]
@@ -1871,6 +2047,63 @@ mod tests {
             .unwrap();
         assert_eq!(keyframe.1, 60, "keyframe timestamp relative to earliest pre-roll (100-40)");
         assert_eq!(observer.opened.len(), 1);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn five_second_preroll_moves_the_opened_anchor_to_the_part_media_start() {
+        let dir = temp_dir("preroll-anchor");
+        let plan = SplitPlan::new(dir.join("show.flv"), OutputContainer::Flv, dir.join("unused"));
+        let tags = vec![
+            tag(9, 0, &avc_config()),
+            tag(8, 0, &aac_config()),
+            tag(8, 0, &aac_frame(1)),
+            tag(8, 40, &aac_frame(2)),
+            tag(8, 80, &aac_frame(3)),
+            tag(9, 5080, &avc_keyframe(4)),
+            tag(9, 5120, &avc_inter(5)),
+        ];
+        let input = flv_stream(0x05, &tags);
+        let mut observer = Collector::default();
+        let before = chrono::Utc::now().timestamp_millis();
+        let summary = run(
+            &mut input.as_slice(),
+            &plan,
+            SplitPolicy::new(64 * 1024).unwrap(),
+            &mut observer,
+        );
+        let after = chrono::Utc::now().timestamp_millis();
+        assert!(summary.error.is_none(), "{:?}", summary.error);
+        assert_eq!(observer.opened.len(), 1);
+        let anchor = observer.opened[0].2;
+        // The Opened callback fires when the keyframe (source ts 5080) is
+        // written, but the part's relative timestamp 0 is the first pre-rolled
+        // audio frame. The reported media start must be ~5.08 s earlier.
+        let callback_estimate = anchor + 5080;
+        assert!(
+            callback_estimate >= before - 5 && callback_estimate <= after + 5,
+            "anchor {anchor} should be the callback wall time minus 5080 ms (before={before}, after={after})"
+        );
+        assert!(
+            before - anchor >= 5075,
+            "pre-roll must move the anchor before the keyframe callback: {anchor} vs {before}"
+        );
+        // The file really is rebased to the earliest pre-rolled audio.
+        let parsed = parse_flv(&fs::read(&observer.closed[0].flv_path).unwrap());
+        let audio: Vec<u32> = parsed
+            .tags
+            .iter()
+            .filter(|(t, _, p)| *t == 8 && p[1] == 1)
+            .map(|(_, ts, _)| *ts)
+            .collect();
+        assert_eq!(audio, vec![0, 40, 80]);
+        let keyframe = parsed
+            .tags
+            .iter()
+            .find(|(t, _, p)| *t == 9 && p[1] == 1)
+            .unwrap();
+        assert_eq!(keyframe.1, 5080, "keyframe is 5080 ms after PTS 0");
+        assert_eq!(observer.closed[0].duration_ms, 5120);
         fs::remove_dir_all(&dir).ok();
     }
 

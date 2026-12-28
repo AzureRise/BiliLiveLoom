@@ -1003,6 +1003,63 @@ impl MediaFile {
         self.error = Some(message.into());
         Ok(())
     }
+
+    /// A finalized row's file disappeared after it had already been closed.
+    ///
+    /// A size-split part can be published and closed (and its row counted as
+    /// valid output), then the final file is deleted or quarantined before the
+    /// next reconciliation or finalization. Such a `Closed` row must not keep
+    /// counting as valid media: move it to `Missing` so summaries and history
+    /// reflect that the output no longer exists. `Finalizing` is accepted too
+    /// so callers that re-stat just before completing can use one transition.
+    pub fn mark_missing_after_close(
+        &mut self,
+        now: DateTime<Utc>,
+        message: impl Into<String>,
+    ) -> Result<(), TransitionError> {
+        if !matches!(
+            self.state,
+            MediaFileState::Finalizing | MediaFileState::Closed
+        ) {
+            return Err(TransitionError::new(
+                "MediaFile",
+                self.state.as_str(),
+                "missing",
+            ));
+        }
+        self.state = MediaFileState::Missing;
+        self.closed_at.get_or_insert(now);
+        self.size_bytes = 0;
+        self.error = Some(message.into());
+        Ok(())
+    }
+
+    /// Invalidate a finalized row after its paired file was lost. Used for the
+    /// same-base XML row of a sealed binding whose video segment disappeared:
+    /// a `Closed` XML row can no longer back a `Sealed` binding without a
+    /// Closed video, so the row becomes `Failed` (state terminal, no size
+    /// counted). The physical file is not touched here.
+    pub fn fail_after_close(
+        &mut self,
+        now: DateTime<Utc>,
+        message: impl Into<String>,
+    ) -> Result<(), TransitionError> {
+        if !matches!(
+            self.state,
+            MediaFileState::Finalizing | MediaFileState::Closed
+        ) {
+            return Err(TransitionError::new(
+                "MediaFile",
+                self.state.as_str(),
+                "failed",
+            ));
+        }
+        self.state = MediaFileState::Failed;
+        self.closed_at.get_or_insert(now);
+        self.size_bytes = 0;
+        self.error = Some(message.into());
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------

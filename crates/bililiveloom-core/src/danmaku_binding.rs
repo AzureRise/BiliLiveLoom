@@ -2187,9 +2187,24 @@ fn mark_stranded_session_stopped(
 }
 
 /// Safety sweep used by supervisor stop/shutdown: stop every session-bound
-/// danmaku runtime that is still registered.
-pub(crate) fn stop_all_sessions(inner: &Arc<Inner>, reason: DanmakuSessionStopReason) {
-    let ids: Vec<String> = lock(&inner.danmaku_runtimes).keys().cloned().collect();
+/// danmaku runtime that is still registered, except the listed LiveSessions.
+///
+/// A size-splitter pipeline that missed the stop drain timeout is still owned
+/// by the background completion path: its final part may still close and its
+/// same-base XML must be allowed to seal before the session-bound danmaku
+/// runtime is stopped. `recording_finish_ffmpeg_attempt` stops those sessions
+/// once the pipeline has finished; a process exit leaves them to startup
+/// recovery instead of failing their bindings early.
+pub(crate) fn stop_all_sessions_except(
+    inner: &Arc<Inner>,
+    reason: DanmakuSessionStopReason,
+    keep_running: &std::collections::HashSet<String>,
+) {
+    let ids: Vec<String> = lock(&inner.danmaku_runtimes)
+        .keys()
+        .filter(|id| !keep_running.contains(*id))
+        .cloned()
+        .collect();
     for id in ids {
         stop_session(inner, &id, reason);
     }
