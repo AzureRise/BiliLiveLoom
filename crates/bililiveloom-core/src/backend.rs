@@ -18533,6 +18533,128 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The HTTPS→HTTP retry creates a new LiveSession, so it must capture a
+    /// fresh AttemptConfigSnapshot from the settings effective at retry time.
+    /// The failed parent attempt keeps its own frozen snapshot. The Auto/live/
+    /// no-skip gate for this path is covered by
+    /// `https_retry_gate_obeys_auto_live_skip_and_stop_barrier` above.
+    #[cfg(windows)]
+    #[test]
+    fn https_http_retry_snapshots_fresh_settings_and_keeps_parent_snapshot() {
+        let (b, dir) = backend();
+        let old_dir = dir.join("https-retry-old");
+        let new_dir = dir.join("https-retry-new");
+        let mut settings = b.snapshot().settings;
+        settings.ffmpeg_path = fake_recorder_binary().to_string_lossy().into_owned();
+        settings.recorder_quality = 8000;
+        settings.recorder_output_format = RecorderOutputFormat::Mkv;
+        settings.recorder_segment_mode = RecorderSegmentMode::Time;
+        settings.recorder_segment_minutes = 45;
+        settings.recorder_save_cover = true;
+        settings.recorder_record_retry_immediately = false;
+        settings.records_dir = old_dir.to_string_lossy().into_owned();
+        b.save_settings(settings).unwrap();
+        add_live_room(&b, 7760, Some(RecorderEngine::Ffmpeg), true);
+        // Negative gate scenario: same TLS failure, but the room is switched to
+        // Manual before its finish is reaped.
+        add_live_room(&b, 7761, Some(RecorderEngine::Ffmpeg), true);
+        install_play_info_seam(&b);
+        b.ffmpeg_start_recording(7760, recording::AttemptTrigger::Auto).unwrap();
+        b.ffmpeg_start_recording(7761, recording::AttemptTrigger::Auto).unwrap();
+        let (parent_config, parent_session) = {
+            let active = lock(&b.inner.ffmpeg_active);
+            let proc = active.get(&7760).expect("primary FFmpeg attempt active");
+            assert_eq!(proc.engine, RecorderEngine::Ffmpeg);
+            assert_eq!(proc.config.records_dir, old_dir.to_string_lossy());
+            assert!(proc.config.save_cover);
+            assert_eq!(proc.config.output_format, RecorderOutputFormat::Mkv);
+            (proc.config.clone(), proc.session_id.clone())
+        };
+        wait_until_child_exited(&b, 7760);
+        wait_until_child_exited(&b, 7761);
+        // The fake recorder writes no media and exits non-zero. The HTTPS→HTTP
+        // retry is triggered by a zero-byte FFmpeg quick failure whose log tail
+        // mentions a TLS/SSL credential failure; write exactly that evidence.
+        for room_id in [7760u32, 7761] {
+            let log = dir.join("logs").join(format!("ffmpeg-recorder-{room_id}.log"));
+            std::fs::write(&log, "Unable to acquire security credentials: tls handshake failed")
+                .unwrap();
+        }
+
+        // Change content settings after the failed attempt started but before
+        // its finish is reaped and the retry is resolved.
+        let mut changed = b.snapshot().settings.clone();
+        changed.recorder_quality = 9000;
+        changed.recorder_output_format = RecorderOutputFormat::Flv;
+        changed.recorder_segment_mode = RecorderSegmentMode::Off;
+        changed.recorder_segment_minutes = 15;
+        changed.recorder_save_cover = false;
+        changed.records_dir = new_dir.to_string_lossy().into_owned();
+        b.save_settings(changed).unwrap();
+        b.set_room_monitor_mode(7761, recording::MonitorMode::Manual).unwrap();
+
+        b.ffmpeg_reap_finished();
+        let snap = b.snapshot();
+        let attempts: Vec<_> = snap.recording.attempts.iter().filter(|a| a.room_id == 7760).collect();
+        assert_eq!(
+            attempts.len(),
+            2,
+            "HTTPS→HTTP retry starts a new attempt: {:?}; error={:?}",
+            attempts,
+            b.recorder_cached().error
+        );
+        let parent = attempts
+            .iter()
+            .find(|a| a.trigger == recording::AttemptTrigger::Auto)
+            .expect("parent attempt");
+        let retry = attempts
+            .iter()
+            .find(|a| a.trigger == recording::AttemptTrigger::Fallback)
+            .expect("HTTPS→HTTP retry attempt");
+        assert_eq!(parent.config, Some(parent_config.clone()), "parent keeps its frozen snapshot");
+        let parent_config = parent.config.as_ref().unwrap();
+        assert!(parent_config.save_cover);
+        assert_eq!(parent_config.output_format, RecorderOutputFormat::Mkv);
+        assert_eq!(parent_config.records_dir, old_dir.to_string_lossy());
+        let retry_config = retry.config.as_ref().expect("retry captures a fresh snapshot");
+        assert!(!retry_config.save_cover, "retry snapshots current settings, not the parent's");
+        assert_eq!(retry_config.output_format, RecorderOutputFormat::Flv);
+        assert_eq!(retry_config.segment_mode, RecorderSegmentMode::Off);
+        assert_eq!(retry_config.segment_minutes, 15);
+        assert_eq!(retry_config.quality, 9000);
+        assert_eq!(retry_config.records_dir, new_dir.to_string_lossy());
+        assert_ne!(
+            retry.session_id, parent.session_id,
+            "HTTPS→HTTP retry creates a new LiveSession"
+        );
+        assert_eq!(retry.engine, recording::EngineKind::Ffmpeg);
+        assert_eq!(retry.requested_engine, Some(recording::EngineKind::Ffmpeg));
+        {
+            let active = lock(&b.inner.ffmpeg_active);
+            let proc = active.get(&7760).expect("HTTPS→HTTP retry is active");
+            assert_eq!(proc.trigger, recording::AttemptTrigger::Fallback);
+            assert!(proc.http_fallback, "retry uses the HTTP host fallback");
+            assert_eq!(proc.config, *retry_config);
+            assert_eq!(proc.session_id, retry.session_id);
+            assert_ne!(proc.session_id, parent_session);
+            assert!(proc.records_root.starts_with(&new_dir), "{:?}", proc.records_root);
+        }
+        let manual_attempts: Vec<_> =
+            snap.recording.attempts.iter().filter(|a| a.room_id == 7761).collect();
+        assert_eq!(
+            manual_attempts.len(),
+            1,
+            "Manual at retry time must block the HTTPS→HTTP retry: {:?}",
+            manual_attempts
+        );
+        assert!(
+            !lock(&b.inner.ffmpeg_active).contains_key(&7761),
+            "no runtime may be started for the blocked retry"
+        );
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn open_hydrates_a_store_only_room_into_the_managed_mirror() {
         let (b, dir) = backend();
