@@ -125,7 +125,8 @@ fn account_card(
             ui.avatar(account.display_name()).size(38.0);
             ui.column().w_fill().gap(2).children(|ui| {
                 let danmaku_selected =
-                    !danmaku_account_id.trim().is_empty() && danmaku_account_id == account.id;
+                    !danmaku_account_id.trim().is_empty()
+                        && danmaku_account_id.trim() == account.id;
                 if danmaku_selected {
                     widgets::badge(ui, "弹幕采集账户", Tone::Accent);
                 }

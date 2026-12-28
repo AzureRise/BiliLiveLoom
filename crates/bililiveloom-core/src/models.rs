@@ -466,6 +466,11 @@ impl Settings {
 
     /// Fill paths that were absent in older configuration files.
     pub fn fill_missing(&mut self, root: &Path) {
+        // Account references are compared against `Account.id` after trimming
+        // (resolution trims the selector), so normalize the stored value too:
+        // whitespace-padded ids then work consistently in settings, snapshots
+        // and the UI badges instead of only on the resolution path.
+        self.recorder_danmaku_account_id = self.recorder_danmaku_account_id.trim().to_string();
         let defaults = Self::for_dir(root);
         if self.output_dir.trim().is_empty() {
             self.output_dir = defaults.output_dir;

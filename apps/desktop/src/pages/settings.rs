@@ -246,9 +246,18 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                         widgets::card(ui, |ui| {
                             widgets::section_header(ui, "弹幕（随录制会话采集）", "无录制会话就不采集");
                             // Explicit capture-account picker: anonymous default plus
-                            // usable named biliup accounts from the saved account
-                            // metadata. The upload default (`biliup_account`) and
-                            // biliup's active account are never offered or used here.
+                            // accounts that the same credential eligibility check as
+                            // session-start resolution accepts (provider/platform,
+                            // usable UID and a valid credential-file backend key).
+                            // The upload default (`biliup_account`) and biliup's
+                            // active account are never offered or used here.
+                            // The selector is normalized like the backend does so a
+                            // whitespace-padded saved value matches its option.
+                            let padded = app.settings.draft.recorder_danmaku_account_id.clone();
+                            let trimmed = padded.trim().to_string();
+                            if trimmed != padded {
+                                app.settings.draft.recorder_danmaku_account_id = trimmed;
+                            }
                             let mut account_options: Vec<(String, String)> =
                                 vec![(String::new(), "匿名（默认）".to_string())];
                             for account in app
@@ -256,7 +265,9 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                                 .accounts
                                 .accounts
                                 .iter()
-                                .filter(|account| account.is_usable())
+                                .filter(|account| {
+                                    bililiveloom_core::danmaku_capture_account_eligible(account)
+                                })
                             {
                                 let uid = account
                                     .uid
@@ -268,7 +279,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                                 ));
                             }
                             let selected_account_id =
-                                app.settings.draft.recorder_danmaku_account_id.clone();
+                                app.settings.draft.recorder_danmaku_account_id.trim().to_string();
                             let selected_unusable = !selected_account_id.trim().is_empty()
                                 && !account_options
                                     .iter()
@@ -295,6 +306,9 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                                 recorder_field(ui, "弹幕采集账户", |ui| {
                                     ui.select(&mut d.recorder_danmaku_account_id, &account_options).w(300);
                                 });
+                                if !d.recorder_danmaku {
+                                    widgets::hint(ui, "全局“启用弹幕采集”当前关闭：此账户选择暂不生效，直到开启全局弹幕采集，或某个直播间在房间配置中单独开启“随录像保存弹幕”（全局关闭时账户选择仅对单独开启的房间生效）。");
+                                }
                                 if selected_unusable {
                                     widgets::hint(ui, "当前选择的弹幕账户已不可用或已删除：下一次直播会话将改用匿名采集并标记为“已降级为匿名”，不会自动切换到其他账户；请重新选择或刷新账户。");
                                 }

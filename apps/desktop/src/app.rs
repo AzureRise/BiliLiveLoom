@@ -1705,7 +1705,7 @@ impl DesktopApp {
             }
             let confirmed = ui
                 .alert_dialog("confirm.stop_room", format!("停止直播间 {room_id} 的录制？"))
-                .description("已写入的录制文件会保留。本次直播结束前不会再自动录制；手动开始、重新开播或重新开启自动监控后恢复。")
+                .description("已写入的录制文件会保留。本次直播结束前不会再自动录制；自动监控的直播间在手动开始、重新开播或重新开启自动监控后恢复；手动监控/停止监控的直播间保持原监控模式（不会因为重新开播而自动恢复录制）。")
                 .cancel("继续录制")
                 .confirm("停止录制")
                 .danger()

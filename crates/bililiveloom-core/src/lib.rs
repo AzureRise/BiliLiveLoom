@@ -28,6 +28,7 @@ pub mod process;
 pub mod preview;
 pub mod recording;
 mod recording_credentials;
+pub use recording_credentials::danmaku_capture_account_eligible;
 pub mod split_recording;
 pub mod subscription;
 pub mod sync;

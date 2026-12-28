@@ -201,19 +201,7 @@ impl RecordingCredentialProvider for BiliupAccountFileProvider {
         backend_key: &str,
         expected_uid: u64,
     ) -> Result<DanmakuCredentials, CredentialError> {
-        let name = validate_account_name(backend_key)
-            .map_err(|_| CredentialError::InvalidAccountName)?;
-        // Defense in depth: the validated name must be a single plain path
-        // component, never a drive/prefix/separator and never a Windows device.
-        let mut components = Path::new(&name).components();
-        let single_normal = matches!(
-            (components.next(), components.next()),
-            (Some(std::path::Component::Normal(component)), None)
-                if component.to_str() == Some(name.as_str())
-        );
-        if !single_normal || is_reserved_windows_device_name(&name) {
-            return Err(CredentialError::InvalidAccountName);
-        }
+        let name = credential_account_name(backend_key)?;
         let bytes = self.read_account_file(&name)?;
         let parsed: CredentialFile =
             serde_json::from_slice(&bytes).map_err(|_| CredentialError::Malformed)?;
@@ -223,6 +211,41 @@ impl RecordingCredentialProvider for BiliupAccountFileProvider {
             .unwrap_or_default();
         build_credentials(&cookies, expected_uid)
     }
+}
+
+/// Name validation shared by credential resolution and the UI account picker.
+///
+/// biliup's safe filename rule plus a defense-in-depth check that the result is
+/// a single plain path component (never a drive/prefix/separator) and never a
+/// Windows reserved device name.
+pub(crate) fn credential_account_name(backend_key: &str) -> Result<String, CredentialError> {
+    let name =
+        validate_account_name(backend_key).map_err(|_| CredentialError::InvalidAccountName)?;
+    let mut components = Path::new(&name).components();
+    let single_normal = matches!(
+        (components.next(), components.next()),
+        (Some(std::path::Component::Normal(component)), None)
+            if component.to_str() == Some(name.as_str())
+    );
+    if !single_normal || is_reserved_windows_device_name(&name) {
+        return Err(CredentialError::InvalidAccountName);
+    }
+    Ok(name)
+}
+
+/// Whether an account can be offered as an explicit danmaku capture account.
+///
+/// This mirrors the start-of-session lease resolution exactly: the provider and
+/// platform must match, the account must be usable with a known UID, and its
+/// `backend_key` must pass the same credential file-name validation the
+/// provider (and therefore resolution) applies. The settings picker uses this
+/// so it never offers an account that resolution would always degrade.
+pub fn danmaku_capture_account_eligible(account: &Account) -> bool {
+    account.provider == AccountProvider::Biliup
+        && account.platform == AccountPlatform::Bilibili
+        && account.is_usable()
+        && account.uid.is_some()
+        && credential_account_name(&account.backend_key).is_ok()
 }
 
 /// Convert biliup's cookie list into the crate credential. Only `SESSDATA`,
@@ -474,10 +497,7 @@ pub(crate) fn resolve_danmaku_credential_lease(
         return DanmakuCredentialLease::degraded(Some(selected.to_string()), None);
     };
     let label = account.display_name().to_string();
-    if account.provider != AccountProvider::Biliup
-        || account.platform != AccountPlatform::Bilibili
-        || !account.is_usable()
-    {
+    if !danmaku_capture_account_eligible(account) {
         return DanmakuCredentialLease::degraded(Some(account.id.clone()), Some(label));
     }
     let Some(uid) = account.uid else {
@@ -894,6 +914,45 @@ mod tests {
         let (credentials, _) = lease.into_parts();
         let credentials = credentials.expect("usable explicit selection must carry credentials");
         assert_eq!(credentials, DanmakuCredentials::from_cookie(fixture_cookie()).unwrap());
+    }
+
+    #[test]
+    fn picker_eligibility_matches_resolution_and_rejects_unusable_backend_keys() {
+        let good = account("acct-main", "main", Some(FIXTURE_UID), "valid");
+        assert!(danmaku_capture_account_eligible(&good));
+        // Non-usable accounts and account shapes resolution rejects are never
+        // offered by the picker either.
+        for unusable in [
+            account("acct-expired", "main", Some(FIXTURE_UID), "expired"),
+            account("acct-nouid", "main", None, "valid"),
+        ] {
+            assert!(!danmaku_capture_account_eligible(&unusable));
+        }
+        // The credential file name rule (same as provider/resolution) rejects
+        // traversal, spaces, leading dots, empty and Windows device names.
+        for bad_key in ["../escape", "with space", ".hidden", "CON", "con", "a/b", "", "NUL"] {
+            let bad = account("acct-bad", bad_key, Some(FIXTURE_UID), "valid");
+            assert!(
+                !danmaku_capture_account_eligible(&bad),
+                "backend_key {bad_key:?} must not be offered"
+            );
+        }
+        // Resolution agrees: an invalid backend key never reaches the provider
+        // and degrades to anonymous instead of trying the file.
+        let provider = FakeProvider::ok(&fixture_cookie());
+        let bad = account("acct-bad", "../escape", Some(FIXTURE_UID), "valid");
+        let lease = resolve_danmaku_credential_lease("acct-bad", &[bad], Some(&provider));
+        assert_eq!(lease.auth().mode, DanmakuAuthMode::Degraded);
+        assert_eq!(
+            lease.auth().degraded_reason.as_deref(),
+            Some(DANMAKU_AUTH_DEGRADED_CREDENTIAL_UNAVAILABLE)
+        );
+        assert!(provider.calls().is_empty());
+        // A whitespace-padded selection resolves the same trimmed account id.
+        let lease = resolve_danmaku_credential_lease("  acct-main  ", &[good], Some(&provider));
+        assert_eq!(lease.auth().mode, DanmakuAuthMode::Authenticated);
+        assert_eq!(lease.auth().account_id.as_deref(), Some("acct-main"));
+        assert_eq!(provider.calls(), vec![("main".to_string(), FIXTURE_UID)]);
     }
 
     #[test]

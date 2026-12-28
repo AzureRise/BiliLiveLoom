@@ -435,6 +435,20 @@ origin is derived from the open event's wall time
 monotonic. Never compare an engine's wall timestamp directly with a message's
 wall timestamp to decide placement; only the host tick pair does that.
 
+**Eager binding row vs. deferred actor open (Off/single-file).** For the
+current FFmpeg/mesio single-file output the durable `DanmakuBinding` row (plus
+its XML `MediaFile`) is created when the attempt starts, because that is the
+row H4 validation and crash recovery rely on. The row's anchor is only
+**provisional** then: the actor `SegmentOpen` — and with it the anchor tick /
+`recording_start_time_ms` — is deferred until the file is created or first
+non-empty bytes are observed (`FileCreation`, else `Observed`). If the attempt
+closes first (early stop/quick exit), `close_binding_for_video` opens the
+still-unopened binding with the best available anchor before sending
+`NoMedia`/`MediaPresent`. Attempt start is therefore **not** an anchor; a file
+created T after attempt start yields an XML root at the file-creation instant,
+not at `T0`. The §5.1 table's "first non-empty output observed" remains the
+normative rule.
+
 **Pre-open/empty cases:**
 
 * Messages in the FIFO before the first open (and during gaps) have
@@ -1503,14 +1517,21 @@ the legacy path).
   terminal failure is visible through the binding error, `state_error`, the
   internal event and the retained temp/diagnostic; it never blocks video
   completion.
-* **All video sources.** Off single-file FFmpeg/mesio binds at attempt start
-  (its eager video row already exists; a quick exit/offline/user stop within
-  the first supervisor tick still gets its XML, and a zero-byte/never-created
-  file fails the binding visibly with no XML), FFmpeg/mesio time segments
-  (per-part media rows + same-base XML), embedded single/multi-part (rows and
-  bindings created at `PartOpened`), manual cuts, size mode, and
-  embedded→FFmpeg fallback (same session, session-wide ordinals). Pause/marker
-  events never create segments or XML.
+* **All video sources.** Off single-file FFmpeg/mesio persists its durable
+  binding row (H4) at attempt start together with the eager video row, but the
+  **actor `SegmentOpen` and the anchor are deferred** until the file is created
+  / first non-empty bytes are observed (or `close`/finish activates the
+  binding with the best available anchor before accepting); attempt start is
+  never used as an anchor, so a file created T after attempt start gets
+  `recording_start_time_ms`/row `p[0]` anchored to file creation (or first
+  observation when the filesystem has no creation time). A quick
+  exit/offline/user stop within the first supervisor tick still gets its XML
+  via that close/finish activation, and a zero-byte/never-created file fails
+  the binding visibly with no XML. FFmpeg/mesio time segments (per-part media
+  rows + same-base XML), embedded single/multi-part (rows and bindings created
+  at `PartOpened`), manual cuts, size mode, and embedded→FFmpeg fallback (same
+  session, session-wide ordinals) are unchanged. Pause/marker events never
+  create segments or XML.
 * **Persistence, validation, recovery.** `RecordingStore::validate` rejects
   dangling/duplicate/invalid bindings, duplicate ordinals, two bindings for
   one video, duplicate XML refs, non-same-base XML paths, mismatched
@@ -1626,13 +1647,14 @@ of the review IDs are preserved here for traceability):
   no row). Tested with an opened empty part followed by buffer preservation
   and a valid next part receiving the preserved buffered row.
 * **H4 Off/single-file attempts could complete without XML.** Off/single-file
-  attempts now open their binding at attempt start (primary and fallback),
+  attempts persist their binding row at attempt start (primary and fallback),
   Phase 2 of `recording_finish_ffmpeg_attempt` backfills a binding for every
-  Closed non-empty video row that lacks one (anchor from the row's open time)
-  before sealing, and store validation rejects a `Completed` attempt in a
-  danmaku-enabled LiveSession that has a Closed non-empty Video without a
-  binding. Tested for early user stop, zero-byte/never-created file, and the
-  Phase-2 backfill path (binding rows removed before finish).
+  Closed non-empty video row that lacks one before sealing, and store
+  validation rejects a `Completed` attempt in a danmaku-enabled LiveSession
+  that has a Closed non-empty Video without a binding. *(Superseded detail: the
+  actor open/anchor is no longer taken at attempt start — it is deferred to
+  file creation / first non-empty bytes, or close/finish uses the best
+  available anchor; see §14.1.)*
 * **M1 stop_session leaks on early return.** The final persist step now uses a
   labelled block; the runtime map entry, dispatcher join and bump happen
   unconditionally (missing row or save error included). Tested.
@@ -1863,3 +1885,211 @@ Anonymous remains the default; the bridge is explicit opt-in.
   verified end to end; Windows file permissions are inherited ACLs, and the
   cookie is plaintext in same-user process memory. Upload account handling and
   all execution pause gates are untouched.
+
+## 14. Robustness review follow-up (2026-12-28, branch `fix/review-robustness`)
+
+An independent robustness review of the merged monitor/danmaku/storage work
+found the items below. They are fixed on `fix/review-robustness` (based on main
+`7496c5d`); the already-fixed auth env race, end-of-session auth mirror, legacy
+ended-at ranking and ledger TTL-at-lookup are not repeated here.
+
+### 14.1 Off/fallback single-file XML anchor (R7/R14)
+
+The durable binding + XML media row is still persisted at attempt start (H4),
+but its anchor is provisional and the actor `SegmentOpen` is **deferred** until
+file creation / first non-empty bytes are observed
+(`recording_mark_ffmpeg_writing` → `open_binding_for_video` re-anchors and
+opens). `close_binding_for_video` (finish/stop/early exit) opens a still
+unopened binding with the best available anchor (file creation, else this
+first observation) before sending `MediaPresent`/`NoMedia`;
+`recording_finish_ffmpeg_attempt` Phase 2 backfills with file-creation/first
+observation, never the media row's `opened_at`/attempt start. An early stop
+before any file exists still produces `Failed`/no XML. Fixed by
+`off_single_file_anchor_uses_file_creation_when_created_after_attempt_start`
+(file created 80 ms after attempt start; root `recording_start_time_ms` and
+row offset equal the file-creation anchor) while the existing early-stop /
+no-bytes tests still pass.
+
+### 14.2 Tolerant store open with repair, strict writes
+
+`RecordingStore::load`/`from_text`/`save` stay strict. `RecordingStore::open`
+(the backend startup path) now falls back, only on `InvalidInvariants`, to
+parse-without-validation → `repair_inconsistent_state` → normal
+`recover_after_restart` + `recover_danmaku_bindings` → `validate` → save. A
+store that is still invalid after repair + recovery is rejected and left
+byte-for-byte untouched (tested with a dangling attempt reference).
+Repairs:
+
+* **Pre-fix H4 (Completed attempt + Closed non-empty Video + session-bound
+  DanmakuSession, no binding):** a terminal `Failed` binding plus its same-base
+  `.xml` `MediaFile` (state `Failed`, linked from the attempt/session and the
+  DanmakuSession) is backfilled. No XML file is fabricated on disk; the
+  recording history and an explicit "XML missing" failure stay visible.
+* **Pre-fix M3 (Stopped DanmakuSession missing `ended_at`/`stop_reason`):**
+  filled with the LiveSession end time (or `now`) and `Interrupted`.
+* **Ended LiveSession + active DanmakuSession/open bindings:** handled by the
+  normal recovery pass that now runs before validation (bindings seal/fail
+  from their temp/final XML facts; session becomes Stopped).
+
+Schema-1 normalization still happens before validation. Tests:
+`open_recovers_a_pre_fix_ended_session_with_active_danmaku_and_open_binding`,
+`open_repairs_a_pre_fix_completed_attempt_whose_video_has_no_binding`, and the
+existing schema-1 tests.
+
+### 14.3 Finish retry / pending terminal records
+
+Drained terminal XML records now live in a bounded backend-level queue
+(`Inner::pending_terminal_records`, newest per binding, cap 512 with a visible
+error on overflow) instead of the per-runtime `unsaved_records`, so
+`stop_session` removing the runtime cannot drop them. Retried by dispatcher
+passes, finish/stop paths and every supervisor tick. `finish` returns `bool`:
+if terminal records are still unsaved after flush it does **not** complete the
+attempt; the attempt is queued in a bounded `pending_finishes` list (deduped by
+attempt id, cap 64) and retried by `ffmpeg_tick`, `refresh_ffmpeg_recorder`
+and `start_ffmpeg_recorder`. A queued finish is idempotent (Phase 1/2/3/4
+re-run). A finish queued for a fallback hand-off is converted to
+`end_session=true` if the fallback cannot start, so the open session cannot
+block future recordings. Defensive: a non-terminal binding with no runtime and
+no pending record is failed visibly instead of retrying forever. Tested by
+injecting repeated terminal-record save failures through the test seam
+(`finish_stays_retryable_when_terminal_xml_record_saves_keep_failing`).
+Residual: a persistent store failure keeps the attempt non-terminal and the
+session open until the store accepts writes again (bounded by the queue caps).
+
+### 14.4 Danmaku actor spawn failure (M4)
+
+When `DanmakuSegmentActor::spawn` fails, the LiveSession is converted to a
+non-danmaku session: the empty `DanmakuSession` row is removed and
+`LiveSession.danmaku_session` is unlinked in one store transaction (if any
+binding exists the row is only marked Stopped). The attempt can then complete
+without XML, like a danmaku-off session; no binding/H4 violation. Tested via a
+test-only spawn-failure flag
+(`danmaku_actor_spawn_failure_turns_the_session_into_a_completable_non_danmaku_one`).
+
+### 14.5 Finish / reconcile serialization (M5)
+
+`Inner::finish_lock` now serializes supervisor reconcile/finalize
+(`reconcile_recording_parts`, `finalize_recording_parts`, splitter pump
+open/close/fail updates) with `recording_finish_ffmpeg_attempt`. New part rows
+are refused for terminal attempts as well as terminal sessions, and
+`open_binding_for_video` refuses new opens once the session/attempt is
+terminal. Finish Phase 2/3 re-checks that every binding of the attempt is
+terminal after flushing pending records before it may complete the attempt.
+Residual window: a tick that already passed the open checks before the session
+became terminal is serialized so it either runs fully before finish starts or
+after; after finish the session/attempt terminal checks make it a no-op. The
+legacy `recording_mark_ffmpeg_writing` path still opens a binding only while
+the session/attempt are non-terminal.
+
+### 14.6 BililiveRecorder domain mapping/save failure
+
+The per-event pipeline maps/saves the recording domain **before** inserting
+the id into the idempotency ledger. A mapping/save failure now returns the
+error to the provider (HTTP 500) without marking the event seen or publishing
+it; a provider retry is processed normally and mapping is idempotent. A
+degraded mode without a domain store still accepts events. DDTV / oneLiveRec /
+blrec / custom are unaffected (they never touch the domain store), and
+notifications/EventHub semantics for successful events are unchanged. Tested
+by `bililive_domain_mapping_failure_does_not_mark_the_event_seen_and_retry_succeeds`
+(first save rejected by an invalid store copy, then repaired and retried).
+
+### 14.7 Ledger unread/corrupt backup and legacy arrays
+
+`fsutil::backup_corrupt_file` reserves its destination with `create_new` and
+adds a numeric suffix on collision, so backups from the same second no longer
+overwrite each other (`corrupt_backups_get_unique_names_and_never_overwrite_earlier_copies`).
+An unreadable (I/O error) ledger is preserved before it can be replaced:
+`preserve_unreadable_file` copies it, or moves the original aside when it
+cannot be copied; the warning names the preserved path. Tests cover a
+directory-in-place ledger path through `WebhookLedger::load` and backend
+startup (`unreadable_ledger_is_preserved_and_ingest_keeps_working`).
+`legacy_live.rs` accepts a missing `sessions` or `events` array with
+`#[serde(default)]` (matching the old reader) while still rejecting wrong
+types (`legacy_document_arrays_default_when_absent_but_strict_types_still_reject`).
+
+### 14.8 Auth UI / edge polish
+
+* The settings picker offers only accounts accepted by the same check as
+  session-start resolution: `danmaku_capture_account_eligible` (provider,
+  platform, usable UID, and `backend_key` passing the credential provider's
+  name validation, including Windows device names / path components). Tested
+  in `picker_eligibility_matches_resolution_and_rejects_unusable_backend_keys`.
+* `Settings::fill_missing` trims `recorder_danmaku_account_id` (also on load);
+  the picker normalizes the draft and all account/live badge comparisons trim,
+  so whitespace-padded ids either resolve consistently or are rejected cleanly.
+* A hint is shown when the global `recorder_danmaku` switch is off: the account
+  selection has no effect unless capture is enabled globally or a room turns on
+  its per-room override.
+* Server-controlled transport error text is no longer persisted: only a fixed
+  category (`token_error`, `connection_error`, `protocol_error`,
+  `auth_rejected:<code>`, ...) goes into `DanmakuSession.last_error` via
+  `persisted_transport_error`. A malicious/compromised API reflecting the
+  Cookie header in an error message can therefore not put credential material
+  into the row/store/snapshot. Tested in
+  `persisted_transport_errors_are_fixed_categories_without_reflected_credentials`.
+* **Caveats (unchanged):** the credential file is still read by path after an
+  `lstat`, then re-checked on the opened handle; a same-user swap between
+  check and open is a small TOCTOU window (bounded read; on Windows reparse
+  points rejected). The config directory is resolved from
+  `$BILIUP_CONFIG_DIR` / the OS config dir at session start; changing that
+  environment variable or the directory contents concurrently can change
+  which file the lease reads, but never which account name was validated.
+
+### 14.9 Monitor-mode concurrency / gating (independent monitor review)
+
+* **HIGH — stale tick resurrecting Auto:** skip clearing/setting is now
+  skip-only (`persist_room_skip_marker`, never writes monitoring mode or
+  `auto_record`) and conditional under the store lock on the expected
+  mode/marker. The tick's poll-driven clear passes `(expected Auto, expected
+  marker)` and only removes the barrier when the conditional update applied.
+  Manual-start skip clear, `clear_skip_current_live`, `skip_current_live` and
+  `stop_room_recording` are skip-only too; `stop_room_recording` conditions on
+  the mode observed before its blocking stop and now returns an error if the
+  skip marker could not be persisted instead of swallowing it.
+* **MEDIUM — mode transitions vs. start/resume:** `Inner::monitor_transition_lock`
+  serializes mode/skip mutations with the automatic start gate and
+  `commit_start`; `StartGuard` carries the monitor generation, and automatic
+  starts (`Auto`/`Retry`) are cancelled at commit if the room is no longer Auto
+  or its generation changed. The supervisor captures a per-room generation at
+  tick start and passes it through the start gate, so a stale poll cache cannot
+  start a room after Off→Auto. Entering Auto (or leaving Off) clears the room's
+  poll cache / last-poll / offline streak **before** publishing the new mode.
+  Tested by `mode_switch_during_automatic_start_preparation_wins_and_stale_generation_is_rejected`
+  and `stale_skip_clear_cannot_resurrect_auto_over_a_newer_mode_choice`.
+* **MEDIUM — runtime fallback vs. mode-leave:** `StartReservation.fallback`
+  marks runtime fallback continuations; `cancel_non_manual_starts` (Auto→
+  Manual/Off) cancels only unprotected automatic reservations. Stop/remove/
+  shutdown/skip still cancel them (`cancel_start`). Tested by
+  `runtime_fallback_reservation_is_protected_from_mode_leave_but_auto_is_cancelled`.
+* **MEDIUM — HTTPS→HTTP retry bypass:** the retry creates a new LiveSession and
+  now passes the same current-Auto / live / not-skipped / no-barrier gate
+  (`https_retry_auto_gate_allows`) under the monitor transition lock before
+  `begin_start`; Off/Manual therefore never starts a new recording via this
+  retry. Tested by `https_retry_gate_obeys_auto_live_skip_and_stop_barrier`.
+* **LOW — skip cancels in-flight manual start:** `skip_current_live` rejects
+  when a manual reservation is in flight instead of cancelling it; fallback and
+  automatic reservations may still be cancelled by an explicit skip.
+* **LOW — store-only room vs. mirror:** startup hydrates missing mirror rows
+  from the authoritative recording store (and rewrites the mirror when it
+  changed), so a store-only room is listed/polled again.
+  (`open_hydrates_a_store_only_room_into_the_managed_mirror`).
+* **LOW — missing `#[test]`:** the previously unregistered
+  `one_offline_poll_keeps_skip_and_two_confirmed_offline_polls_clear_it` (and
+  two other pre-existing test functions without the attribute) now carry
+  `#[test]` and run in the suite.
+* **LOW — UI copy:** the stop-recording dialog explains that only Auto rooms
+  resume on a new broadcast; Off/Manual rooms keep their mode (an Off room with
+  an active recording still truthfully shows "录制中", with the existing
+  "当前录像会继续录到结束" copy).
+
+### 14.10 Left for follow-up
+
+* Snapshot capture and `DanmakuSession` option/lease freeze still happen at
+  different instants (configuration snapshot before blocking stream selection,
+  capture options/lease when the attempt row is created). A mid-start settings
+  change can select different options for that attempt; a single freeze point
+  would require moving the lease resolution earlier.
+* Automation dedupe keys remain `rule.id:event.id` (source-scoped ledger ids
+  could collide across providers for the same rule); multiple `Open` bindings
+  per DanmakuSession remain unrepresentable by validation; per-part
+  persistence is not batched.
