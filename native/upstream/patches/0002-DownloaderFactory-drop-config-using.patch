@@ -1,0 +1,10 @@
+diff --git a/BililiveRecorder.Core/DownloaderFactory.cs b/BililiveRecorder.Core/DownloaderFactory.cs
+index 85c2ac9..90bbbc1 100644
+--- a/BililiveRecorder.Core/DownloaderFactory.cs
++++ b/BililiveRecorder.Core/DownloaderFactory.cs
+@@ -1,5 +1,4 @@
+ using System;
+-using BililiveRecorder.Core.Config.V3;
+ using Microsoft.Extensions.DependencyInjection;
+ 
+ namespace BililiveRecorder.Core

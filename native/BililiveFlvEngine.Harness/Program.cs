@@ -86,6 +86,7 @@ Console.WriteLine("\n=== 1. record tiny.flv ===");
     Check(events.Count(e => e.Type == EngineEventType.SessionEnded) == 1, "SessionEnded raised once");
     Check(events.Count(e => e.Type == EngineEventType.Progress) > 0, "Progress events received");
     Check(events.Any(e => e.Type == EngineEventType.Progress && e.CurrentFileSize > 0), "Progress carries non-zero file size");
+    Check(events.Count(e => e.Type == EngineEventType.PartClosed && e.HasMedia == true) == 1, "PartClosed.HasMedia is true for a part with media");
     Check(states.Contains("starting") && states.Contains("recording") && states.Contains("stopped"),
         $"state events contain starting/recording/stopped (got {string.Join(",", states)})");
     var openedIndex = events.FindIndex(e => e.Type == EngineEventType.PartOpened);
@@ -123,6 +124,8 @@ Console.WriteLine("\n=== 2. time segmentation (3 s parts, 20 s fixture) ===");
     Check(opened.Count >= 3, $"multiple parts opened (got {opened.Count})");
     Check(opened.Count == closed.Count, $"every opened part was closed (opened {opened.Count}, closed {closed.Count})");
     CheckPartsMatchDisk(opened, closed, Check, "time-split");
+    Check(closed.Count >= 2 && closed[^1].HasMedia == false && closed.Take(closed.Count - 1).All(c => c.HasMedia == true),
+        "empty trailing auto-split part is flagged (hasMedia=false) while media parts have hasMedia=true");
     Console.WriteLine($"  parts: {opened.Count}; files: {string.Join(", ", closed.Select(c => Path.GetFileName(c.Path) + "=" + c.FileSize))}");
     await recording.DisposeAsync();
 }
@@ -309,7 +312,169 @@ Console.WriteLine("\n=== 7. FLV repair ===");
     var truncated = await FlvFixer.FixAsync(truncatedInput, Path.Combine(repairDir, "truncated"));
     Check(truncated.OutputPaths.Count >= 1 && truncated.OutputPaths.All(File.Exists), "truncated input repaired to FLV output(s)");
     Console.WriteLine($"  truncated: outputs={truncated.OutputPaths.Count}, actionRequired={truncated.ActionRequiredComments}, bytes={truncated.InputBytes}->{truncated.OutputBytes}");
+
+    // Repair comments are bounded; the totals still report everything observed.
+    var capped = await FlvFixer.FixAsync(damagedInput, Path.Combine(repairDir, "damaged-capped"), maxRetainedComments: 2);
+    Check(capped.Comments.Count <= 2 && capped.CommentsTruncated && capped.TotalCommentCount > capped.Comments.Count,
+        $"repair comments are capped (retained {capped.Comments.Count} of {capped.TotalCommentCount}, truncated={capped.CommentsTruncated})");
 }
+
+// ---------------------------------------------------------------------------
+// 8. Output-base safety: absolute path required, existing parts refuse overwrite,
+//    helper returns unique absolute paths.
+// ---------------------------------------------------------------------------
+Console.WriteLine("\n=== 8. output base validation / helper ===");
+{
+    var outDir = Path.Combine(workDir, "base-validation");
+    Directory.CreateDirectory(outDir);
+
+    var relativeRejected = false;
+    try
+    {
+        FlvRecording.Start(new RecordingOptions { Url = "http://127.0.0.1:1/live.flv", OutputBasePath = "relative.flv" });
+    }
+    catch (ArgumentException) { relativeRejected = true; }
+    Check(relativeRejected, "relative OutputBasePath is rejected");
+
+    var collisionDir = Path.Combine(outDir, "collision");
+    Directory.CreateDirectory(collisionDir);
+    // Use a non-FLV extension: this is only an overwrite guard fixture and must
+    // not be picked up by the ffprobe validation pass over generated FLVs.
+    File.WriteAllBytes(Path.Combine(collisionDir, "stream_PART000.bin"), new byte[] { 1 });
+    var collisionRejected = false;
+    try
+    {
+        FlvRecording.Start(new RecordingOptions { Url = "http://127.0.0.1:1/live.flv", OutputBasePath = Path.Combine(collisionDir, "stream.bin") });
+    }
+    catch (InvalidOperationException) { collisionRejected = true; }
+    Check(collisionRejected, "existing <stem>_PARTnnn files make Start refuse to overwrite");
+
+    var helper1 = FlvRecording.CreateOutputBasePath(outDir, "stream");
+    var helper2 = FlvRecording.CreateOutputBasePath(outDir, "stream");
+    Check(Path.IsPathFullyQualified(helper1) && helper1.StartsWith(outDir, StringComparison.OrdinalIgnoreCase) && helper1.EndsWith(".flv", StringComparison.OrdinalIgnoreCase),
+        "CreateOutputBasePath returns an absolute .flv base under the directory");
+    Check(helper1 != helper2, "CreateOutputBasePath returns unique values");
+}
+
+// ---------------------------------------------------------------------------
+// 9. Stop while DNS/TCP connect or HTTP response headers are pending.
+// ---------------------------------------------------------------------------
+Console.WriteLine("\n=== 9. stop during connect/response headers ===");
+{
+    var outDir = Path.Combine(workDir, "stop-connecting");
+    Directory.CreateDirectory(outDir);
+    var probe = new Probe();
+    await using var server = new FlvTestServer(hangBeforeHeaders: true);
+    var recording = FlvRecording.Start(new RecordingOptions
+    {
+        Url = server.Url,
+        OutputBasePath = Path.Combine(outDir, "stream.flv"),
+    }, probe.OnEvent);
+
+    var connected = await Task.WhenAny(server.Connected.Task, Task.Delay(5000)) == server.Connected.Task;
+    Check(connected, "test server accepted the connection and withholds response headers");
+    await Task.Delay(150);
+    var sw = Stopwatch.StartNew();
+    recording.Stop();
+    var completed = await recording.WaitAsync(TimeSpan.FromSeconds(5));
+    sw.Stop();
+    Check(completed, $"Stop while awaiting headers completes promptly ({sw.ElapsedMilliseconds} ms)");
+    Check(sw.ElapsedMilliseconds < 2000, "Stop during connect did not wait for the 10 s connect timeout");
+    Check(!probe.Snapshot().Any(e => e.Type == EngineEventType.PartOpened), "no part opened for an aborted connect");
+    await recording.DisposeAsync();
+}
+
+// ---------------------------------------------------------------------------
+// 10. Configurable connect/response-header timeout.
+// ---------------------------------------------------------------------------
+Console.WriteLine("\n=== 10. configurable connect timeout ===");
+{
+    var outDir = Path.Combine(workDir, "connect-timeout");
+    Directory.CreateDirectory(outDir);
+    var probe = new Probe();
+    await using var server = new FlvTestServer(hangBeforeHeaders: true);
+    var sw = Stopwatch.StartNew();
+    var recording = FlvRecording.Start(new RecordingOptions
+    {
+        Url = server.Url,
+        OutputBasePath = Path.Combine(outDir, "stream.flv"),
+        ConnectTimeoutMs = 300,
+    }, probe.OnEvent);
+    var connected = await Task.WhenAny(server.Connected.Task, Task.Delay(5000)) == server.Connected.Task;
+    Check(connected, "test server accepted the connection and withholds response headers");
+    var completed = await recording.WaitAsync(TimeSpan.FromSeconds(5));
+    sw.Stop();
+    Check(completed, $"connect timeout=300 ms ends the session ({sw.ElapsedMilliseconds} ms)");
+    Check(sw.ElapsedMilliseconds < 4000, "session ended far before the default 10 s timeout");
+    Check(!probe.Snapshot().Any(e => e.Type == EngineEventType.PartOpened), "no part opened for a timed-out connect");
+    await recording.DisposeAsync();
+}
+
+// ---------------------------------------------------------------------------
+// 11. A throwing managed event callback must not break recording/completion.
+// ---------------------------------------------------------------------------
+Console.WriteLine("\n=== 11. throwing managed callback ===");
+{
+    var outDir = Path.Combine(workDir, "throwing-callback");
+    Directory.CreateDirectory(outDir);
+    await using var server = new FlvTestServer();
+    var recording = FlvRecording.Start(new RecordingOptions
+    {
+        Url = server.Url,
+        OutputBasePath = Path.Combine(outDir, "stream.flv"),
+    }, _ => throw new InvalidOperationException("host callback failure"));
+    await PushAllAsync(server, tinyBytes);
+    server.Complete();
+    var completed = await recording.WaitAsync(TimeSpan.FromSeconds(20));
+    Check(completed, "recording completes despite a throwing managed callback");
+    var part = Path.Combine(outDir, "stream_PART000.flv");
+    Check(File.Exists(part) && HasFlvMagic(part), "part still written when callbacks throw");
+    await recording.DisposeAsync();
+}
+
+// ---------------------------------------------------------------------------
+// 11b. Calling Stop() from inside the final "stopped" callback must not emit a
+//      nested "stopping" after it (stopped is always the last event).
+// ---------------------------------------------------------------------------
+Console.WriteLine("\n=== 11b. stop from inside the final stopped callback ===");
+{
+    var outDir = Path.Combine(workDir, "stop-from-stopped");
+    Directory.CreateDirectory(outDir);
+    await using var server = new FlvTestServer();
+    FlvRecording? recording = null;
+    var events = new List<EngineEvent>();
+    var stopCalledInStopped = false;
+    recording = FlvRecording.Start(new RecordingOptions
+    {
+        Url = server.Url,
+        OutputBasePath = Path.Combine(outDir, "stream.flv"),
+    }, e =>
+    {
+        lock (events) events.Add(e);
+        if (e.Type == EngineEventType.StateChanged && e.State == "stopped")
+        {
+            stopCalledInStopped = true;
+            recording!.Stop();
+        }
+    });
+    await PushAllAsync(server, tinyBytes);
+    server.Complete();
+    var completed = await recording.WaitAsync(TimeSpan.FromSeconds(20));
+    Check(completed, "recording completes when Stop is called from inside the stopped callback");
+    Check(stopCalledInStopped, "stopped callback ran");
+    var snapshot = events.ToList();
+    Check(snapshot.Count > 0 && snapshot[^1].Type == EngineEventType.StateChanged && snapshot[^1].State == "stopped",
+        "stopped is the final event");
+    Check(!snapshot.Any(e => e.Type == EngineEventType.StateChanged && e.State == "stopping"),
+        "calling Stop from the stopped callback does not emit a nested stopping event");
+    await recording.DisposeAsync();
+}
+
+// ---------------------------------------------------------------------------
+// 12. Native ABI lifecycle tests (native-export harness through function pointers).
+// ---------------------------------------------------------------------------
+Console.WriteLine("\n=== 12. native ABI lifecycle ===");
+await AbiTests.RunAsync(Check, workDir, tinyBytes, sampleBytes);
 
 Console.WriteLine();
 {
@@ -408,7 +573,7 @@ sealed class Probe
     {
         EngineEventType.StateChanged => $"[state] {e.State}",
         EngineEventType.PartOpened => $"[part-opened] {e.Path} (session {e.SessionId})",
-        EngineEventType.PartClosed => $"[part-closed] {e.Path} size={e.FileSize} duration={e.DurationSeconds:F2}s (session {e.SessionId})",
+        EngineEventType.PartClosed => $"[part-closed] {e.Path} size={e.FileSize} duration={e.DurationSeconds:F2}s hasMedia={e.HasMedia} (session {e.SessionId})",
         EngineEventType.SessionEnded => $"[session-ended] {e.SessionId}",
         EngineEventType.Progress => $"[progress] file={e.CurrentFileSize}B totalOut={e.TotalOutputBytes}B fileTs={e.FileTimestampMs:F0}ms vFrames={e.OutputVideoFrames} aFrames={e.OutputAudioFrames}",
         EngineEventType.Error => $"[error] {e.State}: {e.Message}",
@@ -427,9 +592,11 @@ sealed class FlvTestServer : IAsyncDisposable
     private readonly Channel<byte[]> channel = Channel.CreateUnbounded<byte[]>();
     private readonly CancellationTokenSource cts = new();
     private readonly Task acceptLoop;
+    private readonly bool hangBeforeHeaders;
 
-    public FlvTestServer()
+    public FlvTestServer(bool hangBeforeHeaders = false)
     {
+        this.hangBeforeHeaders = hangBeforeHeaders;
         this.listener = new TcpListener(IPAddress.Loopback, 0);
         this.listener.Start();
         this.Port = ((IPEndPoint)this.listener.LocalEndpoint).Port;
@@ -439,6 +606,9 @@ sealed class FlvTestServer : IAsyncDisposable
     public int Port { get; }
 
     public string Url => $"http://127.0.0.1:{this.Port}/live.flv";
+
+    /// <summary>Completes when a client has sent its request headers.</summary>
+    public TaskCompletionSource Connected { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     public void Enqueue(byte[] chunk) => this.channel.Writer.TryWrite(chunk);
 
@@ -473,6 +643,16 @@ sealed class FlvTestServer : IAsyncDisposable
                     var n = await stream.ReadAsync(buffer.AsMemory(), this.cts.Token).ConfigureAwait(false);
                     if (n == 0) return;
                     request.Append(Encoding.ASCII.GetString(buffer, 0, n));
+                }
+                this.Connected.TrySetResult();
+
+                if (this.hangBeforeHeaders)
+                {
+                    // Hold the TCP connection open without sending response headers.
+                    // Used to prove that Stop/release/timeout cancel the connect and
+                    // response-header phase, not just streaming reads.
+                    await Task.Delay(Timeout.Infinite, this.cts.Token).ConfigureAwait(false);
+                    return;
                 }
 
                 var header = Encoding.ASCII.GetBytes(

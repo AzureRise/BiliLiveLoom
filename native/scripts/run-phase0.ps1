@@ -88,7 +88,7 @@ if (-not $SkipHostFxr) {
     $hostDir = Join-Path $native 'hostfxr-harness'
     $hostExe = Join-Path $hostDir 'hostfxr_host.exe'
     $env:PATH = "$(Split-Path $gcc);$env:PATH"
-    & $gcc -O2 -municode -I $include -o $hostExe (Join-Path $hostDir 'hostfxr_host.c') -lpsapi -lws2_32
+    & $gcc -O2 -municode -I $include -I (Join-Path $native 'BililiveFlvEngine') -o $hostExe (Join-Path $hostDir 'hostfxr_host.c') -lpsapi -lws2_32
     if ($LASTEXITCODE -ne 0) { throw 'C host build failed' }
     $engineDir = Join-Path $native 'BililiveFlvEngine\bin\Release\net10.0'
     $hostOut = Join-Path $artifacts 'hostfxr'
@@ -105,5 +105,13 @@ if ($harnessExit -ne 0 -or $ffprobeFailures -ne 0 -or $hostExit -ne 0) {
     Write-Host "FAILED: harness=$harnessExit ffprobeFailures=$ffprobeFailures hostfxr=$hostExit"
     exit 1
 }
+
+$patchGen = Join-Path $PSScriptRoot 'generate-upstream-patches.ps1'
+$upstreamRef = Join-Path $workspace 'reference\kira-BililiveRecorder'
+if ((Test-Path $patchGen) -and (Test-Path $upstreamRef)) {
+    Write-Host '== upstream patch set verification =='
+    & $patchGen -UpstreamRepo $upstreamRef
+}
+
 Write-Host 'PHASE-0 REPRODUCTION OK'
 exit 0

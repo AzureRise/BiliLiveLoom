@@ -56,6 +56,8 @@ namespace BililiveRecorder.Core.Recording
         private TimeSpan durationSinceNoDataReceived;
         private bool timeoutTriggered = false;
         private string? streamHost;
+        // BiliLiveLoom patch: keep one HttpClient per record task and dispose it when the task ends.
+        private HttpClient? httpClient;
 
         private ITagGroupReader? reader;
 
@@ -120,43 +122,64 @@ namespace BililiveRecorder.Core.Recording
 
         void IRecordTask.SplitOutput() => this.splitFileRule.SetSplitBeforeFlag();
         
-        void IRecordTask.RequestStop() => this.cts.Cancel();
+        // BiliLiveLoom patch: StartAsync disposes the CTS when the task ends; a late StopRecord
+        // must not throw. Cancellation is idempotent.
+        void IRecordTask.RequestStop()
+        {
+            try { this.cts.Cancel(); }
+            catch (ObjectDisposedException) { }
+        }
         
         public async Task StartAsync()
         {
-            var stream = await this.GetStreamAsync(fullUrl: this.downloader.DownloaderConfig.Url, timeout: 5 * 1000).ConfigureAwait(false);
-
-            this.ioStatsLastTrigger = DateTimeOffset.UtcNow;
-            this.durationSinceNoDataReceived = TimeSpan.Zero;
-
-            this.ct.Register(state => _ = Task.Run(async () =>
+            try
             {
-                try
+                // BiliLiveLoom patch: pass the session token into connect/headers/read and use the
+                // configurable connect timeout instead of the ignored 5 s parameter.
+                var stream = await this.GetStreamAsync(fullUrl: this.downloader.DownloaderConfig.Url, timeout: this.downloader.DownloaderConfig.ConnectTimeoutMs, cancellationToken: this.ct).ConfigureAwait(false);
+
+                this.ioStatsLastTrigger = DateTimeOffset.UtcNow;
+                this.durationSinceNoDataReceived = TimeSpan.Zero;
+
+                this.ct.Register(state => _ = Task.Run(async () =>
                 {
-                    if (state is not WeakReference<Stream> weakRef)
-                        return;
-
-                    await Task.Delay(1000);
-
-                    if (weakRef.TryGetTarget(out var weakStream))
+                    try
                     {
-#if NET6_0_OR_GREATER
-                        await weakStream.DisposeAsync();
-#else
-                        weakStream.Dispose();
-#endif
-                    }
-                }
-                catch (Exception)
-                { }
-            }), state: new WeakReference<Stream>(stream), useSynchronizationContext: false);
+                        if (state is not WeakReference<Stream> weakRef)
+                            return;
 
-            await this.StartRecordingLoop(stream);
+                        await Task.Delay(1000);
+
+                        if (weakRef.TryGetTarget(out var weakStream))
+                        {
+#if NET6_0_OR_GREATER
+                            await weakStream.DisposeAsync();
+#else
+                            weakStream.Dispose();
+#endif
+                        }
+                    }
+                    catch (Exception)
+                    { }
+                }), state: new WeakReference<Stream>(stream), useSynchronizationContext: false);
+
+                await this.StartRecordingLoop(stream).ConfigureAwait(false);
+            }
+            finally
+            {
+                // BiliLiveLoom patch: release HttpClient, timer and CTS on every exit path
+                // (including a cancelled or failed connect).
+                try { this.timer.Stop(); } catch { }
+                try { this.timer.Dispose(); } catch { }
+                try { this.httpClient?.Dispose(); } catch { }
+                this.httpClient = null;
+                try { this.cts.Dispose(); } catch { }
+            }
         }
 
-        protected async Task<Stream> GetStreamAsync(string fullUrl, int timeout)
+        protected async Task<Stream> GetStreamAsync(string fullUrl, int timeout, CancellationToken cancellationToken)
         {
-            var client = this.CreateHttpClient();
+            var client = this.httpClient ??= this.CreateHttpClient(timeout);
             var streamHostInfoBuilder = new StringBuilder();
 
             while (true)
@@ -168,8 +191,8 @@ namespace BililiveRecorder.Core.Recording
                 var resp = await client
                     .SendAsync(
                         request,
-                        HttpCompletionOption.ResponseHeadersRead
-                        //new CancellationTokenSource(timeout).Token
+                        HttpCompletionOption.ResponseHeadersRead,
+                        cancellationToken
                     );
                     //.ConfigureAwait(false);
                 switch (resp.StatusCode)
@@ -179,7 +202,7 @@ namespace BililiveRecorder.Core.Recording
                             this.logger.Information("开始接收直播流");
                             this.streamHost = originalUri.Host;
                             //this.streamHostFull = streamHostInfoBuilder.ToString();
-                            var stream = await resp.Content.ReadAsStreamAsync().ConfigureAwait(false);
+                            var stream = await resp.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
                             return stream;
                         }
                     case HttpStatusCode.Moved:
@@ -192,11 +215,12 @@ namespace BililiveRecorder.Core.Recording
                             break;
                         }
                     default:
+                        resp.Dispose();
                         throw new Exception(string.Format("尝试下载直播流时服务器返回了 ({0}){1}", resp.StatusCode, resp.ReasonPhrase));
                 }
             }
         }
-        private HttpClient CreateHttpClient()
+        private HttpClient CreateHttpClient(int timeoutMs)
         {
             var handler = new HttpClientHandler
             {
@@ -212,7 +236,8 @@ namespace BililiveRecorder.Core.Recording
 
             var httpClient = new HttpClient(handler)
             {
-                Timeout = TimeSpan.FromMilliseconds(10000)
+                // BiliLiveLoom patch: configurable connect/response-header timeout.
+                Timeout = timeoutMs > 0 ? TimeSpan.FromMilliseconds(timeoutMs) : Timeout.InfiniteTimeSpan
             };
             var headers = httpClient.DefaultRequestHeaders;
             var cookie_string = this.downloader.DownloaderConfig.Cookie;

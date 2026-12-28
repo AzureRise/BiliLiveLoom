@@ -29,8 +29,17 @@ namespace BililiveFlvEngine
 
         public long OutputBytes { get; set; }
 
-        /// <summary>All pipeline comments, formatted as "(Type,ActionRequired): text".</summary>
+        /// <summary>
+        /// First maxRetainedComments pipeline comments, formatted as
+        /// "(Type,ActionRequired): text". Bounded; see TotalCommentCount/CommentsTruncated.
+        /// </summary>
         public List<string> Comments { get; set; } = new List<string>();
+
+        /// <summary>Total number of comments produced, including comments not retained.</summary>
+        public int TotalCommentCount { get; set; }
+
+        /// <summary>True when Comments was capped and TotalCommentCount is larger.</summary>
+        public bool CommentsTruncated { get; set; }
 
         public int ActionRequiredComments { get; set; }
 
@@ -45,6 +54,9 @@ namespace BililiveFlvEngine
 
     public static class FlvFixer
     {
+        public const int DefaultMaxRetainedComments = 100;
+        public const int MaxCommentLength = 512;
+
         /// <summary>
         /// Repairs <paramref name="inputPath"/> and writes &lt;outputBase&gt;.fix_pNNN.flv.
         /// The output is always a rewritten FLV even when no issue was found (same
@@ -54,10 +66,13 @@ namespace BililiveFlvEngine
             string inputPath,
             string outputBasePath,
             ILogger? logger = null,
-            CancellationToken cancellationToken = default)
+            CancellationToken cancellationToken = default,
+            int maxRetainedComments = DefaultMaxRetainedComments)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             inputPath = Path.GetFullPath(inputPath);
             outputBasePath = Path.GetFullPath(outputBasePath);
+            maxRetainedComments = Math.Max(0, maxRetainedComments);
             var outputDirectory = Path.GetDirectoryName(outputBasePath);
             if (!string.IsNullOrEmpty(outputDirectory))
                 Directory.CreateDirectory(outputDirectory);
@@ -68,66 +83,91 @@ namespace BililiveFlvEngine
             var context = new FlvProcessingContext();
             var session = new Dictionary<object, object?>();
 
-            using (var input = new FileStream(inputPath, FileMode.Open, FileAccess.Read, FileShare.Read, 4096, FileOptions.Asynchronous | FileOptions.SequentialScan))
+            try
             {
-                var tagReader = new FlvTagPipeReader(PipeReader.Create(input), memoryStreamProvider, skipData: false, logger: logger);
-                var tagWriter = new FlvTagFileWriter(targetProvider, memoryStreamProvider, logger);
-                using var grouping = new TagGroupReader(tagReader);
-                using var writer = new FlvProcessingContextWriter(tagWriter, allowMissingHeader: true, disableKeyframes: false, logger: logger);
-
-                var pipeline = new ProcessingPipelineBuilder()
-                    .ConfigureServices(services => services.AddSingleton(new ProcessingPipelineSettings()))
-                    .AddDefaultRules()
-                    .AddRemoveFillerDataRule()
-                    .Build();
-
-                while (!cancellationToken.IsCancellationRequested)
+                using (var input = new FileStream(inputPath, FileMode.Open, FileAccess.Read, FileShare.Read, 4096, FileOptions.Asynchronous | FileOptions.SequentialScan))
                 {
-                    var group = await grouping.ReadGroupAsync(cancellationToken).ConfigureAwait(false);
-                    if (group is null)
-                        break;
+                    var tagReader = new FlvTagPipeReader(PipeReader.Create(input), memoryStreamProvider, skipData: false, logger: logger);
+                    var tagWriter = new FlvTagFileWriter(targetProvider, memoryStreamProvider, logger);
+                    using var grouping = new TagGroupReader(tagReader);
+                    using var writer = new FlvProcessingContextWriter(tagWriter, allowMissingHeader: true, disableKeyframes: false, logger: logger);
 
-                    context.Reset(group, session);
-                    pipeline(context);
+                    var pipeline = new ProcessingPipelineBuilder()
+                        .ConfigureServices(services => services.AddSingleton(new ProcessingPipelineSettings()))
+                        .AddDefaultRules()
+                        .AddRemoveFillerDataRule()
+                        .Build();
 
-                    foreach (var comment in context.Comments)
+                    while (!cancellationToken.IsCancellationRequested)
                     {
-                        result.Comments.Add(comment.ToString());
-                        if (comment.ActionRequired)
+                        var group = await grouping.ReadGroupAsync(cancellationToken).ConfigureAwait(false);
+                        if (group is null)
+                            break;
+
+                        context.Reset(group, session);
+                        pipeline(context);
+
+                        foreach (var comment in context.Comments)
                         {
-                            result.ActionRequiredComments++;
-                            switch (comment.Type)
+                            result.TotalCommentCount++;
+                            if (result.Comments.Count < maxRetainedComments)
                             {
-                                case CommentType.Unrepairable:
-                                    result.UnrepairableComments++;
-                                    break;
-                                case CommentType.TimestampJump:
-                                    result.TimestampJumpComments++;
-                                    break;
-                                case CommentType.RepeatingData:
-                                    result.RepeatingDataComments++;
-                                    break;
+                                var text = comment.ToString();
+                                if (text.Length > MaxCommentLength)
+                                    text = text.Substring(0, MaxCommentLength) + "...[truncated]";
+                                result.Comments.Add(text);
+                            }
+                            if (comment.ActionRequired)
+                            {
+                                result.ActionRequiredComments++;
+                                switch (comment.Type)
+                                {
+                                    case CommentType.Unrepairable:
+                                        result.UnrepairableComments++;
+                                        break;
+                                    case CommentType.TimestampJump:
+                                        result.TimestampJumpComments++;
+                                        break;
+                                    case CommentType.RepeatingData:
+                                        result.RepeatingDataComments++;
+                                        break;
+                                }
+                            }
+                        }
+
+                        await writer.WriteAsync(context).ConfigureAwait(false);
+
+                        // Return pooled buffers owned by the tags produced by this group.
+                        foreach (var action in context.Actions)
+                        {
+                            if (action is PipelineDataAction dataAction)
+                            {
+                                foreach (var tag in dataAction.Tags)
+                                    tag.BinaryData?.Dispose();
                             }
                         }
                     }
-
-                    await writer.WriteAsync(context).ConfigureAwait(false);
-
-                    // Return pooled buffers owned by the tags produced by this group.
-                    foreach (var action in context.Actions)
-                    {
-                        if (action is PipelineDataAction dataAction)
-                        {
-                            foreach (var tag in dataAction.Tags)
-                                tag.BinaryData?.Dispose();
-                        }
-                    }
                 }
-            } // writer.Dispose() closes/flushes the last output part.
+
+                // writer.Dispose() closed/flushed the last output part. A cancellation
+                // that arrives between groups is still reported as cancellation and
+                // cleans up outputs created by this call.
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+            catch (OperationCanceledException)
+            {
+                // BiliLiveLoom patch: do not leave partial repair outputs behind.
+                foreach (var path in targetProvider.Outputs)
+                {
+                    try { if (File.Exists(path)) File.Delete(path); } catch { /* best effort */ }
+                }
+                throw;
+            }
 
             result.OutputPaths = targetProvider.Outputs.ToList();
             result.InputBytes = new FileInfo(inputPath).Length;
             result.OutputBytes = result.OutputPaths.Where(File.Exists).Sum(p => new FileInfo(p).Length);
+            result.CommentsTruncated = result.TotalCommentCount > result.Comments.Count;
             return result;
         }
 

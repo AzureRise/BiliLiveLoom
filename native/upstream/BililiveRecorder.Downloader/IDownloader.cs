@@ -36,7 +36,9 @@ namespace BililiveRecorder.Core
         public readonly bool SplitOnScriptTag;
         public readonly bool DisableSplitOnH264AnnexB;
         public readonly bool AudioOnly;
-        public DownloaderConfig(string url, string outputPath, string? cookie, IEnumerable<string>? downloadHeaders, double? maxSize = null, double? maxDuration = null, bool useSystemProxy = false, string? proxy = null, uint timingWatchdogTimeout = 10000, bool splitOnScriptTag = false, bool disableSplitOnH264AnnexB = false, bool audioOnly = false)
+        // BiliLiveLoom patch: configurable connect/response-header timeout (ms). 0 or negative = infinite.
+        public readonly int ConnectTimeoutMs;
+        public DownloaderConfig(string url, string outputPath, string? cookie, IEnumerable<string>? downloadHeaders, double? maxSize = null, double? maxDuration = null, bool useSystemProxy = false, string? proxy = null, uint timingWatchdogTimeout = 10000, bool splitOnScriptTag = false, bool disableSplitOnH264AnnexB = false, bool audioOnly = false, int connectTimeoutMs = 10000)
         {
             Url = url;
             OutputPath = outputPath;
@@ -50,6 +52,7 @@ namespace BililiveRecorder.Core
             this.SplitOnScriptTag = splitOnScriptTag;
             this.DisableSplitOnH264AnnexB = disableSplitOnH264AnnexB;
             this.AudioOnly = audioOnly;
+            this.ConnectTimeoutMs = connectTimeoutMs;
         }
     }
 }

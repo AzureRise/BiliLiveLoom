@@ -10,7 +10,9 @@ BililiveRecorder is Copyright © 2018-2025 Genteure and contributors
 `BililiveRecorder.Flv` is vendored in full (retargeted to `net10.0` for the
 prototype); the 24 downloader-related files under
 `BililiveRecorder.Downloader` are extracted from the fork's Core project.
-The per-file patch list and update procedure live in `SNAPSHOT.md`.
+The authoritative per-file patch set and update procedure live in `patches/MANIFEST.md`
+(summary in `SNAPSHOT.md`). Every upstream-content modification is recorded there as a patch file
+under `patches/`, generated and `git apply`-verified by `scripts/generate-upstream-patches.ps1`.
 The `Directory.Build.props` file is a trimmed derivative and retains the
 upstream Authors/Company/Copyright metadata.
 

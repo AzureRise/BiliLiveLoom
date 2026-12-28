@@ -1,14 +1,16 @@
-// Phase-0 hostfxr proof: a plain native C host (no .NET apphost) loads
+// Phase-0/2 hostfxr proof: a plain native C host (no .NET apphost) loads
 // BililiveFlvEngine.dll into its own process via hostfxr and calls the same
 // [UnmanagedCallersOnly] exports that a NativeAOT shared library would expose.
 //
-// It exercises two native-ABI operations:
-//   1. blf_engine_repair on the fixture (synchronous repair).
-//   2. blf_engine_start -> callback events -> blf_engine_wait -> blf_engine_release,
-//      recording from a tiny one-shot HTTP-FLV server embedded in this process.
+// It exercises the ABI v2 lifecycle:
+//   1. blf_engine_repair on the fixture (synchronous repair, RepairFinished event).
+//   2. blf_engine_start -> callbacks -> wait -> stop/cut no-ops after completion ->
+//      release -> double release rejected, recording from a tiny one-shot HTTP-FLV
+//      server embedded in this process.
 //
 // Build (MinGW gcc from the private toolchain):
-//   gcc -O2 -municode -I"<sdk-pack>\\runtimes\\win-x64\\native" -lpsapi -lws2_32 \
+//   gcc -O2 -municode -I"<sdk-pack>\\runtimes\\win-x64\\native" \
+//       -I"<native>\\BililiveFlvEngine" -lpsapi -lws2_32 \
 //       -o hostfxr_host.exe hostfxr_host.c
 //
 // Run:
@@ -17,8 +19,9 @@
 // outputBase is a path prefix: repair writes <outputBase>.fix_pNNN.flv and the
 // recording self-test writes <outputBase>_record_PART000.flv.
 //
-// This is the fallback hosting model: the host must ship/install the .NET
-// runtime (or publish the library self-contained and point DOTNET_ROOT at it).
+// The host must be able to find the .NET runtime. The lead's follow-up validated
+// an app-local runtime directory (hostfxr + shared framework) with DOTNET_ROOT
+// pointing at it and DOTNET_MULTILEVEL_LOOKUP=0.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -28,18 +31,29 @@
 #include <psapi.h>
 #include "hostfxr.h"
 #include "coreclr_delegates.h"
+#include "blf_engine.h"
 
 typedef int(__cdecl* blf_version_fn)(void);
-typedef void(__cdecl* blf_callback_fn)(int event_type, const char* json, int json_len, void* user_data);
-typedef int(__cdecl* blf_repair_fn)(const char* input_path, const char* output_base, blf_callback_fn callback, void* user_data);
-typedef int(__cdecl* blf_start_fn)(const char* url, const char* output_base, const char* options_json, blf_callback_fn callback, void* user_data, void** out_handle);
-typedef int(__cdecl* blf_wait_fn)(void* handle, int timeout_ms);
-typedef void(__cdecl* blf_release_fn)(void* handle);
+typedef int(__cdecl* blf_start_fn)(const char*, const char*, const char*, blf_event_callback, void*, blf_handle*);
+typedef int(__cdecl* blf_stop_fn)(blf_handle);
+typedef int(__cdecl* blf_cut_fn)(blf_handle);
+typedef int(__cdecl* blf_wait_fn)(blf_handle, int);
+typedef int(__cdecl* blf_release_fn)(blf_handle);
+typedef int(__cdecl* blf_repair_fn)(const char*, const char*, blf_event_callback, void*);
+
+static volatile LONG g_event_count = 0;
+static volatile LONG g_part_opened = 0;
+static volatile LONG g_part_closed = 0;
+static volatile LONG g_session_ended = 0;
 
 static void on_event(int event_type, const char* json, int json_len, void* user_data)
 {
     (void)user_data;
-    // EngineEvent.Message for RepairFinished holds the FixResult JSON.
+    InterlockedIncrement(&g_event_count);
+    if (event_type == BLF_EVENT_PART_OPENED) InterlockedIncrement(&g_part_opened);
+    if (event_type == BLF_EVENT_PART_CLOSED) InterlockedIncrement(&g_part_closed);
+    if (event_type == BLF_EVENT_SESSION_ENDED) InterlockedIncrement(&g_session_ended);
+    // EngineEvent.Message for RepairFinished holds the bounded FixResult JSON.
     printf("[event %d] %.*s\n", event_type, json_len, json != NULL ? json : "");
     fflush(stdout);
 }
@@ -172,7 +186,7 @@ int wmain(int argc, wchar_t** argv)
 
     blf_version_fn version = (blf_version_fn)get_export(load_assembly, assembly_path, L"blf_engine_version");
     int abi = version();
-    printf("hostfxr_host: engine loaded in-process; blf_engine_version() = %d\n", abi);
+    printf("hostfxr_host: engine loaded in-process; blf_engine_version() = %d (header=%d)\n", abi, BLF_ABI_VERSION);
 
     blf_repair_fn repair = (blf_repair_fn)get_export(load_assembly, assembly_path, L"blf_engine_repair");
     char* input = utf8_from_wide(argv[3]);
@@ -191,6 +205,8 @@ int wmain(int argc, wchar_t** argv)
 
     // --- recording through the native ABI: start -> events -> wait -> release ---
     blf_start_fn start_recording = (blf_start_fn)get_export(load_assembly, assembly_path, L"blf_engine_start");
+    blf_stop_fn stop_recording = (blf_stop_fn)get_export(load_assembly, assembly_path, L"blf_engine_stop");
+    blf_cut_fn cut_recording = (blf_cut_fn)get_export(load_assembly, assembly_path, L"blf_engine_cut");
     blf_wait_fn wait_recording = (blf_wait_fn)get_export(load_assembly, assembly_path, L"blf_engine_wait");
     blf_release_fn release_recording = (blf_release_fn)get_export(load_assembly, assembly_path, L"blf_engine_release");
 
@@ -226,15 +242,37 @@ int wmain(int argc, wchar_t** argv)
     char url[128];
     snprintf(url, sizeof(url), "http://127.0.0.1:%d/live.flv", port);
 
-    void* recording_handle = NULL;
+    blf_handle recording_handle = 0;
     printf("hostfxr_host: blf_engine_start(%s, %s)\n", url, record_base);
     int start_rc = start_recording(url, record_base, NULL, on_event, NULL, &recording_handle);
-    printf("hostfxr_host: blf_engine_start returned %d, handle=%p\n", start_rc, recording_handle);
+    printf("hostfxr_host: blf_engine_start returned %d, handle=%llu\n", start_rc, (unsigned long long)recording_handle);
 
-    int wait_rc = (recording_handle != NULL) ? wait_recording(recording_handle, 20000) : -1;
+    int wait_rc = recording_handle != 0 ? wait_recording(recording_handle, 20000) : -1;
     printf("hostfxr_host: blf_engine_wait returned %d (0=completed, 1=timeout)\n", wait_rc);
-    if (recording_handle != NULL)
-        release_recording(recording_handle);
+
+    // After completion: stop/cut must be no-ops and must not emit callbacks.
+    LONG events_at_completion = g_event_count;
+    int stop_rc = wait_rc == BLF_OK ? stop_recording(recording_handle) : -1;
+    int cut_rc = wait_rc == BLF_OK ? cut_recording(recording_handle) : -1;
+    Sleep(200);
+    LONG events_after_noop = g_event_count;
+
+    int release_rc = -1;
+    if (recording_handle != 0)
+    {
+        int attempts = 0;
+        do
+        {
+            release_rc = release_recording(recording_handle);
+            if (release_rc == BLF_BUSY)
+            {
+                wait_recording(recording_handle, 100);
+                Sleep(20);
+            }
+        } while (release_rc == BLF_BUSY && ++attempts < 50);
+    }
+    int double_release_rc = recording_handle != 0 ? release_recording(recording_handle) : -1;
+    int stale_stop_rc = recording_handle != 0 ? stop_recording(recording_handle) : -1;
 
     WaitForSingleObject(server_thread, 5000);
     CloseHandle(server_thread);
@@ -245,8 +283,16 @@ int wmain(int argc, wchar_t** argv)
     wchar_t recorded_part[MAX_PATH * 2];
     swprintf(recorded_part, MAX_PATH * 2, L"%ls_record_PART000.flv", argv[4]);
     DWORD attributes = GetFileAttributesW(recorded_part);
-    int recording_ok = (start_rc == 0 && wait_rc == 0 && attributes != INVALID_FILE_ATTRIBUTES);
-    printf("hostfxr_host: recorded part %ls exists=%d\n", recorded_part, attributes != INVALID_FILE_ATTRIBUTES);
+    int files_ok = outputs >= 1 && attributes != INVALID_FILE_ATTRIBUTES;
+    int lifecycle_ok = start_rc == BLF_OK && wait_rc == BLF_OK && stop_rc == BLF_OK && cut_rc == BLF_OK
+        && events_at_completion == events_after_noop && release_rc == BLF_OK
+        && double_release_rc == BLF_ERR_INVALID_HANDLE && stale_stop_rc == BLF_ERR_INVALID_HANDLE;
+
+    printf("hostfxr_host: events opened=%ld closed=%ld sessionEnded=%ld; after completion stop=%d cut=%d, eventsBefore=%ld eventsAfter=%ld\n",
+        (long)g_part_opened, (long)g_part_closed, (long)g_session_ended, stop_rc, cut_rc, (long)events_at_completion, (long)events_after_noop);
+    printf("hostfxr_host: release=%d doubleRelease=%d staleStop=%d recordedPart=%ls exists=%d\n",
+        release_rc, double_release_rc, stale_stop_rc, recorded_part, attributes != INVALID_FILE_ATTRIBUTES);
+    printf("hostfxr_host: ABI lifecycle checks %s\n", lifecycle_ok ? "PASS" : "FAIL");
 
     PROCESS_MEMORY_COUNTERS memory_counters;
     ZeroMemory(&memory_counters, sizeof(memory_counters));
@@ -255,5 +301,5 @@ int wmain(int argc, wchar_t** argv)
         printf("hostfxr_host: process peakWorkingSet=%.1f MiB\n", (double)memory_counters.PeakWorkingSetSize / (1024.0 * 1024.0));
 
     close_host(context);
-    return (outputs >= 0 && recording_ok) ? 0 : 1;
+    return (files_ok && lifecycle_ok) ? 0 : 1;
 }

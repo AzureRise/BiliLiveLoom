@@ -1,0 +1,35 @@
+diff --git a/BililiveRecorder.Core/Downloader.cs b/BililiveRecorder.Core/Downloader.cs
+index 110e848..a3d1638 100644
+--- a/BililiveRecorder.Core/Downloader.cs
++++ b/BililiveRecorder.Core/Downloader.cs
+@@ -64,7 +64,8 @@ namespace BililiveRecorder.Core
+             this.scope = scope ?? throw new ArgumentNullException(nameof(scope));
+             this.serviceProvider = scope.ServiceProvider;
+             this.DownloaderConfig = downloaderConfig ?? throw new ArgumentNullException(nameof(downloaderConfig));
+-            this.loggerWithoutContext = logger?.ForContext<Room>() ?? throw new ArgumentNullException(nameof(logger));
++            // BiliLiveLoom patch: upstream used ForContext<Room>(); the Room type is not part of the downloader-only extraction.
++            this.loggerWithoutContext = logger?.ForContext<Downloader>() ?? throw new ArgumentNullException(nameof(logger));
+             this.logger = this.loggerWithoutContext.ForContext(LoggingContext.RoomId, 0);
+             //this.danmakuClient = danmakuClient ?? throw new ArgumentNullException(nameof(danmakuClient));
+             //this.apiClient = apiClient ?? throw new ArgumentNullException(nameof(apiClient));
+@@ -326,7 +327,8 @@ namespace BililiveRecorder.Core
+ 
+         private void RecordTask_RecordSessionEnded(object? sender, EventArgs e)
+         {
+-            var sessionEndedArgs = new RecordSessionEndedEventArgs(null!)
++            // BiliLiveLoom patch: event args no longer require an IRoom.
++            var sessionEndedArgs = new RecordSessionEndedEventArgs
+             {
+                 SessionId = this.recordTask?.SessionId ?? Guid.Empty
+             };
+@@ -364,7 +366,9 @@ namespace BililiveRecorder.Core
+                 if (disposing)
+                 {
+                     // dispose managed state (managed objects)
+-                    //this.cts.Cancel();
++                    // BiliLiveLoom patch: make Dispose stop an in-flight session (the facade waits for
++                    // completion before calling Dispose, but API users may not).
++                    try { this.recordTask?.RequestStop(); } catch { }
+                     //this.cts.Dispose();
+                     //this.recordTask?.RequestStop();
+                     //this.basicDanmakuWriter.Disable();

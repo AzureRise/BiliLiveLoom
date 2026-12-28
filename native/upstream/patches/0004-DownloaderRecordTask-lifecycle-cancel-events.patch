@@ -1,0 +1,207 @@
+diff --git a/BililiveRecorder.Core/Recording/DownloaderRecordTask.cs b/BililiveRecorder.Core/Recording/DownloaderRecordTask.cs
+index 6280fb4..8dd7878 100644
+--- a/BililiveRecorder.Core/Recording/DownloaderRecordTask.cs
++++ b/BililiveRecorder.Core/Recording/DownloaderRecordTask.cs
+@@ -56,6 +56,8 @@ namespace BililiveRecorder.Core.Recording
+         private TimeSpan durationSinceNoDataReceived;
+         private bool timeoutTriggered = false;
+         private string? streamHost;
++        // BiliLiveLoom patch: keep one HttpClient per record task and dispose it when the task ends.
++        private HttpClient? httpClient;
+ 
+         private ITagGroupReader? reader;
+ 
+@@ -66,7 +68,9 @@ namespace BililiveRecorder.Core.Recording
+         public event EventHandler? RecordSessionEnded;
+         private IFlvProcessingContextWriter? writer;
+ 
+-        public Guid SessionId => throw new NotImplementedException();
++        // BiliLiveLoom patch: upstream threw NotImplementedException, which made
++        // Downloader.RecordTask_RecordSessionEnded fail once the session ended.
++        public Guid SessionId { get; } = Guid.NewGuid();
+ 
+         public DownloaderRecordTask(
+             IDownloader downloader,
+@@ -118,43 +122,64 @@ namespace BililiveRecorder.Core.Recording
+ 
+         void IRecordTask.SplitOutput() => this.splitFileRule.SetSplitBeforeFlag();
+         
+-        void IRecordTask.RequestStop() => this.cts.Cancel();
++        // BiliLiveLoom patch: StartAsync disposes the CTS when the task ends; a late StopRecord
++        // must not throw. Cancellation is idempotent.
++        void IRecordTask.RequestStop()
++        {
++            try { this.cts.Cancel(); }
++            catch (ObjectDisposedException) { }
++        }
+         
+         public async Task StartAsync()
+         {
+-            var stream = await this.GetStreamAsync(fullUrl: this.downloader.DownloaderConfig.Url, timeout: 5 * 1000).ConfigureAwait(false);
++            try
++            {
++                // BiliLiveLoom patch: pass the session token into connect/headers/read and use the
++                // configurable connect timeout instead of the ignored 5 s parameter.
++                var stream = await this.GetStreamAsync(fullUrl: this.downloader.DownloaderConfig.Url, timeout: this.downloader.DownloaderConfig.ConnectTimeoutMs, cancellationToken: this.ct).ConfigureAwait(false);
+ 
+-            this.ioStatsLastTrigger = DateTimeOffset.UtcNow;
+-            this.durationSinceNoDataReceived = TimeSpan.Zero;
++                this.ioStatsLastTrigger = DateTimeOffset.UtcNow;
++                this.durationSinceNoDataReceived = TimeSpan.Zero;
+ 
+-            this.ct.Register(state => _ = Task.Run(async () =>
+-            {
+-                try
++                this.ct.Register(state => _ = Task.Run(async () =>
+                 {
+-                    if (state is not WeakReference<Stream> weakRef)
+-                        return;
++                    try
++                    {
++                        if (state is not WeakReference<Stream> weakRef)
++                            return;
+ 
+-                    await Task.Delay(1000);
++                        await Task.Delay(1000);
+ 
+-                    if (weakRef.TryGetTarget(out var weakStream))
+-                    {
++                        if (weakRef.TryGetTarget(out var weakStream))
++                        {
+ #if NET6_0_OR_GREATER
+-                        await weakStream.DisposeAsync();
++                            await weakStream.DisposeAsync();
+ #else
+-                        weakStream.Dispose();
++                            weakStream.Dispose();
+ #endif
++                        }
+                     }
+-                }
+-                catch (Exception)
+-                { }
+-            }), state: new WeakReference<Stream>(stream), useSynchronizationContext: false);
++                    catch (Exception)
++                    { }
++                }), state: new WeakReference<Stream>(stream), useSynchronizationContext: false);
+ 
+-            await this.StartRecordingLoop(stream);
++                await this.StartRecordingLoop(stream).ConfigureAwait(false);
++            }
++            finally
++            {
++                // BiliLiveLoom patch: release HttpClient, timer and CTS on every exit path
++                // (including a cancelled or failed connect).
++                try { this.timer.Stop(); } catch { }
++                try { this.timer.Dispose(); } catch { }
++                try { this.httpClient?.Dispose(); } catch { }
++                this.httpClient = null;
++                try { this.cts.Dispose(); } catch { }
++            }
+         }
+ 
+-        protected async Task<Stream> GetStreamAsync(string fullUrl, int timeout)
++        protected async Task<Stream> GetStreamAsync(string fullUrl, int timeout, CancellationToken cancellationToken)
+         {
+-            var client = this.CreateHttpClient();
++            var client = this.httpClient ??= this.CreateHttpClient(timeout);
+             var streamHostInfoBuilder = new StringBuilder();
+ 
+             while (true)
+@@ -166,8 +191,8 @@ namespace BililiveRecorder.Core.Recording
+                 var resp = await client
+                     .SendAsync(
+                         request,
+-                        HttpCompletionOption.ResponseHeadersRead
+-                        //new CancellationTokenSource(timeout).Token
++                        HttpCompletionOption.ResponseHeadersRead,
++                        cancellationToken
+                     );
+                     //.ConfigureAwait(false);
+                 switch (resp.StatusCode)
+@@ -177,7 +202,7 @@ namespace BililiveRecorder.Core.Recording
+                             this.logger.Information("开始接收直播流");
+                             this.streamHost = originalUri.Host;
+                             //this.streamHostFull = streamHostInfoBuilder.ToString();
+-                            var stream = await resp.Content.ReadAsStreamAsync().ConfigureAwait(false);
++                            var stream = await resp.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
+                             return stream;
+                         }
+                     case HttpStatusCode.Moved:
+@@ -190,11 +215,12 @@ namespace BililiveRecorder.Core.Recording
+                             break;
+                         }
+                     default:
++                        resp.Dispose();
+                         throw new Exception(string.Format("尝试下载直播流时服务器返回了 ({0}){1}", resp.StatusCode, resp.ReasonPhrase));
+                 }
+             }
+         }
+-        private HttpClient CreateHttpClient()
++        private HttpClient CreateHttpClient(int timeoutMs)
+         {
+             var handler = new HttpClientHandler
+             {
+@@ -210,7 +236,8 @@ namespace BililiveRecorder.Core.Recording
+ 
+             var httpClient = new HttpClient(handler)
+             {
+-                Timeout = TimeSpan.FromMilliseconds(10000)
++                // BiliLiveLoom patch: configurable connect/response-header timeout.
++                Timeout = timeoutMs > 0 ? TimeSpan.FromMilliseconds(timeoutMs) : Timeout.InfiniteTimeSpan
+             };
+             var headers = httpClient.DefaultRequestHeaders;
+             var cookie_string = this.downloader.DownloaderConfig.Cookie;
+@@ -249,6 +276,22 @@ namespace BililiveRecorder.Core.Recording
+             this.reader = this.tagGroupReaderFactory.CreateTagGroupReader(this.flvTagReaderFactory.CreateFlvTagReader(pipe.Reader));
+ 
+             this.writer = this.writerFactory.CreateWriter(this.targetProvider);
++            // BiliLiveLoom patch: wire up the file-closed callback that upstream left commented out.
++            this.writer.FileClosed += (sender, e) =>
++            {
++                if (e.State is not RecordFileOpeningEventArgs openingEventArgs)
++                    return;
++                this.OnRecordFileClosed(new RecordFileClosedEventArgs
++                {
++                    SessionId = this.SessionId,
++                    FullPath = openingEventArgs.FullPath,
++                    RelativePath = openingEventArgs.RelativePath,
++                    FileOpenTime = openingEventArgs.FileOpenTime,
++                    FileCloseTime = DateTimeOffset.Now,
++                    Duration = e.Duration,
++                    FileSize = e.FileSize,
++                });
++            };
+             //this.writer.BeforeScriptTagWrite = this.Writer_BeforeScriptTagWrite;
+             //this.writer.FileClosed += (sender, e) =>
+             //{
+@@ -377,7 +420,8 @@ namespace BililiveRecorder.Core.Recording
+                 this.writer = null;
+                 //this.RequestStop();
+ 
+-                //this.OnRecordSessionEnded(EventArgs.Empty);
++                // BiliLiveLoom patch: notify the Downloader so it can clear recordTask and let StartRecord complete.
++                this.OnRecordSessionEnded(EventArgs.Empty);
+ 
+                 this.logger.Information("录制结束");
+             }
+@@ -492,7 +536,18 @@ namespace BililiveRecorder.Core.Recording
+                 this.task.logger.Information("创建录制文件 '{Path}'", fullPath);
+ 
+                 var stream = new FileStream(fullPath, FileMode.Create, FileAccess.ReadWrite, FileShare.Read | FileShare.Delete);
+-                return (stream, null);
++                // BiliLiveLoom patch: upstream never raised RecordFileOpening. Emit the
++                // actual part path as the file is created and carry it through the
++                // writer state so FileClosed can report the size for the same part.
++                var openingEventArgs = new RecordFileOpeningEventArgs
++                {
++                    SessionId = this.task.SessionId,
++                    FullPath = fullPath,
++                    RelativePath = Path.GetFileName(fullPath),
++                    FileOpenTime = DateTimeOffset.Now,
++                };
++                this.task.OnRecordFileOpening(openingEventArgs);
++                return (stream, openingEventArgs);
+             }
+ 
+             public Stream CreateAccompanyingTextLogStream()

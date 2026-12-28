@@ -366,7 +366,9 @@ namespace BililiveRecorder.Core
                 if (disposing)
                 {
                     // dispose managed state (managed objects)
-                    //this.cts.Cancel();
+                    // BiliLiveLoom patch: make Dispose stop an in-flight session (the facade waits for
+                    // completion before calling Dispose, but API users may not).
+                    try { this.recordTask?.RequestStop(); } catch { }
                     //this.cts.Dispose();
                     //this.recordTask?.RequestStop();
                     //this.basicDanmakuWriter.Disable();

@@ -1,0 +1,17 @@
+diff --git a/BililiveRecorder.Flv/BililiveRecorder.Flv.csproj b/BililiveRecorder.Flv/BililiveRecorder.Flv.csproj
+index cb0517a..92ccccc 100644
+--- a/BililiveRecorder.Flv/BililiveRecorder.Flv.csproj
++++ b/BililiveRecorder.Flv/BililiveRecorder.Flv.csproj
+@@ -1,7 +1,11 @@
+ <Project Sdk="Microsoft.NET.Sdk">
+ 
+   <PropertyGroup>
+-    <TargetFramework>netstandard2.0</TargetFramework>
++    <!-- BiliLiveLoom patch: upstream targets netstandard2.0 only. NativeAOT
++         (NETSDK1207) rejects netstandard2.0 targets, so the vendored snapshot
++         targets net10.0, matching the engine facade. Retarget to net8.0 if the
++         final host runtime is .NET 8. -->
++    <TargetFramework>net10.0</TargetFramework>
+     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+     <DebugType>portable</DebugType>
+     <DebugSymbols>true</DebugSymbols>

@@ -1,0 +1,102 @@
+diff --git a/BililiveRecorder.Core/Event/RecordEventArgsBase.cs b/BililiveRecorder.Core/Event/RecordEventArgsBase.cs
+index 55ccb3f..7d43c4e 100644
+--- a/BililiveRecorder.Core/Event/RecordEventArgsBase.cs
++++ b/BililiveRecorder.Core/Event/RecordEventArgsBase.cs
+@@ -4,17 +4,11 @@ namespace BililiveRecorder.Core.Event
+ {
+     public abstract class RecordEventArgsBase : EventArgs
+     {
+-        protected RecordEventArgsBase(IRoom room)
++        // BiliLiveLoom patch: the downloader-only engine has no IRoom/RoomConfig.
++        // Room-derived fields keep their defaults; FileOpenTime/FullPath/FileSize
++        // and the other engine-provided values are still populated by the task.
++        protected RecordEventArgsBase()
+         {
+-            this.RoomId = room.RoomConfig.RoomId;
+-            this.ShortId = room.ShortId;
+-            this.Name = room.Name;
+-            this.Title = room.Title;
+-            this.AreaNameParent = room.AreaNameParent;
+-            this.AreaNameChild = room.AreaNameChild;
+-            this.Recording = room.Recording;
+-            this.Streaming = room.Streaming;
+-            this.DanmakuConnected = room.DanmakuConnected;
+         }
+ 
+         public int RoomId { get; protected set; }
+diff --git a/BililiveRecorder.Core/Event/RecordFileClosedEventArgs.cs b/BililiveRecorder.Core/Event/RecordFileClosedEventArgs.cs
+index e6d4167..57f72fc 100644
+--- a/BililiveRecorder.Core/Event/RecordFileClosedEventArgs.cs
++++ b/BililiveRecorder.Core/Event/RecordFileClosedEventArgs.cs
+@@ -1,5 +1,4 @@
+ using System;
+-using BililiveRecorder.Core.SimpleWebhook;
+ using Newtonsoft.Json;
+ 
+ namespace BililiveRecorder.Core.Event
+@@ -9,7 +8,7 @@ namespace BililiveRecorder.Core.Event
+     /// </summary>
+     public sealed class RecordFileClosedEventArgs : RecordEventArgsBase, IRecordSessionEventArgs
+     {
+-        internal RecordFileClosedEventArgs(IRoom room) : base(room) { }
++        internal RecordFileClosedEventArgs() : base() { }
+ 
+         public Guid SessionId { get; set; }
+ 
+diff --git a/BililiveRecorder.Core/Event/RecordFileOpeningEventArgs.cs b/BililiveRecorder.Core/Event/RecordFileOpeningEventArgs.cs
+index 257df72..4478ac1 100644
+--- a/BililiveRecorder.Core/Event/RecordFileOpeningEventArgs.cs
++++ b/BililiveRecorder.Core/Event/RecordFileOpeningEventArgs.cs
+@@ -1,5 +1,4 @@
+ using System;
+-using BililiveRecorder.Core.SimpleWebhook;
+ using Newtonsoft.Json;
+ 
+ namespace BililiveRecorder.Core.Event
+@@ -9,7 +8,7 @@ namespace BililiveRecorder.Core.Event
+     /// </summary>
+     public sealed class RecordFileOpeningEventArgs : RecordEventArgsBase, IRecordSessionEventArgs
+     {
+-        internal RecordFileOpeningEventArgs(IRoom room) : base(room) { }
++        internal RecordFileOpeningEventArgs() : base() { }
+ 
+         public Guid SessionId { get; set; }
+ 
+diff --git a/BililiveRecorder.Core/Event/RecordSessionEndedEventArgs.cs b/BililiveRecorder.Core/Event/RecordSessionEndedEventArgs.cs
+index d44e824..5073f45 100644
+--- a/BililiveRecorder.Core/Event/RecordSessionEndedEventArgs.cs
++++ b/BililiveRecorder.Core/Event/RecordSessionEndedEventArgs.cs
+@@ -1,5 +1,4 @@
+ using System;
+-using BililiveRecorder.Core.SimpleWebhook;
+ 
+ namespace BililiveRecorder.Core.Event
+ {
+@@ -8,7 +7,7 @@ namespace BililiveRecorder.Core.Event
+     /// </summary>
+     public sealed class RecordSessionEndedEventArgs : RecordEventArgsBase, IRecordSessionEventArgs
+     {
+-        internal RecordSessionEndedEventArgs(IRoom room) : base(room) { }
++        internal RecordSessionEndedEventArgs() : base() { }
+ 
+         public Guid SessionId { get; set; }
+     }
+diff --git a/BililiveRecorder.Core/Event/RecordSessionStartedEventArgs.cs b/BililiveRecorder.Core/Event/RecordSessionStartedEventArgs.cs
+index 9a3ec67..c0b4553 100644
+--- a/BililiveRecorder.Core/Event/RecordSessionStartedEventArgs.cs
++++ b/BililiveRecorder.Core/Event/RecordSessionStartedEventArgs.cs
+@@ -1,5 +1,4 @@
+ using System;
+-using BililiveRecorder.Core.SimpleWebhook;
+ 
+ namespace BililiveRecorder.Core.Event
+ {
+@@ -8,7 +7,7 @@ namespace BililiveRecorder.Core.Event
+     /// </summary>
+     public sealed class RecordSessionStartedEventArgs : RecordEventArgsBase, IRecordSessionEventArgs
+     {
+-        internal RecordSessionStartedEventArgs(IRoom room) : base(room) { }
++        internal RecordSessionStartedEventArgs() : base() { }
+ 
+         public Guid SessionId { get; set; }
+     }

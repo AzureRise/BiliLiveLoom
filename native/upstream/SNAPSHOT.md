@@ -6,6 +6,7 @@
 | Branch | `mod` |
 | Commit | `952a7da9c1004482696062672c7f9c745cf7ebf4` ("revert unexpected webui change", 2026-01-18) |
 | License | GNU GPL v3 (see `LICENSE-BililiveRecorder`, copied from the upstream repo root) |
+| Authoritative patch set | `patches/*.patch` + `patches/MANIFEST.md` (generated and `git apply`-verified by `../scripts/generate-upstream-patches.ps1`) |
 | Official upstream for comparison | https://github.com/BililiveRecorder/BililiveRecorder at `a27640a33bcc35e09c76111c14e1d3627805e483` — **does not contain the `downloader` engine** |
 
 The generic FLV downloader (`IDownloader` / `Downloader` / `DownloaderRecordTask`) exists only in
@@ -26,8 +27,8 @@ Changes to the snapshot:
 2. `VersionStub.cs` (new): upstream generates `GitVersionInformation` with the `GitVersion.MsBuild`
    package. The snapshot drops that build-time dependency; only
    `GitVersionInformation.FullSemVer` is used, by `FlvTagFileWriter`.
-3. `../Directory.Build.props` (new): upstream's repo-root props set `LangVersion 11.0` and
-   `Nullable enable` for the Flv project. Only those two properties are mirrored; the upstream
+3. `../Directory.Build.props` (new): a trimmed derivative of upstream's repo-root props. It keeps
+   `LangVersion 11.0`, `Nullable enable`, and the upstream `Authors`/`Company`/`Copyright` metadata;
    `GitVersion.MsBuild`, analyzer references and `BannedSymbols.txt` are intentionally not vendored.
 
 No other Flv source file was edited.
@@ -53,7 +54,8 @@ Everything else in Core (Room, API client, danmaku, config, scripting/Jint, temp
 `RecyclableMemoryStreamProvider`, `StandardRecordTask`, `RawDataRecordTask`, ...) is **not** copied.
 `BililiveRecorder.Web`, `.Cli`, `.ToolBox`, `.WPF` are not copied at all.
 
-Changes to the copied Core files (all are GPL v3 snapshots, not pristine upstream):
+Changes to the copied Core files (all are GPL v3 snapshots, not pristine upstream). The table is a
+human summary; **`patches/MANIFEST.md` and the `.patch` files are authoritative** for round 2:
 
 | File | Change | Why |
 |---|---|---|
@@ -66,9 +68,14 @@ Changes to the copied Core files (all are GPL v3 snapshots, not pristine upstrea
 | `Recording/DownloaderRecordTask.cs` | `WriterTargetProvider.CreateOutputStream` raises `RecordFileOpening` with the real part path and returns the event args as writer state | upstream never raised `RecordFileOpening` |
 | `Recording/DownloaderRecordTask.cs` | `writer.FileClosed` is wired to raise `RecordFileClosed` (upstream block was commented out) | host needs actual part path + size on close |
 | `Recording/DownloaderRecordTask.cs` | `OnRecordSessionEnded(EventArgs.Empty)` is called in `RecordingLoopAsync.finally` (upstream line was commented out) | lets `Downloader` clear `recordTask` and raise `RecordSessionEnded`; otherwise `StartRecord`'s task/`recordTask` state leaks |
+| `Recording/DownloaderRecordTask.cs` | round 2: `GetStreamAsync` receives the session `CancellationToken` and uses `DownloaderConfig.ConnectTimeoutMs`; `SendAsync` / `ReadAsStreamAsync` observe the token; non-200 responses are disposed; `HttpClient`, timer and CTS are disposed in `StartAsync`'s `finally`; a late `RequestStop` is a safe no-op | Stop must win during DNS/TCP/TLS connect and response-header wait; configurable timeout; avoid HttpClient/timer/CTS leaks on every exit path |
+| `IDownloader.cs` | round 2: `DownloaderConfig.ConnectTimeoutMs` added (last optional constructor parameter, default 10000 ms; 0/negative = infinite) | configurable connect/response-header timeout |
+| `Downloader.cs` | round 1+2: `ForContext<Downloader>`; parameterless session-ended args; `Dispose` requests stop of an in-flight record task | downloader-only extraction; safe disposal |
 
 These are functionally necessary for the requested callbacks; they should be offered upstream (or
-carried as a small patch set if the fork is not maintained).
+carried as a small patch set if the fork is not maintained). The round-2 hardening patches are
+`patches/0001-IDownloader-connect-timeout.patch`, `0003-Downloader-logger-eventargs-dispose.patch` and
+`0004-DownloaderRecordTask-lifecycle-cancel-events.patch`.
 
 ## Update procedure
 
@@ -76,7 +83,10 @@ carried as a small patch set if the fork is not maintained).
 2. From a clean checkout of that commit:
    - copy `BililiveRecorder.Flv/**` (excluding `bin/`, `obj/`) over `native/upstream/BililiveRecorder.Flv/`;
    - recopy the 24 listed Core files over `native/upstream/BililiveRecorder.Downloader/`;
-   - re-apply the patches in the tables above (small, tracked here and marked `BiliLiveLoom patch`
+   - apply `patches/*.patch` in numeric order with `git apply -p1` (against the upstream paths), or
+     regenerate/rebase the patch files and run `scripts/generate-upstream-patches.ps1` to refresh
+     `patches/MANIFEST.md` and verify every patch against the pinned checkout;
+   - re-apply any patch hunks that no longer apply (all modifications are marked `BiliLiveLoom patch`
      in the vendored sources);
    - copy the upstream `LICENSE` to `native/upstream/LICENSE-BililiveRecorder`.
 3. Record the new commit/branch/date in this file and in `PHASE0.md`.
@@ -84,8 +94,9 @@ carried as a small patch set if the fork is not maintained).
 5. Re-check the Flv/ Core API diff manually — the engine links against internal Core types
    (`Downloader`, `DownloaderRecordTask`, factories), so upstream signature changes are breaking.
 
-Suggested CI guard for the future: a job that diffs the vendored tree against the pinned commit and
-fails if files differ outside the documented patch list.
+Suggested CI guard for the future: regenerate `patches/MANIFEST.md` and verify the patch set applies
+to the pinned upstream commit in CI, and diff the vendored tree against upstream so files cannot drift
+outside the patch list.
 
 License note: BililiveRecorder (both fork and official) is GPL v3; BiliLiveLoom's own `LICENSE` is
 also GPL v3. Redistribution of BiliLiveLoom with this engine therefore needs to satisfy GPL v3 for

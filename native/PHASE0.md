@@ -11,19 +11,24 @@ runtime hosted in-process (hostfxr), not as a CLI.
 * A trimmed copy of the kira1928 BililiveRecorder `downloader` engine (only the downloader/flv-fix files;
   no room polling, API, danmaku, scripting, config, Web/Kestrel, CLI or ToolBox) builds as a normal
   .NET library against the private .NET 10 SDK and records from a local HTTP-FLV URL in-process.
-* The managed harness passes **54/54 checks**: real part paths/sizes in events, graceful stop, time and
-  size segmentation, manual cut, error callback, repair of clean/damaged/truncated FLV. All **20** FLV
-  outputs produced by the run pass `ffprobe` and a complete `ffmpeg -f null -` decode.
+* **Round 2 update (see §15):** the hardened ABI is **version 2** (`BililiveFlvEngine/blf_engine.h`).
+  The managed + ABI harness now passes **122/122 checks** and all **30** FLV outputs pass `ffprobe` and a
+  complete `ffmpeg -f null -` decode. (The original spike was 54/54 checks and 20 outputs.)
+  The round-2 work adds handle/refcount-style lifetime safety, Stop/release during connect, configurable
+  connect timeout, leak fixes, output-base validation, an empty-part flag policy, bounded repair comments,
+  and tracked upstream patch files. Real part paths/sizes in events, graceful stop, time and size
+  segmentation, manual cut, error callback and repair of clean/damaged/truncated FLV remain covered.
 * A plain native **C host** loads the same engine DLL through **hostfxr**, calls the native ABI, and both
-  repairs and records in-process (C host exit 0; part opened/closed/session-ended events received).
-  This proves the fallback hosting model end-to-end on the native side.
+  repairs and records in-process (C host exit 0). With ABI v2 it also verifies version=2, stop/cut are
+  no-ops after completion with no further callbacks, release frees the handle, and a second release/stale
+  stop are rejected.
 * **NativeAOT shared library could not be produced here**: it fails at the link step because this machine
   has no MSVC linker / C++ Build Tools. Restore and IL compilation succeed. See §6 for the exact error,
   prerequisites and remaining AOT risks.
 * Hostfxr fallback needs a .NET runtime present. A self-contained publish was built (78.5 MiB) but
   `hostfxr_initialize_for_runtime_config` **rejects self-contained components** ("Initialization for
   self-contained components is not supported", 0x80008093). So "fallback" means *installed runtime* or
-  *a bundled runtime in standard `DOTNET_ROOT` layout* (not yet tested), unless NativeAOT is completed.
+  *a bundled runtime in standard `DOTNET_ROOT` layout* (validated by the lead, see §13), unless NativeAOT is completed.
 * Both BililiveRecorder and BiliLiveLoom itself are GPL v3, so the license is compatible; GPL v3
   redistribution obligations apply to the combined work.
 
@@ -45,18 +50,24 @@ native/
   BililiveFlvEngine/               engine facade + native ABI (net10.0 class library)
     Engine.cs                      RecordingOptions, EngineEvent, FlvRecording
     FlvFixer.cs                    FLV repair pipeline (file -> file)
-    EngineNative.cs                [UnmanagedCallersOnly] C ABI exports
+    FlvFileProbe.cs                detects parts with no media frames (HasMedia flag)
+    NativeEngineRegistry.cs        handle registry, lifetime/closing/in-flight state machine (ABI v2)
+    EngineNative.cs                [UnmanagedCallersOnly] C ABI exports (version 2)
+    blf_engine.h                   public C ABI + lifetime/calling-convention contract
     EngineJsonContext.cs           System.Text.Json source-generated context
-  BililiveFlvEngine.Harness/       console harness (local HTTP-FLV server + scenarios)
+  BililiveFlvEngine.Harness/       console harness (HTTP-FLV server, managed scenarios, AbiTests.cs)
   hostfxr-harness/hostfxr_host.c   native C hostfxr proof (repair + recording)
   upstream/
     BililiveRecorder.Flv/          vendored Flv project (all files; 2 patched/new files + csproj retarget)
     BililiveRecorder.Downloader/   24 files trimmed from BililiveRecorder.Core
-    Directory.Build.props          LangVersion 11.0 + Nullable enable for the Flv project
+    Directory.Build.props          trimmed upstream props incl. attribution
     LICENSE-BililiveRecorder       upstream GPL v3 text
+    NOTICE.md                      attribution / GPL note
+    patches/*.patch, MANIFEST.md   tracked upstream-content patches (round 2), git-apply verified
     SNAPSHOT.md                    provenance, patch list, update procedure
   fixtures/tiny.flv, sample20s.flv generated here with ffmpeg (no third-party fixture)
   scripts/run-phase0.ps1           full reproduction (build -> harness -> ffprobe -> hostfxr C host)
+  scripts/generate-upstream-patches.ps1  regenerates/verifies patches/*.patch + MANIFEST.md
   artifacts/                       logs + generated FLVs from the last run (git-ignored)
 ```
 
@@ -191,6 +202,11 @@ with the full `FixResult` JSON in `EngineEvent.Message`.
 ## 5. Native ABI, hostfxr fallback and hostfxr findings
 
 ### 5.1 Managed facade and exported ABI (ABI version 1)
+
+> **Superseded by §15 / `BililiveFlvEngine/blf_engine.h` (ABI v2):** handles are now monotonic
+> `uint64_t` ids (never GC handles/pointers), stop/cut/release return status codes, release has
+> busy/pending semantics and a registry enforces callback lifetime. The v1 description below is kept
+> only as the record of the original spike.
 
 `EngineNative` exports (all `[UnmanagedCallersOnly]`, managed names equal the export names so hostfxr and
 NativeAOT use the same identifier):
@@ -368,9 +384,9 @@ Pinned fork commit `952a7da9c1004482696062672c7f9c745cf7ebf4` (branch `mod`), li
 copy/patch/update procedure in `upstream/SNAPSHOT.md`. Summary: copy Flv tree + the 24 Core files, re-apply
 the small documented patches (all marked `BiliLiveLoom patch`), update the manifest, run
 `scripts/run-phase0.ps1`, and review API diffs because the facade compiles against internal Core types.
-Recommended next step: convert the inline patches into tracked diff files and add a CI drift check against
-the pinned upstream commit. The critical maintenance question is whether the kira fork keeps the downloader
-alive; official upstream has none, so this snapshot is fork-dependent.
+Recommended next step: add a CI drift check against the pinned upstream commit (round 2 added tracked
+patch files and a generator, see §15.4). The critical maintenance question is whether the kira fork keeps
+the downloader alive; official upstream has none, so this snapshot is fork-dependent.
 
 ## 11. Known gaps / recommended phase-1 work
 
@@ -409,6 +425,8 @@ alive; official upstream has none, so this snapshot is fork-dependent.
 
 Key source entry points: `BililiveFlvEngine/Engine.cs`, `FlvFixer.cs`, `EngineNative.cs`;
 `upstream/SNAPSHOT.md`; `hostfxr-harness/hostfxr_host.c`; `scripts/run-phase0.ps1`.
+
+Round-2 evidence and current counts are in §15.6.
 
 ## 13. Follow-up check (2026-12-28, lead agent): bundled runtime layout
 
@@ -459,3 +477,178 @@ The independent phase-0 review confirmed the evidence but listed these blockers;
    `docs/THIRD_PARTY.md` before shipping, convert the manual snapshot procedure into tracked patch files
    plus a pinned-source update/verification CI job, and evaluate replacing the fork downloader glue with a
    thin HTTP→FLV pipeline over the maintained official Flv project.
+
+## 15. Round 2 — ABI v2 hardening, cancellation and patch tracking (2026-12-28)
+
+Second pass after the independent review (§14). The current ABI is **version 2**; the public contract is
+`BililiveFlvEngine/blf_engine.h`. All results below come from `scripts/run-phase0.ps1` on this machine.
+
+### 15.1 ABI lifecycle, release and reentrancy (addresses §14.1)
+
+* **Handles are monotonic `uint64_t` ids**, looked up in a registry; they are no longer `GCHandle`/pointers
+  and are never reused. `blf_engine_start` writes 0 on failure. A stale handle can never alias a new
+  session; after successful release every call with it returns `BLF_ERR_INVALID_HANDLE` (-2).
+* **State machine** (`NativeEngineRegistry.cs`): per-handle `recording`, `closing`, `freed`, `completed`,
+  `inFlight` guarded by one lock. A callback is admitted only when not freed/closing/completed and the
+  recording task is not complete; `inFlight` is incremented *before* invoking the host callback and
+  decremented after it returns. `completed` is set by a continuation on the facade `Completion` task.
+* **`blf_engine_release`** marks closing (suppresses all new callbacks), stops the session if needed, then
+  waits up to ~2 s for completion and `inFlight == 0`. Returns `BLF_OK` only after removing the handle from
+  the registry in the same critical section; at that point no callback is executing and none can start.
+  Otherwise returns `BLF_BUSY` and **keeps the handle alive** (no new callbacks; retry wait/release later).
+  Called from inside a callback it never waits (would self-deadlock): marks closing, stops, returns
+  `BLF_BUSY`. Concurrent releases: one gets `BLF_OK`, the others get invalid-handle.
+* **`blf_engine_stop` / `blf_engine_cut`** do not wait for the session to finish, return status codes, are
+  safe from any thread (including callbacks and a second thread), and are no-ops returning `BLF_OK` after
+  completion. They return `BLF_ERR_INVALID_HANDLE` for stale handles. `stop` emits the "stopping" event
+  synchronously and therefore may briefly wait for a callback that is already executing on another thread
+  (callbacks must be short/non-blocking); `cut` only sets a split flag. Release uses a separate internal
+  stop path that emits no events, so release never waits on the event-delivery gate.
+* **`blf_engine_wait`** returns 0 completed / 1 timeout / negative error; negative timeout = infinite.
+  After wait returns 0 the facade has already emitted its final "stopped" callback and no callback is in
+  flight (the event gate cannot complete while a callback holds it).
+* **No events after completion.** The managed facade serializes callback delivery with a per-session gate,
+  emits `StateChanged "stopped"` as the last event, and sets `eventsClosed` in the same critical section
+  before the `Completion` task can finish. `FlvRecording.Stop()/Cut()` also become no-ops after
+  completion/closure. The ABI registry adds the closing/completed gate on top.
+  Calling `Stop()` from inside the final "stopped" callback is covered by test 11b: no nested "stopping"
+  event is emitted after "stopped".
+* **Managed callback exceptions** are caught in `FlvRecording.InvokeCore`, so a throwing .NET event handler
+  cannot break recording or leave the event gate locked (test 11). **Native callbacks that throw/unwind**
+  cannot be caught safely across the unmanaged boundary; that remains forbidden by the C contract in
+  `blf_engine.h` and is not tested (see §15.7).
+* **Every export catches managed exceptions** and returns a status (or negative repair result); no managed
+  exception should cross the boundary. Exports now use explicit `CallConvCdecl`.
+* **Header** `blf_engine.h` documents: UTF-8 JSON length-delimited and valid only for the callback (not
+  NUL-terminated); input strings copied by callee; callbacks may fire on any thread and before start
+  returns; callbacks are serialized except for same-thread nested events caused by calling stop from a
+  callback; `user_data` must stay alive until release returns `BLF_OK`; calling conventions; status codes.
+* ABI tests in `BililiveFlvEngine.Harness/AbiTests.cs` invoke the real exports through unmanaged function
+  pointers and receive events through an `[UnmanagedCallersOnly]` callback. They cover: stop from another
+  thread; cut from another thread; release while awaiting response headers; release while streaming;
+  reentrant release from a callback (returns BUSY, no deadlock); double release; stale handle rejection;
+  no callbacks after completion/release; handle id not reused; start validation error. All pass.
+
+### 15.2 Downloader cancellation, timeouts and leaks (addresses §14.2)
+
+Patched in the vendored snapshot (patches 0001, 0003, 0004):
+
+* `DownloaderConfig.ConnectTimeoutMs` (new last optional ctor parameter, default 10000; 0/negative =
+  infinite). It drives `HttpClient.Timeout` for the connect/TLS/response-header phase.
+* `GetStreamAsync` now receives the record task's `CancellationToken` and passes it to `SendAsync` and
+  `ReadAsStreamAsync`; streaming reads already used the session token. `StopRecord` therefore completes
+  during a pending connect/response-header wait instead of waiting for a fixed timeout.
+* One `HttpClient` per record task, disposed in `StartAsync`'s `finally` on every exit path (success,
+  connect failure, cancellation); the `System.Timers.Timer` and the `CancellationTokenSource` are disposed
+  there too. `RequestStop` tolerates a late call after CTS disposal. Non-200 responses are disposed before
+  throwing. `Downloader.Dispose` requests stop of an in-flight record task.
+* Evidence: test 9 holds the connection in the response-header phase; `Stop` completes in 1 ms and does
+  not wait for the 10 s timeout. Test 10 with `ConnectTimeoutMs=300` ends the session in 306 ms with no
+  part opened. ABI release-while-connecting returns `BLF_OK` immediately (0 ms) and rejects the handle
+  afterwards. These tests exercise the post-TCP/pre-header phase; raw DNS resolution timing was not
+  measured separately (the token is passed to HttpClient, but .NET cannot always interrupt OS DNS lookup
+  instantly). TLS/HTTPS and redirects remain untested.
+
+### 15.3 Output-base safety, empty parts and repair bounds (addresses §14.6)
+
+* **Output base validation:** `FlvRecording.Start` now requires `OutputBasePath` to be absolute and rejects
+  (before starting any network work) a base whose directory already contains `<stem>_PART*<ext>` files,
+  because upstream `WriterTargetProvider` uses `FileMode.Create` and would overwrite them. The check is
+  best-effort against concurrent starts; the helper below avoids collisions by construction.
+  `FlvRecording.CreateOutputBasePath(directory, stem)` returns a unique absolute path
+  `<stem>_yyyyMMdd-HHmmss-<32 hex>.flv`; tests cover rejection of relative bases, collision rejection and
+  uniqueness of the helper.
+* **Empty trailing part policy: FLAGGED, not suppressed or deleted.** Each `PartClosed` event (managed and
+  JSON) now carries `hasMedia` (bool?, null if the probe fails). `FlvFileProbe` walks tag headers and only
+  counts real media frames (AVC NALU / AAC raw; any non-AVC/non-AAC A/V tag counts). A trailing split part
+  can still contain FLV header + onMetaData + AVC/AAC sequence headers + an end-of-sequence tag; those do
+  **not** count as media. Test 2 asserts the final time-split part is `hasMedia=false` while the five media
+  parts are `hasMedia=true`. Hosts should ignore or remove flagged parts; the engine leaves the file on
+  disk and still emits PartOpened/PartClosed for it.
+* **Repair comments are bounded and structured:** `FixResult.Comments` retains at most
+  `maxRetainedComments` (default 100) comments, each truncated to 512 characters; `TotalCommentCount` and
+  `CommentsTruncated` expose the full total. Counts by type (action-required, unrepairable, timestamp jump,
+  repeating data) still cover every comment. Test 7 calls `FixAsync(..., maxRetainedComments: 2)` on the
+  damaged input and checks truncation metadata. The `RepairFinished` native event's `message` (bounded
+  FixResult JSON) is therefore bounded too.
+* **Repair cancellation cleanup:** `FixAsync` throws immediately if the token is already cancelled, and if
+  cancellation occurs mid-run it deletes the partial `.fix_pNNN.flv` files it created before rethrowing
+  (not exercised by an automated test yet). The synchronous native repair exposes no cancellation.
+
+### 15.4 Tracked upstream patches, Serilog level and attribution (addresses §14.4/§14.7)
+
+* `native/upstream/patches/` now contains seven explicit patches plus `MANIFEST.md` (generated by
+  `scripts/generate-upstream-patches.ps1`): 0001 IDownloader timeout, 0002 DownloaderFactory using,
+  0003 Downloader logger/eventargs/dispose, 0004 DownloaderRecordTask lifecycle/cancel/events,
+  0005 event args drop IRoom, 0006 Flv csproj retarget, 0007 Flv VersionStub. The generator creates a
+  temporary git repo from the pinned upstream content, overlays the vendored files, writes each patch with
+  `git diff --cached --output=...`, then resets and verifies every patch with `git apply --check` and
+  `git apply` in numeric order. Current run: **7/7 patches verified**.
+* `SNAPSHOT.md` and `NOTICE.md` point at the patch set and manifest; upstream copyright/Authors metadata
+  and the GPL v3 license text remain in `upstream/Directory.Build.props`, `LICENSE-BililiveRecorder` and
+  `NOTICE.md`. The vendored files still carry `BiliLiveLoom patch` comments at each change.
+* Serilog logger minimum level is now **Warning** (was Debug); the warning/error sink remains.
+
+### 15.5 NativeAOT without admin/MSVC — quick investigation (addresses §14.3/§14.4)
+
+* The .NET 10 ILCompiler Windows targets (`Microsoft.NETCore.Native.Windows.targets` in
+  `microsoft.dotnet.ilcompiler/10.0.16`) are still MSVC-specific: `CppLinker` is set to
+  `$(_CppToolsDirectory)link.exe` from the output of `findvcvarsall.bat`; there is no `lld-link`/clang
+  alternate property. The error is gated on that discovery (`_VCVarsAllFound`). There is an internal
+  `IlcUseEnvironmentalTools=true` switch that skips VS discovery, but linking still requires a
+  `link.exe`-compatible linker plus MSVC/Windows SDK import libraries (`ucrt`, `kernel32`, runtime libs,
+  etc.); MSYS2 here has no `lld-link` at all. So an lld-only, non-admin local toolchain is **not feasible
+  quickly**.
+* A refreshed `dotnet publish -r win-x64 -c Release -p:PublishAot=true -p:NativeLib=Shared` run still
+  reaches IL compilation and fails at the same "Platform linker not found" error; IL warnings remain
+  `IL2026`/`IL3050` (`XmlFlvFile` XmlSerializer) and `IL2091` (`AddRule<T>`/ActivatorUtilities).
+  Required build prerequisite remains: VS 2022/Build Tools with **Desktop development with C++**
+  (MSVC v143 + Windows SDK), x64; target net8.0+; then resolve/verify the reflection paths:
+  `ActivatorUtilities` for downloader/rules, `XmlFlvFile`, and the Newtonsoft `JsonConvert`/JsonSubTypes
+  paths (`ScriptTagBody.ToJson`) used by duplicate-metadata/reconnect/repair. Those reflection paths are
+  **still unaddressed**; AOT is not claimable yet.
+
+### 15.6 Verification (round 2)
+
+`scripts/run-phase0.ps1` from `native/`:
+
+* managed + ABI harness: **122 PASS / 0 FAIL**, exit 0; logs in `artifacts/harness-run.log`.
+* ffprobe + full ffmpeg decode: **30/30** FLV outputs OK (`artifacts/ffprobe-validation.log`).
+* hostfxr C host: exit 0; `blf_engine_version() = 2`; repair returned 1 output; recording
+  `start=0`, `wait=0`, opened=1 closed=1 sessionEnded=1; after completion `stop=0 cut=0` with callback
+  count unchanged (9 -> 9); `release=0 doubleRelease=-2 staleStop=-2`; recorded part exists; ABI lifecycle
+  checks PASS; peak working set 44.8 MiB (44–45 MiB across runs). Log: `artifacts/hostfxr-run.log`.
+* managed harness peak working set 70.9 MiB in the final run (70–72 MiB across runs; all scenarios,
+  including 7 ABI scenarios and 30 output FLVs); managed heap ~6 MiB at the end. More than round 1
+  because of added scenarios; not a long-run test.
+* New files: `EngineNative.cs`/`NativeEngineRegistry.cs` (v2 ABI), `FlvFileProbe.cs`, `blf_engine.h`,
+  `AbiTests.cs`, `upstream/patches/*`, `scripts/generate-upstream-patches.ps1`.
+* Round-2 ABI checks specifically: stop from another thread OK; cut from another thread produced 2 parts;
+  release while awaiting headers OK in 0 ms; release while streaming OK; reentrant release returned
+  BLF_BUSY (1) and completion still happened; double release and stale stop returned -2; no callbacks
+  after completion (events unchanged); handle ids never reused.
+
+### 15.7 Remaining gaps after round 2
+
+1. **NativeAOT remains unlinked here.** Still requires MSVC C++ Build Tools/Windows SDK on a build/CI
+   machine; AOT reflection/trim work (`ActivatorUtilities`, `XmlFlvFile`, Newtonsoft JsonSubTypes in
+   `ScriptTagBody.ToJson`) is not done. No AOT artifact size/memory.
+2. **Native callback throwing:** managed callbacks that throw are caught and tested; a native/C++
+   callback unwinding an exception across the boundary is not caught and is explicitly forbidden by the
+   header. That is the only "callback throws" case not exercised by ABI tests.
+3. **Event taxonomy:** callbacks are now serialized and the start/stop/completion ordering is defined
+   (starting -> recording -> progress/part events -> session-ended -> stopped), but there is still no
+   formal severity/end-reason/error-code taxonomy; upstream recoverable warnings still surface as Error
+   events. A host should key off `state`/`message`. (Review §14.5 not fully closed.)
+4. **Empty parts are flagged, not removed** (by design); the host must ignore/delete `hasMedia=false` parts.
+   The ~113 KB onMetaData spacer remains per part, and split thresholds are still keyframe-granular.
+5. **Naming:** parts remain `<base>_PARTnnn<ext>` with `FileMode.Create`; the host must pass a unique
+   absolute base. The collision check is best-effort (a concurrent start could race); use
+   `CreateOutputBasePath` for GUID-based uniqueness. Custom part naming is not implemented.
+6. **Not tested:** HTTPS/TLS, redirects, cookies/custom headers, proxy, idle watchdog, mid-stream errors,
+   multiple concurrent ABI sessions, long-running memory/disk behaviour, non-Windows, raw DNS lookup
+   interruption timing, NativeAOT runtime, Rust FFI/production integration, and the repair
+   cancellation/partial-output cleanup path. The C host exercises start/wait/stop/cut/release and double
+   release, but not the reentrant or cross-thread cut paths (the managed ABI test harness does).
+7. **Outside `native/`:** `docs/THIRD_PARTY.md` still needs the StructLinq license audit/attribution, and
+   the patch generator is a manual step (no CI job yet). GPL v3 obligations are unchanged.

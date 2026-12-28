@@ -1,22 +1,22 @@
-﻿// Native C ABI prototype. These exports are callable both from a hostfxr-hosted
-// .NET runtime (JIT) and, if a native linker is available, from a NativeAOT
-// shared library built from this same project.
+﻿// Native C ABI (version 2). Callable from a hostfxr-hosted .NET runtime (JIT)
+// and, when a native linker is available, from a NativeAOT shared library built
+// from this same project. The public contract is in blf_engine.h.
 //
-// ABI version 1 (all strings UTF-8, length-delimited JSON):
-//   int  blf_engine_version(void);
-//   int  blf_engine_start(const char* url, const char* outputBase, const char* optionsJson,
-//                         void (*cb)(int eventType, const char* json, int jsonLen, void* userData),
-//                         void* userData, void** outHandle);
-//   void blf_engine_cut(void* handle);
-//   void blf_engine_stop(void* handle);
-//   int  blf_engine_wait(void* handle, int timeoutMs);   // 0 = completed, 1 = timeout, -1 = invalid
-//   void blf_engine_release(void* handle);               // stop + wait(<=5s) + free
-//   int  blf_engine_repair(const char* inputPath, const char* outputBase,
-//                          cb, void* userData);           // >=0 output file count, <0 error
-//
-// Events are delivered on arbitrary .NET worker threads. The callback must be
-// thread-safe, must not block for long, and must not throw across the boundary.
+// Design notes:
+//  * Handles are monotonic uint64 ids, never reused, looked up in a registry.
+//    They are not GC handles / pointers, so a stale handle can never alias a
+//    different session.
+//  * blf_engine_start registers a NativeContext before returning; callbacks may
+//    already fire before start returns ("starting" is emitted on the caller's
+//    thread inside start).
+//  * The facade serializes callbacks, emits "stopped" last, and emits nothing
+//    after completion. The registry adds a second gate: after release is
+//    requested no new callbacks start, and the handle is only freed when the
+//    recording completed and no callback is in flight.
+//  * Every export catches managed exceptions; no managed exception may cross the
+//    unmanaged boundary. Native callbacks likewise must not throw/unwind.
 using System;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Threading.Tasks;
@@ -25,23 +25,23 @@ namespace BililiveFlvEngine
 {
     public static unsafe class EngineNative
     {
-        private const int AbiVersion = 1;
+        private const int AbiVersion = 2;
 
-        [UnmanagedCallersOnly(EntryPoint = "blf_engine_version")]
+        [UnmanagedCallersOnly(EntryPoint = "blf_engine_version", CallConvs = new[] { typeof(CallConvCdecl) })]
         public static int blf_engine_version() => AbiVersion;
 
-        [UnmanagedCallersOnly(EntryPoint = "blf_engine_start")]
+        [UnmanagedCallersOnly(EntryPoint = "blf_engine_start", CallConvs = new[] { typeof(CallConvCdecl) })]
         public static int blf_engine_start(
             byte* url,
             byte* outputBase,
             byte* optionsJson,
             IntPtr callback,
             IntPtr userData,
-            IntPtr* outHandle)
+            ulong* outHandle)
         {
             if (outHandle == null)
-                return -2;
-            *outHandle = IntPtr.Zero;
+                return NativeStatus.InvalidArgument;
+            *outHandle = 0;
 
             try
             {
@@ -49,85 +49,80 @@ namespace BililiveFlvEngine
                 var json = ReadUtf8(optionsJson);
                 if (!string.IsNullOrWhiteSpace(json))
                 {
-                    options = JsonSerializer.Deserialize(json, EngineJsonContext.Default.RecordingOptions);
-                }
-                options ??= new RecordingOptions();
-                if (url != null) options.Url = ReadUtf8(url);
-                if (outputBase != null && outputBase[0] != 0) options.OutputBasePath = ReadUtf8(outputBase);
-
-                // Keep the function pointer alive by value in the closure.
-                var cb = callback;
-                var ud = userData;
-                var recording = FlvRecording.Start(options, evt =>
-                {
-                    if (cb == IntPtr.Zero)
-                        return;
-                    var bytes = JsonSerializer.SerializeToUtf8Bytes(evt, EngineJsonContext.Default.EngineEvent);
-                    fixed (byte* p = bytes)
+                    try
                     {
-                        ((delegate* unmanaged[Cdecl]<int, byte*, int, IntPtr, void>)cb)((int)evt.Type, p, bytes.Length, ud);
+                        options = JsonSerializer.Deserialize(json, EngineJsonContext.Default.RecordingOptions);
                     }
-                });
+                    catch (JsonException ex)
+                    {
+                        RaiseError(callback, userData, "engine-start-failed", "Invalid optionsJson: " + ex.Message);
+                        return NativeStatus.InvalidArgument;
+                    }
+                }
 
-                *outHandle = GCHandle.ToIntPtr(GCHandle.Alloc(recording));
-                return 0;
+                options ??= new RecordingOptions();
+                if (url != null)
+                    options.Url = ReadUtf8(url);
+                if (outputBase != null)
+                    options.OutputBasePath = ReadUtf8(outputBase);
+
+                if (string.IsNullOrWhiteSpace(options.Url))
+                {
+                    RaiseError(callback, userData, "engine-start-failed", "url is required");
+                    return NativeStatus.InvalidArgument;
+                }
+                if (string.IsNullOrWhiteSpace(options.OutputBasePath))
+                {
+                    RaiseError(callback, userData, "engine-start-failed", "outputBase is required");
+                    return NativeStatus.InvalidArgument;
+                }
+
+                var status = NativeEngineRegistry.Start(options, callback, userData, out var handle, out var error);
+                if (status != NativeStatus.Ok)
+                {
+                    RaiseError(callback, userData, "engine-start-failed", error ?? "start failed");
+                    return status;
+                }
+
+                *outHandle = handle;
+                return NativeStatus.Ok;
             }
             catch (Exception ex)
             {
-                RaiseError(callback, userData, "engine-start-failed", ex);
-                return -1;
+                RaiseError(callback, userData, "engine-start-failed", ex.ToString());
+                return NativeStatus.Internal;
             }
         }
 
-        [UnmanagedCallersOnly(EntryPoint = "blf_engine_stop")]
-        public static void blf_engine_stop(IntPtr handle)
+        [UnmanagedCallersOnly(EntryPoint = "blf_engine_stop", CallConvs = new[] { typeof(CallConvCdecl) })]
+        public static int blf_engine_stop(ulong handle)
         {
-            if (TryGet(handle, out var recording))
-                recording!.Stop();
+            try { return NativeEngineRegistry.Stop(handle); }
+            catch { return NativeStatus.Internal; }
         }
 
-        [UnmanagedCallersOnly(EntryPoint = "blf_engine_cut")]
-        public static void blf_engine_cut(IntPtr handle)
+        [UnmanagedCallersOnly(EntryPoint = "blf_engine_cut", CallConvs = new[] { typeof(CallConvCdecl) })]
+        public static int blf_engine_cut(ulong handle)
         {
-            if (TryGet(handle, out var recording))
-                recording!.Cut();
+            try { return NativeEngineRegistry.Cut(handle); }
+            catch { return NativeStatus.Internal; }
         }
 
-        [UnmanagedCallersOnly(EntryPoint = "blf_engine_wait")]
-        public static int blf_engine_wait(IntPtr handle, int timeoutMs)
+        [UnmanagedCallersOnly(EntryPoint = "blf_engine_wait", CallConvs = new[] { typeof(CallConvCdecl) })]
+        public static int blf_engine_wait(ulong handle, int timeoutMs)
         {
-            if (!TryGet(handle, out var recording))
-                return -1;
-            try
-            {
-                return recording!.Completion.Wait(timeoutMs) ? 0 : 1;
-            }
-            catch
-            {
-                return -2;
-            }
+            try { return NativeEngineRegistry.Wait(handle, timeoutMs); }
+            catch { return NativeStatus.Internal; }
         }
 
-        [UnmanagedCallersOnly(EntryPoint = "blf_engine_release")]
-        public static void blf_engine_release(IntPtr handle)
+        [UnmanagedCallersOnly(EntryPoint = "blf_engine_release", CallConvs = new[] { typeof(CallConvCdecl) })]
+        public static int blf_engine_release(ulong handle)
         {
-            if (handle == IntPtr.Zero)
-                return;
-            try
-            {
-                if (TryGet(handle, out var recording))
-                {
-                    recording!.Stop();
-                    try { recording.Completion.Wait(5000); } catch { /* best effort */ }
-                }
-            }
-            finally
-            {
-                GCHandle.FromIntPtr(handle).Free();
-            }
+            try { return NativeEngineRegistry.Release(handle); }
+            catch { return NativeStatus.Internal; }
         }
 
-        [UnmanagedCallersOnly(EntryPoint = "blf_engine_repair")]
+        [UnmanagedCallersOnly(EntryPoint = "blf_engine_repair", CallConvs = new[] { typeof(CallConvCdecl) })]
         public static int blf_engine_repair(byte* inputPath, byte* outputBase, IntPtr callback, IntPtr userData)
         {
             try
@@ -135,34 +130,36 @@ namespace BililiveFlvEngine
                 var input = ReadUtf8(inputPath);
                 var output = ReadUtf8(outputBase);
                 if (string.IsNullOrWhiteSpace(input) || string.IsNullOrWhiteSpace(output))
-                    return -3;
+                {
+                    RaiseError(callback, userData, "engine-repair-failed", "inputPath and outputBase are required");
+                    return NativeStatus.InvalidArgument;
+                }
 
                 var result = Task.Run(() => FlvFixer.FixAsync(input, output)).GetAwaiter().GetResult();
-                // RepairFinished carries the full FixResult as JSON in EngineEvent.Message.
                 RaiseEvent(callback, userData, new EngineEvent
                 {
                     Type = EngineEventType.RepairFinished,
                     Path = result.OutputPaths.Count > 0 ? result.OutputPaths[0] : null,
                     FileSize = result.OutputBytes,
+                    // Bounded by FlvFixer: comments are capped; see FixResult.
                     Message = JsonSerializer.Serialize(result, EngineJsonContext.Default.FixResult),
                 });
                 return result.OutputPaths.Count;
             }
             catch (Exception ex)
             {
-                RaiseError(callback, userData, "engine-repair-failed", ex);
-                return -1;
+                RaiseError(callback, userData, "engine-repair-failed", ex.ToString());
+                return NativeStatus.Internal;
             }
         }
 
-        private static void RaiseError(IntPtr callback, IntPtr userData, string state, Exception ex)
+        private static void RaiseError(IntPtr callback, IntPtr userData, string state, string message)
         {
             RaiseEvent(callback, userData, new EngineEvent
             {
                 Type = EngineEventType.Error,
                 State = state,
-                Message = ex.Message,
-                Exception = ex.ToString(),
+                Message = message,
             });
         }
 
@@ -170,22 +167,18 @@ namespace BililiveFlvEngine
         {
             if (callback == IntPtr.Zero)
                 return;
-            var bytes = JsonSerializer.SerializeToUtf8Bytes(evt, EngineJsonContext.Default.EngineEvent);
-            fixed (byte* p = bytes)
+            try
             {
-                ((delegate* unmanaged[Cdecl]<int, byte*, int, IntPtr, void>)callback)((int)evt.Type, p, bytes.Length, userData);
+                var bytes = JsonSerializer.SerializeToUtf8Bytes(evt, EngineJsonContext.Default.EngineEvent);
+                fixed (byte* pointer = bytes)
+                {
+                    ((delegate* unmanaged[Cdecl]<int, byte*, int, IntPtr, void>)callback)((int)evt.Type, pointer, bytes.Length, userData);
+                }
             }
-        }
-
-        private static bool TryGet(IntPtr handle, out FlvRecording? recording)
-        {
-            recording = null;
-            if (handle == IntPtr.Zero)
-                return false;
-            if (GCHandle.FromIntPtr(handle).Target is not FlvRecording r)
-                return false;
-            recording = r;
-            return true;
+            catch
+            {
+                // Swallow managed-side failures; native callbacks must not throw.
+            }
         }
 
         private static string ReadUtf8(byte* value)
