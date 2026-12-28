@@ -2,7 +2,7 @@
 //! into core task specs and validates them through the same backend as the CLI.
 
 use bililiveloom_core::models::*;
-use bililiveloom_core::recording::RoomOverrides;
+use bililiveloom_core::recording::{MonitorMode, RoomOverrides};
 use bililiveloom_core::sync::SyncPlan;
 use bililiveloom_core::Backend;
 use bililiveloom_core::MediaInfo;
@@ -870,6 +870,12 @@ pub struct LiveForm {
     /// Room whose per-field overrides are being edited in the config sheet.
     pub room_config_id: Option<u32>,
     pub room_overrides: RoomOverrides,
+    /// Per-room monitor mode draft and the authoritative mode captured when
+    /// the sheet opened. The mode is intentionally not part of
+    /// `RoomOverrides`: it is saved with a separate `set_room_monitor_mode`
+    /// call, and only when the draft differs from the captured mode.
+    pub room_config_mode: MonitorMode,
+    pub room_config_initial_mode: MonitorMode,
     pub room_config_error: Option<String>,
 }
 
@@ -888,6 +894,8 @@ impl LiveForm {
             add_pending_request: None,
             room_config_id: None,
             room_overrides: RoomOverrides::default(),
+            room_config_mode: MonitorMode::Manual,
+            room_config_initial_mode: MonitorMode::Manual,
             room_config_error: None,
         }
     }
@@ -1321,6 +1329,11 @@ mod live_form_tests {
         let form = LiveForm::new();
         assert!(form.auto_record);
         assert!(form.tab == LiveTab::Rooms);
+        // The config-sheet monitor-mode draft is local state initialized only
+        // when the sheet opens for a room.
+        assert_eq!(form.room_config_mode, MonitorMode::Manual);
+        assert_eq!(form.room_config_initial_mode, MonitorMode::Manual);
+        assert!(form.room_config_id.is_none());
         let overrides = serde_json::to_value(RoomOverrides::default()).unwrap();
         assert_eq!(overrides, serde_json::json!({}));
         assert!(overrides.get("monitor_mode").is_none());

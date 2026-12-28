@@ -146,6 +146,9 @@ fn apply_live_action(app: &mut DesktopApp, act: LiveAct) {
         }
         LiveAct::ConfigRoom(room_id) => {
             app.live.room_overrides = app.backend.room_overrides(room_id).unwrap_or_default();
+            let mode = snapshot_room_mode(app, room_id).unwrap_or_default();
+            app.live.room_config_mode = mode;
+            app.live.room_config_initial_mode = mode;
             app.live.room_config_error = if app.backend.room_overrides(room_id).is_some() {
                 None
             } else {
@@ -159,6 +162,25 @@ fn apply_live_action(app: &mut DesktopApp, act: LiveAct) {
 
 fn room_info<'a>(infos: &'a [(u32, LiveRoomInfo)], room_id: u32) -> Option<&'a LiveRoomInfo> {
     infos.iter().find(|(id, _)| *id == room_id).map(|(_, info)| info)
+}
+
+/// Authoritative monitor mode for a room, read from the same snapshot the
+/// cards render (`recorder.rooms`), with the recording store as fallback.
+fn snapshot_room_mode(app: &DesktopApp, room_id: u32) -> Option<MonitorMode> {
+    app.snapshot
+        .recorder
+        .rooms
+        .iter()
+        .find(|room| room.room_id == room_id)
+        .map(|room| room.monitor_mode)
+        .or_else(|| {
+            app.snapshot
+                .recording
+                .rooms
+                .iter()
+                .find(|room| room.room_id == room_id)
+                .map(|room| room.effective_monitor_mode())
+        })
 }
 
 /// Passive danmaku state for one room card: transport health plus the
@@ -966,12 +988,13 @@ fn room_config_sheet(app: &mut DesktopApp, ui: &mut Ui<'_>) {
         .find(|room| room.room_id == room_id)
         .map(|room| room.display_name())
         .unwrap_or_else(|| format!("直播间 {room_id}"));
+    let current_mode = snapshot_room_mode(app, room_id).unwrap_or(app.live.room_config_initial_mode);
     let previous_error = app.live.room_config_error.clone();
     let mut save = false;
     let mut cancel = false;
     ui.sheet("room.config")
         .title(format!("房间配置 · {room_name}"))
-        .description("未覆盖的字段逐项继承全局设置；这里只影响这个直播间。内容与录制选项在下一个新的录制会话开始时冻结并沿用整场（回退、重试不重新读取）；弹幕采集开关与采集账户从下一次直播会话起生效；监控时段、标题关键词与检查间隔等调度设置仍即时生效。监控方式不在这里设置。")
+        .description("监控方式（自动监控 / 手动监控 / 停止监控）是逐房间的独立设置，不属于下面的逐字段覆盖，也不受“全部恢复继承”影响。未覆盖的字段逐项继承全局设置；这里只影响这个直播间。内容与录制选项在下一个新的录制会话开始时冻结并沿用整场（回退、重试不重新读取）；弹幕采集开关与采集账户从下一次直播会话起生效；监控时段、标题关键词与检查间隔等调度设置仍即时生效。")
         .size(680.0)
         .children(|ui| {
             ui.scroll().fill().children(|ui| {
@@ -986,6 +1009,45 @@ fn room_config_sheet(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                     if let Some(err) = &previous_error {
                         widgets::inline_error(ui, err);
                     }
+                    // Monitor mode is per-room intent, not an override field.
+                    // The draft is local and initialized when the sheet opens;
+                    // saving it issues a separate set_room_monitor_mode call.
+                    ui.row().w_fill().items_center().gap(8).children(|ui| {
+                        ui.text("监控方式").text_sm().font_medium();
+                        widgets::badge(
+                            ui,
+                            format!("当前：{}", current_mode.label()),
+                            widgets::Tone::Neutral,
+                        );
+                    });
+                    let mode_choices = [
+                        (MonitorMode::Auto, "自动监控（开播自动录制）"),
+                        (MonitorMode::Manual, "手动监控（检查开播并通知，不自动录制）"),
+                        (
+                            MonitorMode::Off,
+                            "停止监控（不检查开播；当前录像会继续录到结束）",
+                        ),
+                    ];
+                    ui.select(&mut app.live.room_config_mode, &mode_choices).w_fill();
+                    match app.live.room_config_mode {
+                        MonitorMode::Auto => widgets::hint(
+                            ui,
+                            "自动监控：开播时自动开始录制。切换到自动监控会清除本场跳过标记，并重新检查开播状态；开播时会自动开始录制。",
+                        ),
+                        MonitorMode::Manual => widgets::hint(
+                            ui,
+                            "手动监控：仍会检查开播并通知，但不会自动录制；需要时请在房间卡片上手动开始。",
+                        ),
+                        MonitorMode::Off => widgets::hint(
+                            ui,
+                            "停止监控：不再检查开播并停止后续自动录制；不会中断当前录像，当前录像会继续录到结束。之后仍可手动开始录制。",
+                        ),
+                    }
+                    widgets::hint(
+                        ui,
+                        "监控方式只在保存时单独写入，修改后立即生效（不像内容配置那样等待下一个录制会话），也不需要开启“覆盖”。",
+                    );
+                    ui.separator();
                     ui.row().w_fill().items_center().children(|ui| {
                         widgets::hint(ui, "开关“覆盖”后该字段才使用房间值；关闭后恢复继承。");
                         ui.spacer();
@@ -1343,20 +1405,75 @@ fn room_config_sheet(app: &mut DesktopApp, ui: &mut Ui<'_>) {
     if cancel {
         app.live.room_config_id = None;
         app.live.room_config_error = None;
+        // Cancel discards the monitor-mode draft too.
+        app.live.room_config_mode = app.live.room_config_initial_mode;
         ui.close_dialog("room.config");
     }
     if save {
-        let draft = app.live.room_overrides.clone();
-        match app.backend.set_room_overrides(room_id, draft) {
-            Ok(()) => {
-                app.live.room_config_id = None;
-                app.live.room_config_error = None;
-                app.async_rt.toast("房间配置已保存", "内容配置从下一个新的录制会话起生效；监控时段、标题关键词与检查间隔即时生效；弹幕采集开关与采集账户从下一次直播会话生效", ToastTone::Success);
-                ui.close_dialog("room.config");
+        let draft_overrides = app.live.room_overrides.clone();
+        let draft_mode = app.live.room_config_mode;
+        let stored_overrides = app.backend.room_overrides(room_id);
+        let overrides_changed =
+            stored_overrides.as_ref().map_or(true, |stored| *stored != draft_overrides);
+        // Compare against the mode captured when the sheet opened (not the
+        // live snapshot): an unchanged Auto draft must never call
+        // set_room_monitor_mode, because Auto re-enables and clears the
+        // current-live skip marker.
+        let mode_changed = draft_mode != app.live.room_config_initial_mode;
+        let mut saved_overrides = false;
+        let mut saved_mode = false;
+        let mut save_error: Option<String> = None;
+        if overrides_changed {
+            match app.backend.set_room_overrides(room_id, draft_overrides) {
+                Ok(()) => saved_overrides = true,
+                Err(err) => save_error = Some(err),
             }
-            Err(err) => {
+        }
+        // A failed overrides save must not silently drop the mode change:
+        // keep the sheet open with both drafts intact so the user can retry.
+        if save_error.is_none() && mode_changed {
+            match app.backend.set_room_monitor_mode(room_id, draft_mode) {
+                Ok(()) => saved_mode = true,
+                Err(err) => {
+                    save_error = Some(if saved_overrides {
+                        format!(
+                            "监控方式保存失败：{err}。其他房间配置已保存；请修正后重新保存监控方式。"
+                        )
+                    } else {
+                        format!("监控方式保存失败：{err}")
+                    });
+                }
+            }
+        }
+        match save_error {
+            Some(err) => {
                 app.live.room_config_error = Some(err.clone());
                 app.async_rt.toast("保存房间配置失败", err, ToastTone::Danger);
+            }
+            None => {
+                let detail = match (saved_overrides, saved_mode, draft_mode) {
+                    (true, true, _) => "监控方式已更新；内容配置从下一个新的录制会话起生效；监控时段、标题关键词与检查间隔即时生效；弹幕采集开关与采集账户从下一次直播会话生效",
+                    (false, true, MonitorMode::Auto) => {
+                        "已切换为自动监控，并清除本场跳过标记；开播时将自动开始录制"
+                    }
+                    (false, true, MonitorMode::Manual) => {
+                        "已切换为手动监控；仍会检查开播并通知，但不会自动录制"
+                    }
+                    (false, true, MonitorMode::Off) => {
+                        "已停止监控；不再检查开播，当前录像会继续录到结束"
+                    }
+                    (true, false, _) => "内容配置从下一个新的录制会话起生效；监控时段、标题关键词与检查间隔即时生效；弹幕采集开关与采集账户从下一次直播会话生效",
+                    (false, false, _) => "没有需要保存的修改",
+                };
+                app.live.room_config_id = None;
+                app.live.room_config_error = None;
+                let title = if saved_mode && !saved_overrides {
+                    "监控方式已保存"
+                } else {
+                    "房间配置已保存"
+                };
+                app.async_rt.toast(title, detail, ToastTone::Success);
+                ui.close_dialog("room.config");
             }
         }
     }

@@ -228,6 +228,8 @@ fn run() -> Result<(), String> {
         app.live.auto_record = previous_auto_record;
 
         app.live.room_config_id = Some(5440);
+        app.live.room_config_mode = MonitorMode::Auto;
+        app.live.room_config_initial_mode = MonitorMode::Auto;
         app.sheet_room_open = true;
         capture(&mut app, dark, &out_dir.join("34-live-room-config-dark.png"))?;
         app.live.room_config_id = None;
