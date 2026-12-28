@@ -34,7 +34,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
     pages::page_scroll(ui, |ui| {
         pages::page_header(ui, "工作台", app.page.subtitle(), |_ui| {});
 
-        if app.create.encode.encoder.is_copy() && flow != Some(CreateFlow::Transcode) {
+        if app.create.encode.encoder.is_copy() && flow == Some(CreateFlow::Burn) {
             ui.alert("当前编码是“仅封装”，弹幕压制需要重新编码视频。请在“ffmpeg设置”里换成 H.264 / H.265 / AV1。").title("弹幕压制前需要重编码").warning();
         }
 
@@ -236,7 +236,9 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                                     }
                                 }
                             });
-                            if extension_lower(&app.create.subtitle) != "xml" {
+                            if !app.create.subtitle.trim().is_empty()
+                                && extension_lower(&app.create.subtitle) != "xml"
+                            {
                                 ui.alert("弹幕样式只在弹幕文件是 B 站 XML 时生效；当前所选文件会直接作为字幕压入视频。").title("当前不是 XML 弹幕").warning();
                             }
                             widgets::danmaku_fields(ui, &mut app.create.danmaku);
