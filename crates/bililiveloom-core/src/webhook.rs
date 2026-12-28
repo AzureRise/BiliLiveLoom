@@ -19,6 +19,18 @@ pub const WEBHOOK_PATH: &str = "/webhook/bililiverecorder";
 pub const LEGACY_WEBHOOK_PATH: &str = "/webhook/biloliverecorder";
 pub const CUSTOM_WEBHOOK_PATH: &str = "/webhook/custom";
 pub const BLREC_WEBHOOK_PATH: &str = "/webhook/blrec";
+pub const DDTV_WEBHOOK_PATH: &str = "/webhook/ddtv";
+pub const ONELIVEREC_WEBHOOK_PATH: &str = "/webhook/oneliverec";
+
+/// Canonical public provider endpoints shown as ingress hints in the desktop
+/// UI (label, path), in display order. Kept next to [`WEBHOOK_ROUTES`] so the
+/// advertised URLs and the accepted routes cannot drift apart.
+pub const PUBLIC_WEBHOOK_HINTS: &[(&str, &str)] = &[
+    ("custom", CUSTOM_WEBHOOK_PATH),
+    ("blrec", BLREC_WEBHOOK_PATH),
+    ("ddtv", DDTV_WEBHOOK_PATH),
+    ("oneliverec", ONELIVEREC_WEBHOOK_PATH),
+];
 
 /// Single source of truth for WebHook route acceptance and ingress hints.
 #[derive(Debug, Clone, Copy)]
@@ -36,6 +48,8 @@ pub const WEBHOOK_ROUTES: &[WebhookRoute] = &[
     WebhookRoute { path: "/webhooks/biloliverecorder", source: EventSource::BililiveRecorder, public: true },
     WebhookRoute { path: CUSTOM_WEBHOOK_PATH, source: EventSource::Custom, public: true },
     WebhookRoute { path: BLREC_WEBHOOK_PATH, source: EventSource::Blrec, public: true },
+    WebhookRoute { path: DDTV_WEBHOOK_PATH, source: EventSource::Ddtv, public: true },
+    WebhookRoute { path: ONELIVEREC_WEBHOOK_PATH, source: EventSource::OneliveRec, public: true },
     WebhookRoute { path: "/webhook/internal-ffmpeg", source: EventSource::FfmpegInternal, public: false },
 ];
 
@@ -414,11 +428,59 @@ mod tests {
             assert_eq!(public_webhook_source(route.path), Some(route.source));
             assert_eq!(ingest_source(route.path), Some(route.source));
         }
+        assert_eq!(public_webhook_source("/webhook/ddtv"), Some(EventSource::Ddtv));
+        assert_eq!(public_webhook_source("/webhook/oneliverec"), Some(EventSource::OneliveRec));
+        assert_eq!(ingest_source("/webhook/ddtv"), Some(EventSource::Ddtv));
+        assert_eq!(ingest_source("/webhook/oneliverec"), Some(EventSource::OneliveRec));
+        assert_eq!(EventSource::Ddtv.as_str(), "ddtv");
+        assert_eq!(EventSource::OneliveRec.as_str(), "oneliverec");
+        // Advertised ingress hints are canonical public routes. The recorder
+        // itself is always shown from the server status address.
+        for (label, path) in PUBLIC_WEBHOOK_HINTS {
+            assert!(public_webhook_source(path).is_some(), "hint {label} is not a public route: {path}");
+            assert!(!path.contains("biloliverecorder"), "hints must not advertise the legacy misspelling");
+            assert!(!path.contains("bililiverecorder"), "the recorder address is shown from the status");
+        }
+        for (label, path) in [
+            ("custom", CUSTOM_WEBHOOK_PATH),
+            ("blrec", BLREC_WEBHOOK_PATH),
+            ("ddtv", DDTV_WEBHOOK_PATH),
+            ("oneliverec", ONELIVEREC_WEBHOOK_PATH),
+        ] {
+            assert!(
+                PUBLIC_WEBHOOK_HINTS.iter().any(|(hint, hint_path)| *hint == label && *hint_path == path),
+                "UI hints must list {label} at {path}"
+            );
+        }
         assert_eq!(public_webhook_source("/webhook/internal-ffmpeg"), None);
         assert_eq!(
             ingest_source("/webhook/internal-ffmpeg"),
             Some(EventSource::FfmpegInternal)
         );
         assert_eq!(public_webhook_source("/not-a-route"), None);
+    }
+
+    #[test]
+    fn new_provider_routes_accept_post_and_reject_get_and_unknown_paths() {
+        let port = free_port();
+        let mut server = WebhookServer::start(port, |path, _| Ok(format!("accepted {path}"))).unwrap();
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        for path in [DDTV_WEBHOOK_PATH, ONELIVEREC_WEBHOOK_PATH] {
+            let (status, body) = post_local(addr, path, &json!({"cmd": "RecordingEnd"})).unwrap();
+            assert_eq!(status, 200, "{path}: {body}");
+            assert_eq!(body["ok"], true);
+            assert_eq!(body["message"], format!("accepted {path}"));
+        }
+        // The two new routes are POST-only like the rest of the public surface.
+        for path in [DDTV_WEBHOOK_PATH, ONELIVEREC_WEBHOOK_PATH] {
+            let mut stream = TcpStream::connect(addr).unwrap();
+            write!(stream, "GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrap();
+            let mut reply = String::new();
+            stream.read_to_string(&mut reply).unwrap();
+            assert!(reply.starts_with("HTTP/1.1 405"), "GET {path} must be rejected: {reply}");
+        }
+        let (status, _) = post_local(addr, "/webhook/not-a-provider", &json!({})).unwrap();
+        assert_eq!(status, 404);
+        server.stop();
     }
 }

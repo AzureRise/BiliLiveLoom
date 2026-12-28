@@ -61,7 +61,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                     ui.row().w_fill().gap(10).items_center().children(|ui| {
                         let t = ui.theme();
                         widgets::dot(ui, if webhook.running { t.success } else { t.warning }, 8.0);
-                        ui.text(if webhook.running { format!("WebHook 正在监听 {} · 已接收 {} 个事件", webhook.address, webhook.received) } else { "WebHook 接收器未监听：外部录播姬与 FFmpeg 录制事件不会进入规则".into() }).text_sm();
+                        ui.text(if webhook.running { format!("WebHook 正在监听 {} · 已接收 {} 个事件", webhook.address, webhook.received) } else { "WebHook 接收器未监听：外部录播姬、blrec、DDTV、oneLiveRec 与 FFmpeg 录制事件不会进入规则".into() }).text_sm();
                         ui.spacer();
                         if ui.button("查看事件").ghost().small().clicked() {
                             app.automation.tab = AutomationTab::Events;
@@ -143,18 +143,20 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                     if let Some(err) = &webhook.last_error {
                         widgets::hint(ui, format!("最近一次被拒绝的原因：{err}"));
                     }
-                    let custom_endpoint = webhook.address.replace("/webhook/bililiverecorder", "/webhook/custom");
-                    let blrec_endpoint = webhook.address.replace("/webhook/bililiverecorder", "/webhook/blrec");
-                    ui.row().w_fill().gap(8).items_center().children(|ui| {
-                        ui.text("custom").text_sm().muted();
-                        ui.text(custom_endpoint.clone()).text_sm().mono().w_fill().truncate();
-                        if ui.button("复制 custom").small().ghost().clicked() { ui.copy_text(&custom_endpoint); }
-                    });
-                    ui.row().w_fill().gap(8).items_center().children(|ui| {
-                        ui.text("blrec").text_sm().muted();
-                        ui.text(blrec_endpoint.clone()).text_sm().mono().w_fill().truncate();
-                        if ui.button("复制 blrec").small().ghost().clicked() { ui.copy_text(&blrec_endpoint); }
-                    });
+                    // Advertise exactly the public routes the server accepts
+                    // (custom / blrec / ddtv / oneliverec); the recorder address
+                    // itself is already shown from the server status above.
+                    for (label, path) in bililiveloom_core::webhook::PUBLIC_WEBHOOK_HINTS {
+                        let endpoint = webhook
+                            .address
+                            .replace(bililiveloom_core::webhook::WEBHOOK_PATH, *path);
+                        ui.row().w_fill().gap(8).items_center().children(|ui| {
+                            ui.text(*label).text_sm().muted();
+                            ui.text(endpoint.clone()).text_sm().mono().w_fill().truncate();
+                            if ui.button(format!("复制 {label}")).small().ghost().clicked() { ui.copy_text(&endpoint); }
+                        });
+                    }
+                    widgets::hint(ui, "DDTV 与 oneLiveRec 只在录制完成后上报，适配器会同步补出 FileOpening / FileClosed；oneLiveRec 不提供标题与主播名。");
                 });
                 widgets::card(ui, |ui| {
                     widgets::section_header(ui, "WebHook 设置", "");
@@ -167,7 +169,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                         });
                     });
                     ui.switch(&mut app.settings.draft.auto_start_webhook, "启用 WebHook 接收器（应用启动时自动开始监听）");
-                    ui.switch(&mut app.settings.draft.webhook_allow_external_files, "允许 custom / blrec WebHook 引用录制目录之外的绝对文件路径（高风险）");
+                    ui.switch(&mut app.settings.draft.webhook_allow_external_files, "允许 custom / blrec / ddtv / oneliverec WebHook 引用录制目录之外的绝对文件路径（高风险）");
                     if ui.button("保存 WebHook 设置").icon(IconName::Save).outline().small().clicked() {
                         save_hook_settings = true;
                     }
@@ -331,7 +333,7 @@ fn rule_sheet(app: &mut DesktopApp, ui: &mut Ui<'_>) {
     let mut cancel = false;
     ui.sheet("rule.edit")
         .title(title)
-        .description("规则响应外部录播姬与 FFmpeg 内部 WebHook 事件；不会扫描已存在的文件。")
+        .description("规则响应外部录播姬、blrec、DDTV、oneLiveRec 与 FFmpeg 内部 WebHook 事件；不会扫描已存在的文件。")
         .size(560.0)
         .children(|ui| {
             ui.scroll().fill().children(|ui| {

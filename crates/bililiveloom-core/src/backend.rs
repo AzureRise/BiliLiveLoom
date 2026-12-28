@@ -17,8 +17,11 @@ use crate::process::CancelToken;
 use crate::recording;
 use crate::tasks::{run_task, validate_io_targets, TaskRunResult};
 use crate::tools::{self, ResolvedTools};
-use crate::webhook::{BLREC_WEBHOOK_PATH, CUSTOM_WEBHOOK_PATH, WebhookServer};
-use crate::webhook_events::{normalize_blrec_webhook, normalize_custom_webhook, normalize_webhook};
+use crate::webhook::{BLREC_WEBHOOK_PATH, CUSTOM_WEBHOOK_PATH, DDTV_WEBHOOK_PATH, ONELIVEREC_WEBHOOK_PATH, WebhookServer};
+use crate::webhook_events::{
+    normalize_blrec_webhook, normalize_custom_webhook, normalize_ddtv_webhook, normalize_oneliverec_webhook,
+    normalize_webhook, WebhookBatch,
+};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -6654,6 +6657,16 @@ pub fn validate_rule(rule: &AutomationRule) -> Result<(), String> {
     Ok(())
 }
 
+/// Result of pushing one normalized WebHook event through the shared
+/// per-event pipeline (blacklist checks happen before this, duplicates and
+/// blacklisted records are reported instead of treated as errors).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WebhookIngestOutcome {
+    Accepted,
+    Duplicate,
+    Blacklisted,
+}
+
 impl Inner {
     fn recording_room_overrides(&self, room_id: u32) -> recording::RoomOverrides {
         lock(&self.recording_store)
@@ -7177,32 +7190,141 @@ impl Inner {
                     .map(str::to_string)
             })
             .flatten();
-        let mut event = if path == CUSTOM_WEBHOOK_PATH {
-            normalize_custom_webhook(payload, &records_dir)?
+        // A request is normalized into the events it implies. BililiveRecorder,
+        // custom, blrec and internal FFmpeg payloads describe one event; DDTV
+        // and oneLiveRec only report completed files, so their adapters
+        // synthesize a FileOpening + FileClosed pair.
+        let batch = if path == CUSTOM_WEBHOOK_PATH {
+            WebhookBatch::one(normalize_custom_webhook(payload, &records_dir)?)
         } else if path == BLREC_WEBHOOK_PATH {
             // Do not make public Bili API calls here: ingestion runs on the
             // single WebHook thread and must not block other providers behind
             // a slow/offline metadata lookup. Optional title/uname fields in
             // the payload are preserved; otherwise they stay empty.
-            normalize_blrec_webhook(payload, &records_dir)?
+            WebhookBatch::one(normalize_blrec_webhook(payload, &records_dir)?)
+        } else if path == DDTV_WEBHOOK_PATH {
+            normalize_ddtv_webhook(payload, &records_dir)?
+        } else if path == ONELIVEREC_WEBHOOK_PATH {
+            // Neither completion adapter runs ffprobe, tag metadata lookups,
+            // network calls or the reference implementation's long sleeps here.
+            normalize_oneliverec_webhook(payload, &records_dir)?
         } else {
-            normalize_webhook(payload)?
+            WebhookBatch::one(normalize_webhook(payload)?)
         };
-        if path == "/webhook/internal-ffmpeg" {
-            event.records_root = internal_root;
+        if batch.events.is_empty() {
+            // A valid provider payload that intentionally yields no event
+            // (e.g. DDTV StartRecording before a media file exists) is still a
+            // 200 with an explicit explanation, never a fabricated file.
+            return Ok(batch.notice.unwrap_or_else(|| "事件已接收，但未生成可入库的录制事件".into()));
         }
+        let source = crate::webhook::ingest_source(path).unwrap_or(EventSource::External);
+        let single = batch.events.len() == 1;
+        let mut accepted_kinds: Vec<String> = Vec::new();
+        let mut duplicate_kinds: Vec<String> = Vec::new();
+        let mut blacklisted_kinds: Vec<String> = Vec::new();
+        let (mut accepted, mut duplicates, mut blacklisted) = (0usize, 0usize, 0usize);
+        for mut event in batch.events {
+            if path == "/webhook/internal-ffmpeg" {
+                event.records_root = internal_root.clone();
+            }
+            let label = event.event_type.clone();
+            match self.ingest_normalized_webhook(source, event, &settings, &records_dir) {
+                Ok(WebhookIngestOutcome::Accepted) => {
+                    accepted += 1;
+                    accepted_kinds.push(label);
+                }
+                Ok(WebhookIngestOutcome::Duplicate) => {
+                    duplicates += 1;
+                    duplicate_kinds.push(label);
+                }
+                Ok(WebhookIngestOutcome::Blacklisted) => {
+                    blacklisted += 1;
+                    blacklisted_kinds.push(label);
+                }
+                Err(err) => {
+                    // Normalization/validation happens before anything is
+                    // ingested, so this only triggers if a later pipeline step
+                    // becomes fallible. Report what actually stuck in the
+                    // ledger; already-accepted events are not rolled back.
+                    return Err(format!(
+                        "WebHook 事件入库中断（{label}）：已接收 {accepted} 个、重复忽略 {duplicates} 个、黑名单忽略 {blacklisted} 个；失败原因：{err}"
+                    ));
+                }
+            }
+        }
+        if single {
+            // Preserve the exact historical replies for single-event providers.
+            if accepted == 1 {
+                return Ok("事件已接收".into());
+            }
+            return Ok(if duplicates == 1 {
+                "重复事件，已幂等忽略".to_string()
+            } else {
+                "命中 WebHook 黑名单，已忽略".to_string()
+            });
+        }
+        let summary = if accepted > 0 {
+            let mut message = format!("已接收 {accepted} 个事件（{}）", accepted_kinds.join("、"));
+            if duplicates > 0 {
+                message.push_str(&format!(
+                    "；{duplicates} 个重复事件已幂等忽略（{}）",
+                    duplicate_kinds.join("、")
+                ));
+            }
+            if blacklisted > 0 {
+                message.push_str(&format!(
+                    "；{blacklisted} 个事件命中黑名单已忽略（{}）",
+                    blacklisted_kinds.join("、")
+                ));
+            }
+            message
+        } else if duplicates > 0 {
+            let mut message = format!(
+                "重复事件，已幂等忽略（{duplicates} 个：{}）",
+                duplicate_kinds.join("、")
+            );
+            if blacklisted > 0 {
+                message.push_str(&format!(
+                    "；{blacklisted} 个事件命中黑名单已忽略（{}）",
+                    blacklisted_kinds.join("、")
+                ));
+            }
+            message
+        } else {
+            format!("命中 WebHook 黑名单，已忽略（{blacklisted} 个：{}）", blacklisted_kinds.join("、"))
+        };
+        Ok(summary)
+    }
+
+    /// Push one normalized event through the shared per-event pipeline in
+    /// order: blacklist -> idempotency -> BililiveRecorder domain mapping ->
+    /// legacy live ledger -> recorder notifications -> EventHub publish.
+    /// Automation is an EventHub subscriber (`run_rules_for_event`) and keeps
+    /// its own `automation_paused` gate, so DDTV/oneLiveRec events follow the
+    /// same gates as blrec/custom events. Each event of a synthesized pair is
+    /// processed separately, so each one has its own idempotency check and
+    /// publish.
+    fn ingest_normalized_webhook(
+        self: &Arc<Self>,
+        source: EventSource,
+        event: WebhookEvent,
+        settings: &Settings,
+        records_dir: &Path,
+    ) -> Result<WebhookIngestOutcome, String> {
         if webhook_room_blacklisted(&settings.webhook_blacklist, event.room_id) {
-            return Ok("命中 WebHook 黑名单，已忽略".into());
+            return Ok(WebhookIngestOutcome::Blacklisted);
         }
         if lock(&self.live).events.iter().any(|existing| existing.id == event.id) {
-            return Ok("重复事件，已幂等忽略".into());
+            return Ok(WebhookIngestOutcome::Duplicate);
         }
         // External BililiveRecorder is self-scheduling and reports progress
         // through its WebHook endpoints. Always route those events into the
         // unified recording store, regardless of which local recording engine
         // is selected or whether it is running. FFmpeg attempts are recorded by
         // the supervisor directly and must never be fed through this adapter.
-        let source = crate::webhook::ingest_source(path).unwrap_or(EventSource::External);
+        // DDTV/oneLiveRec/blrec/custom stay out of the recorder domain store:
+        // it only accepts workspace-relative paths and BililiveRecorder
+        // session semantics; those providers use the event ledger + EventHub.
         let bililive_event = source == EventSource::BililiveRecorder;
         if bililive_event {
             let backend = Backend { inner: self.clone() };
@@ -7219,7 +7341,7 @@ impl Inner {
                             &mut candidate,
                             &event,
                             now(),
-                            Some(records_dir.as_path()),
+                            Some(records_dir),
                         ) {
                             Ok(outcome) if outcome.changed() => {
                                 candidate.prune_finished_sessions(
@@ -7277,17 +7399,17 @@ impl Inner {
             }
         };
         if duplicate {
-            return Ok("重复事件，已幂等忽略".into());
+            return Ok(WebhookIngestOutcome::Duplicate);
         }
         let recorder_source = matches!(
             source,
             EventSource::BililiveRecorder | EventSource::FfmpegInternal
         );
         if recorder_source && settings.recorder_notify_start && event.event_type == "SessionStarted" {
-            Backend { inner: self.clone() }.notify_recording_event(&event, &settings);
+            Backend { inner: self.clone() }.notify_recording_event(&event, settings);
         }
         if recorder_source && settings.recorder_notify_end && event.event_type == "FileClosed" {
-            Backend { inner: self.clone() }.notify_recording_event(&event, &settings);
+            Backend { inner: self.clone() }.notify_recording_event(&event, settings);
         }
         self.bump();
         let publish = self.event_hub.publish(&LoomEvent::Recording(RecordingEvent {
@@ -7305,7 +7427,7 @@ impl Inner {
                 event.id, event.event_type, publish.failed, publish.delivered, publish.attempted,
             ));
         }
-        Ok("事件已接收".into())
+        Ok(WebhookIngestOutcome::Accepted)
     }
 
     fn run_rules_for_event(self: &Arc<Self>, event: &WebhookEvent) {
@@ -11078,8 +11200,9 @@ mod tests {
         let (code, body) = crate::webhook::post_local(addr, crate::webhook::BLREC_WEBHOOK_PATH, &json!({"type":"OtherEvent","data":{}})).unwrap();
         assert_eq!(code, 400, "{body}");
         assert_eq!(body["ok"], false);
-        // Unknown paths stay 404.
-        let (code, _) = crate::webhook::post_local(addr, "/webhook/ddtv", &json!({})).unwrap();
+        // Unknown paths stay 404 (ddtv/oneliverec are now real adapters and
+        // have their own ingest tests below).
+        let (code, _) = crate::webhook::post_local(addr, "/webhook/not-a-provider", &json!({})).unwrap();
         assert_eq!(code, 404);
         b.stop_webhook();
         let _ = std::fs::remove_dir_all(&dir);
@@ -11544,6 +11667,248 @@ mod tests {
         let result = b.inner.clone().ingest_webhook(crate::webhook::LEGACY_WEBHOOK_PATH, payload("evt-allowed", 5441));
         assert!(result.is_ok());
         assert_eq!(b.snapshot().live.events.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ddtv_webhook_ingests_synthesized_pair_once_and_keeps_automation_paused() {
+        let (b, dir) = backend();
+        // backend() opts legacy tests out of the shipped pause defaults; turn
+        // the automation gate back on so this test covers the real behavior.
+        let mut settings = b.snapshot().settings;
+        assert!(!settings.execution.automation_paused);
+        settings.execution.automation_paused = true;
+        b.save_settings(settings).unwrap();
+        assert!(b.snapshot().settings.execution.automation_paused);
+
+        let seen = Arc::new(Mutex::new(Vec::<(EventSource, String)>::new()));
+        let sink = seen.clone();
+        b.inner.event_hub.subscribe(move |event| {
+            let LoomEvent::Recording(recording) = event;
+            sink.lock().unwrap().push((recording.source, recording.event.event_type.clone()));
+        });
+        b.save_rule(AutomationRule {
+            id: String::new(),
+            name: "DDTV 暂停期规则".into(),
+            enabled: true,
+            event_type: "FileClosed".into(),
+            room_id: None,
+            title_contains: String::new(),
+            created_at: now(),
+            action: RuleAction::Notify { title_template: "DDTV 暂停期通知".into(), body_template: "{title}".into() },
+        })
+        .unwrap();
+
+        let video = dir.join("ddtv-recordings").join("room 5440").join("2026-12-26_12-00-00_original_fix.mp4");
+        std::fs::create_dir_all(video.parent().unwrap()).unwrap();
+        std::fs::write(&video, b"ddtv-media").unwrap();
+        let video_text = video.to_string_lossy().into_owned();
+        // Reference-style listener: same file without extension, different
+        // separators/case; VideoFile entries use the real reported paths.
+        let listener = video_text.trim_end_matches(".mp4").replace('/', "\\").to_uppercase();
+        let unrelated = dir
+            .join("ddtv-recordings")
+            .join("other")
+            .join("unrelated.mp4")
+            .to_string_lossy()
+            .into_owned();
+        let payload = json!({
+            "cmd": "RecordingEnd", "code": 40105, "message": "录制结束",
+            "data": {
+                "RoomId": "5440", "Name": "测试主播", "Title": {"Value": "DDTV 测试标题"},
+                "DownInfo": {
+                    "StartTime": "2026-12-26T12:00:00+08:00",
+                    "LiveChatListener": {"File": listener},
+                    "DownloadFileList": {
+                        "VideoFile": [unrelated, video_text],
+                        "DanmuFile": [format!("{}.xml", video_text.trim_end_matches(".mp4"))]
+                    }
+                }
+            }
+        });
+        let result = b.inner.clone().ingest_webhook(crate::webhook::DDTV_WEBHOOK_PATH, payload.clone());
+        let message = result.expect("ddtv ingest");
+        assert!(
+            message.contains("已接收 2 个事件") && message.contains("FileOpening") && message.contains("FileClosed"),
+            "unexpected message: {message}"
+        );
+        let snap = b.snapshot();
+        let events: Vec<_> = snap.live.events.iter().filter(|event| event.room_id == Some(5440)).collect();
+        assert_eq!(events.len(), 2, "expected exactly the synthesized pair");
+        assert_eq!(events[0].event_type, "FileOpening");
+        assert_eq!(events[1].event_type, "FileClosed");
+        assert_eq!(events[0].raw_type, "RecordingEnd");
+        assert_eq!(events[1].raw_type, "RecordingEnd");
+        assert_eq!(events[0].room_name, "测试主播");
+        assert_eq!(events[0].title, "DDTV 测试标题");
+        assert_eq!(events[0].relative_path.as_deref(), Some(video_text.as_str()));
+        assert_eq!(events[1].relative_path.as_deref(), Some(video_text.as_str()));
+        assert_eq!(events[0].raw["data"]["DownInfo"]["LiveChatListener"]["File"], json!(listener));
+        assert_ne!(events[0].id, events[1].id);
+        assert!(events[0].id.starts_with("ddtv-") && events[1].id.starts_with("ddtv-"));
+        let start = chrono::DateTime::parse_from_rfc3339("2026-12-26T12:00:00+08:00")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        assert_eq!(events[0].occurred_at, Some(start));
+        assert_eq!(events[1].occurred_at, Some(events[1].received_at));
+        let opened_id = events[0].id.clone();
+        let closed_id = events[1].id.clone();
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                (EventSource::Ddtv, "FileOpening".to_string()),
+                (EventSource::Ddtv, "FileClosed".to_string()),
+            ],
+            "both events must reach EventHub in order with the ddtv source"
+        );
+        // The adapter's session_id groups the synthesized pair into one file
+        // row: opened at StartTime, closed at the receive time.
+        let session = snap.live.sessions.iter().find(|session| session.room_id == 5440).expect("ddtv live session");
+        assert_eq!(session.id, format!("ddtv-5440-{}", start.format("%Y%m%d")));
+        assert_eq!(session.files.len(), 1, "opening+closing must coalesce into one file row");
+        assert_eq!(session.files[0].status, "closed");
+        assert_eq!(session.files[0].relative_path, video_text);
+        assert_eq!(session.files[0].full_path, video_text);
+        assert_eq!(session.files[0].opened_at, Some(start));
+        assert_eq!(session.files[0].closed_at, events[1].occurred_at);
+        // DDTV is not BililiveRecorder: the unified recording domain store is
+        // untouched (files live outside records_dir here anyway).
+        assert!(snap.recording.sessions.is_empty());
+        assert!(snap.recording.media_files.is_empty());
+        // Automation gate still blocks the matching FileClosed rule.
+        assert!(snap.automation.runs.is_empty());
+        assert!(snap.automation.processed.is_empty());
+        assert!(!snap.inbox.items.iter().any(|item| item.title == "DDTV 暂停期通知"));
+        // Redelivery of the identical payload dedupes both synthesized events.
+        let again = b.inner.clone().ingest_webhook(crate::webhook::DDTV_WEBHOOK_PATH, payload.clone());
+        let message = again.expect("redelivery");
+        assert!(message.contains("重复") && message.contains("2"), "unexpected redelivery message: {message}");
+        let snap = b.snapshot();
+        assert_eq!(snap.live.events.iter().filter(|event| event.room_id == Some(5440)).count(), 2);
+        assert!(snap.live.events.iter().any(|event| event.id == opened_id));
+        assert!(snap.live.events.iter().any(|event| event.id == closed_id));
+        assert_eq!(seen.lock().unwrap().len(), 2, "redelivery must not be published again");
+        assert!(snap.automation.runs.is_empty(), "automation must remain paused");
+        // StartRecording with the same resolvable file is a distinct provider
+        // event (the reference handles both commands) and gets fresh ids.
+        let mut start_payload = payload.clone();
+        start_payload["cmd"] = json!("StartRecording");
+        let result = b.inner.clone().ingest_webhook(crate::webhook::DDTV_WEBHOOK_PATH, start_payload);
+        assert!(result.is_ok(), "StartRecording with a file must be accepted: {result:?}");
+        let snap = b.snapshot();
+        assert_eq!(
+            snap.live.events.iter().filter(|event| event.room_id == Some(5440)).count(),
+            4,
+            "StartRecording and RecordingEnd for the same file must not collide"
+        );
+        assert!(snap.automation.runs.is_empty(), "automation must still be paused");
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oneliverec_webhook_ingests_synthesized_pair_once_with_empty_metadata_defaults() {
+        let (b, dir) = backend();
+        let seen = Arc::new(Mutex::new(Vec::<(EventSource, String)>::new()));
+        let sink = seen.clone();
+        b.inner.event_hub.subscribe(move |event| {
+            let LoomEvent::Recording(recording) = event;
+            sink.lock().unwrap().push((recording.source, recording.event.event_type.clone()));
+        });
+        let video = dir.join("oneliverec-out").join("record.mp4");
+        std::fs::create_dir_all(video.parent().unwrap()).unwrap();
+        std::fs::write(&video, b"oneliverec-media").unwrap();
+        let video_text = video.to_string_lossy().into_owned();
+        let ts = chrono::Utc::now().to_rfc3339();
+        let payload = json!({
+            "id": "oneliverec-event-1", "ts": ts.clone(), "type": "video_transmux_finish",
+            "data": {"platform": "bilibili", "channel": "6000", "input": "rtmp://example.invalid/live", "output": video_text}
+        });
+        let result = b.inner.clone().ingest_webhook(crate::webhook::ONELIVEREC_WEBHOOK_PATH, payload.clone());
+        let message = result.expect("oneliverec ingest");
+        assert!(
+            message.contains("已接收 2 个事件") && message.contains("FileOpening") && message.contains("FileClosed"),
+            "unexpected message: {message}"
+        );
+        let snap = b.snapshot();
+        let events: Vec<_> = snap.live.events.iter().filter(|event| event.room_id == Some(6000)).collect();
+        assert_eq!(events.len(), 2, "expected exactly the synthesized pair");
+        assert_eq!(events[0].event_type, "FileOpening");
+        assert_eq!(events[1].event_type, "FileClosed");
+        assert_eq!(events[0].raw_type, "video_transmux_finish");
+        assert_eq!(events[1].raw_type, "video_transmux_finish");
+        assert_eq!(events[0].title, "", "oneLiveRec has no title; no metadata call is made on the ingest thread");
+        assert_eq!(events[0].room_name, "");
+        assert_eq!(events[0].relative_path.as_deref(), Some(video_text.as_str()));
+        assert_eq!(events[1].relative_path.as_deref(), Some(video_text.as_str()));
+        assert_eq!(events[0].raw["data"]["output"], json!(video_text));
+        assert_ne!(events[0].id, events[1].id);
+        assert!(events[0].id.starts_with("oneliverec-") && events[1].id.starts_with("oneliverec-"));
+        let ts_parsed = chrono::DateTime::parse_from_rfc3339(&ts).unwrap().with_timezone(&chrono::Utc);
+        assert_eq!(events[1].occurred_at, Some(ts_parsed), "ts is the close time");
+        let created = std::fs::metadata(&video)
+            .unwrap()
+            .created()
+            .ok()
+            .map(chrono::DateTime::<chrono::Utc>::from);
+        match created {
+            Some(created) => assert_eq!(events[0].occurred_at, Some(created)),
+            None => assert_eq!(events[0].occurred_at, Some(events[0].received_at)),
+        }
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                (EventSource::OneliveRec, "FileOpening".to_string()),
+                (EventSource::OneliveRec, "FileClosed".to_string()),
+            ],
+            "both events must reach EventHub in order with the oneliverec source"
+        );
+        let session = snap.live.sessions.iter().find(|session| session.room_id == 6000).expect("oneliverec live session");
+        assert_eq!(session.files.len(), 1, "opening+closing must coalesce into one file row");
+        assert_eq!(session.files[0].status, "closed");
+        assert_eq!(session.files[0].full_path, video_text);
+        assert!(snap.recording.sessions.is_empty(), "oneLiveRec must not enter the bililive recording domain");
+        assert!(snap.recording.media_files.is_empty());
+        // Redelivery dedupes both synthesized events.
+        let again = b.inner.clone().ingest_webhook(crate::webhook::ONELIVEREC_WEBHOOK_PATH, payload.clone());
+        let message = again.expect("redelivery");
+        assert!(message.contains("重复") && message.contains("2"), "unexpected redelivery message: {message}");
+        assert_eq!(b.snapshot().live.events.iter().filter(|event| event.room_id == Some(6000)).count(), 2);
+        assert_eq!(seen.lock().unwrap().len(), 2, "redelivery must not be published again");
+        // Missing output is a clear validation error and never creates events.
+        let invalid = json!({
+            "id": "oneliverec-bad", "ts": ts, "type": "video_transmux_finish", "data": {"channel": "6000"}
+        });
+        let err = b.inner.clone().ingest_webhook(crate::webhook::ONELIVEREC_WEBHOOK_PATH, invalid).unwrap_err();
+        assert!(err.contains("data.output"), "{err}");
+        assert_eq!(b.snapshot().live.events.len(), 2);
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ddtv_start_recording_without_media_is_ignored_and_recording_end_without_file_is_rejected() {
+        let (b, dir) = backend();
+        let base_data = json!({
+            "RoomId": 5440, "Name": "主播", "Title": {"Value": "标题"},
+            "DownInfo": {
+                "LiveChatListener": {"File": r"C:\DDTV\room\seg"},
+                "DownloadFileList": {"VideoFile": [r"C:\DDTV\room\other.mp4"]}
+            }
+        });
+        let pending = json!({"cmd": "StartRecording", "data": base_data.clone()});
+        let message = b
+            .inner
+            .clone()
+            .ingest_webhook(crate::webhook::DDTV_WEBHOOK_PATH, pending)
+            .expect("pending StartRecording");
+        assert!(message.contains("StartRecording") && message.contains("忽略"), "{message}");
+        assert!(b.snapshot().live.events.is_empty(), "a pending StartRecording must not fabricate a file");
+        let unresolved = json!({"cmd": "RecordingEnd", "data": base_data});
+        let err = b.inner.clone().ingest_webhook(crate::webhook::DDTV_WEBHOOK_PATH, unresolved).unwrap_err();
+        assert!(err.contains("未能在") && err.contains("VideoFile"), "{err}");
+        assert!(b.snapshot().live.events.is_empty(), "a rejected RecordingEnd must not enter the ledger");
+        b.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

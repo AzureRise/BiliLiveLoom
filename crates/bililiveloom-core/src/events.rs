@@ -15,6 +15,11 @@ pub enum EventSource {
     FfmpegInternal,
     BililiveRecorder,
     Blrec,
+    /// DDTV `/webhook/ddtv` completion adapter (synthesizes opening+closing).
+    Ddtv,
+    /// oneLiveRec `/webhook/oneliverec` completion adapter (synthesizes
+    /// opening+closing).
+    OneliveRec,
     Custom,
     External,
 }
@@ -25,6 +30,8 @@ impl EventSource {
             Self::FfmpegInternal => "ffmpeg_internal",
             Self::BililiveRecorder => "bililive_recorder",
             Self::Blrec => "blrec",
+            Self::Ddtv => "ddtv",
+            Self::OneliveRec => "oneliverec",
             Self::Custom => "custom",
             Self::External => "external",
         }
