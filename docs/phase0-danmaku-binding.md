@@ -1356,3 +1356,79 @@ Each item has a recommendation; R numbers are referenced above.
 * **R15 — Raw retention.** Recommendation: keep the existing raw switch,
   attach a bounded raw JSON attribute only when enabled; otherwise cap and
   count it. If not wanted, remove the switch rather than leaving a no-op.
+
+## 10. Lead decisions (2026-12-28)
+
+These decisions resolve R1–R15 for the implementation phase. They are binding
+unless superseded by a newer decision recorded here.
+
+* **R1 accepted.** One DanmakuSession with at most one active socket per
+  LiveSession. Transport reconnects after network failures are allowed; no
+  reconnect on segment switches, retries or engine fallback. After retry
+  exhaustion the session does not open another socket.
+* **R2 accepted.** Actor processing order plus receive-tick positions, with
+  bounded misordering at engine-event latency. No lookahead/reordering. No
+  loss or duplication is claimed across a boundary if an engine supplies a
+  reordered event; the ticks are the source of truth.
+* **R3 accepted.** Rows assigned to a rejected video part are discarded and
+  counted. The post-last-close buffer is dropped at session end. Rows are not
+  re-homed to a later segment.
+* **R4 changed from the recommendation: suppress empty/metadata-only parts.**
+  An engine part flagged `hasMedia=false` (or a zero-size part) does not
+  become video history and does not get a same-base XML. The file may remain
+  on disk for diagnostics, but it is never shown as a recording and never has
+  an orphan XML. Rows buffered for that part are discarded with a counter. At
+  least one non-empty video part is required for the attempt to succeed. If
+  the engine cannot distinguish an empty part, the supervisor uses size/media
+  probing and treats an unconfirmable tail conservatively.
+* **R5 accepted.** Bounded FIFO, 8,192 rows / 8 MiB by default, drop oldest and
+  count dropped rows. No disk spill.
+* **R6 accepted with an additional completion barrier.** `FileClosed` stays a
+  video-only event. XML sealing is acknowledged through an internal
+  `DanmakuFileClosed` (sealed/failed). Automation that needs both must use the
+  XML-closed state. In addition, an attempt/session is not finalized as
+  complete until every accepted video segment's XML seal has succeeded or
+  terminally failed with a visible error; this does not block the earlier
+  video `FileClosed` events.
+* **R7 accepted.** Final video paths are reserved/known at segment open, and
+  video/XML names are reserved together. The embedded FLV adapter, FFmpeg
+  segment/mesio segmenters must expose deterministic final paths. The
+  supervisor must stop renaming finished parts after the fact; anything that
+  cannot provide a final path at open needs an explicit fallback protocol or
+  no live-bound XML.
+* **R8: anonymous first.** The current danmaku implementation uses anonymous
+  access; authenticated token/cookie helpers exist but are not enabled in the
+  product until the recording-account credential/lease bridge is wired. The
+  upload-only `biliup_account` is not silently reused.
+* **R9 accepted.** Keep the BiliLive/DanmakuFactory-compatible row elements
+  plus `<roomchange>` and the explicit flags. DanmakuFactory 2.1.2 accepting
+  the generated document is the compatibility target; a strict third-party
+  consumer may ignore unknown extension elements. Revisit a sidecar only if
+  a supported consumer rejects them.
+* **R10: no v1 migration.** The product does not carry standalone-capture or
+  v1 XML store compatibility. The old standalone danmaku UI/API/writer is
+  removed when the session-bound implementation lands; recordings that
+  predate the change keep their video media rows.
+* **R11 accepted.** Capture options are frozen at LiveSession start; changes
+  apply to the next session. Enabling/disabling mid-session does not create a
+  second socket in the same session.
+* **R12 accepted.** Only `danmaku_enabled` is per-room initially. Content-type
+  flags (gift/guard/SC/room changes/server timestamps/raw) are global and
+  snapshotted, with defaults chosen for full content capture. Add finer room
+  overrides only on explicit demand.
+* **R13 accepted.** Flush to the OS every 1 s or 64 rows, `sync_data` roughly
+  every 10 s, and `sync_all` at seal. The power-loss window is the documented
+  unsynced interval; process-crash recovery uses the temp-file/rename rules.
+* **R14 accepted as a limitation.** Existing FFmpeg/mesio/native sources
+  without an exact open timestamp use `FileCreation`/`Observed` anchors and
+  are recorded as approximate. Filesystem timestamps are never presented as
+  exact engine timestamps.
+* **R15 accepted.** Retain the raw switch, attach bounded raw JSON only when
+  enabled, and otherwise count/cap it. Reintroduce the content-type settings
+  removed with the v2 daemon as part of session-bound capture, not as dead
+  controls.
+
+Implementation ordering consequence: path-at-open (R7) and per-part
+MediaFile/XML binding must land together with or before the native supervisor
+switch for segmented recordings. The transitional supervisor that renames
+`_PARTnnn` files to a single final path is not sufficient for multi-part XML.
