@@ -20,7 +20,8 @@ use serde::{Deserialize, Serialize};
 
 use super::model::Room;
 use crate::models::{
-    RecorderOutputFormat, RecorderSegmentMode, RecorderStreamCodec, RecorderStreamFormat, Settings,
+    RecorderEngine, RecorderOutputFormat, RecorderSegmentMode, RecorderStreamCodec,
+    RecorderStreamFormat, Settings,
 };
 
 /// Which configuration layer supplied a resolved value.
@@ -88,11 +89,10 @@ impl std::error::Error for ConfigError {}
 /// Per-room overrides for FFmpeg-relevant recording settings.
 ///
 /// Every field is optional and defaults to `None` ("inherit"). The fields map
-/// to the existing `Settings` fields named in their docs. The active recording
-/// engine is not room-selectable: the current runtime has a single global
-/// engine, so there is deliberately no `engine` override here. BililiveRecorder
-/// only knobs (`recorder_record_mode`, FLV repair switches, ...) and danmaku
-/// options are also intentionally absent.
+/// to the existing `Settings` fields named in their docs. A room may override
+/// the engine; the global `recorder_engine` is the default for rooms that do
+/// not override it. BililiveRecorder-only knobs (`recorder_record_mode`, FLV
+/// repair switches, ...) and danmaku options are also intentionally absent.
 ///
 /// Unknown fields are rejected instead of silently inheriting: a typo must not
 /// turn an intended override into "use the global value". Serialization skips
@@ -101,6 +101,12 @@ impl std::error::Error for ConfigError {}
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RoomOverrides {
+    /// Preferred recording engine for this room. Maps to
+    /// `Settings::recorder_engine`. When the engine cannot satisfy the
+    /// effective format/audio requirements, the supervisor may fall back to
+    /// FFmpeg (recorded on the attempt as the actual engine).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub engine: Option<RecorderEngine>,
     /// Output root. Maps to `Settings::records_dir`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub records_dir: Option<String>,
@@ -180,6 +186,7 @@ pub struct RoomOverrides {
 /// room layer and therefore only ever report `Global` or `Platform`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EffectiveConfig {
+    pub engine: Resolved<RecorderEngine>,
     pub records_dir: Resolved<String>,
     pub quality: Resolved<u32>,
     pub stream_format: Resolved<RecorderStreamFormat>,
@@ -252,6 +259,11 @@ impl EffectiveConfig {
             (settings.bili_recorder_wait_ms >= 1).then_some(settings.bili_recorder_wait_ms);
 
         Self {
+            engine: pick(
+                settings.recorder_engine,
+                None,
+                overrides.engine,
+            ),
             records_dir: pick(
                 settings.records_dir.clone(),
                 None,
@@ -526,6 +538,7 @@ mod tests {
     fn room_overrides_win_per_field_and_explicit_values_do_not_inherit() {
         let settings = sample_settings();
         let overrides = RoomOverrides {
+            engine: Some(RecorderEngine::Ffmpeg),
             records_dir: Some("E:/room-rec".into()),
             quality: Some(25_000),
             stream_format: Some(RecorderStreamFormat::Fmp4Only),
@@ -547,6 +560,10 @@ mod tests {
         let effective = EffectiveConfig::resolve(&settings, &overrides).unwrap();
 
         // Overridden fields: value and source both come from the room.
+        assert_eq!(
+            effective.engine,
+            Resolved::new(RecorderEngine::Ffmpeg, ConfigSource::Room)
+        );
         assert_eq!(
             effective.records_dir,
             Resolved::new("E:/room-rec".into(), ConfigSource::Room)
@@ -611,6 +628,10 @@ mod tests {
         let settings = sample_settings();
         let effective = EffectiveConfig::resolve(&settings, &RoomOverrides::default()).unwrap();
 
+        assert_eq!(
+            effective.engine,
+            Resolved::new(settings.recorder_engine, ConfigSource::Global)
+        );
         assert_eq!(
             effective.monitor_interval_secs,
             Resolved::new(15, ConfigSource::Platform)
@@ -766,10 +787,11 @@ mod tests {
     fn unknown_or_removed_override_fields_are_rejected() {
         // Typos must not silently inherit the global value.
         assert!(serde_json::from_str::<RoomOverrides>(r#"{"quality_typo":100}"#).is_err());
-        // Mesio is not routable from the current single-engine runtime, so the
-        // removed engine override must not be accepted from old/foreign JSON.
-        assert!(serde_json::from_str::<RoomOverrides>(r#"{"engine":"mesio"}"#).is_err());
-        assert!(serde_json::from_str::<RoomOverrides>(r#"{"engine":"ffmpeg"}"#).is_err());
+        // Engines are room-selectable; an unknown engine name is still rejected.
+        let engine = serde_json::from_str::<RoomOverrides>(r#"{"engine":"mesio"}"#).unwrap();
+        assert_eq!(engine.engine, Some(RecorderEngine::Mesio));
+        assert!(serde_json::from_str::<RoomOverrides>(r#"{"engine":"ffmpeg"}"#).is_ok());
+        assert!(serde_json::from_str::<RoomOverrides>(r#"{"engine":"not-an-engine"}"#).is_err());
     }
 
     #[test]
