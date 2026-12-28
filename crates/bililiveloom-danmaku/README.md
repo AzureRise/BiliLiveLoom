@@ -69,13 +69,16 @@ it. It has **no dependency on FFmpeg or the video recording pipeline**.
   `host_tick_ms()` time base.
 - Live reconnect/auth/status: bounded exponential backoff with reset on success,
   advertised-host rotation with configured-endpoint fallback, prompt stop during
-  connect/backoff/read, retry exhaustion as an explicit
+  connect/backoff/read (an in-flight token HTTP request and OS DNS lookup are
+  not cancelled), retry exhaustion as an explicit
   `LiveStopReason::RetriesExhausted` plus `LiveDisconnectReason`, a session-stable
   `buvid`, and a one-time anonymous fallback on failed authenticated token
-  acquisition or WebSocket `AuthRejected` of a credentials-fetched token
-  (`LiveAuthMode::Degraded`). `status()` exposes connecting/connected/
-  reconnecting/stopped, auth mode, endpoint, last error and counters; `join()`
-  returns the final outcome.
+  acquisition, a non-zero WebSocket `AUTH_REPLY`, or a WebSocket
+  close/EOF/timeout/malformed/protocol-invalid reply after the auth packet was
+  sent but before any reply for a credentials-fetched token
+  (`LiveAuthMode::Degraded`; a close/EOF after a successful reply reconnects
+  normally). `status()` exposes connecting/connected/reconnecting/stopped, auth
+  mode, endpoint, last error and counters; `join()` returns the final outcome.
 - Deterministic, mutex-serialized `DanmakuSegmentCoordinator` (no background
   thread, no system-clock reads): call-order segment assignment with
   `max(0, recv_tick - open_tick)` positions, overlapping open/draining
@@ -284,7 +287,12 @@ path, an XML writer or a segment.
   backend uses neither (anonymous only). With credentials and
   `anonymous_fallback` enabled, a failed authenticated token fetch or a
   WebSocket `AuthRejected` of a credentials-fetched token degrades once to the
-  anonymous flow and reports `LiveAuthMode::Degraded`.
+  anonymous flow and reports `LiveAuthMode::Degraded`. A WebSocket that
+  closes/EOFs/times out/sends a malformed or protocol-invalid reply after the
+  auth packet was sent but before any `AUTH_REPLY` is treated the same way for
+  a credentials-fetched token (Bilibili commonly rejects by closing the socket);
+  a close after a successful reply is a normal post-connect drop and reconnects
+  as before.
 * Every delivered `DanmakuEvent` carries `recv_tick_ms` (process-wide
   `host_tick_ms()`), `recv_unix_ms`, `transport_epoch` (increments per
   authenticated connection) and `transport_seq` (counts every processed
@@ -447,14 +455,18 @@ parser, segment writer and recovery used by that wiring.
 ### Remaining / not done here
 
 - **Auth bridge pending (R8).** Logged-in token/cookie lease acquisition is
-  not wired; core uses anonymous only.
+  not wired; core uses anonymous only. The crate's one-time anonymous
+  degradation now also covers a credential-token attempt whose socket closes/
+  EOFs/times out/fails before any `AUTH_REPLY`; caller-supplied identities and
+  fallback-disabled sessions keep their normal retry behavior.
 - **Real-network backend E2E pending.** A live Bilibili room through the
   recording supervisor and backend store, plus a DanmakuFactory conversion run,
   were not executed here. The crate-level `live_session_public_room` smoke is
   opt-in and covers only transport → actor → XML.
-- **History unification.** The desktop Attempts view lists `Danmaku` media as
-  same-base XML beside the paired video, but the History tab's legacy snapshot
-  file list does not show Danmaku sidecars yet.
+- **History sidecars.** The desktop Attempts view lists `Danmaku` media as
+  same-base XML beside the paired video. The History tab reads the recording
+  domain store but lists video media only; it does not show Danmaku sidecars
+  yet.
 - **Transport limitations:** `stop`/`join`/`Drop` are prompt during backoff/
   socket read but not during an in-progress TCP connect or token HTTP request
   (bounded by the connect/timeout values, not cancellable); OS DNS lookup is

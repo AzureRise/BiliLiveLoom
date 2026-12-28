@@ -99,14 +99,19 @@
 //!   the attempt falls back to the anonymous token flow when
 //!   `anonymous_fallback` is enabled, and the auth mode becomes
 //!   [`LiveAuthMode::Degraded`] from then on.
-//! * **WebSocket `AuthRejected` degradation:** if an attempt used an account
-//!   token fetched from `credentials` and Bilibili rejects it (non-zero
-//!   `AUTH_REPLY` code) while `anonymous_fallback` is enabled, the session
-//!   switches to [`LiveAuthMode::Degraded`] and immediately makes one anonymous
-//!   retry (fetching an anonymous token). This transition happens once and does
-//!   not consume the retry budget. A rejection of a caller-supplied token or
-//!   with `anonymous_fallback` disabled is a normal attempt failure (subject to
-//!   the retry budget).
+//! * **WebSocket auth-failure degradation:** if an attempt used an account
+//!   token fetched from `credentials` and Bilibili rejects it — a non-zero
+//!   `AUTH_REPLY` code, or the attempt ends after the auth packet was sent but
+//!   before any `AUTH_REPLY` (WebSocket close, bare TCP EOF, auth timeout,
+//!   malformed reply, protocol error) — while `anonymous_fallback` is enabled,
+//!   the session switches to [`LiveAuthMode::Degraded`] and immediately makes
+//!   one anonymous retry (fetching an anonymous token). Bilibili commonly
+//!   closes the socket instead of replying when it rejects a token, so both
+//!   forms count as an auth failure here. This transition happens once and does
+//!   not consume the retry budget. A close/EOF after a successful `AUTH_REPLY`
+//!   is a normal post-connect drop and reconnects as before. A failure of a
+//!   caller-supplied token, an anonymous attempt, or with `anonymous_fallback`
+//!   disabled is a normal attempt failure (subject to the retry budget).
 //! * The `buvid` is chosen once per session (the credentials' buvid3 when
 //!   credentials are used, otherwise a caller-supplied value, otherwise one
 //!   locally generated value) and reused on every attempt and auth body. It is
@@ -418,10 +423,11 @@ pub struct LiveSessionConfig {
     /// Used only when `identity.token` is empty. Never logged or persisted;
     /// only the `getDanmuInfo` request and derived uid/buvid use it.
     pub credentials: Option<DanmakuCredentials>,
-    /// If `true` (default), a failed authenticated token acquisition or a
-    /// WebSocket `AuthRejected` of a credentials-fetched token falls back to
-    /// anonymous once. Set to `false` to surface the failure under the retry
-    /// policy instead.
+    /// If `true` (default), a failed authenticated token acquisition, a
+    /// WebSocket `AuthRejected` reply, or an attempt that closes/EOFs/times
+    /// out/fails after its auth packet was sent but before any `AUTH_REPLY` for
+    /// a credentials-fetched token falls back to anonymous once. Set to `false`
+    /// to surface the failure under the retry policy instead.
     pub anonymous_fallback: bool,
     nav_url: String,
     danmu_info_url: String,
@@ -902,11 +908,22 @@ impl Drop for SocketRegistration {
 enum AttemptEnd {
     Stopped,
     Failed(LiveDisconnectReason),
+    /// The attempt ended after the auth packet was sent and before any
+    /// `AUTH_REPLY` was received: WebSocket close, bare TCP EOF, auth timeout,
+    /// malformed reply or a protocol error while waiting. A stop request is
+    /// still [`AttemptEnd::Stopped`], and failures before the auth packet was
+    /// sent are ordinary [`AttemptEnd::Failed`] attempts.
+    AuthUnconfirmed(LiveDisconnectReason),
 }
 
 enum ConnectFailure {
     Stopped,
     Failed(LiveDisconnectReason),
+    /// Authentication could not be confirmed: the auth packet was sent but no
+    /// usable `AUTH_REPLY` arrived before the attempt ended. Kept distinct from
+    /// ordinary connect/handshake failures so only this stage can contribute
+    /// to the one-time anonymous degradation of a credentials-fetched token.
+    AuthUnconfirmed(LiveDisconnectReason),
 }
 
 impl From<LiveDisconnectReason> for ConnectFailure {
@@ -1044,34 +1061,41 @@ impl LiveWorker {
             }
 
             let used_credentials = plan.used_credentials;
-            match self.run_attempt(&raw_endpoint, &endpoint, &plan.identity) {
-                AttemptEnd::Stopped => break,
-                AttemptEnd::Failed(reason) => {
-                    if self.shared.is_stopped() {
-                        break;
-                    }
-                    // A rejected account token from getDanmuInfo degrades once
-                    // to anonymous. This mirrors the token-acquisition fallback
-                    // and does not consume the retry budget.
-                    if matches!(reason, LiveDisconnectReason::AuthRejected { .. })
-                        && used_credentials
-                        && self.config.anonymous_fallback
-                        && self.auth_mode == LiveAuthMode::Authenticated
-                    {
-                        self.auth_mode = LiveAuthMode::Degraded;
-                        self.had_failure = true;
-                        let status_reason = reason.clone();
-                        self.shared.update(|status| {
-                            status.auth_mode = LiveAuthMode::Degraded;
-                            status.state = LiveSessionState::Reconnecting;
-                            status.last_error = Some(status_reason);
-                        });
-                        continue;
-                    }
-                    if !self.after_failure(reason) {
-                        break;
-                    }
-                }
+            let (reason, auth_unconfirmed) =
+                match self.run_attempt(&raw_endpoint, &endpoint, &plan.identity) {
+                    AttemptEnd::Stopped => break,
+                    AttemptEnd::Failed(reason) => (reason, false),
+                    AttemptEnd::AuthUnconfirmed(reason) => (reason, true),
+                };
+            if self.shared.is_stopped() {
+                break;
+            }
+            // A rejected account token from getDanmuInfo degrades once to
+            // anonymous. Bilibili often delivers that rejection by closing the
+            // socket before sending any AUTH_REPLY, so an auth-unconfirmed
+            // credentials attempt counts as rejection too. Post-auth drops,
+            // anonymous attempts and caller-supplied tokens stay normal
+            // failures. This mirrors the token-acquisition fallback and does
+            // not consume the retry budget.
+            let account_auth_failure = matches!(reason, LiveDisconnectReason::AuthRejected { .. })
+                || auth_unconfirmed;
+            if account_auth_failure
+                && used_credentials
+                && self.config.anonymous_fallback
+                && self.auth_mode == LiveAuthMode::Authenticated
+            {
+                self.auth_mode = LiveAuthMode::Degraded;
+                self.had_failure = true;
+                let status_reason = reason.clone();
+                self.shared.update(|status| {
+                    status.auth_mode = LiveAuthMode::Degraded;
+                    status.state = LiveSessionState::Reconnecting;
+                    status.last_error = Some(status_reason);
+                });
+                continue;
+            }
+            if !self.after_failure(reason) {
+                break;
             }
         }
         self.finish()
@@ -1222,6 +1246,9 @@ impl LiveWorker {
             Ok(connection) => connection,
             Err(ConnectFailure::Stopped) => return AttemptEnd::Stopped,
             Err(ConnectFailure::Failed(reason)) => return AttemptEnd::Failed(reason),
+            Err(ConnectFailure::AuthUnconfirmed(reason)) => {
+                return AttemptEnd::AuthUnconfirmed(reason)
+            }
         };
         // Do not count a successful connection for an attempt that raced with
         // a stop request between the auth reply and this point.
@@ -1633,7 +1660,12 @@ impl LiveWorker {
 
     /// Send the auth packet and wait for the `AUTH_REPLY`. Other inbound
     /// packets (heartbeat replies, early notifications) are ignored until the
-    /// reply arrives; a rejection is reported with its non-zero code.
+    /// reply arrives; a rejection is reported with its non-zero code. Any
+    /// failure after the auth packet was sent but before a usable reply —
+    /// WebSocket close, EOF, the auth deadline, a malformed reply or a protocol
+    /// error while waiting — is [`ConnectFailure::AuthUnconfirmed`]. A failure
+    /// to send the packet itself, a stop request, and failures before this
+    /// point stay ordinary failures/stops.
     fn authenticate(
         &self,
         stream: &mut SessionWs,
@@ -1649,9 +1681,11 @@ impl LiveWorker {
                 return Err(ConnectFailure::Stopped);
             }
             if Instant::now() >= deadline {
-                return Err(ConnectFailure::Failed(LiveDisconnectReason::Connection(
-                    "timed out waiting for the Bilibili auth reply".into(),
-                )));
+                return Err(ConnectFailure::AuthUnconfirmed(
+                    LiveDisconnectReason::Connection(
+                        "timed out waiting for the Bilibili auth reply".into(),
+                    ),
+                ));
             }
             // `next_event_until` checks stop and the auth deadline before every
             // socket read, so a peer trickling partial-frame bytes during auth
@@ -1662,9 +1696,9 @@ impl LiveWorker {
                         Ok(packets) => packets,
                         Err(error) => {
                             let _ = stream.send_close(1002);
-                            return Err(ConnectFailure::Failed(LiveDisconnectReason::Protocol(
-                                error.to_string(),
-                            )));
+                            return Err(ConnectFailure::AuthUnconfirmed(
+                                LiveDisconnectReason::Protocol(error.to_string()),
+                            ));
                         }
                     };
                     for packet in packets {
@@ -1673,9 +1707,11 @@ impl LiveWorker {
                         }
                         let Some(code) = auth_reply_code(&packet.body) else {
                             let _ = stream.send_close(1002);
-                            return Err(ConnectFailure::Failed(LiveDisconnectReason::Protocol(
-                                "malformed Bilibili auth reply".into(),
-                            )));
+                            return Err(ConnectFailure::AuthUnconfirmed(
+                                LiveDisconnectReason::Protocol(
+                                    "malformed Bilibili auth reply".into(),
+                                ),
+                            ));
                         };
                         if code == 0 {
                             return Ok(());
@@ -1686,28 +1722,30 @@ impl LiveWorker {
                     }
                 }
                 Ok(Some(WsEvent::Ping(payload))) => {
-                    stream
-                        .send_pong(&payload)
-                        .map_err(|error| ConnectFailure::Failed(ws_reason(error)))?;
+                    if let Err(error) = stream.send_pong(&payload) {
+                        return Err(ConnectFailure::AuthUnconfirmed(ws_reason(error)));
+                    }
                 }
                 Ok(Some(WsEvent::Close { .. })) => {
                     let _ = stream.send_close(1000);
-                    return Err(ConnectFailure::Failed(
+                    return Err(ConnectFailure::AuthUnconfirmed(
                         LiveDisconnectReason::UpstreamClosed,
                     ));
                 }
                 Ok(Some(_) | None) => {}
                 Err(WsError::Stopped) => return Err(ConnectFailure::Stopped),
                 Err(WsError::TimedOut) => {
-                    return Err(ConnectFailure::Failed(LiveDisconnectReason::Connection(
-                        "timed out waiting for the Bilibili auth reply".into(),
-                    )));
+                    return Err(ConnectFailure::AuthUnconfirmed(
+                        LiveDisconnectReason::Connection(
+                            "timed out waiting for the Bilibili auth reply".into(),
+                        ),
+                    ));
                 }
                 Err(error) => {
                     if let Some(code) = close_code_for(&error) {
                         let _ = stream.send_close(code);
                     }
-                    return Err(ConnectFailure::Failed(ws_reason(error)));
+                    return Err(ConnectFailure::AuthUnconfirmed(ws_reason(error)));
                 }
             }
         }
@@ -2805,6 +2843,353 @@ mod tests {
             danmu[1].header("Cookie").is_none(),
             "after degradation getDanmuInfo must be anonymous"
         );
+    }
+
+    #[derive(Clone, Copy)]
+    enum PreReplyFailure {
+        WsClose,
+        BareEof,
+        MalformedReply,
+        ProtocolError,
+        AuthTimeout,
+    }
+
+    /// Credentials are used for the first attempt, which then fails after the
+    /// auth packet was sent but before any `AUTH_REPLY`. The session must
+    /// degrade once and connect anonymously without needing a retry budget.
+    fn credentials_pre_reply_failure_degrades_once(mode: PreReplyFailure) {
+        let credentials = DanmakuCredentials::from_cookie(
+            "SESSDATA=FIXTURE_SESSDATA_VALUE; DedeUserID=12345; buvid3=FIXTURE-BUVID3-infoc",
+        )
+        .unwrap();
+        let (address, server) = spawn_live_ws_server(2, move |index, connection| {
+            let auth = connection.expect_auth();
+            assert_eq!(auth["roomid"], 4242);
+            if index == 0 {
+                assert_eq!(auth["uid"], 12345);
+                assert_eq!(auth["key"], "account-token-value");
+                assert_eq!(auth["buvid"], "FIXTURE-BUVID3-infoc");
+                match mode {
+                    PreReplyFailure::WsClose => connection.send_close(1000),
+                    // Returning closes the TLS/TCP connection without sending
+                    // any auth reply (and without a WebSocket close frame).
+                    PreReplyFailure::BareEof => {}
+                    PreReplyFailure::MalformedReply => connection.send_binary(
+                        &protocol::encode_packet(protocol::OP_AUTH_REPLY, 0, b"not json"),
+                    ),
+                    PreReplyFailure::ProtocolError => connection.send_binary(b"not a packet"),
+                    PreReplyFailure::AuthTimeout => connection.wait_until_client_closes(),
+                }
+            } else {
+                assert_eq!(auth["uid"], 0);
+                assert_eq!(auth["key"], "anonymous-token-value");
+                assert_eq!(auth["buvid"], "FIXTURE-BUVID3-infoc");
+                connection.send_auth_reply(0);
+                connection.send_notification(&chat_json(
+                    "anonymous after auth failure",
+                    9,
+                    1_767_000_003_000,
+                ));
+                connection.wait_until_client_closes();
+            }
+        });
+        let http = spawn_http_server(move |request| {
+            if request.path.starts_with("/nav") {
+                NAV_JSON.to_string()
+            } else if request.header("Cookie").is_some() {
+                test_token_body("account-token-value", address)
+            } else {
+                test_token_body("anonymous-token-value", address)
+            }
+        });
+        let timeouts = match mode {
+            PreReplyFailure::AuthTimeout => Timeouts {
+                handshake: Duration::from_millis(300),
+                ..test_timeouts()
+            },
+            _ => test_timeouts(),
+        };
+        // max_retries = 0: the one anonymous degradation retry must not consume
+        // or require a retry budget.
+        let config = LiveSessionConfig::new(test_capture_options(false))
+            .with_retry(test_retry(Some(0)))
+            .with_timeouts(timeouts)
+            .with_endpoints(["wss://127.0.0.1:1/sub"])
+            .with_credentials(credentials)
+            .with_api_urls(http.nav_url(), http.danmu_info_url());
+        let (session, receiver) =
+            DanmakuLiveSession::start_with_channel_inner(config, test_client_config())
+                .expect("live session starts");
+        let event = recv_event(&receiver, Duration::from_secs(8));
+        assert_eq!(event.text(), Some("anonymous after auth failure"));
+        wait_until(
+            || {
+                let status = session.status();
+                status.state == LiveSessionState::Connected
+                    && status.auth_mode == LiveAuthMode::Degraded
+            },
+            Duration::from_secs(8),
+            "degraded anonymous connection after an unconfirmed account auth",
+        );
+        let status = session.status();
+        assert_eq!(status.auth_mode, LiveAuthMode::Degraded);
+        assert_eq!(status.stats.attempts, 2);
+        assert_eq!(status.stats.successful_connections, 1);
+        assert_eq!(status.stats.reconnects, 0);
+        assert_eq!(status.stats.transport_epoch, 1);
+        assert_eq!(status.stats.events_delivered, 1);
+        assert!(
+            status.last_error.is_none(),
+            "a recovered connection clears the error"
+        );
+        session.stop();
+        let outcome = session.join();
+        assert_eq!(outcome.stop_reason, LiveStopReason::Requested);
+        assert_eq!(outcome.auth_mode, LiveAuthMode::Degraded);
+        assert!(outcome.last_error.is_none());
+        assert_eq!(outcome.stats.attempts, 2);
+        server.join().expect("mock live server thread");
+
+        let requests = http.requests();
+        let nav: Vec<_> = requests
+            .iter()
+            .filter(|request| request.path.starts_with("/nav"))
+            .collect();
+        let danmu: Vec<_> = requests
+            .iter()
+            .filter(|request| request.path.starts_with("/danmu"))
+            .collect();
+        assert_eq!(nav.len(), 1, "the WBI key cache survives the degradation");
+        assert_eq!(danmu.len(), 2);
+        assert!(
+            danmu[0].header("Cookie").is_some(),
+            "the first attempt must use the account cookie"
+        );
+        assert!(
+            danmu[1].header("Cookie").is_none(),
+            "after degradation getDanmuInfo must be anonymous"
+        );
+    }
+
+    #[test]
+    fn credentials_ws_close_before_auth_reply_degrades_once_to_anonymous() {
+        credentials_pre_reply_failure_degrades_once(PreReplyFailure::WsClose);
+    }
+
+    #[test]
+    fn credentials_bare_eof_before_auth_reply_degrades_once_to_anonymous() {
+        credentials_pre_reply_failure_degrades_once(PreReplyFailure::BareEof);
+    }
+
+    #[test]
+    fn credentials_malformed_auth_reply_degrades_once_to_anonymous() {
+        credentials_pre_reply_failure_degrades_once(PreReplyFailure::MalformedReply);
+    }
+
+    #[test]
+    fn credentials_protocol_error_before_auth_reply_degrades_once_to_anonymous() {
+        credentials_pre_reply_failure_degrades_once(PreReplyFailure::ProtocolError);
+    }
+
+    #[test]
+    fn credentials_auth_timeout_degrades_once_to_anonymous() {
+        credentials_pre_reply_failure_degrades_once(PreReplyFailure::AuthTimeout);
+    }
+
+    #[test]
+    fn close_after_successful_auth_reply_does_not_degrade_authenticated_session() {
+        let credentials = DanmakuCredentials::from_cookie(
+            "SESSDATA=FIXTURE_SESSDATA_VALUE; DedeUserID=12345; buvid3=FIXTURE-BUVID3-infoc",
+        )
+        .unwrap();
+        let (address, server) = spawn_live_ws_server(1, |_, connection| {
+            let auth = connection.expect_auth();
+            assert_eq!(auth["uid"], 12345);
+            assert_eq!(auth["key"], "account-token-value");
+            connection.send_auth_reply(0);
+            // Wait for the immediate heartbeat so the client has observed the
+            // successful reply and entered the connected loop, then close.
+            let _heartbeat = connection.read_event(Duration::from_secs(5));
+            connection.send_close(1000);
+        });
+        let http = spawn_http_server(move |request| {
+            if request.path.starts_with("/nav") {
+                NAV_JSON.to_string()
+            } else {
+                test_token_body("account-token-value", address)
+            }
+        });
+        let config = LiveSessionConfig::new(test_capture_options(false))
+            .with_retry(test_retry(Some(0)))
+            .with_timeouts(test_timeouts())
+            .with_endpoints(["wss://127.0.0.1:1/sub"])
+            .with_credentials(credentials)
+            .with_api_urls(http.nav_url(), http.danmu_info_url());
+        let session = DanmakuLiveSession::start_inner(config, |_| {}, test_client_config())
+            .expect("live session starts");
+        wait_until(
+            || {
+                let status = session.status();
+                status.state == LiveSessionState::Stopped && status.stats.attempts == 1
+            },
+            Duration::from_secs(8),
+            "the post-auth close ends the session without degradation",
+        );
+        let outcome = session.join();
+        server.join().expect("mock live server thread");
+        assert_eq!(outcome.stop_reason, LiveStopReason::RetriesExhausted);
+        assert_eq!(outcome.auth_mode, LiveAuthMode::Authenticated);
+        assert_eq!(outcome.stats.attempts, 1);
+        assert_eq!(outcome.stats.successful_connections, 1);
+        assert_eq!(outcome.stats.heartbeats_sent, 1);
+        assert_eq!(outcome.last_error, Some(LiveDisconnectReason::UpstreamClosed));
+        let danmu: Vec<_> = http
+            .requests()
+            .into_iter()
+            .filter(|request| request.path.starts_with("/danmu"))
+            .collect();
+        assert_eq!(
+            danmu.len(),
+            1,
+            "a post-auth drop must not fetch an anonymous token"
+        );
+        assert!(danmu[0].header("Cookie").is_some());
+    }
+
+    #[test]
+    fn anonymous_close_before_auth_reply_is_not_treated_as_account_rejection() {
+        let (address, server) = spawn_live_ws_server(1, |_, connection| {
+            let auth = connection.expect_auth();
+            assert_eq!(auth["uid"], 0);
+            assert_eq!(auth["key"], "anonymous-token-value");
+            connection.send_close(1000);
+        });
+        let http = spawn_http_server(move |request| {
+            if request.path.starts_with("/nav") {
+                NAV_JSON.to_string()
+            } else {
+                test_token_body("anonymous-token-value", address)
+            }
+        });
+        let config = LiveSessionConfig::new(test_capture_options(false))
+            .with_retry(test_retry(Some(0)))
+            .with_timeouts(test_timeouts())
+            .with_endpoints(["wss://127.0.0.1:1/sub"])
+            .with_api_urls(http.nav_url(), http.danmu_info_url());
+        let session = DanmakuLiveSession::start_inner(config, |_| {}, test_client_config())
+            .expect("live session starts");
+        wait_until(
+            || {
+                let status = session.status();
+                status.state == LiveSessionState::Stopped && status.stats.attempts == 1
+            },
+            Duration::from_secs(8),
+            "the anonymous close-before-reply attempt ends the session",
+        );
+        let outcome = session.join();
+        server.join().expect("mock live server thread");
+        assert_eq!(outcome.stop_reason, LiveStopReason::RetriesExhausted);
+        assert_eq!(outcome.auth_mode, LiveAuthMode::Anonymous);
+        assert_eq!(outcome.stats.attempts, 1);
+        assert_eq!(outcome.stats.successful_connections, 0);
+        assert_eq!(outcome.last_error, Some(LiveDisconnectReason::UpstreamClosed));
+        let danmu: Vec<_> = http
+            .requests()
+            .into_iter()
+            .filter(|request| request.path.starts_with("/danmu"))
+            .collect();
+        assert_eq!(danmu.len(), 1);
+        assert!(danmu[0].header("Cookie").is_none());
+    }
+
+    #[test]
+    fn caller_supplied_identity_close_before_auth_reply_does_not_degrade() {
+        let credentials = DanmakuCredentials::from_cookie(
+            "SESSDATA=FIXTURE_SESSDATA_VALUE; DedeUserID=12345; buvid3=FIXTURE-BUVID3-infoc",
+        )
+        .unwrap();
+        let (address, server) = spawn_live_ws_server(1, |_, connection| {
+            let auth = connection.expect_auth();
+            assert_eq!(auth["uid"], 777);
+            assert_eq!(auth["key"], "caller-token-value");
+            connection.send_close(1000);
+        });
+        let config = LiveSessionConfig::new(test_capture_options(false))
+            .with_retry(test_retry(Some(0)))
+            .with_timeouts(test_timeouts())
+            .with_endpoints([ws_endpoint(address)])
+            .with_identity(DanmakuIdentity::authenticated(777, "caller-token-value"))
+            .with_credentials(credentials)
+            .with_api_urls("http://127.0.0.1:1/nav", "http://127.0.0.1:1/danmu");
+        let session = DanmakuLiveSession::start_inner(config, |_| {}, test_client_config())
+            .expect("live session starts");
+        wait_until(
+            || {
+                let status = session.status();
+                status.state == LiveSessionState::Stopped && status.stats.attempts == 1
+            },
+            Duration::from_secs(8),
+            "the caller-identity close-before-reply attempt ends the session",
+        );
+        let outcome = session.join();
+        server.join().expect("mock live server thread");
+        assert_eq!(outcome.stop_reason, LiveStopReason::RetriesExhausted);
+        assert_eq!(outcome.auth_mode, LiveAuthMode::Authenticated);
+        assert_eq!(outcome.stats.attempts, 1);
+        assert_eq!(outcome.stats.successful_connections, 0);
+        assert_eq!(outcome.last_error, Some(LiveDisconnectReason::UpstreamClosed));
+    }
+
+    #[test]
+    fn close_before_auth_reply_with_fallback_disabled_stays_authenticated_failure() {
+        let credentials = DanmakuCredentials::from_cookie(
+            "SESSDATA=FIXTURE_SESSDATA_VALUE; DedeUserID=12345; buvid3=FIXTURE-BUVID3-infoc",
+        )
+        .unwrap();
+        let (address, server) = spawn_live_ws_server(1, |_, connection| {
+            let auth = connection.expect_auth();
+            assert_eq!(auth["uid"], 12345);
+            assert_eq!(auth["key"], "account-token-value");
+            connection.send_close(1000);
+        });
+        let http = spawn_http_server(move |request| {
+            if request.path.starts_with("/nav") {
+                NAV_JSON.to_string()
+            } else {
+                test_token_body("account-token-value", address)
+            }
+        });
+        let config = LiveSessionConfig::new(test_capture_options(false))
+            .with_retry(test_retry(Some(0)))
+            .with_timeouts(test_timeouts())
+            .with_endpoints(["wss://127.0.0.1:1/sub"])
+            .with_credentials(credentials)
+            .with_anonymous_fallback(false)
+            .with_api_urls(http.nav_url(), http.danmu_info_url());
+        let session = DanmakuLiveSession::start_inner(config, |_| {}, test_client_config())
+            .expect("live session starts");
+        wait_until(
+            || {
+                let status = session.status();
+                status.state == LiveSessionState::Stopped && status.stats.attempts == 1
+            },
+            Duration::from_secs(8),
+            "the unconfirmed account auth ends the session",
+        );
+        let outcome = session.join();
+        server.join().expect("mock live server thread");
+        assert_eq!(outcome.stop_reason, LiveStopReason::RetriesExhausted);
+        assert_eq!(outcome.auth_mode, LiveAuthMode::Authenticated);
+        assert_eq!(outcome.stats.attempts, 1);
+        assert_eq!(outcome.stats.successful_connections, 0);
+        assert_eq!(outcome.last_error, Some(LiveDisconnectReason::UpstreamClosed));
+        let danmu: Vec<_> = http
+            .requests()
+            .into_iter()
+            .filter(|request| request.path.starts_with("/danmu"))
+            .collect();
+        assert_eq!(danmu.len(), 1);
+        assert!(danmu[0].header("Cookie").is_some());
     }
 
     #[test]

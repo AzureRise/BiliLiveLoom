@@ -165,12 +165,15 @@
 //! environment by this crate. The live session refreshes the token and
 //! advertised hosts for each attempt, reuses one session-stable buvid, and —
 //! when `anonymous_fallback` is enabled — degrades once to anonymous after a
-//! failed authenticated token acquisition or a WebSocket `AuthRejected` of a
-//! credentials-fetched token, reported as [`LiveAuthMode::Degraded`]. A
-//! caller-supplied token is used unchanged and the caller owns its refresh.
-//! Calling [`DanmakuLiveSession::stop`] is non-blocking and interrupts socket
-//! connect/read/backoff promptly; an in-flight OS DNS lookup or token HTTP
-//! request is not cancellable and can delay `join`/`Drop`. See the crate README
+//! failed authenticated token acquisition, a WebSocket `AuthRejected`, or a
+//! close/EOF/timeout/malformed reply after the auth packet was sent but before
+//! any `AUTH_REPLY` for a credentials-fetched token, reported as
+//! [`LiveAuthMode::Degraded`] (a close after a successful reply reconnects
+//! normally). A caller-supplied token is used unchanged and the caller owns its
+//! refresh. Calling [`DanmakuLiveSession::stop`] is non-blocking and interrupts
+//! socket read/backoff promptly; an in-progress TCP connect or token HTTP
+//! request waits for its configured timeout, and an OS DNS lookup is not
+//! cancellable, so `join`/`Drop` can wait for those bounds. See the crate README
 //! for the full state, counter and limitation list.
 //!
 //! # Bilibili protocol and authentication
