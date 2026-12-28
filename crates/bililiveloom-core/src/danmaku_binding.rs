@@ -1664,10 +1664,19 @@ pub(crate) fn stop_session(
     // 1. Stop receiving rows.
     let mut transport_error = None;
     let mut transport_stats = None;
+    // The final crate auth mode must be mirrored even when the session ends
+    // before the dispatcher's next 250 ms status checkpoint: a degrade that
+    // happened on the last attempt is otherwise lost from the persisted row.
+    let mut transport_auth = None;
     let transport = lock(&runtime.transport).take();
     if let Some(transport) = transport {
         transport.stop();
         let outcome = transport.join();
+        transport_auth = Some(match outcome.auth_mode {
+            bililiveloom_danmaku::LiveAuthMode::Anonymous => DanmakuAuthMode::Anonymous,
+            bililiveloom_danmaku::LiveAuthMode::Authenticated => DanmakuAuthMode::Authenticated,
+            bililiveloom_danmaku::LiveAuthMode::Degraded => DanmakuAuthMode::Degraded,
+        });
         if let Some(error) = outcome.last_error {
             transport_error = Some(error.to_string());
         }
@@ -1766,6 +1775,20 @@ pub(crate) fn stop_session(
         }
         if let Some(stats) = final_stats {
             session.stats = stats;
+        }
+        if let Some(reported) = transport_auth {
+            let merged = DanmakuRuntime::merge_auth_mode(session.auth, reported);
+            if merged != session.auth {
+                session.auth = merged;
+            }
+            if merged == DanmakuAuthMode::Degraded && session.auth_degraded_reason.is_none() {
+                // Same first-degrade-wins rule as the periodic refresh: a
+                // core-side credential load failure keeps its
+                // `credential_unavailable` reason; a crate-side auth fallback
+                // records the fixed `auth_failed` code.
+                session.auth_degraded_reason =
+                    Some(DANMAKU_AUTH_DEGRADED_AUTH_FAILED.to_string());
+            }
         }
         if let Some(error) = lock(&runtime.actor_failure).clone() {
             if session.last_error.is_none() {

@@ -173,11 +173,29 @@ impl WebhookLedger {
             .any(|entry| entry.id == id && (entry.source == source || entry.source == LEGACY_SOURCE))
     }
 
+    /// Whether `(source, id)` (or a migrated `legacy` entry with the same id)
+    /// is still inside the TTL window at `now`. The early duplicate check in
+    /// the ingest pipeline uses this so an entry that expired while the process
+    /// was idle (no insert/prune happened in between) is treated as new,
+    /// matching the documented "outside the window is not deduplicated"
+    /// behavior.
+    pub fn is_seen_at(&self, source: &str, id: &str, now: DateTime<Utc>) -> bool {
+        if id.trim().is_empty() {
+            return false;
+        }
+        let cutoff = now - Duration::days(TTL_DAYS);
+        self.entries.iter().any(|entry| {
+            entry.received_at >= cutoff
+                && entry.id == id
+                && (entry.source == source || entry.source == LEGACY_SOURCE)
+        })
+    }
+
     /// Record an accepted event. Returns `false` when it was already seen
     /// (the caller should treat it as a duplicate and not publish it again).
     /// The ledger is pruned to the bounds after the insert.
     pub fn insert(&mut self, source: &str, event: &WebhookEvent, now: DateTime<Utc>) -> bool {
-        if self.is_seen(source, &event.id) {
+        if self.is_seen_at(source, &event.id, now) {
             return false;
         }
         self.entries.push(WebhookLedgerEntry {

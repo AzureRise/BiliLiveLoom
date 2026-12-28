@@ -196,12 +196,18 @@ fn legacy_fixture_imports_as_ended_video_history_without_duplicating_domain_medi
         history::MediaTotals { videos: 2, bytes: 3000, duration_seconds: 120.0 }
     );
 
-    // 2) Old active session: closed at import time, open/zero-size rows Failed.
+    // 2) Old active session: closed at its last observation time (never at the
+    //    migration time, which would let stale imports evict genuine recent
+    //    history in the retention cap), open/zero-size rows Failed.
     let active = session(&store, "legacy-live:active-session");
     assert_eq!(active.state, LiveSessionState::Ended);
     assert_eq!(active.end_reason, Some(LiveEndReason::LegacyImport));
-    assert_eq!(active.ended_at, Some(now), "missing legacy ended_at uses import time");
-    assert_eq!(active.updated_at, now);
+    assert_eq!(
+        active.ended_at,
+        Some(ts("2026-12-26T12:00:00Z")),
+        "missing legacy ended_at uses the last observation time, not import time"
+    );
+    assert_eq!(active.updated_at, ts("2026-12-26T12:00:00Z"));
     let active_media = history::session_video_media(&store, active);
     assert_eq!(active_media.len(), 3);
     assert_eq!(active_media[0].id, "legacy-live:active-session:attempt:1:media:1");
@@ -223,7 +229,7 @@ fn legacy_fixture_imports_as_ended_video_history_without_duplicating_domain_medi
     assert_eq!(ddtv.room_name, "");
     assert_eq!(ddtv.title, "");
     assert_eq!(ddtv.state, LiveSessionState::Ended);
-    assert_eq!(ddtv.ended_at, Some(now));
+    assert_eq!(ddtv.ended_at, Some(ts("2026-12-26T12:10:00Z")));
     let ddtv_media = history::session_video_media(&store, ddtv);
     assert_eq!(ddtv_media.len(), 1);
     assert_eq!(ddtv_media[0].state, MediaFileState::Closed);

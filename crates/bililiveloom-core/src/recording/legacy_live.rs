@@ -202,8 +202,9 @@ fn failure_message(status: &str, size_bytes: u64) -> String {
 
 /// Import `<data_dir>/live.json` into `store` (and seed `ledger` from its old
 /// event ids), once. See the module docs for the exact contract and the
-/// crash windows. `now` is used for the durable gate, for closing still-open
-/// legacy sessions and for ledger TTL pruning.
+/// crash windows. `now` is used for ledger TTL pruning and the archive file
+/// name; still-open legacy sessions are closed at their last observation time
+/// so imported history never outranks genuine recent sessions in retention.
 pub fn import_legacy_live(
     store: &mut RecordingStore,
     ledger: &mut WebhookLedger,
@@ -303,7 +304,15 @@ pub fn import_legacy_live(
             }
         }
         let attempt_id = format!("{session_id}:attempt:1");
-        let ended_at = legacy_session.ended_at.unwrap_or(now);
+        // A legacy active session has no end time. Using the migration time
+        // here would push every imported row past real recent history in the
+        // retention order (`ended_at`), so the next startup could evict genuine
+        // recent sessions. Use the last observation time instead: the imported
+        // row keeps its real historical position and never outranks newer
+        // recordings.
+        let ended_at = legacy_session
+            .ended_at
+            .unwrap_or(legacy_session.updated_at);
         let started_at = legacy_session
             .started_at
             .unwrap_or(legacy_session.updated_at);

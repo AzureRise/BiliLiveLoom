@@ -8378,7 +8378,7 @@ impl Inner {
             return Ok(WebhookIngestOutcome::Blacklisted);
         }
         let source_name = source.as_str();
-        if lock(&self.webhook_ledger).is_seen(source_name, &event.id) {
+        if lock(&self.webhook_ledger).is_seen_at(source_name, &event.id, now()) {
             return Ok(WebhookIngestOutcome::Duplicate);
         }
         // External BililiveRecorder is self-scheduling and reports progress
@@ -8862,10 +8862,11 @@ mod tests {
     }
 
     /// Scoped `BILIUP_CONFIG_DIR` override for the danmaku credential tests.
-    /// Restores the previous value on drop. These are the only tests that set
-    /// it, and only they use a non-empty `recorder_danmaku_account_id`; every
-    /// other test's empty selection returns anonymous before the provider
-    /// reads the environment.
+    /// Restores the previous value on drop. Tests that use it hold
+    /// `BILIUP_CONFIG_DIR_ENV_LOCK` for the whole environment window, because
+    /// the variable is process-global and the tests run in parallel by default.
+    static BILIUP_CONFIG_DIR_ENV_LOCK: Mutex<()> = Mutex::new(());
+
     struct BiliupConfigDirGuard {
         previous: Option<std::ffi::OsString>,
     }
@@ -8874,8 +8875,9 @@ mod tests {
         fn set(path: &Path) -> Self {
             let previous = std::env::var_os("BILIUP_CONFIG_DIR");
             // SAFETY: `BILIUP_CONFIG_DIR` is process-global. Only this test
-            // module mutates it, and only the non-empty-selection tests read
-            // it; the guard restores the original value on drop.
+            // module mutates it; every such test holds
+            // BILIUP_CONFIG_DIR_ENV_LOCK for the whole window, and the guard
+            // restores the original value on drop.
             unsafe { std::env::set_var("BILIUP_CONFIG_DIR", path) };
             Self { previous }
         }
@@ -13601,6 +13603,9 @@ mod tests {
 
     #[test]
     fn explicit_danmaku_account_leases_the_named_biliup_file_once_per_session() {
+        let _env_lock = BILIUP_CONFIG_DIR_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         const SESSDATA: &str = "FIXTURE_DM_SESSDATA_SECRET_5a7c";
         const REFRESH: &str = "FIXTURE_DM_REFRESH_SECRET_8e2b";
         const ACCESS: &str = "FIXTURE_DM_ACCESS_SECRET_3f9d";
@@ -13699,6 +13704,9 @@ mod tests {
 
     #[test]
     fn selected_danmaku_account_load_failure_starts_anonymous_degraded() {
+        let _env_lock = BILIUP_CONFIG_DIR_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let (b, dir) = backend();
         let config = dir.join("biliup-config");
         std::fs::create_dir_all(config.join("accounts")).unwrap();
