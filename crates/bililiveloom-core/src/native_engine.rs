@@ -24,6 +24,7 @@ mod platform {
     use std::path::PathBuf;
     use std::ptr;
     use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
@@ -770,6 +771,166 @@ mod platform {
             }
         }
     }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum RecordingCommand {
+        Stop,
+        Cut,
+    }
+
+    /// Background event pump for one embedded recording.
+    ///
+    /// The worker owns the `NativeSession` and is the only place that calls
+    /// `release`. Callbacks fire on this worker thread, in engine order.
+    /// Dropping the handle requests stop but does not wait; call
+    /// [`NativeRecording::join`] during an orderly shutdown.
+    pub struct NativeRecording {
+        commands: Sender<RecordingCommand>,
+        finished: Arc<AtomicBool>,
+        last_error: Arc<Mutex<Option<String>>>,
+        join: Mutex<Option<std::thread::JoinHandle<()>>>,
+    }
+
+    impl NativeRecording {
+        /// Starts the session (so a synchronous start failure is reported to
+        /// the caller) and then spawns the event-pump thread.
+        pub fn spawn(
+            engine: NativeEngine,
+            options: RecordingOptions,
+            mut on_event: impl FnMut(EngineEvent) + Send + 'static,
+            on_finished: impl FnOnce() + Send + 'static,
+        ) -> Result<Self, String> {
+            let session = engine.start(&options)?;
+            let (commands, command_rx) = mpsc::channel::<RecordingCommand>();
+            let finished = Arc::new(AtomicBool::new(false));
+            let last_error = Arc::new(Mutex::new(None));
+            let worker_finished = finished.clone();
+            let worker_error = last_error.clone();
+            let join = std::thread::Builder::new()
+                .name("blt-bililive-native".into())
+                .spawn(move || {
+                    let session = session;
+                    let mut error: Option<String> = None;
+                    loop {
+                        while let Ok(command) = command_rx.try_recv() {
+                            match command {
+                                RecordingCommand::Stop => {
+                                    let _ = session.stop();
+                                }
+                                RecordingCommand::Cut => {
+                                    let _ = session.cut();
+                                }
+                            }
+                        }
+                        while let Some(event) = session.try_recv() {
+                            if event.kind == EVENT_ERROR {
+                                error = Some(event.summary());
+                            }
+                            on_event(event);
+                        }
+                        match session.wait(0) {
+                            NativeStatus::Ok => {
+                                // Completion is only signalled after the final
+                                // event has been delivered; drain the channel
+                                // once more so the host sees it in order.
+                                while let Some(event) = session.try_recv() {
+                                    if event.kind == EVENT_ERROR {
+                                        error = Some(event.summary());
+                                    }
+                                    on_event(event);
+                                }
+                                break;
+                            }
+                            NativeStatus::Busy => {}
+                            NativeStatus::InvalidHandle => {
+                                error.get_or_insert_with(|| {
+                                    "内嵌录播姬句柄意外失效".to_string()
+                                });
+                                break;
+                            }
+                            other => {
+                                error.get_or_insert_with(|| {
+                                    format!("等待内嵌录播姬结束失败：{other}")
+                                });
+                                break;
+                            }
+                        }
+                        match session.recv_timeout(Duration::from_millis(50)) {
+                            Ok(event) => {
+                                if event.kind == EVENT_ERROR {
+                                    error = Some(event.summary());
+                                }
+                                on_event(event);
+                            }
+                            Err(RecvTimeoutError::Timeout) => {}
+                            Err(RecvTimeoutError::Disconnected) => break,
+                        }
+                    }
+                    match session.shutdown(Duration::from_secs(5)) {
+                        Ok(()) => {}
+                        Err(release_error) => {
+                            error.get_or_insert(release_error);
+                        }
+                    }
+                    *worker_error.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                        error;
+                    worker_finished.store(true, Ordering::SeqCst);
+                    on_finished();
+                })
+                .map_err(|err| format!("无法创建内嵌录播姬事件线程：{err}"))?;
+            Ok(Self {
+                commands,
+                finished,
+                last_error,
+                join: Mutex::new(Some(join)),
+            })
+        }
+
+        pub fn stop(&self) {
+            let _ = self.commands.send(RecordingCommand::Stop);
+        }
+
+        pub fn cut(&self) {
+            let _ = self.commands.send(RecordingCommand::Cut);
+        }
+
+        pub fn is_finished(&self) -> bool {
+            self.finished.load(Ordering::SeqCst)
+        }
+
+        /// The last error/warning event or release failure observed by the
+        /// worker. Some engine errors are recoverable warnings; callers should
+        /// combine this with whether usable output was produced.
+        pub fn error(&self) -> Option<String> {
+            self.last_error
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+        }
+
+        /// Requests stop and waits for the worker thread. Consumes the handle.
+        pub fn join(self) -> Option<String> {
+            self.stop();
+            if let Some(join) = self
+                .join
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take()
+            {
+                let _ = join.join();
+            }
+            self.error()
+        }
+    }
+
+    impl Drop for NativeRecording {
+        fn drop(&mut self) {
+            // Ask the worker to stop. The thread finishes its own release; it
+            // must not be blocked on the dropping thread (which may be a lock
+            // holder or the shutdown path). Orderly shutdown uses `join`.
+            self.stop();
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -777,6 +938,7 @@ pub use platform::{
     ABI_VERSION, BlfHandle, EngineEvent, EVENT_ERROR, EVENT_PART_CLOSED, EVENT_PART_OPENED,
     EVENT_PROGRESS, EVENT_REPAIR_FINISHED, EVENT_SESSION_ENDED, EVENT_STATE_CHANGED, FixResult,
     NativeEngine, NativeSession, NativeStatus, RecordingOptions, RepairOutcome,
+    NativeRecording, RecordingCommand,
 };
 
 /// The embedded engine currently supports Windows x64 only (the native ABI and

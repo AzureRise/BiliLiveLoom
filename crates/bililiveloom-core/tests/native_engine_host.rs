@@ -7,7 +7,7 @@
 //! same tests run there. They never launch a child CLI.
 #![cfg(windows)]
 
-use bililiveloom_core::native_engine::{self, RecordingOptions};
+use bililiveloom_core::native_engine::{self, NativeRecording, RecordingOptions};
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -186,5 +186,103 @@ fn embedded_engine_records_http_flv_in_process_and_releases_safely() {
     assert!(session.try_recv().is_none(), "event emitted after completion");
 
     session.shutdown(Duration::from_secs(5)).unwrap();
+    let _ = std::fs::remove_dir_all(&scratch);
+}
+
+#[test]
+fn embedded_engine_worker_pumps_events_and_stops_on_request() {
+    let Some(dir) = engine_dir() else {
+        eprintln!("skipped: native engine artifacts not built");
+        return;
+    };
+    let engine = native_engine::load(&dir, runtime_root().as_deref()).unwrap();
+    let scratch = scratch("worker");
+    // Hold the HTTP response open after sending the fixture so the engine is
+    // still recording when the worker asks it to stop.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let fixture_path = fixture("sample20s.flv");
+    let (release_server, wait_release) = mpsc::channel::<()>();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = [0u8; 2048];
+        let _ = stream.read(&mut request);
+        let data = std::fs::read(&fixture_path).unwrap();
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: video/x-flv\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            data.len()
+        );
+        let _ = stream.write_all(head.as_bytes());
+        let _ = stream.write_all(&data);
+        let _ = stream.flush();
+        // Keep the socket open until the test asks the worker to stop.
+        let _ = wait_release.recv_timeout(Duration::from_secs(20));
+        drop(stream);
+    });
+    let output_base = scratch.join("live");
+    let (event_tx, event_rx) = mpsc::channel();
+    let (finished_tx, finished_rx) = mpsc::channel();
+    let handle = NativeRecording::spawn(
+        engine,
+        RecordingOptions {
+            url: format!("http://127.0.0.1:{port}/live.flv"),
+            output_base_path: output_base.to_string_lossy().into_owned(),
+            connect_timeout_ms: 5_000,
+            timeout_watchdog_ms: 5_000,
+            ..RecordingOptions::default()
+        },
+        move |event| {
+            let _ = event_tx.send(event);
+        },
+        move || {
+            let _ = finished_tx.send(());
+        },
+    )
+    .unwrap();
+
+    // Wait until at least one part has opened, then stop. This exercises the
+    // real callback -> worker command -> engine cancellation path.
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    let mut saw_part = false;
+    let mut events = Vec::new();
+    while std::time::Instant::now() < deadline {
+        while let Ok(event) = event_rx.try_recv() {
+            if event.kind == native_engine::EVENT_PART_OPENED {
+                saw_part = true;
+            }
+            events.push(event);
+        }
+        if saw_part {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(saw_part, "no part opened before stop");
+    handle.stop();
+    finished_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("worker did not finish after stop");
+    // Drain any events that raced the finish notification.
+    while let Ok(event) = event_rx.try_recv() {
+        events.push(event);
+    }
+    let _error = handle.join();
+    drop(release_server);
+    server.join().unwrap();
+    // A stop is not an error: the stopped state must be delivered and the
+    // engine must not report a fatal engine-start error.
+    assert!(
+        events.iter().any(|event| {
+            event.kind == native_engine::EVENT_STATE_CHANGED && event.state() == Some("stopped")
+        }),
+        "stopped state was not delivered"
+    );
+    assert!(
+        !events.iter().any(|event| {
+            event.kind == native_engine::EVENT_ERROR
+                && event.state() == Some("engine-start-failed")
+        }),
+        "intentional stop was reported as a failed start"
+    );
     let _ = std::fs::remove_dir_all(&scratch);
 }
