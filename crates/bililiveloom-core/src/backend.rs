@@ -470,7 +470,7 @@ pub(crate) struct Inner {
     notifier: Mutex<Option<Notifier>>,
     pub(crate) settings: Mutex<Settings>,
     /// Non-secret account metadata. Credentials remain in the auth provider.
-    accounts: Mutex<AccountStore>,
+    pub(crate) accounts: Mutex<AccountStore>,
     /// Serializes account-list mutations. Provider CLI calls are slow, and a
     /// concurrent refresh must never resurrect an account deleted meanwhile.
     accounts_op_lock: Mutex<()>,

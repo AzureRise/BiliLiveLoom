@@ -1716,8 +1716,8 @@ scope of this offline environment.
   before any `AUTH_REPLY` not triggering the one-time anonymous degradation) is
   fixed in the crate (commit `f5a35e6`); the account selection/lease bridge
   landed later as Phase 0+1 in §13 and per-room selection as Phase 2a
-  (per-attempt re-lease/refresh/revocation and real-account E2E remain future
-  work; see `docs/plans/danmaku-account-bridge.md`).
+  and per-attempt re-lease/refresh/revocation as Phase 2b in §13 (real-account
+  E2E remains unverified; see `docs/plans/danmaku-account-bridge.md`).
 * Real-network E2E against a live Bilibili room and a DanmakuFactory
   conversion run were not executed as part of this binding work; coverage is
   deterministic store/filesystem/fake-transport tests plus a real local
@@ -1835,7 +1835,8 @@ untouched.
 
 * Logged-in danmaku account lease/token bridge: the explicit global biliup
   account lease landed later in §13 (anonymous remains the default; per-room
-  selection, refresh/revocation and real-account E2E remain open). The crate's
+  selection and per-attempt re-lease/refresh/revocation landed in §13; a
+  real logged-in account E2E remains open). The crate's
   close-before-`AUTH_REPLY` degradation is fixed (`f5a35e6`).
 * Real-network backend E2E (real Bilibili room through the supervisor and
   backend store) and a DanmakuFactory conversion run: executed 2026-12-28 by
@@ -1884,9 +1885,11 @@ Phase 2a (per-room capture-account selection, branch
   a snapshot; without one it resolves the room's effective selection at that
   moment. The provider is consulted only when capture is enabled and the
   selection is non-empty. Mid-session changes of the global/room selection or
-  account deletion/expiry leave the current LiveSession's lease and persisted
-  auth status untouched; they apply to the next new LiveSession. The existing
-  `DanmakuAuthMode` persistence rules are unchanged.
+  account deletion/expiry leave the current LiveSession's **selection** and
+  persisted auth status untouched; they apply to the next new LiveSession.
+  (Phase 2b additionally re-resolves the same frozen account at the start of
+  each connection attempt — see below.) The existing `DanmakuAuthMode`
+  persistence rules are unchanged.
 * **Desktop:** the room config sheet has a "弹幕采集账户" tri-state select
   (继承全局 with the current global label/unusable warning, 匿名, eligible
   accounts label+UID); unusable/deleted explicit selections stay visible with
@@ -1902,6 +1905,66 @@ Phase 2a (per-room capture-account selection, branch
   `set_room_overrides` invalid-id rejection, and desktop tri-state round-trip.
   **Not verified:** no real logged-in account E2E and no real-network
   authenticated danmaku run.
+
+Phase 2b (per-attempt credential re-lease/refresh/revocation, branch
+`feat/danmaku-reletease`) adds:
+
+* **Crate refresher callback:** `LiveCredentialRefresher` (Clone; `Debug`
+  prints `<callback>`, never credentials; a panicking closure is treated as
+  unavailable) and `LiveSessionConfig::with_credential_refresher`. At the
+  start of every connection attempt while the session is still
+  `Authenticated`, no caller token is configured and `credentials` are
+  present, the transport calls the refresher before the authenticated token
+  fetch. Fresh credentials for the same uid replace the cookie for that
+  attempt's `getDanmuInfo` request and resulting uid/token. `None`, a panic or
+  credentials for another uid are treated as unavailable: fail closed, never
+  switch accounts. With `anonymous_fallback` the attempt switches to
+  `Degraded` and immediately fetches an anonymous token (no retry budget
+  consumed); with fallback disabled it returns a normal token error without
+  secrets. The refresher is never called for a caller token, without
+  configured credentials, or after degradation. Without a refresher the
+  configured credentials are reused every attempt. The buvid stays the
+  session-stable value chosen at start; a refreshed `buvid3` is not adopted
+  mid-session. `LiveAuthDegradeReason { CredentialUnavailable,
+  TokenFetchFailed, AuthRejected }` is exposed as `auth_degrade_reason` on both
+  `LiveSessionStatus` and `LiveSessionOutcome`; the first degrade reason wins
+  and is sticky.
+* **Core wiring:** only an Authenticated lease gets a refresher. The closure
+  captures the frozen application `Account.id`, the initial lease uid (both
+  non-secret) and a `Weak<Inner>` (no cycle). Each call copies current account
+  metadata transiently, resolves `BiliupAccountFileProvider::from_env()` and
+  runs the same fail-closed `resolve_danmaku_credential_lease`; fresh
+  credentials are returned only when the result is `Authenticated` with the
+  initial uid. Deleted, expired or ineligible accounts, provider failures,
+  uid changes and a dropped backend yield unavailable. No store/settings
+  persistence and no network in the callback; at most one bounded local file
+  read. Anonymous/degraded-at-start sessions get no refresher; per-room
+  selection, the session-start lease and freeze semantics are unchanged.
+* **Persisted status:** the periodic refresh and `stop_session`'s final merge
+  share `apply_reported_auth`. `CredentialUnavailable` → persisted
+  `credential_unavailable`; `TokenFetchFailed` / `AuthRejected` (or a missing
+  reason) → `auth_failed`. The first-degrade reason stays sticky, `Degraded`
+  is never overwritten by `Anonymous`, and a core-side start-time
+  `credential_unavailable` is preserved. The desktop live card already renders
+  the persisted row/reason codes.
+* **Latency/limits:** a refreshed credential or revoked/deleted/expired
+  account takes effect at the start of the next connection attempt of the
+  live session (after a reconnect). There is no mid-connection refresh and no
+  proactive timer; if the socket stays connected nothing changes until the
+  next attempt, and account/room selection changes still apply only to a new
+  LiveSession.
+* **Verified by offline tests (fixtures/mock transport only):** crate — new
+  cookie on the next attempt (second `getDanmuInfo` carries the new SESSDATA,
+  old not reused, token refetched), unavailable refresher → `Degraded` +
+  `CredentialUnavailable` + anonymous token + rows delivered with
+  `max_retries = 0` not consumed, uid mismatch rejected (no request with the
+  new uid), fallback disabled fails closed without secrets, refresher not
+  called for caller token / no credentials / after degradation, Debug/errors
+  free of sentinel secrets; core — refresher only for Authenticated leases,
+  helper re-resolution after deletion/expiry/uid change/ineligibility, rotated
+  file cookie, fixed reason mapping and sticky first-degrade merge used by
+  refresh and stop. **Not verified:** no real logged-in account E2E and no
+  real-network authenticated danmaku reconnect.
 
 * **Selection:** `Settings.recorder_danmaku_account_id` (`""` = anonymous)
   references an application biliup-backed `Account.id`; it is never derived
@@ -1927,13 +1990,13 @@ Phase 2a (per-room capture-account selection, branch
   usable accounts with consent/cookie-lifetime hints), account cards show the
   selected-account badge and deleting it warns; live cards show
   匿名/账户/已降级 reasons.
-* **Not implemented (Phase 2b/3):** per-attempt re-lease, automatic
-  refresh/revocation while a session is live, live degraded-status callback,
-  biliup export or OS keyring. Real-account authenticated capture (non-zero WS
-  uid, server expiry/fallback) has not been verified end to end; Windows file
-  permissions are inherited ACLs, and the cookie is plaintext in same-user
-  process memory. Upload account handling and all execution pause gates are
-  untouched.
+* **Not implemented (Phase 3):** biliup export or OS keyring, app-owned login.
+  Real-account authenticated capture (non-zero WS uid, server
+  expiry/fallback) and per-attempt refresh/revocation have not been verified
+  end to end (fixtures/mock transport only, and refresh only at the next
+  attempt after a reconnect). Windows file permissions are inherited ACLs, and
+  the cookie is plaintext in same-user process memory. Upload account handling
+  and all execution pause gates are untouched.
 
 ## 14. Robustness review follow-up (2026-12-28, branch `fix/review-robustness`)
 

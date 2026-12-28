@@ -534,6 +534,35 @@ pub(crate) fn resolve_danmaku_credential_lease(
     }
 }
 
+/// Re-resolve the frozen session account for one connection attempt of a live
+/// session.
+///
+/// Runs the same fail-closed resolution as session start against the current
+/// account metadata and credential provider, but returns credentials **only**
+/// when the selection still resolves to an `Authenticated` lease for the same
+/// uid as the session's initial lease. A deleted, expired or otherwise
+/// ineligible account, a provider failure, an invalid selection or a changed
+/// uid all yield `None`; another account is never substituted. The caller must
+/// already have checked that the lease was usable at start; this function
+/// never consults the network and performs at most one bounded local read.
+pub(crate) fn refresh_danmaku_credentials(
+    selected_account_id: &str,
+    initial_uid: u64,
+    accounts: &[Account],
+    provider: Option<&dyn RecordingCredentialProvider>,
+) -> Option<DanmakuCredentials> {
+    let lease = resolve_danmaku_credential_lease(selected_account_id, accounts, provider);
+    let (credentials, auth) = lease.into_parts();
+    match credentials {
+        Some(credentials)
+            if auth.mode == DanmakuAuthMode::Authenticated && credentials.uid() == initial_uid =>
+        {
+            Some(credentials)
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1116,5 +1145,98 @@ mod tests {
         assert_no_secrets(&json, "AppSnapshot JSON");
         assert!(json.contains("\"auth\":\"authenticated\""));
         assert!(json.contains("\"recorder_danmaku_account_id\":\"acct-main\""));
+    }
+
+    // ---- Per-attempt re-lease helper ----------------------------------------
+
+    #[test]
+    fn refresh_re_resolves_the_same_account_and_picks_up_a_rotated_file_cookie() {
+        let (_temp, provider) = provider_with_accounts("main", &fixture_json());
+        let accounts = vec![account("acct-main", "main", Some(FIXTURE_UID), "valid")];
+        let first = refresh_danmaku_credentials("acct-main", FIXTURE_UID, &accounts, Some(&provider))
+            .expect("the initial lease re-resolves");
+        assert_eq!(
+            first,
+            DanmakuCredentials::from_cookie(fixture_cookie()).unwrap()
+        );
+        // biliup wrote a fresh cookie after a re-login while the session is live.
+        std::fs::write(
+            provider.accounts_dir.join("main.json"),
+            format!(
+                r#"{{"cookie_info":{{"cookies":[{{"name":"SESSDATA","value":"FIXTURE_ROTATED_SESSDATA"}},{{"name":"DedeUserID","value":"{FIXTURE_UID}"}},{{"name":"buvid3","value":"FIXTURE-ROTATED-BUVID3-infoc"}}]}}}}"#
+            ),
+        )
+        .unwrap();
+        let second = refresh_danmaku_credentials("acct-main", FIXTURE_UID, &accounts, Some(&provider))
+            .expect("the rotated lease re-resolves");
+        assert_eq!(
+            second,
+            DanmakuCredentials::from_cookie(format!(
+                "SESSDATA=FIXTURE_ROTATED_SESSDATA; DedeUserID={FIXTURE_UID}; buvid3=FIXTURE-ROTATED-BUVID3-infoc"
+            ))
+            .unwrap()
+        );
+        assert_ne!(first, second, "a refreshed lease must carry the new cookie");
+        // The next attempt after the credential file disappears fails closed.
+        std::fs::remove_file(provider.accounts_dir.join("main.json")).unwrap();
+        assert!(
+            refresh_danmaku_credentials("acct-main", FIXTURE_UID, &accounts, Some(&provider)).is_none(),
+            "a revoked/removed credential file must not reuse the old lease"
+        );
+    }
+
+    #[test]
+    fn refresh_fails_closed_for_deleted_expired_other_uid_and_ineligible_accounts() {
+        let (_temp, provider) = provider_with_accounts("main", &fixture_json());
+        let valid = account("acct-main", "main", Some(FIXTURE_UID), "valid");
+        // Account metadata deleted mid-session.
+        assert!(refresh_danmaku_credentials("acct-main", FIXTURE_UID, &[], Some(&provider)).is_none());
+        // Account metadata no longer usable (expired/revoked login).
+        let expired = account("acct-main", "main", Some(FIXTURE_UID), "expired");
+        assert!(
+            refresh_danmaku_credentials("acct-main", FIXTURE_UID, &[expired], Some(&provider)).is_none()
+        );
+        // The frozen selection is gone; another usable account is never substituted.
+        let other_account = account("acct-other", "main", Some(FIXTURE_UID), "valid");
+        assert!(
+            refresh_danmaku_credentials("acct-main", FIXTURE_UID, &[other_account], Some(&provider))
+                .is_none(),
+            "deletion must not fall through to another account"
+        );
+        // The metadata (and matching file) now belongs to a different uid: the
+        // session must not switch accounts, so the helper returns None.
+        let changed_uid = FIXTURE_UID + 1;
+        std::fs::write(
+            provider.accounts_dir.join("main.json"),
+            format!(
+                r#"{{"cookie_info":{{"cookies":[{{"name":"SESSDATA","value":"FIXTURE_OTHER_UID_SESSDATA"}},{{"name":"DedeUserID","value":"{changed_uid}"}}]}}}}"#
+            ),
+        )
+        .unwrap();
+        let same_account_new_uid = account("acct-main", "main", Some(changed_uid), "valid");
+        assert!(
+            refresh_danmaku_credentials(
+                "acct-main",
+                FIXTURE_UID,
+                std::slice::from_ref(&same_account_new_uid),
+                Some(&provider),
+            )
+            .is_none(),
+            "credentials for another uid must be rejected even when the metadata matches them"
+        );
+        // With the matching expected uid the same inputs are usable, proving the
+        // rejection above is the uid comparison and not a broken fixture.
+        assert!(
+            refresh_danmaku_credentials(
+                "acct-main",
+                changed_uid,
+                std::slice::from_ref(&same_account_new_uid),
+                Some(&provider),
+            )
+            .is_some()
+        );
+        // No provider at all (unavailable config dir) fails closed too.
+        let _ = valid;
+        assert!(refresh_danmaku_credentials("acct-main", FIXTURE_UID, &[], None).is_none());
     }
 }

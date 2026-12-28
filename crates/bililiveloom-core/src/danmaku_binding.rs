@@ -45,18 +45,20 @@
 use crate::backend::Inner;
 use crate::events::{DanmakuFileClosed, LoomEvent};
 use crate::recording::{
-    self, DANMAKU_AUTH_DEGRADED_AUTH_FAILED, DanmakuAnchorQuality, DanmakuAuthMode,
-    DanmakuBinding, DanmakuBindingState, DanmakuCaptureOptions, DanmakuKindCounts,
-    DanmakuSessionCounters, DanmakuSessionState, DanmakuSessionStopReason, MediaFile,
-    MediaFileKind, MediaFileOwner, MediaFileState,
+    self, DANMAKU_AUTH_DEGRADED_AUTH_FAILED, DANMAKU_AUTH_DEGRADED_CREDENTIAL_UNAVAILABLE,
+    DanmakuAnchorQuality, DanmakuAuthMode, DanmakuAuthSnapshot, DanmakuBinding,
+    DanmakuBindingState, DanmakuCaptureOptions, DanmakuKindCounts, DanmakuSessionCounters,
+    DanmakuSessionState, DanmakuSessionStopReason, MediaFile, MediaFileKind, MediaFileOwner,
+    MediaFileState,
 };
 use crate::recording_credentials::DanmakuCredentialLease;
 use bililiveloom_danmaku::{
     CoordinatorError, DanmakuCaptureOptions as CrateCaptureOptions, DanmakuCredentials,
-    DanmakuEvent, DanmakuLiveSession, DanmakuSegmentActor, KindCounts, LiveAuthMode,
-    LiveDisconnectReason, LiveSessionConfig, SegmentMediaProbe, SegmentOpen, SegmentOpened,
-    SegmentXmlFailure, SegmentXmlRecord, SegmentXmlState, SessionCaptureOptions, SessionStats,
-    SessionSummary, host_tick_ms, temp_xml_path_for, xml_path_for_video,
+    DanmakuEvent, DanmakuLiveSession, DanmakuSegmentActor, KindCounts, LiveAuthDegradeReason,
+    LiveAuthMode, LiveCredentialRefresher, LiveDisconnectReason, LiveSessionConfig,
+    SegmentMediaProbe, SegmentOpen, SegmentOpened, SegmentXmlFailure, SegmentXmlRecord,
+    SegmentXmlState, SessionCaptureOptions, SessionStats, SessionSummary, host_tick_ms,
+    temp_xml_path_for, xml_path_for_video,
 };
 use chrono::{DateTime, TimeZone, Utc};
 use std::collections::{HashSet, VecDeque};
@@ -370,6 +372,22 @@ fn persisted_transport_error(error: &LiveDisconnectReason) -> String {
     }
 }
 
+/// Map the crate's fixed degrade reason onto the fixed code persisted in
+/// `DanmakuSession.auth_degraded_reason`. A re-lease/refresh failure is
+/// `credential_unavailable`; a token-fetch failure or server auth rejection is
+/// `auth_failed`. A missing crate reason keeps the historical `auth_failed`
+/// fallback. Only these fixed constants are ever persisted.
+fn persisted_auth_degrade_reason(reason: Option<LiveAuthDegradeReason>) -> &'static str {
+    match reason {
+        Some(LiveAuthDegradeReason::CredentialUnavailable) => {
+            DANMAKU_AUTH_DEGRADED_CREDENTIAL_UNAVAILABLE
+        }
+        Some(LiveAuthDegradeReason::TokenFetchFailed)
+        | Some(LiveAuthDegradeReason::AuthRejected)
+        | None => DANMAKU_AUTH_DEGRADED_AUTH_FAILED,
+    }
+}
+
 fn unix_ms_to_datetime(ms: i64) -> Option<DateTime<Utc>> {
     Utc.timestamp_millis_opt(ms).single()
 }
@@ -475,6 +493,7 @@ impl DanmakuRuntime {
             .last_error
             .as_ref()
             .map(persisted_transport_error);
+        let degrade_reason = persisted_auth_degrade_reason(status.auth_degrade_reason);
         let reported_auth = match status.auth_mode {
             LiveAuthMode::Anonymous => DanmakuAuthMode::Anonymous,
             LiveAuthMode::Authenticated => DanmakuAuthMode::Authenticated,
@@ -501,6 +520,7 @@ impl DanmakuRuntime {
             status.stats.reconnects,
             None,
             Some(reported_auth),
+            Some(degrade_reason),
             force,
         );
     }
@@ -531,6 +551,7 @@ impl DanmakuRuntime {
         reconnect_count: u32,
         stats: Option<DanmakuSessionCounters>,
         auth_mode: Option<DanmakuAuthMode>,
+        auth_degraded_reason: Option<&'static str>,
         force: bool,
     ) {
         let mut last = lock(&self.last_persist);
@@ -576,17 +597,7 @@ impl DanmakuRuntime {
             session.last_error = Some(error);
         }
         if let Some(reported) = auth_mode {
-            let merged = Self::merge_auth_mode(session.auth, reported);
-            if merged != session.auth {
-                session.auth = merged;
-            }
-            if merged == DanmakuAuthMode::Degraded && session.auth_degraded_reason.is_none() {
-                // First degrade wins: a core-side load failure already stored
-                // `credential_unavailable`; a crate-side fallback gets the
-                // fixed `auth_failed` code. The reason is never cleared.
-                session.auth_degraded_reason =
-                    Some(DANMAKU_AUTH_DEGRADED_AUTH_FAILED.to_string());
-            }
+            apply_reported_auth(session, reported, auth_degraded_reason);
         }
         session.connections = session.connections.max(connections);
         session.reconnect_count = session.reconnect_count.max(reconnect_count);
@@ -623,6 +634,33 @@ impl DanmakuRuntime {
         };
         drop(last);
         inner.bump();
+    }
+}
+
+/// Apply one crate-reported auth mode to a persisted `DanmakuSession` row.
+///
+/// `Degraded` is sticky and never overwritten by `Anonymous`/`Authenticated`.
+/// When the row first becomes `Degraded`, the fixed reason is recorded and
+/// never cleared: a core-side start-time failure already stored
+/// `credential_unavailable`, a crate-side re-lease failure maps to
+/// `credential_unavailable`, and a token-fetch/auth failure (or a missing
+/// reason) maps to `auth_failed`. Used by both the periodic status refresh and
+/// `stop_session`'s final merge.
+fn apply_reported_auth(
+    session: &mut crate::recording::DanmakuSession,
+    reported: DanmakuAuthMode,
+    degrade_reason: Option<&'static str>,
+) {
+    let merged = DanmakuRuntime::merge_auth_mode(session.auth, reported);
+    if merged != session.auth {
+        session.auth = merged;
+    }
+    if merged == DanmakuAuthMode::Degraded && session.auth_degraded_reason.is_none() {
+        session.auth_degraded_reason = Some(
+            degrade_reason
+                .unwrap_or(DANMAKU_AUTH_DEGRADED_AUTH_FAILED)
+                .to_string(),
+        );
     }
 }
 
@@ -704,8 +742,12 @@ pub(crate) fn start_session(
     lock(&inner.danmaku_runtimes).insert(live_session_id.to_string(), Arc::clone(&runtime));
     // The credentials (if any) move into the transport configuration here.
     // Nothing else keeps a copy: no cache, no store, no snapshot.
-    let (credentials, _auth) = lease.into_parts();
-    if let Err(err) = start_transport(&runtime, credentials) {
+    let (credentials, auth) = lease.into_parts();
+    // A per-attempt re-lease hook exists only for an Authenticated lease. It
+    // captures the frozen app account id and the initial uid (non-secret) plus
+    // a Weak<Inner>; the cookie stays in the transport.
+    let refresher = credential_refresher_for(inner, credentials.as_ref(), &auth);
+    if let Err(err) = start_transport(&runtime, credentials, refresher) {
         let message = format!("弹幕连接未能启动：{err}");
         runtime.persist_session(
             inner,
@@ -716,6 +758,7 @@ pub(crate) fn start_session(
             0,
             None,
             None,
+            None,
             true,
         );
         inner.note_error(format!("直播间 {room_id}：{message}"));
@@ -723,17 +766,77 @@ pub(crate) fn start_session(
     inner.bump();
 }
 
+/// Build the per-attempt credential refresher for an Authenticated lease.
+///
+/// The closure captures only the frozen application-side account id and the
+/// initial lease's uid (both non-secret) plus a `Weak<Inner>` (no reference
+/// cycle). At each connection attempt (on the transport worker, at most once
+/// per attempt) it re-resolves the same account against the current account
+/// metadata and biliup's credential file (`$BILIUP_CONFIG_DIR`/OS config) and
+/// returns fresh credentials only when the lease is still `Authenticated` for
+/// the same uid. A deleted, expired or ineligible account, a provider failure
+/// or a UID change yields `None` (the crate fail-closes and degrades). No
+/// settings/store persistence and no network I/O happen in the closure: the
+/// metadata is copied transiently and at most one bounded local file is read.
+/// Anonymous or degraded-at-start leases get no refresher.
+fn credential_refresher_source(
+    credentials: Option<&DanmakuCredentials>,
+    auth: &DanmakuAuthSnapshot,
+) -> Option<(String, u64)> {
+    let initial_uid = credentials?.uid();
+    if auth.mode != DanmakuAuthMode::Authenticated {
+        return None;
+    }
+    let account_id = auth.account_id.clone()?;
+    if account_id.trim().is_empty() {
+        return None;
+    }
+    Some((account_id, initial_uid))
+}
+
+/// Build the refresher closure from the non-secret source selected by
+/// [`credential_refresher_source`]. Holds only a `Weak<Inner>` (no cycle); a
+/// dropped backend makes the next refresh return `None` (unavailable).
+fn credential_refresher_for(
+    inner: &Arc<Inner>,
+    credentials: Option<&DanmakuCredentials>,
+    auth: &DanmakuAuthSnapshot,
+) -> Option<LiveCredentialRefresher> {
+    let (account_id, initial_uid) = credential_refresher_source(credentials, auth)?;
+    let weak_inner = Arc::downgrade(inner);
+    Some(LiveCredentialRefresher::new(move || {
+        let inner = weak_inner.upgrade()?;
+        let accounts = lock(&inner.accounts).accounts.clone();
+        let provider = crate::recording_credentials::BiliupAccountFileProvider::from_env().ok();
+        let provider: Option<&dyn crate::recording_credentials::RecordingCredentialProvider> =
+            provider.as_ref().map(|provider| {
+                provider as &dyn crate::recording_credentials::RecordingCredentialProvider
+            });
+        crate::recording_credentials::refresh_danmaku_credentials(
+            &account_id,
+            initial_uid,
+            &accounts,
+            provider,
+        )
+    }))
+}
+
 /// Build the transport configuration for one LiveSession.
 ///
 /// Credentials are attached only when the explicitly selected account produced
 /// a usable in-memory lease at session start. The one-time anonymous fallback
 /// is always enabled and not configurable; caller-supplied identities are
-/// never used on this path.
+/// never used on this path. A refresher is attached only for an Authenticated
+/// lease with a non-empty account id.
 fn transport_config(
     options: &SessionCaptureOptions,
     credentials: Option<DanmakuCredentials>,
+    credential_refresher: Option<LiveCredentialRefresher>,
 ) -> LiveSessionConfig {
-    let config = LiveSessionConfig::new(options.clone()).with_anonymous_fallback(true);
+    let mut config = LiveSessionConfig::new(options.clone()).with_anonymous_fallback(true);
+    if let Some(refresher) = credential_refresher {
+        config = config.with_credential_refresher(refresher);
+    }
     match credentials {
         Some(credentials) => config.with_credentials(credentials),
         None => config,
@@ -748,16 +851,17 @@ fn transport_config(
 fn start_transport(
     runtime: &Arc<DanmakuRuntime>,
     credentials: Option<DanmakuCredentials>,
+    credential_refresher: Option<LiveCredentialRefresher>,
 ) -> Result<(), String> {
     #[cfg(test)]
     {
-        let _ = (runtime, credentials);
+        let _ = (runtime, credentials, credential_refresher);
         Ok(())
     }
     #[cfg(not(test))]
     {
         let ingress = Arc::clone(&runtime.ingress);
-        let config = transport_config(&runtime.options, credentials);
+        let config = transport_config(&runtime.options, credentials, credential_refresher);
         let transport = DanmakuLiveSession::start(config, move |event| {
             let _ = ingress.push(event);
         })
@@ -2048,6 +2152,10 @@ pub(crate) fn stop_session(
     // before the dispatcher's next 250 ms status checkpoint: a degrade that
     // happened on the last attempt is otherwise lost from the persisted row.
     let mut transport_auth = None;
+    // The crate's fixed first-degrade reason, mapped to the persisted code. A
+    // re-lease/refresh failure is `credential_unavailable`; token/auth failures
+    // stay `auth_failed`.
+    let mut transport_degrade_reason = None;
     let transport = lock(&runtime.transport).take();
     if let Some(transport) = transport {
         transport.stop();
@@ -2057,6 +2165,8 @@ pub(crate) fn stop_session(
             bililiveloom_danmaku::LiveAuthMode::Authenticated => DanmakuAuthMode::Authenticated,
             bililiveloom_danmaku::LiveAuthMode::Degraded => DanmakuAuthMode::Degraded,
         });
+        transport_degrade_reason =
+            Some(persisted_auth_degrade_reason(outcome.auth_degrade_reason));
         if let Some(error) = &outcome.last_error {
             transport_error = Some(persisted_transport_error(error));
         }
@@ -2157,18 +2267,7 @@ pub(crate) fn stop_session(
             session.stats = stats;
         }
         if let Some(reported) = transport_auth {
-            let merged = DanmakuRuntime::merge_auth_mode(session.auth, reported);
-            if merged != session.auth {
-                session.auth = merged;
-            }
-            if merged == DanmakuAuthMode::Degraded && session.auth_degraded_reason.is_none() {
-                // Same first-degrade-wins rule as the periodic refresh: a
-                // core-side credential load failure keeps its
-                // `credential_unavailable` reason; a crate-side auth fallback
-                // records the fixed `auth_failed` code.
-                session.auth_degraded_reason =
-                    Some(DANMAKU_AUTH_DEGRADED_AUTH_FAILED.to_string());
-            }
+            apply_reported_auth(session, reported, transport_degrade_reason);
         }
         if let Some(error) = lock(&runtime.actor_failure).clone() {
             if session.last_error.is_none() {
@@ -2555,8 +2654,9 @@ mod tests {
     fn transport_config_attaches_credentials_only_when_leased_and_keeps_fallback() {
         let capture = SessionCaptureOptions::new(5440, "live-1", CrateCaptureOptions::default());
         // Anonymous session: no credentials, fallback still on, no caller identity.
-        let anonymous = transport_config(&capture, None);
+        let anonymous = transport_config(&capture, None, None);
         assert!(anonymous.credentials.is_none());
+        assert!(anonymous.credential_refresher.is_none());
         assert!(anonymous.anonymous_fallback, "one-time anonymous fallback is always enabled");
         assert!(anonymous.identity.token.is_empty(), "the core never supplies a pre-fetched token");
 
@@ -2566,7 +2666,9 @@ mod tests {
             "SESSDATA=FIXTURE_SESSDATA_VALUE; DedeUserID=42; buvid3=FIXTURE-BUVID3-infoc",
         )
         .unwrap();
-        let authenticated = transport_config(&capture, Some(credentials));
+        let refresher = LiveCredentialRefresher::new(|| None);
+        let authenticated =
+            transport_config(&capture, Some(credentials.clone()), Some(refresher));
         let attached = authenticated
             .credentials
             .as_ref()
@@ -2574,9 +2676,231 @@ mod tests {
         assert_eq!(attached.uid(), 42);
         assert!(authenticated.anonymous_fallback, "fallback is not configurable");
         assert!(authenticated.identity.token.is_empty());
+        assert!(
+            authenticated.credential_refresher.is_some(),
+            "an authenticated lease's refresher must be attached"
+        );
         let debug = format!("{authenticated:?}");
+        assert!(debug.contains("<callback>"), "{debug}");
         assert!(!debug.contains("FIXTURE_SESSDATA_VALUE"), "{debug}");
         assert!(!debug.contains("FIXTURE-BUVID3-infoc"), "{debug}");
+
+        // No refresher supplied (for example a core-side anonymous/degraded
+        // start): none is invented by transport_config.
+        let without_refresher = transport_config(&capture, Some(credentials), None);
+        assert!(without_refresher.credential_refresher.is_none());
+        assert!(!format!("{without_refresher:?}").contains("<callback>"));
+    }
+
+    fn lease_test_account(id: &str, uid: u64, status: &str) -> crate::models::Account {
+        crate::models::Account {
+            id: id.into(),
+            platform: crate::models::AccountPlatform::Bilibili,
+            provider: crate::models::AccountProvider::Biliup,
+            backend_key: "main".into(),
+            uid: Some(uid),
+            nickname: "fixture".into(),
+            avatar: String::new(),
+            status: status.into(),
+            expires_at: None,
+            expires_at_iso: None,
+            active: false,
+            has_access_token: true,
+            last_synced_at: None,
+        }
+    }
+
+    struct LeaseTestProvider(
+        Result<DanmakuCredentials, crate::recording_credentials::CredentialError>,
+    );
+
+    impl crate::recording_credentials::RecordingCredentialProvider for LeaseTestProvider {
+        fn load(
+            &self,
+            _backend_key: &str,
+            _expected_uid: u64,
+        ) -> Result<DanmakuCredentials, crate::recording_credentials::CredentialError> {
+            self.0.clone()
+        }
+    }
+
+    #[test]
+    fn refresher_is_provided_only_for_an_authenticated_lease() {
+        use crate::recording_credentials::resolve_danmaku_credential_lease;
+        let provider = LeaseTestProvider(Ok(DanmakuCredentials::from_cookie(
+            "SESSDATA=FIXTURE_SESSDATA_VALUE; DedeUserID=42; buvid3=FIXTURE-BUVID3-infoc",
+        )
+        .unwrap()));
+        let accounts = vec![lease_test_account("acct-main", 42, "valid")];
+
+        let authenticated =
+            resolve_danmaku_credential_lease("acct-main", &accounts, Some(&provider));
+        let (credentials, auth) = authenticated.into_parts();
+        assert_eq!(auth.mode, DanmakuAuthMode::Authenticated);
+        let source = credential_refresher_source(credentials.as_ref(), &auth)
+            .expect("an authenticated lease is the only source of a refresher");
+        assert_eq!(source, ("acct-main".to_string(), 42));
+
+        let anonymous = resolve_danmaku_credential_lease("", &accounts, Some(&provider));
+        let (credentials, auth) = anonymous.into_parts();
+        assert!(credentials.is_none());
+        assert!(
+            credential_refresher_source(credentials.as_ref(), &auth).is_none(),
+            "anonymous leases get no refresher"
+        );
+
+        let degraded =
+            resolve_danmaku_credential_lease("deleted-account", &accounts, Some(&provider));
+        let (credentials, auth) = degraded.into_parts();
+        assert_eq!(auth.mode, DanmakuAuthMode::Degraded);
+        assert!(credentials.is_none());
+        assert!(
+            credential_refresher_source(credentials.as_ref(), &auth).is_none(),
+            "degraded-at-start leases get no refresher"
+        );
+
+        // An Authenticated snapshot without credentials, without an account id,
+        // or with only whitespace never yields a refresher source.
+        let mut auth_only = DanmakuAuthSnapshot {
+            mode: DanmakuAuthMode::Authenticated,
+            account_id: Some("acct-main".into()),
+            account_label: None,
+            degraded_reason: None,
+        };
+        assert!(credential_refresher_source(None, &auth_only).is_none());
+        let credentials = DanmakuCredentials::from_cookie(
+            "SESSDATA=FIXTURE_SESSDATA_VALUE; DedeUserID=42; buvid3=FIXTURE-BUVID3-infoc",
+        )
+        .unwrap();
+        auth_only.account_id = None;
+        assert!(credential_refresher_source(Some(&credentials), &auth_only).is_none());
+        auth_only.account_id = Some("   ".into());
+        assert!(credential_refresher_source(Some(&credentials), &auth_only).is_none());
+    }
+
+    #[test]
+    fn crate_degrade_reasons_map_to_fixed_persisted_codes() {
+        assert_eq!(
+            persisted_auth_degrade_reason(Some(LiveAuthDegradeReason::CredentialUnavailable)),
+            DANMAKU_AUTH_DEGRADED_CREDENTIAL_UNAVAILABLE
+        );
+        assert_eq!(
+            persisted_auth_degrade_reason(Some(LiveAuthDegradeReason::TokenFetchFailed)),
+            DANMAKU_AUTH_DEGRADED_AUTH_FAILED
+        );
+        assert_eq!(
+            persisted_auth_degrade_reason(Some(LiveAuthDegradeReason::AuthRejected)),
+            DANMAKU_AUTH_DEGRADED_AUTH_FAILED
+        );
+        assert_eq!(
+            persisted_auth_degrade_reason(None),
+            DANMAKU_AUTH_DEGRADED_AUTH_FAILED
+        );
+    }
+
+    #[test]
+    fn reported_auth_records_first_degrade_reason_in_refresh_and_final_merge() {
+        let options = DanmakuCaptureOptions::default();
+        let fresh_row = |auth: DanmakuAuthMode, reason: Option<&str>| {
+            let mut row = DanmakuSession::new("ds-1", "live-1", 5440, options.clone(), Utc::now());
+            row.auth = auth;
+            row.auth_degraded_reason = reason.map(str::to_string);
+            row
+        };
+        // Both the periodic status refresh and stop_session's final merge go
+        // through this mapping and then apply_reported_auth.
+        let credential_unavailable =
+            persisted_auth_degrade_reason(Some(LiveAuthDegradeReason::CredentialUnavailable));
+        let auth_failed =
+            persisted_auth_degrade_reason(Some(LiveAuthDegradeReason::AuthRejected));
+        let token_failed =
+            persisted_auth_degrade_reason(Some(LiveAuthDegradeReason::TokenFetchFailed));
+        assert_eq!(
+            credential_unavailable,
+            DANMAKU_AUTH_DEGRADED_CREDENTIAL_UNAVAILABLE
+        );
+        assert_eq!(auth_failed, DANMAKU_AUTH_DEGRADED_AUTH_FAILED);
+        assert_eq!(token_failed, DANMAKU_AUTH_DEGRADED_AUTH_FAILED);
+
+        // Periodic refresh reports a re-lease failure.
+        let mut refresh_row = fresh_row(DanmakuAuthMode::Authenticated, None);
+        apply_reported_auth(
+            &mut refresh_row,
+            DanmakuAuthMode::Degraded,
+            Some(credential_unavailable),
+        );
+        assert_eq!(refresh_row.auth, DanmakuAuthMode::Degraded);
+        assert_eq!(
+            refresh_row.auth_degraded_reason.as_deref(),
+            Some(DANMAKU_AUTH_DEGRADED_CREDENTIAL_UNAVAILABLE)
+        );
+        // Degraded is sticky, and the first reason wins on later reports.
+        apply_reported_auth(&mut refresh_row, DanmakuAuthMode::Anonymous, None);
+        assert_eq!(refresh_row.auth, DanmakuAuthMode::Degraded);
+        apply_reported_auth(
+            &mut refresh_row,
+            DanmakuAuthMode::Degraded,
+            Some(auth_failed),
+        );
+        assert_eq!(refresh_row.auth, DanmakuAuthMode::Degraded);
+        assert_eq!(
+            refresh_row.auth_degraded_reason.as_deref(),
+            Some(DANMAKU_AUTH_DEGRADED_CREDENTIAL_UNAVAILABLE)
+        );
+
+        // Final merge at stop reports a server auth rejection / token failure.
+        let mut stop_row = fresh_row(DanmakuAuthMode::Authenticated, None);
+        apply_reported_auth(&mut stop_row, DanmakuAuthMode::Degraded, Some(auth_failed));
+        assert_eq!(stop_row.auth, DanmakuAuthMode::Degraded);
+        assert_eq!(
+            stop_row.auth_degraded_reason.as_deref(),
+            Some(DANMAKU_AUTH_DEGRADED_AUTH_FAILED)
+        );
+        // Final merge at stop reports a re-lease failure.
+        let mut stop_release_row = fresh_row(DanmakuAuthMode::Authenticated, None);
+        apply_reported_auth(
+            &mut stop_release_row,
+            DanmakuAuthMode::Degraded,
+            Some(credential_unavailable),
+        );
+        assert_eq!(
+            stop_release_row.auth_degraded_reason.as_deref(),
+            Some(DANMAKU_AUTH_DEGRADED_CREDENTIAL_UNAVAILABLE)
+        );
+
+        // A core-side start-time degrade already has its reason; a crate
+        // Anonymous report or a later different reason must not overwrite it.
+        let mut start_degraded = fresh_row(
+            DanmakuAuthMode::Degraded,
+            Some(DANMAKU_AUTH_DEGRADED_CREDENTIAL_UNAVAILABLE),
+        );
+        apply_reported_auth(&mut start_degraded, DanmakuAuthMode::Anonymous, None);
+        assert_eq!(start_degraded.auth, DanmakuAuthMode::Degraded);
+        assert_eq!(
+            start_degraded.auth_degraded_reason.as_deref(),
+            Some(DANMAKU_AUTH_DEGRADED_CREDENTIAL_UNAVAILABLE)
+        );
+        apply_reported_auth(
+            &mut start_degraded,
+            DanmakuAuthMode::Degraded,
+            Some(auth_failed),
+        );
+        assert_eq!(
+            start_degraded.auth_degraded_reason.as_deref(),
+            Some(DANMAKU_AUTH_DEGRADED_CREDENTIAL_UNAVAILABLE)
+        );
+
+        // No crate reason: the historical fixed auth_failed fallback is kept.
+        let mut legacy = fresh_row(DanmakuAuthMode::Authenticated, None);
+        apply_reported_auth(
+            &mut legacy,
+            DanmakuAuthMode::Degraded,
+            Some(persisted_auth_degrade_reason(None)),
+        );
+        assert_eq!(
+            legacy.auth_degraded_reason.as_deref(),
+            Some(DANMAKU_AUTH_DEGRADED_AUTH_FAILED)
+        );
     }
 
     #[test]

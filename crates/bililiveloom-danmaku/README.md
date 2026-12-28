@@ -52,6 +52,10 @@ it. It has **no dependency on FFmpeg or the video recording pipeline**.
   reference clients do. Token/cookie values are redacted from `Debug` and
   never logged. Core defaults to anonymous; an explicit opt-in biliup
   managed-account lease can supply credentials (see the backend status below).
+  A host-provided `LiveCredentialRefresher` can re-lease the cookie at the
+  start of each attempt while the session is still authenticated; fresh
+  credentials for the same uid are used for that attempt's token fetch, while
+  `None`/another uid fail closed and degrade to anonymous.
 - Full-content parser: `DANMU_MSG`, `SEND_GIFT`, `GUARD_BUY`,
   `SUPER_CHAT_MESSAGE`, `ROOM_CHANGE`, plus non-XML `INTERACT_WORD`, room
   lifecycle and room-stats events. Known duplicate/aggregate commands
@@ -189,14 +193,14 @@ platform send time is never used for placement (only as the flagged auxiliary
 | Item | Purpose |
 |---|---|
 | `DanmakuLiveSession` | Worker thread + at most one WebSocket; `start(config, sink)`, `stop()`, `join()`, `status()`, `is_running()`, `is_connected()`. |
-| `LiveSessionConfig` | `new(capture: SessionCaptureOptions)` + `with_retry`, `with_timeouts`, `with_endpoints`, `with_identity`, `with_credentials`, `with_anonymous_fallback`, `validate`. |
+| `LiveSessionConfig` | `new(capture: SessionCaptureOptions)` + `with_retry`, `with_timeouts`, `with_endpoints`, `with_identity`, `with_credentials`, `with_anonymous_fallback`, `with_credential_refresher`, `validate`. |
 | `SessionCaptureOptions` | Frozen per-session capture: `room_id`, `session_id`, `content: DanmakuCaptureOptions`, raw bound, buffer/dedup/timing limits, open-writer and pending-record caps. |
 | `DanmakuSegmentActor` | Spawns one coordinator on one thread: `enqueue_event`, `barrier`, `open_segment`, `accept_segment`, `reject_segment[_at]`, `tick`, `session_end`, `drain_records`, `record_for`, `stats`, `summary`, `options`. |
 | `DanmakuSegmentCoordinator` | Deterministic core behind the actor; same operations without a background thread. |
 | `SegmentOpen` / `SegmentMediaProbe` | Open command (binding id, seq, ordinal, reserved final video path, anchor ticks, `has_media`) and mandatory accept probe (`MediaPresent` / `NoMedia`). |
 | `SegmentOpened` / `SegmentXmlRecord` | Open receipt (assigned ordinal/seq/anchor) and exactly-once terminal record (`Sealed`/`Failed`, rows, bytes, paths, temp-retention/cleanup). |
 | `DanmakuCaptureOptions` | Frozen content switches: `gift`, `super_chat`, `guard`, `room_changes`, `server_timestamp`, `raw`; `raw_retention()`. |
-| `DanmakuIdentity` / `DanmakuCredentials` | Optional caller-supplied token identity and in-memory account cookie; both redacted from `Debug`. |
+| `DanmakuIdentity` / `DanmakuCredentials` / `LiveCredentialRefresher` | Optional caller-supplied token identity, in-memory account cookie and per-attempt credential refresh callback; all redacted from `Debug` (`<callback>` for the refresher). |
 | `parse_notification` / `DanmakuEvent` | Full-content parser and normalized event with host receive tick/wall time, epoch/seq and optional bounded raw JSON. |
 | `XmlHeader` / `XmlRow` / `render_document` | Deterministic row and document rendering with root/row flags. |
 | `recover_temp_xml` / `salvage_temp_xml_bytes` | Binding/policy-aware crash recovery and pure salvage. |
@@ -286,7 +290,18 @@ path, an XML writer or a segment.
   cached, tokens are not.
 * Both a caller-supplied token and live credentials are optional; the core
   backend is anonymous by default and can supply credentials only through its
-  explicit opt-in biliup account lease. With credentials and
+  explicit opt-in biliup account lease. A host-provided
+  `LiveCredentialRefresher` (`with_credential_refresher`) is called at the
+  start of every attempt while `auth_mode == Authenticated`, no caller token
+  is configured and `credentials` are present. Some fresh credentials for the
+  same uid replace the cookie for that attempt's token fetch and auth body;
+  `None`, a panic or credentials for another uid are treated as unavailable
+  (fail closed, never switch accounts) and degrade to anonymous when
+  `anonymous_fallback` is enabled (or fail the attempt when it is disabled).
+  The refresher is never called for a caller token, without credentials, or
+  after degradation. Without a refresher the configured credentials are
+  reused every attempt. The session-stable `buvid` chosen at start is kept; a
+  refreshed `buvid3` is not adopted mid-session. With credentials and
   `anonymous_fallback` enabled, a failed authenticated token fetch or a
   WebSocket `AuthRejected` of a credentials-fetched token degrades once to the
   anonymous flow and reports `LiveAuthMode::Degraded`. A WebSocket that
@@ -304,9 +319,13 @@ path, an XML writer or a segment.
   socket promptly. An in-flight OS DNS lookup or token HTTP request is not
   cancellable; `join()`/`Drop` can wait for those calls (bounded by
   `timeouts.connect`/`timeouts.handshake`, not by the DNS lookup).
+  The first degrade reason is exposed as
+  `LiveAuthDegradeReason { CredentialUnavailable, TokenFetchFailed,
+  AuthRejected }` in `status.auth_degrade_reason` and
+  `outcome.auth_degrade_reason`; it is sticky (first degrade wins).
 * `status()` returns a consistent lifecycle/auth/endpoint/error/counter
   snapshot; `join()` returns `LiveSessionOutcome { room_id, stop_reason,
-  auth_mode, stats, last_error }`.
+  auth_mode, auth_degrade_reason, stats, last_error }`.
 
 ## Authentication
 
@@ -323,15 +342,23 @@ credentials. A caller may optionally supply:
 * an in-memory account cookie via `DanmakuCredentials::from_cookie` and
   `LiveSessionConfig::with_credentials` (validated `SESSDATA` +
   `DedeUserID`; sent only as the `Cookie` header on `getDanmuInfo`; never
-  persisted; redacted from `Debug`).
+  persisted; redacted from `Debug`);
+* an optional `LiveCredentialRefresher` via
+  `LiveSessionConfig::with_credential_refresher` that re-leases the account
+  cookie at the start of each attempt (see the reconnect semantics above).
 
 Tokens appear only in auth requests and are redacted from `Debug` output. The
-token/account lease itself (refresh, revocation, account choice) remains the
-host's responsibility. The core backend wires an explicit global biliup
-managed-account selection plus a per-room tri-state override (Phase 0+1+2a):
-one lease per LiveSession from the session's frozen selection, anonymous
-fallback, no auto-refresh, no per-attempt re-lease or mid-session revocation
-yet; anonymous remains the default.
+account choice and credential storage remain the host's responsibility; the
+crate only enforces that refreshed credentials stay on the session's original
+uid. The core backend wires an explicit global biliup managed-account
+selection plus a per-room tri-state override (Phase 0+1+2a) and a Phase 2b
+refresher (one lease at session start from the frozen selection, then
+re-resolution of that same frozen account at the start of every connection
+attempt against current metadata and the biliup credential file; anonymous
+fallback; fresh credentials accepted only for the same uid). Refresh/revocation
+takes effect at the next connection attempt after a reconnect — there is no
+mid-connection refresh and no timer-based refresh; without a reconnect nothing
+changes until the next attempt. Anonymous remains the default.
 
 ## Testing
 
@@ -404,7 +431,13 @@ parser, segment writer and recovery used by that wiring.
   recording `LiveSession` while the effective `danmaku_enabled` flag is on.
   Transport connects are anonymous by default; an explicit opt-in biliup
   managed-account lease can supply credentials for one LiveSession (Phase 1),
-  with anonymous fallback. The transport is started at LiveSession creation and
+  with anonymous fallback. Since Phase 2b an authenticated lease also gets a
+  credential refresher that re-resolves the same frozen application account
+  against current account metadata and the biliup credential file at the
+  start of each connection attempt (`Weak<Inner>`; no network/persistence in
+  the callback, at most one bounded local read); fresh credentials are
+  accepted only for the same uid, otherwise the session degrades to anonymous
+  with `credential_unavailable`. The transport is started at LiveSession creation and
   only reconnects on transport failure (R1) — never on segment switch, attempt
   retry or engine fallback.
 - One ordered dispatcher thread per runtime owns every actor mutation:
@@ -488,17 +521,24 @@ parser, segment writer and recovery used by that wiring.
 
 ### Remaining / not done here
 
-- **Auth bridge Phase 2b/3 pending.** Phase 0+1+2a provide an explicit global
+- **Auth bridge Phase 2b shipped; Phase 3 pending.** Phase 0+1+2a provide an explicit global
   biliup account selection, per-room tri-state `danmaku_account` (inherit
   global / explicit anonymous / explicit account) frozen in the session's
   attempt snapshot, a read-only credential provider, one lease per
-  LiveSession, anonymous fallback and persisted auth status. Per-attempt
-  re-lease/refresh/revocation, live degraded-status callbacks and
-  keyring/export remain future work; no real-account authenticated run has
-  been verified. The crate's one-time anonymous degradation covers a
-  credential-token attempt whose socket closes/EOFs/times out/fails before any
-  `AUTH_REPLY`; caller-supplied identities and fallback-disabled sessions keep
-  their normal retry behavior.
+  LiveSession, anonymous fallback and persisted auth status. Phase 2b adds
+  per-attempt re-lease through a crate refresher callback: at the start of
+  each connection attempt of an authenticated session the core re-resolves
+  the same frozen account and accepts fresh credentials only for the same
+  uid; revocation/deletion/expiry or a rotated cookie take effect at the next
+  connection attempt after a reconnect (no mid-connection or timer-based
+  refresh), and the crate's `LiveAuthDegradeReason` maps to the persisted
+  `credential_unavailable` / `auth_failed` reason. Keyring/export/app-owned
+  login remain future work; no real-account authenticated run or
+  real-network re-lease has been verified (fixtures and mock transport only).
+  The crate's one-time anonymous degradation covers a credential-token attempt
+  whose socket closes/EOFs/times out/fails before any `AUTH_REPLY`;
+  caller-supplied identities and fallback-disabled sessions keep their normal
+  retry behavior.
 - **Real-network backend E2E pending.** A live Bilibili room through the
   recording supervisor and backend store, plus a DanmakuFactory conversion run,
   were not executed here. The crate-level `live_session_public_room` smoke is

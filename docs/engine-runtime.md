@@ -362,7 +362,7 @@ At the time of this document:
   per-part MediaFile/event/XML binding, fallback preserves Size. Remaining:
   manual cut for FFmpeg/mesio, combined time+size, crash salvage of non-FLV
   intermediates, real-network HLS reconnect long run;
-* recording-account credential bridge — Phase 0+1+2a implemented: explicit
+* recording-account credential bridge — Phase 0+1+2a+2b implemented: explicit
   global `recorder_danmaku_account_id` selecting a biliup managed account
   (never `biliup_account` or biliup's active account), read-only
   `accounts/<name>.json` provider with UID/size/symlink checks, one in-memory
@@ -372,9 +372,20 @@ At the time of this document:
   account) with validation, resolved into `AttemptConfigSnapshot` and used for
   the session-start lease (a room's unknown/unusable account degrades to
   anonymous for that room only, never falling back to the global account), and
-  the room config sheet control. Remaining: per-attempt re-lease (crate
-  callback), refresh/revocation while a session is live, keyring/export, and a
-  real-account authenticated run. Design record:
+  the room config sheet control. Phase 2b adds per-attempt credential
+  re-lease through a crate refresher callback: at the start of every
+  connection attempt of an authenticated session, the core re-resolves the
+  same frozen application account against current account metadata and the
+  biliup credential file (`Weak<Inner>`; transient metadata copy plus at most
+  one bounded local read, no network or store/settings persistence), accepts
+  fresh credentials only for the same uid, and otherwise fail-closes to
+  anonymous with `credential_unavailable`; token-fetch/auth failures map to
+  `auth_failed`; `LiveAuthDegradeReason` makes the first degrade reason sticky
+  in status and outcome. Refresh/revocation latency is the next connection
+  attempt after a reconnect (no mid-connection or timer-based refresh).
+  Remaining: keyring/export/app-owned login and a real logged-in account run
+  (no real-account E2E; refresh/revocation verified only with fixtures and
+  mock transport). Design record:
   `docs/plans/danmaku-account-bridge.md`;
 * per-room monitor modes and configuration snapshots — implemented:
   Auto/Manual/Off modes, persisted skip-current-live keyed by Bilibili
