@@ -2764,6 +2764,7 @@ mod tests {
                 status.state == LiveSessionState::Connected
                     && status.stats.successful_connections == 2
                     && status.stats.transport_epoch == 2
+                    && status.stats.events_delivered == 2
             },
             Duration::from_secs(15),
             "the second connection is authenticated",
@@ -3598,6 +3599,7 @@ mod tests {
                 let status = session.status();
                 status.state == LiveSessionState::Connected
                     && status.auth_mode == LiveAuthMode::Degraded
+                    && status.stats.events_delivered == 1
             },
             Duration::from_secs(15),
             "degraded anonymous connection",
@@ -3726,6 +3728,7 @@ mod tests {
                 let status = session.status();
                 status.state == LiveSessionState::Connected
                     && status.auth_mode == LiveAuthMode::Degraded
+                    && status.stats.events_delivered == 1
             },
             Duration::from_secs(15),
             "degraded anonymous connection after an unconfirmed account auth",
