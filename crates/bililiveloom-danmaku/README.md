@@ -14,11 +14,12 @@ layers:
    opt-in authenticated token acquisition. It is **not yet wired** into the
    recorder or the future segment-bound session.
 3. The **deterministic segment coordinator/writer** (additive, library only):
-   `DanmakuSegmentCoordinator` owns the session actor state — per-segment temp
-   XML writers, the bounded pre-open FIFO, actor-side dedup (business ids +
-   reconnect replay guard), sequence/accounting/stats and terminal
-   sealed/failed records — and `recover_temp_xml`/`salvage_temp_xml_bytes`
-   handle crash leftovers. It has no network or backend/store wiring yet.
+   `DanmakuSegmentCoordinator` owns the per-session segment state — temp XML
+   writers, the bounded pre-open FIFO, dedup (business ids + reconnect replay
+   guard), sequence/accounting/stats and exactly-once terminal sealed/failed
+   records; `DanmakuSegmentActor` adds one ordered single-ingress thread; and
+   binding/policy-aware `recover_temp_xml`/`salvage_temp_xml_bytes` handle
+   crash leftovers. It has no network or backend/store wiring yet.
 
 It has **no dependency on FFmpeg or the video recording pipeline**.
 
@@ -62,25 +63,51 @@ it.
 - Deterministic, mutex-serialized `DanmakuSegmentCoordinator` (no background
   thread, no system-clock reads): call-order segment assignment with
   `max(0, recv_tick - open_tick)` positions, overlapping open/draining
-  segments, pre-open/post-close buffering, session-end discard and an explicit
-  `succeeded` flag that requires at least one non-empty sealed segment.
+  segments, pre-open/post-close buffering, session-end discard, and an explicit
+  `succeeded` helper flag that requires at least one sealed segment. The mutex
+  is not an ordered ingress; `DanmakuSegmentActor` owns one coordinator on a
+  dedicated thread and applies events/commands from one ordered queue
+  (fire-and-forget `enqueue_event`, `barrier`, snapshots served as commands).
+- Mandatory media probe at accept: `SegmentMediaProbe::MediaPresent` or
+  `NoMedia` must be passed. Sealing requires the open's `has_media` **and** an
+  explicit `MediaPresent`, so an empty/metadata-only part can never seal as
+  success; there is no implicit default accept. `succeeded` is a
+  necessary-condition flag, not an attempt-level verdict — the supervisor still
+  owns video-attempt success/failure.
 - Streaming segment XML writer: temp files only under
   `<final-dir>/.loom-danmaku/<binding>.xml.tmp`; header flushed at open; flush
   every 1 s/64 rows, `sync_data` roughly every 10 s and `sync_all` at seal using
   caller ticks; no-clobber hard-link promotion to the same-base final XML; no
-  final `.xml` for rejected/empty/session-end segments.
-- Actor-side dedup: repeats are only suppressed by stable business id within an
-  epoch; identical chat repeats are kept; a bounded 120 s/16,384-entry
-  fingerprint replay guard spans reconnect epochs with per-occurrence
-  multiplicity. Disabled/non-recordable kinds are filtered before dedup and
-  excluded from sequence/UID stats.
+  final `.xml` for rejected/empty/session-end segments. Default caps: 64
+  open/draining writers and 1,024 undrained terminal records; opening fails
+  closed at either cap and resumes once records are drained.
+- Ingestion and dedup: raw JSON is pruned at ingestion — raw option off counts
+  the retained raw as stripped, and raw option on with raw larger than
+  `raw_max_bytes` drops it whole (never truncates it) and counts
+  `raw_events_oversized`; discarded raw is neither buffered nor included in the
+  buffer byte weight. Within an epoch only stable business ids suppress
+  duplicates; identical chat repeats are kept. Reconnect replay covers business
+  ids and fingerprints (bounded 120 s/16,384 entries, per-occurrence
+  multiplicity), but fingerprint suppression is **skipped when the event has no
+  server timestamp**. Disabled/non-recordable kinds are filtered before dedup
+  and excluded from sequence/UID stats.
+- Uniqueness/caps: binding id, seq, ordinal and lexically normalized final XML
+  path are unique per session (`sub/..` aliases and, on Windows, case aliases
+  are detected; symlinks are not resolved). Duplicate ordinal, open cap and
+  pending-record cap are distinct `CoordinatorError`s.
 - Structured terminal `SegmentXmlRecord`s (`Sealed` or `Failed` with reason,
-  rows, bytes, paths, ticks/seqs, temp-retention/cleanup info) are both returned
-  by accept/reject and queued for deterministic `drain_records`; this is
-  distinct from video `FileClosed`.
-- Crash recovery: `salvage_temp_xml_bytes` keeps complete rows, appends the
-  closing root and reports torn bytes; `recover_temp_xml` rescues/quarantines
-  and adopts an existing complete final but never overwrites one.
+  rows, bytes, paths, ticks/seqs, temp-retention/cleanup info) are delivered
+  **exactly once** by `drain_records`; accept/reject return only
+  `Result<(), CoordinatorError>` and `record_for` is an inspection snapshot.
+  Writer failures found asynchronously by `on_event`/`tick` are queued the same
+  way and never duplicated. This is distinct from video `FileClosed`.
+- Binding/policy-aware crash recovery: `recover_temp_xml` requires the expected
+  session/segment binding and an explicit policy; only
+  `InterruptedAcceptedVideo` may publish a normal final and
+  `FailedOrRejectedDiagnostic` writes a `.failed[.N]` sibling. It rejects
+  temp/final aliases and symlinks/non-regular paths, streams bounded lines to a
+  fresh sibling, fsyncs, no-clobber promotes, and quarantines with no-replace
+  naming. `salvage_temp_xml_bytes` remains the pure in-memory salvage helper.
 
 ## Usage
 
@@ -143,14 +170,16 @@ natural `RetriesExhausted`/`Fatal` ending, wait for
 | `DanmakuEvent`, `DanmakuEventKind`, `parse_notification`, `parse_notification_value` | Full normalized events and their classification as event / ignored duplicate / unsupported / malformed. Includes host receive stamps, validated `server_ts_ms`, and optional bounded raw JSON. |
 | `DanmakuCaptureOptions`, `XmlFlags`, `RowSkip` | Gift/SuperChat/guard/room-change/server-timestamp/raw switches (with the phase-0 defaults) and root flags; conversion reports disabled kinds vs kinds with no XML row. |
 | `XmlRow`, `XmlRowKind`, `XmlHeader`, `render_document` | Deterministic rows (`d`, `gift`, `guard`, `sc`, `roomchange`), dedup key, element-specific fields, and root header/flags for the future segment writer. |
-| `SessionCaptureOptions` | The one immutable per-session options value (room/session ids, frozen `DanmakuCaptureOptions`, raw/buffer/dedup/timing/UID limits). Derives root/row flags, filtering and `RawRetention`. |
-| `DanmakuSegmentCoordinator` | `new`, `on_event`, `tick`, `open_segment`, `accept_segment`, `accept_segment_with_media`, `reject_segment`, `reject_segment_at`, `session_end`, `drain_records`, `pending_record_count`, `record_for`, `stats`, `summary`, `options`. |
-| `SegmentOpen`, `SegmentOpened` | Open request (binding id, seq, ordinal, final video path, anchor tick/unix, `has_media`) and acknowledgement (final XML/temp paths, buffered rows routed, `temp_created`). |
+| `SessionCaptureOptions` | The one immutable per-session options value (room/session ids, frozen `DanmakuCaptureOptions`, raw/buffer/dedup/timing/UID limits, `max_open_segments`/`max_pending_records`). Derives root/row flags, filtering and `RawRetention`; `with_record_limits` replaces the caps. |
+| `DanmakuSegmentCoordinator` | `new`, `on_event`, `tick`, `open_segment`, `accept_segment(seq, closed_tick_ms, SegmentMediaProbe)`, `reject_segment`, `reject_segment_at`, `session_end`, `drain_records`, `pending_record_count`, `record_for`, `stats`, `summary`, `options`. Accept/reject return `Result<(), CoordinatorError>`; terminals come only from `drain_records`. |
+| `DanmakuSegmentActor` | `spawn`, `enqueue_event`/`on_event`, `barrier`, `open_segment`, `accept_segment`, `reject_segment*`, `tick`, `session_end`, `drain_records`, `pending_record_count`, `record_for`, `stats`, `summary`, `options`. Owns one coordinator on one thread; every call is a command on one ordered queue. |
+| `SegmentOpen`, `SegmentOpened`, `SegmentMediaProbe` | Open request (binding id, seq, ordinal, final video path, anchor tick/unix, `has_media`), acknowledgement (final XML/temp paths, buffered rows routed, `temp_created`), and the mandatory accept-time probe result (`MediaPresent`/`NoMedia`). |
 | `SegmentXmlRecord`, `SegmentXmlState`, `SegmentXmlFailure` | Terminal sealed/failed record: session/binding/seq/ordinal, paths, rows/bytes, by-kind, event-seq range, ticks, `temp_retained`/`cleanup_error`, and failure reason (`Rejected`/`EmptyMedia`/`FinalXmlExists`/`Writer`/`Seal`/`SessionEnded`). |
-| `SessionStats`, `SessionSummary`, `EventDisposition`, `EventReport` | Session counters (classification, by-kind, raw, buffer/overflow, drops, UID snapshot, flush/sync/temp-cleanup) and the per-event disposition/failure report; `succeeded` requires ≥1 non-empty sealed segment. |
-| `CoordinatorError` | `Result` error for invalid options/binding/video path, duplicate seq/binding/final path, existing final/temp, unknown/already-terminal segment, ended session and I/O. |
+| `SessionStats`, `SessionSummary`, `EventDisposition`, `EventReport` | Session counters (classification, by-kind, raw incl. `raw_events_oversized`, buffer/overflow, drops, UID snapshot, flush/sync/temp-cleanup) and the per-event disposition/failure report; `succeeded` requires ≥1 sealed segment with explicit `MediaPresent` (necessary condition, not attempt success). |
+| `CoordinatorError` | `Result` error for invalid options/binding/video path, duplicate seq/binding/ordinal/final path, existing final/temp, open/pending caps, unknown/already-terminal segment, ended session, stopped actor and I/O. |
 | `xml_path_for_video`, `temp_xml_path_for`, `TEMP_XML_DIR_NAME` | Same-base final XML path and `.loom-danmaku/<binding>.xml.tmp` temp path helpers. |
-| `salvage_temp_xml_bytes`, `recover_temp_xml`, `SalvagedXml`, `TempRecoveryOutcome`, `RecoveryError` | Crash-recovery line-level salvage/quarantine and no-clobber promotion helper. |
+| `RecoveryBinding`, `RecoveryPolicy`, `RecoveryRequest`, `XmlRootIdentity` | Binding/policy-aware recovery request: expected session/segment ids plus either `InterruptedAcceptedVideo` (caller verified non-terminal binding + accepted non-empty video) or `FailedOrRejectedDiagnostic`. |
+| `salvage_temp_xml_bytes`, `recover_temp_xml`, `SalvagedXml`, `TempRecoveryOutcome`, `RecoveryError`, `MAX_RECOVERY_*` | Pure in-memory salvage (returns root identity) and the streaming, no-clobber, binding-checked file recovery helper. |
 | `DanmakuCredentials`, `TokenSource`, `DanmuToken` | Opt-in authenticated `getDanmuInfo` request builder/fetch (WBI plus Cookie header), redacted debug output, server `host_list` parsing. |
 | `UniqueUidTracker`, `KindCounts`, `UniqueUidCounts` | Bounded per-kind distinct non-zero uid sets and per-kind accepted counters. |
 | `protocol` module | `Packet`, `DecodeLimits`, `ProtocolError`, `decode_message`, `encode_packet`, `auth_packet`, `heartbeat_packet` and operation/version constants. |
@@ -272,7 +301,7 @@ the event when retained. Each retained raw string is capped at
 `data.id`), `fingerprint()` and `dedup_key()` provide bounded dedup inputs.
 Chat fingerprints follow `(uid, sent_at_ms, text, color, mode)`; other kinds
 hash their validated server timestamp and business fields with field-length
-prefixing. Business ids longer than 64 chars are hashed. The actor-side dedup,
+prefixing. Business ids longer than 64 chars are hashed. The coordinator-side dedup,
 sequence and accounting state machine built on these keys is
 `DanmakuSegmentCoordinator` (see the next section); it also uses
 `UniqueUidTracker`/`KindCounts` for bounded UID and per-kind stats.
@@ -282,7 +311,12 @@ sequence and accounting state machine built on these keys is
 `DanmakuSegmentCoordinator::new(SessionCaptureOptions)` freezes the options for
 the session (R11) and performs no I/O until `open_segment`. Every method takes
 `&self` and serializes through an internal `Mutex`; there is **no background
-thread** and **no system-clock read**. The transport/actor must supply:
+thread** and **no system-clock read**. That mutex is **not an ordered
+ingress**: concurrent calls are ordered by lock acquisition, not engine order,
+and the calling thread holds the lock across that call's temp-file I/O
+(including `sync_all` at seal). For wiring, use `DanmakuSegmentActor` (below),
+which owns the coordinator on its own thread and applies events/commands from
+one queue. The transport/actor must supply:
 
 - `DanmakuEvent::recv_tick_ms` (host monotonic stamp from the transport) and
   `transport_epoch` (increments on reconnect);
@@ -291,33 +325,68 @@ thread** and **no system-clock read**. The transport/actor must supply:
 - closing ticks to accept/reject/`session_end`, and periodic `tick(now)` calls
   to drive idle flush/sync timers.
 
-Typical supervisor/actor flow:
+Typical actor flow:
 
 ```rust
 use bililiveloom_danmaku::{
-    DanmakuCaptureOptions, DanmakuSegmentCoordinator, SegmentOpen, SessionCaptureOptions,
+    DanmakuCaptureOptions, DanmakuSegmentActor, SegmentMediaProbe, SegmentOpen,
+    SessionCaptureOptions,
 };
 use std::path::PathBuf;
 
-let options = SessionCaptureOptions::new(
-    5440,
-    "live-session-id",
-    DanmakuCaptureOptions { gift: true, raw: true, ..DanmakuCaptureOptions::default() },
-);
-let coordinator = DanmakuSegmentCoordinator::new(options)?;
-// on_event(...) for every parsed notification (call order is authoritative).
-// On supervisor SegmentOpened:
-let opened = coordinator.open_segment(SegmentOpen::new(
-    "binding-id", 1, 0, PathBuf::from("recordings/part001.mp4"), 1_000, 1_767_000_000_000,
-))?; // final XML is recordings/part001.xml, temp is recordings/.loom-danmaku/binding-id.xml.tmp
-// On SegmentClosed:
-let closed = coordinator.accept_segment(opened.seq, 12_000)?; // Sealed or Failed(FinalXmlExists/...)
-for record in coordinator.drain_records() {
-    // Emit the future internal DanmakuFileClosed event from this record.
-    let _ = record;
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let options = SessionCaptureOptions::new(
+        5440,
+        "live-session-id",
+        DanmakuCaptureOptions { gift: true, raw: true, ..DanmakuCaptureOptions::default() },
+    );
+    let actor = DanmakuSegmentActor::spawn(options)?;
+    // Transport callback: non-blocking enqueue. The backend dispatcher must send
+    // transport events and supervisor commands from one ordered source.
+    // actor.enqueue_event(event)?;
+    // On supervisor SegmentOpened:
+    let opened = actor.open_segment(SegmentOpen::new(
+        "binding-id", 1, 0, PathBuf::from("recordings/part001.mp4"), 1_000, 1_767_000_000_000,
+    ))?; // final XML recordings/part001.xml; temp recordings/.loom-danmaku/binding-id.xml.tmp
+    // On SegmentClosed: the media probe is mandatory; accept returns only an ack.
+    actor.accept_segment(opened.seq, 12_000, SegmentMediaProbe::MediaPresent)?;
+    for record in actor.drain_records()? {
+        // Emit the future internal DanmakuFileClosed event from this record.
+        let _ = record;
+    }
+    // ... on session stop:
+    let _summary = actor.session_end(13_000)?;
+    Ok(())
 }
-# Ok::<(), Box<dyn std::error::Error>>(())
 ```
+
+### Ordered single-ingress actor
+
+`DanmakuSegmentActor::spawn(options)` builds one `DanmakuSegmentCoordinator` and
+owns it on a dedicated thread. Every operation is a command on one
+`std::sync::mpsc` queue, applied one at a time in queue order:
+
+- `enqueue_event(event)` only enqueues, so a transport callback never waits for
+  disk I/O; `barrier()` or any synchronous call waits until everything enqueued
+  before it has been applied.
+- `on_event`, `open_segment`, `accept_segment`, `reject_segment*`, `tick` and
+  `session_end` wait for their result. `accept_segment` returns
+  `Result<(), CoordinatorError>`; terminal records come only from
+  `drain_records`.
+- Read-only snapshots (`stats`, `summary`, `pending_record_count`,
+  `record_for`, `options`) are commands too: they observe every command
+  enqueued before them and never take the core lock on the caller thread.
+- **Ordering responsibility:** queue order is send order. If a transport thread
+  and a supervisor thread call the actor independently, the relative order of
+  their commands is whichever send enters the queue first. The backend must
+  enqueue both transport events and supervisor Open/Close commands from one
+  ordered dispatcher. The actor removes lock/mutex interleaving inside the
+  session; it cannot infer engine order between independent senders.
+- Dropping the actor handle enqueues shutdown after already-queued commands and
+  joins the actor thread. XML writers are closed without publishing final files
+  on shutdown; call `session_end` first if deterministic discard
+  counters/records are wanted. A stopped actor maps to
+  `CoordinatorError::ActorStopped`.
 
 ### Assignment, buffering and lifecycle
 
@@ -340,11 +409,13 @@ for record in coordinator.drain_records() {
   bound for actual row lengths.
 - **R4 empty/metadata-only:** pass `SegmentOpen::with_has_media(false)` when the
   part is known empty; such a segment is still the event target but creates no
-  temp/final XML. For a late probe use
-  `accept_segment_with_media(seq, tick, false)`. Effective media is
-  `open.has_media && close_media`; a segment suppressed at open can never be
-  resurrected. Empty segments end as `Failed(EmptyMedia)` and their rows count
-  in `dropped_empty_segment_rows` (including pre-open buffer rows routed into
+  temp/final XML. Otherwise supply the **mandatory** probe at accept:
+  `accept_segment(seq, tick, SegmentMediaProbe::NoMedia)` for empty or
+  `SegmentMediaProbe::MediaPresent` for non-empty. Effective media is
+  `open.has_media && media == MediaPresent`; there is no implicit default
+  accept and a segment suppressed at open can never be resurrected. Empty
+  segments end as `Failed(EmptyMedia)` and their rows count in
+  `dropped_empty_segment_rows` (including pre-open buffer rows routed into
   it).
 - **Reject (R3):** `reject_segment*` removes the temp, counts all assigned rows
   in `dropped_rejected_segment_rows`, clears the target if it was current and
@@ -352,32 +423,55 @@ for record in coordinator.drain_records() {
   segment. `reject_segment(seq, reason)` uses the last tick observed by the
   coordinator; `reject_segment_at` takes an explicit closing tick.
 - **Success:** `SessionSummary::succeeded` / `SessionStats::succeeded()` is true
-  only when at least one non-empty accepted segment sealed a final XML. A
-  session with only empty/rejected/failed segments returns `false` and creates
-  no final XML. A sealed segment with zero rows is valid and counts as success
-  (the video was non-empty).
+  only when at least one segment opened with media and accepted with an
+  explicit `MediaPresent` probe sealed a final XML. A session with only
+  empty/rejected/failed segments returns `false` and creates no final XML. A
+  sealed segment with zero rows is valid and counts toward `succeeded` (the
+  probe confirmed non-empty video). This is a coordinator-side necessary
+  condition, **not** an attempt-level success verdict; the supervisor still
+  decides whether the recorded video attempt succeeded.
 - **Session end:** `session_end(end_tick)` is idempotent. It fails every
   still-open/draining segment with `SessionEnded` (temp removed, rows counted in
   `dropped_session_end_rows`), drops the post-roll buffer into
   `dropped_unassigned_at_end_rows/bytes`, and returns the final summary. Later
   `on_event` calls return `EventDisposition::SessionEnded` and increment
   `events_after_end`; later open/accept/reject calls return
-  `CoordinatorError::SessionEnded`.
-- **Emitted records:** every terminal segment gets exactly one
-  `SegmentXmlRecord`, returned by accept/reject and queued for
-  `drain_records`. Writer failures detected by `on_event`/`tick` are terminal
-  immediately: they queue a `Failed` record, clear the target and later
-  accept/reject calls return `CoordinatorError::SegmentAlreadyClosed` (use
-  `record_for(seq)`/`drain_records`). This record is the crate-side analogue of
-  the future internal `DanmakuFileClosed`; video `FileClosed` remains separate.
+  `CoordinatorError::SessionEnded`. The `Failed(SessionEnded)` records for the
+  still-open segments are queued for `drain_records` like any other terminal
+  record.
+- **Terminal records are delivered exactly once via `drain_records`.** Every
+  terminal segment (sealed, rejected, empty, writer/seal/collision failure,
+  session end) enqueues exactly one `SegmentXmlRecord`; `accept_segment`,
+  `reject_segment*` and `session_end` return only their `Result`/summary and
+  never return or emit a record. `drain_records` hands each queued record to
+  exactly one caller (a second drain is empty); `record_for(seq)` is an
+  inspection-only snapshot and must not be used to emit the future
+  `DanmakuFileClosed` event. Writer failures detected by `on_event`/`tick` are
+  terminal immediately: they queue one `Failed` record, clear the target and
+  later accept/reject calls return `CoordinatorError::SegmentAlreadyClosed`.
+  This record is the crate-side analogue of the future internal
+  `DanmakuFileClosed`; video `FileClosed` remains separate. If the application
+  never drains, new opens are refused once `max_pending_records` (default
+  1,024) is reached, so undelivered records cannot silently grow unbounded.
 
 ### Temp/final file lifecycle and writer timing
 
 - Final XML path is `final_video_path.with_extension("xml")`; the video path
   must have a file name, must not already end in `.xml`, and its parent
   directory must exist. Binding ids must be 1..=128 ASCII `[A-Za-z0-9_-]`
-  characters (they become the temp file stem). Binding ids, supervisor seqs and
-  final XML paths are unique for the whole session.
+  characters (they become the temp file stem). Binding ids, supervisor seqs,
+  ordinals and final XML paths are unique for the whole session. Path
+  uniqueness is lexical: relative paths are anchored at the current directory,
+  `.`/`..` are normalized, and Windows paths are case-folded; symlinks and hard
+  links are **not** resolved. Duplicate ordinals return `DuplicateOrdinal`;
+  duplicate final paths (including `sub/..` or case aliases) return
+  `DuplicateFinalXmlPath`. Opening is also refused at `max_open_segments`
+  (default 64) open/draining writers with `TooManyOpenSegments`, or while
+  `max_pending_records` (default 1,024) terminal records are undrained with
+  `PendingRecordsNotDrained`. Both caps are configurable through
+  `SessionCaptureOptions::with_record_limits`. A failed `open_segment` call
+  consumes no id/seq/ordinal/path; a segment that did open keeps them reserved
+  after it terminates.
 - Temp: `<final-dir>/.loom-danmaku/<binding_id>.xml.tmp`, created with
   create-new and never truncating an existing temp. An existing final XML at
   open (`FinalXmlExists`), an existing temp (`TempXmlExists`), duplicate
@@ -392,7 +486,9 @@ for record in coordinator.drain_records() {
   service timers for all open segments; a timer/writer error fails the segment.
 - Promotion uses a no-clobber hard link from the complete synced temp to the
   final name, then removes the temp best-effort and syncs the parent directory
-  on Unix. A final path that exists at accept (including a race after open)
+  on Unix. On Windows the parent-directory fsync is a no-op; only the temp's
+  `sync_all` before the link is guaranteed. A final path that exists at accept
+  (including a race after open)
   fails closed with `Failed(FinalXmlExists)`: the existing file is untouched and
   the temp is retained for diagnosis. Filesystems without hard-link support
   fail closed rather than risking an overwrite. If removing the temp name fails
@@ -433,37 +529,96 @@ for record in coordinator.drain_records() {
   `dedup_max_entries` (default 16,384), evicting oldest entries. A fingerprint
   only suppresses when the event's server timestamp does not advance beyond
   the stored record's; chat fingerprints include the server send timestamp, so
-  a different timestamp is never suppressed. Epoch numbers must be monotonic
-  per the transport contract; any change is treated as a reconnect.
+  a different timestamp is never suppressed. If the new event has **no** server
+  timestamp (`server_ts_ms == None`, e.g. chat with a missing/invalid send time
+  or a room change), fingerprint replay suppression is skipped entirely, so
+  legitimate identical events after a reconnect are kept; stable business ids
+  are still idempotent. Epoch numbers must be monotonic per the transport
+  contract; any change is treated as a reconnect.
+- Raw retention is enforced at ingestion, before routing/buffering: with the
+  raw option off, retained raw JSON is dropped and counted
+  `raw_events_stripped`; with it on, missing raw is `raw_events_unavailable`
+  and raw larger than `raw_max_bytes` is dropped **whole** (never truncated
+  into invalid JSON) and counted `raw_events_oversized`. With raw on, those
+  three counters sum to accepted events. Discarded raw is excluded from the
+  buffer byte weight, so a small buffer bound is not consumed by raw JSON that
+  will never be written.
 - `SessionStats` also exposes by-kind accepted/duplicate counts, bounded
   `unique_uids` (`max_unique_uids_per_kind`, default 100,000, with
-  `truncated`), raw counters (`raw_events_with_raw`/`_stripped`/`_unavailable`)
-  and temp-cleanup/flush/sync counts. UID sets are runtime only and never
-  persisted.
+  `truncated`), raw counters (`raw_events_with_raw`/`_stripped`/`_unavailable`/
+  `_oversized`) and temp-cleanup/flush/sync counts. UID sets are runtime only
+  and never persisted.
 
 ### Crash recovery
 
-`recover_temp_xml(temp_path, final_path)` is intended for startup recovery of
-leftover `.loom-danmaku/*.xml.tmp` files:
+Recovery is binding- and policy-aware. `RecoveryRequest` carries the leftover
+`temp_path`, the expected normal `final_path`, the expected `RecoveryBinding {
+session_id, segment_id }`, and an explicit `RecoveryPolicy`:
 
-1. If the final path exists, it is adopted only when `salvage_temp_xml_bytes`
-   reports a complete closed document; otherwise the outcome is
-   `FinalConflict` and nothing is overwritten. A redundant temp is removed
-   best-effort on adoption.
-2. If only a temp exists, `salvage_temp_xml_bytes` keeps the complete
-   declaration/root and complete row lines, drops the first torn/invalid line
-   and everything after it, appends `</i>\n` when needed, and reports
-   `dropped_torn_bytes`/`rows`. The closed bytes are rewritten to the temp,
-   `sync_all`ed, then hard-linked to the final name (no-clobber). A temp with no
-   complete declaration/root is renamed to a non-`.xml` `.quarantine` name;
-   `TempRecoveryOutcome::Nothing` means neither file existed.
-3. **Caller responsibility:** follow §4.7 — rescue a temp only when the
-   supervisor confirmed the corresponding video part is an accepted, non-empty
-   `Closed` video. The helper does not inspect video media and does not verify
-   that an adopted existing final belongs to the expected binding/session; the
-   core recovery pass must make that decision (e.g. compare root ids) before
-   calling it. The helper guarantees only that anything it promotes is a
-   complete closed XML and never overwrites a final.
+- `InterruptedAcceptedVideo` (`RecoveryRequest::interrupted_accepted_video`) —
+  the caller has verified that the core binding is still
+  `Open`/`Draining`/`Sealing` **and** that the supervisor accepted the
+  corresponding video part as existing and non-empty. Only this policy may
+  publish a normal final `.xml`.
+- `FailedOrRejectedDiagnostic` (`RecoveryRequest::failed_diagnostic`) — the
+  binding was already `Failed(Writer)`/`Failed(Seal)`/`Failed(FinalXmlExists)`/
+  `Rejected`/empty. Salvage is explicit and diagnostic only: it writes
+  `<final>.failed[.N]` and never creates, adopts or modifies the normal final.
+
+The helper cannot read the core binding store or probe video media, so the
+policy is a **caller attestation**. A temp retained from a failed/rejected
+binding must never be submitted with `InterruptedAcceptedVideo`.
+
+What `recover_temp_xml(&request)` does:
+
+1. **Validation.** Expected session/segment ids must be non-empty.
+   `temp_path` and `final_path` must not alias each other (lexical `.`/`..`
+   normalization, case-folded on Windows; symlinks are not resolved). Both
+   paths must be regular files or absent: symlinks, directories and other
+   non-regular entries return `RecoveryError::UnsafePath`, and only `NotFound`
+   counts as absent (other metadata errors are surfaced). Nothing is modified
+   on any error.
+2. **Interrupted policy, existing final.** The final is stream-inspected and
+   adopted only if it is a complete closed document whose root
+   `session_id`/`segment_id` matches the expected binding
+   (`AdoptedExisting`); the final is left byte-for-byte unchanged and any temp
+   is left untouched. An incomplete/unreadable final is `FinalConflict`; a
+   complete final for another binding is `FinalBindingMismatch`. It is never
+   overwritten.
+3. **Interrupted policy, temp only.** The temp is stream-salvaged into a new
+   sibling `<temp>.salvaged[.N]` created with create-new (skipping names that
+   alias the temp/final), flushed and `sync_all`ed, and its root identity is
+   checked. A matching sibling is no-clobber hard-linked to the final
+   (`Salvaged`), then the sibling and source temp are removed best-effort. A
+   binding mismatch deletes the sibling and returns `TempBindingMismatch` with
+   the temp untouched. If the final appeared meanwhile, the outcome is
+   `FinalConflict` and the source temp stays. A temp with no complete
+   declaration/root is quarantined with no-replace naming (`Quarantined`) and
+   no final is created. If neither file exists the outcome is `Nothing`.
+4. **Diagnostic policy.** The normal final is never touched or created. With
+   no temp the outcome is `Nothing`; otherwise the temp is stream-salvaged to a
+   create-new `<final>.failed[.N]` sibling, flushed and `sync_all`ed
+   (`DiagnosticSalvaged`), leaving the source temp untouched. A binding
+   mismatch deletes the new diagnostic and returns `TempBindingMismatch`; an
+   unusable temp deletes the new diagnostic and quarantines the temp.
+5. **Salvage rules and bounds.** The declaration/root and complete top-level
+   row lines are kept; the first torn/invalid line and everything after it are
+   dropped, and `</i>\n` is appended when needed. `rows` and
+   `dropped_torn_bytes`/`dropped_bytes` report the result. Reads are streamed
+   through bounded line buffers: 64 KiB for the header and 8 MiB for a row
+   (`MAX_RECOVERY_HEADER_LINE_BYTES`/`MAX_RECOVERY_ROW_LINE_BYTES`); an
+   overlong line is drained and treated as torn, so memory stays bounded. The
+   source temp is never rewritten in place.
+6. **No-replace names.** Salvage siblings, `.failed[.N]` diagnostics and
+   `.quarantine[.N]` files are created with create-new/hard-link semantics;
+   only `AlreadyExists` tries the next suffix, and existing names are never
+   overwritten. `salvage_temp_xml_bytes` remains the pure in-memory helper and
+   also returns the parsed root identity (`SalvagedXml::root`).
+
+No-clobber promotion (salvage sibling → final) and quarantine links rely on
+hard links within one directory; filesystems without hard-link support fail
+closed with an I/O error and no clobber. Parent-directory fsync after promotion
+is Unix-only (a no-op on Windows).
 
 ## Protocol choices
 
@@ -524,6 +679,11 @@ leftover `.loom-danmaku/*.xml.tmp` files:
 `protocol::DecodeLimits` exposes these for direct protocol use; the recorder
 uses the defaults. They are intentionally fixed in this round so a recording
 cannot grow memory without bound.
+
+Segment-coordinator defaults (`SessionCaptureOptions`): 8,192 buffered rows /
+8 MiB, 8 MiB raw max, 16,384 dedup entries, 120 s replay window, 100,000 UIDs
+per kind, 64 open/draining writers and 1,024 undrained terminal records.
+Recovery bounds the header line to 64 KiB and a row line to 8 MiB.
 
 ## Lifecycle and threading
 
@@ -651,25 +811,39 @@ Coverage highlights:
 - segment coordinator (integration, `tests/segment_coordinator.rs`): pre-open
   FIFO order/clamped and positive offsets, call-order assignment across
   overlapping open/draining segments, post-close buffering, same-base MP4/FLV
-  naming and temp lifecycle, sealed-record fields, empty/metadata suppression
-  at open and accept, reject without re-homing, session-end discard of open
-  segments and post-roll, success requiring a non-empty sealed segment, row and
-  byte FIFO overflow (oldest drop + oversized single row), within-epoch
-  business-id dedup with identical-chat repeats kept, reconnect replay
-  multiplicity/timestamp/window rules, bounded UID stats, raw/root-flag
-  consistency, 1 s and 64-row flush plus 10 s `sync_data` driven by explicit
-  ticks, all three argument-id/uniqueness/collision cases, final-XML race
-  collision (fail closed, temp retained), and strict XML parsing of every
-  produced final document;
+  naming and temp lifecycle, sealed-record fields, mandatory explicit
+  `MediaPresent`/`NoMedia` probes and empty/metadata suppression at open and
+  accept, failed/empty parts never counting toward `succeeded`, reject without
+  re-homing, session-end discard of open segments and post-roll,
+  exactly-once terminal delivery through `drain_records` (second drain empty;
+  `record_for` inspection only) for seal/reject/session-end, row and byte FIFO
+  overflow (oldest drop + oversized single row), within-epoch business-id
+  dedup with identical-chat repeats kept, reconnect replay
+  multiplicity/timestamp/window rules plus no-timestamp events kept after
+  reconnect, bounded UID stats, raw/root-flag consistency, oversized-raw
+  pruning and raw-less buffer weight, 1 s and 64-row flush plus 10 s
+  `sync_data` driven by explicit ticks, uniqueness/collision cases plus
+  duplicate ordinals/open caps/pending-record gate and normalized `..`/case
+  path aliases, final-XML race collision (fail closed, temp retained), actor
+  queue ordering (`enqueue_event` before an open is buffered then drained with
+  its positive offset; snapshots/barrier/drain through the actor), and strict
+  XML parsing of every produced final document;
 - crash recovery: torn/complete temp salvage, exact dropped-byte accounting,
-  quarantine of an incomplete header, existing-final adoption only when
-  complete, invalid-final conflict without overwrite, nothing-to-do, and pure
-  salvage rejection of unusable buffers;
+  binding/policy checks (diagnostic salvage never publishes a final and leaves
+  the source temp; a wrong temp binding removes the sibling and keeps the
+  temp; an existing final for another binding is `FinalBindingMismatch`),
+  alias/symlink/directory rejection, no-replace quarantine and diagnostic
+  naming, bounded overlong-row truncation with exact dropped bytes, quarantine
+  of an incomplete header, existing-final adoption only when complete,
+  invalid-final conflict without overwrite, nothing-to-do, and pure salvage
+  rejection of unusable buffers;
 - internal unit tests for bounded dedup maps (cap eviction, window expiry,
-  multiplicity merge/consume), injected row-write/flush failures (segment
-  fails, target clears, temp retained for diagnosis, later events buffer,
-  accounting balances), temp-creation failure leaving no open state, and option
-  validation;
+  multiplicity merge/consume), injected row-write/flush/`sync_data` failures
+  (segment fails, target clears, temp retained for diagnosis, later events
+  buffer, accounting balances, second drain empty and `record_for` still
+  inspectable), a retained `Failed(Writer)` temp being diagnostic-only through
+  recovery (no final XML, source temp unchanged), temp-creation failure leaving
+  no open state, and option validation;
 - end-to-end against a local TLS/WebSocket mock (using a caller-supplied
   fixture token so it stays offline): anonymous auth body, compressed
   notifications, event order, reconnect into the same XML, prompt stop, `Drop`
@@ -712,9 +886,11 @@ depends on Bilibili being reachable and the room being live.
 Local verification on 2026-12-28 (Windows, rustc 1.101.0, public Bilibili
 endpoints reachable):
 
-- `cargo test --locked -p bililiveloom-danmaku`: 150 unit tests, 2
-  full-content API integration tests, 22 segment-coordinator integration tests
-  and 1 doctest passed; the live test is ignored by default.
+- `cargo test --locked -p bililiveloom-danmaku`: 153 unit tests, 2
+  full-content API integration tests, 33 segment-coordinator integration tests,
+  1 runnable doctest and 2 compile-fail doctests passed; the live test is
+  ignored by default. The compile-fail doctests pin that the removed
+  two-argument/boolean implicit-media `accept_segment` forms do not compile.
 - Earlier standalone-recorder verification (before the full-content API
   addition): the ignored live test against public room 22490788 connected on
   attempt 1 using the automatic anonymous-token flow, reported
@@ -732,27 +908,36 @@ The mock tests use a test-only self-signed loopback certificate under
 
 ## Out of scope for this round
 
-- Wiring the segment coordinator into the backend live session: there is no
-  session actor/transport thread, command/message channel, supervisor adapter,
+- Wiring the actor into the backend live session: `DanmakuSegmentActor`
+  provides an ordered single-ingress queue and thread, but there is no
+  transport-thread integration, backend dispatcher, supervisor adapter,
   `DanmakuBinding`/XML media id allocation, store transaction, persistence,
   startup recovery pass, or `DanmakuFileClosed` event emission in this crate
-  yet. `tests/segment_coordinator.rs` drives the coordinator synchronously as
-  the future actor would. The standalone `Recorder` also does not use the
-  coordinator/full-content options; it deliberately remains chat-only.
-- An async/queued coordinator API or a worker thread. Methods are synchronous
-  and hold the internal mutex across file I/O (including `sync_all` at seal);
-  the future actor/coordinator thread must drive them and must not call them
-  from the WebSocket/transport callback if blocking matters. There is no
-  channel backpressure policy here (the caller owns queueing).
-- No-clobber promotion relies on hard links within one directory; filesystems
-  that do not support hard links fail closed with the temp retained. Directory
-  fsync is best-effort and Unix-only; Windows relies on file `sync_all` before
-  link/rename. Video+XML path reservation, engine adapters that can provide a
-  final path at open, and the supervisor's "no accepted segment → no success"
-  policy are host responsibilities.
-- Binding verification of an adopted existing final in `recover_temp_xml`
-  (the core recovery pass must compare root ids after the accepted-video check)
-  and video-file/media probing (size/duration) in the crate.
+  yet. The actor queue is an unbounded `mpsc` channel; the backend remains
+  responsible for bounding/draining it (including terminal records) and for
+  enqueueing transport events and supervisor commands in one order. The
+  standalone `Recorder` also does not use the coordinator/full-content options;
+  it deliberately remains chat-only.
+- The bare `DanmakuSegmentCoordinator` is still synchronous and holds its mutex
+  across temp-file I/O (including `sync_all` at seal); calling it directly from
+  the WebSocket/transport callback can block. Use `DanmakuSegmentActor` so disk
+  I/O runs on its thread and snapshots never take the core lock on the caller
+  thread. The actor gives ordering, not channel backpressure: if the caller
+  outpaces the actor, `enqueue_event` grows its unbounded queue.
+- No-clobber promotion and quarantine rely on hard links within one directory;
+  filesystems without hard-link support fail closed (the normal-temp writer
+  keeps the temp; recovery returns an I/O error). Directory fsync is
+  best-effort and Unix-only; Windows relies on file `sync_all` before the link
+  (parent-directory fsync is a no-op). Video+XML path reservation, engine
+  adapters that can provide a final path at open, and the supervisor's "no
+  accepted segment → no success" attempt policy are host responsibilities.
+- Video-file/media probing (size/duration/FFmpeg metadata) is host-side; the
+  coordinator consumes only `SegmentOpen::has_media` and the explicit
+  `SegmentMediaProbe` at accept. `recover_temp_xml` verifies the expected
+  binding against root ids, but the choice of `RecoveryPolicy` is a caller
+  attestation: the helper cannot read the core binding store or prove the
+  binding is non-terminal/accepted, so the core recovery pass must select the
+  policy after its own checks.
 - Protobuf `SEND_GIFT_V2`, `GUARD_MSG`/other commands not listed above,
   aggregate/combo rows.
 - Brotli (`protover: 3`) decoding.

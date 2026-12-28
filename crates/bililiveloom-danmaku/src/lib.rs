@@ -26,17 +26,20 @@
 //!    provide bounded UID/kind statistics. These APIs are additive and are not
 //!    yet wired into [`Recorder`] or the future segment-bound live session.
 //! 3. **Deterministic segment coordinator/writer** — [`DanmakuSegmentCoordinator`]
-//!    is the session actor state machine: it owns per-segment streaming temp XML
-//!    writers, the bounded pre-open FIFO, actor-side dedup (business-id
-//!    suppression within an epoch plus a bounded fingerprint replay guard across
-//!    reconnects), internal event sequencing, stats, and deterministic terminal
+//!    owns per-segment streaming temp XML writers, the bounded pre-open FIFO,
+//!    dedup (business-id suppression within an epoch plus a bounded fingerprint
+//!    replay guard across reconnects, skipped when the event has no server
+//!    timestamp), internal event sequencing, stats, and exactly-once terminal
 //!    [`SegmentXmlRecord`]s (`Sealed`/`Failed`, distinct from video
-//!    `FileClosed`). [`SessionCaptureOptions`] freezes the one options value for
-//!    a session; [`recover_temp_xml`]/[`salvage_temp_xml_bytes`] handle crash
-//!    leftovers. It performs no network I/O, reads no clock (all ticks are
-//!    caller supplied) and is not yet wired to the backend store or transport
-//!    actor. See the crate README for the full lifecycle, temp-retention and
-//!    accounting contracts.
+//!    `FileClosed`). Accepting requires the explicit [`SegmentMediaProbe`]; an
+//!    open flagged empty or a probe of `NoMedia` never seals. [`DanmakuSegmentActor`]
+//!    wraps one coordinator in a single ordered ingress thread, and
+//!    [`SessionCaptureOptions`] freezes all options (including open-writer and
+//!    pending-record caps). Binding/policy-aware [`recover_temp_xml`] and the
+//!    pure [`salvage_temp_xml_bytes`] handle crash leftovers; only the explicit
+//!    "verified interrupted accepted video" policy may publish a final `.xml`.
+//!    It performs no network I/O, reads no clock (all ticks are caller supplied)
+//!    and is not yet wired to the backend store or transport.
 //!
 //! # Standalone recorder lifecycle
 //!
@@ -92,6 +95,45 @@
 //! enabled and is bounded per string (oversized raw is omitted, never
 //! truncated into invalid JSON). See [`XmlRow`], [`DanmakuEvent`] and
 //! [`parse_notification`] for the row, event and parser types.
+//!
+//! # Segment coordinator and ordered ingress
+//!
+//! [`DanmakuSegmentCoordinator`] is deterministic but mutex-serialized:
+//! concurrent calls are ordered by lock acquisition, not engine order. For
+//! production wiring use [`DanmakuSegmentActor`], which owns one coordinator on
+//! one thread and applies every event/command in one queue order.
+//! [`DanmakuSegmentActor::enqueue_event`] is fire-and-forget;
+//! [`DanmakuSegmentActor::barrier`] (or any synchronous call) waits for
+//! everything enqueued before it. Read-only snapshots (`stats`, `summary`,
+//! `record_for`, ...) are commands too and never take the core lock on the
+//! caller thread. The actor does **not** choose engine order between a
+//! transport thread and a supervisor thread: the backend must enqueue transport
+//! events and supervisor Open/Close commands from one ordered dispatcher.
+//!
+//! Accepting is only possible with an explicit probe:
+//! [`DanmakuSegmentCoordinator::accept_segment`] takes a [`SegmentMediaProbe`],
+//! and sealing requires both `SegmentOpen::has_media` and `MediaPresent`.
+//! Terminal records are delivered exactly once by
+//! [`DanmakuSegmentCoordinator::drain_records`], never by accept/reject return
+//! values; `record_for` is an inspection accessor. `SessionCaptureOptions` caps
+//! open writers (64 by default) and undrained terminal records (1,024 by
+//! default); opening fails until the caller drains. Unique binding ids, seqs,
+//! ordinals and lexically normalized final XML paths are enforced per session.
+//!
+//! # Crash recovery
+//!
+//! [`recover_temp_xml`] takes a [`RecoveryRequest`] with the expected
+//! [`RecoveryBinding`] (`session_id`/`segment_id`) and an explicit
+//! [`RecoveryPolicy`]. `InterruptedAcceptedVideo` is a caller attestation that
+//! the binding is non-terminal and the supervisor accepted a non-empty video;
+//! only that policy may publish the normal final. `FailedOrRejectedDiagnostic`
+//! writes only a `.failed[.N]` sibling and never touches the normal final.
+//! Recovery rejects temp/final aliases and symlinks or other non-regular paths,
+//! streams bounded lines (64 KiB header, 8 MiB row), writes salvage to a fresh
+//! sibling, fsyncs it, then no-clobber hard-link promotes it; quarantine and
+//! diagnostic names are no-replace. The helper cannot read the core binding
+//! store or probe video media, so the policy choice remains the caller's
+//! responsibility. See the crate README for details and limitations.
 //!
 //! # Bilibili protocol and authentication
 //!
@@ -155,12 +197,14 @@
 
 #![forbid(unsafe_code)]
 
+mod actor;
 mod auth;
 mod backoff;
 mod config;
 mod event;
 mod md5;
 mod message;
+mod paths;
 pub mod protocol;
 mod recorder;
 mod recovery;
@@ -172,6 +216,7 @@ mod ws;
 mod xml;
 
 pub use auth::{DanmakuCredentials, generate_buvid3};
+pub use actor::DanmakuSegmentActor;
 pub use config::{
     ConfigError, DanmakuCaptureOptions, DanmakuIdentity, DEFAULT_WS_ENDPOINT, OutputTarget,
     RecorderConfig, RetryPolicy, Timeouts,
@@ -187,7 +232,9 @@ pub use recorder::{
     DisconnectReason, Error, Recorder, RecorderEvent, RecorderOutcome, StopReason,
 };
 pub use recovery::{
-    RecoveryError, SalvagedXml, TempRecoveryOutcome, recover_temp_xml, salvage_temp_xml_bytes,
+    MAX_RECOVERY_HEADER_LINE_BYTES, MAX_RECOVERY_ROW_LINE_BYTES, RecoveryBinding, RecoveryError,
+    RecoveryPolicy, RecoveryRequest, SalvagedXml, TempRecoveryOutcome, XmlRootIdentity,
+    recover_temp_xml, salvage_temp_xml_bytes,
 };
 pub use row::{
     RowSkip, XmlFlags, XmlHeader, XmlRow, XmlRowKind, render_document,
@@ -195,10 +242,11 @@ pub use row::{
 pub use segment::{
     CoordinatorError, DEFAULT_BUFFER_MAX_BYTES, DEFAULT_BUFFER_MAX_ROWS,
     DEFAULT_DEDUP_MAX_ENTRIES, DEFAULT_FLUSH_INTERVAL_MS, DEFAULT_FLUSH_ROW_LIMIT,
-    DEFAULT_REPLAY_WINDOW_MS, DEFAULT_SYNC_INTERVAL_MS, DanmakuSegmentCoordinator,
-    EventDisposition, EventReport, SegmentOpen, SegmentOpened, SegmentXmlFailure,
-    SegmentXmlRecord, SegmentXmlState, SessionCaptureOptions, SessionStats, SessionSummary,
-    TEMP_XML_DIR_NAME, temp_xml_path_for, xml_path_for_video,
+    DEFAULT_MAX_OPEN_SEGMENTS, DEFAULT_MAX_PENDING_RECORDS, DEFAULT_REPLAY_WINDOW_MS,
+    DEFAULT_SYNC_INTERVAL_MS, DanmakuSegmentCoordinator, EventDisposition, EventReport,
+    SegmentMediaProbe, SegmentOpen, SegmentOpened, SegmentXmlFailure, SegmentXmlRecord,
+    SegmentXmlState, SessionCaptureOptions, SessionStats, SessionSummary, TEMP_XML_DIR_NAME,
+    temp_xml_path_for, xml_path_for_video,
 };
 pub use stats::{
     DEFAULT_MAX_UNIQUE_UIDS_PER_KIND, KindCounts, UniqueUidCounts, UniqueUidTracker,

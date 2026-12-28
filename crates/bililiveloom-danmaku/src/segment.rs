@@ -7,25 +7,37 @@
 
 //! Deterministic, session-scoped segment XML coordinator/writer.
 //!
-//! [`DanmakuSegmentCoordinator`] is the crate-side actor/state machine that a
-//! future supervisor and transport can drive. It owns:
+//! [`DanmakuSegmentCoordinator`] is the crate-side state machine that a
+//! supervisor and transport can drive, normally through
+//! [`crate::DanmakuSegmentActor`]. It owns:
 //!
 //! * one bounded FIFO of accepted events while no segment target exists;
 //! * at most one current target segment (the newest opened, still-open
 //!   segment); older open segments are draining and can still be accepted or
-//!   rejected independently;
+//!   rejected independently. At most `max_open_segments` writers may be open,
+//!   and new opens are refused while `max_pending_records` terminal records
+//!   are undrained;
 //! * one streaming temp XML writer per media-bearing open segment
 //!   (`<final-dir>/.loom-danmaku/<binding_id>.xml.tmp`);
-//! * actor-side dedup (business-id duplicate suppression within an epoch and a
-//!   bounded fingerprint replay guard across reconnect epochs);
+//! * dedup (business-id duplicate suppression within an epoch and a bounded
+//!   fingerprint replay guard across reconnect epochs; fingerprint replay is
+//!   skipped when the event has no server timestamp);
 //! * per-session/per-kind/UID/raw/drop counters;
-//! * a deterministic queue of terminal [`SegmentXmlRecord`]s (`Sealed` or
-//!   `Failed`) that the backend drains with [`DanmakuSegmentCoordinator::drain_records`].
+//! * a deterministic, exactly-once queue of terminal [`SegmentXmlRecord`]s
+//!   (`Sealed` or `Failed`) that the backend drains with
+//!   [`DanmakuSegmentCoordinator::drain_records`]. `accept_segment`,
+//!   `reject_segment*` and `session_end` return only their `Result`/summary and
+//!   never a terminal record; `record_for` is an inspection accessor.
 //!
 //! It performs **no network I/O**, reads **no clock** and does not persist
 //! anything. Every method takes `&self` and serializes through an internal
-//! mutex, so a transport callback and a supervisor thread can share one
-//! coordinator. All timing is supplied by the caller:
+//! mutex. That mutex is **not an ordered ingress**: concurrent calls are
+//! ordered by lock acquisition, not engine order, and the caller holds the lock
+//! across the temp-file I/O of that call. For transport/supervisor wiring use
+//! [`crate::DanmakuSegmentActor`] (one queue, one thread, snapshots served as
+//! commands) or drive the coordinator from a single dispatcher. The actor still
+//! relies on the backend dispatcher to order transport events against
+//! supervisor Open/Close commands. All timing is supplied by the caller:
 //!
 //! * `DanmakuEvent::recv_tick_ms` is the host monotonic receive tick stamped by
 //!   the transport;
@@ -33,8 +45,9 @@
 //!   `SegmentOpen::opened_unix_ms` becomes the root `recording_start_time_ms`;
 //! * `tick(now_tick_ms)` (and every `on_event` / accept / reject) drives the
 //!   1 s/64-row flush timer and the ~10 s `sync_data` timer;
-//! * `accept_segment*`, `reject_segment*` and `session_end` receive the closing
-//!   tick.
+//! * [`DanmakuSegmentCoordinator::accept_segment`] (with the mandatory
+//!   [`SegmentMediaProbe`]), `reject_segment*` and `session_end` receive the
+//!   closing tick.
 //!
 //! # Assignment rule
 //!
@@ -44,17 +57,26 @@
 //! `p0 = max(0, recv_tick - opened_tick)`. Events processed while no target
 //! exists are appended to the bounded buffer and are drained FIFO into the next
 //! opened segment, including into a segment that is known to be empty (their
-//! rows are then counted/discarded; they are never re-homed).
+//! rows are then counted/discarded; they are never re-homed). With concurrent
+//! callers "call order" means lock-acquisition order; use the actor/one
+//! dispatcher when engine order matters.
 //!
 //! # No-orphan / no-clobber rules
 //!
-//! * A final `.xml` file is created only by `accept_segment*` after the closing
-//!   root was written, flushed and `sync_all`ed, by hard-linking the complete
-//!   temp file to the final name (fails if the final name exists) and then
-//!   removing the temp name.
+//! * A final `.xml` file is created only by
+//!   [`DanmakuSegmentCoordinator::accept_segment`] when the open segment has
+//!   media **and** the caller supplies [`SegmentMediaProbe::MediaPresent`]. The
+//!   closing root is written, flushed and `sync_all`ed, then the complete temp
+//!   file is no-clobber hard-linked to the final name and the temp name is
+//!   removed. There is no implicit-media accept.
 //! * [`recover_temp_xml`](crate::recover_temp_xml) handles crash leftovers; it
-//!   is the only other path that can promote a temp file, and it never
-//!   overwrites an existing final.
+//!   is the only other path that can promote a temp file. Only its explicit
+//!   `InterruptedAcceptedVideo` policy may publish a normal final, and it never
+//!   overwrites an existing final. The diagnostic policy writes a `.failed[.N]`
+//!   sibling instead.
+//! * Every terminal segment enqueues exactly one record; async writer failures
+//!   detected by `on_event`/`tick` are terminal immediately and delivered once
+//!   through `drain_records`.
 //! * Rejected/empty videos and session end remove their temp and never create a
 //!   final XML. Writer/seal/collision failures retain the temp for diagnosis
 //!   (record `temp_retained == true`) exactly as phase-0 §4.3 requires.
@@ -64,10 +86,11 @@
 //!
 //! One immutable [`SessionCaptureOptions`] is passed to the coordinator. It
 //! holds the content switches ([`DanmakuCaptureOptions`]) plus buffer, dedup,
-//! timing and raw limits; [`XmlFlags`], [`RawRetention`] and per-row filtering
-//! are all derived from that one value for the whole session. Changing it after
-//! construction is impossible (it is cloned into the coordinator; only a clone
-//! is returned by [`DanmakuSegmentCoordinator::options`]).
+//! timing, raw, open-writer and pending-record limits; [`XmlFlags`],
+//! [`RawRetention`] and per-row filtering are all derived from that one value
+//! for the whole session. Changing it after construction is impossible (it is
+//! cloned into the coordinator; only a clone is returned by
+//! [`DanmakuSegmentCoordinator::options`]).
 //!
 //! # Scope
 //!
@@ -77,6 +100,7 @@
 
 use crate::config::DanmakuCaptureOptions;
 use crate::event::{DEFAULT_RAW_MAX_BYTES, DanmakuEvent, RawRetention};
+use crate::paths::comparison_key;
 use crate::row::{XmlFlags, XmlHeader, XmlRow};
 use crate::stats::{KindCounts, UniqueUidTracker};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -103,6 +127,12 @@ pub const DEFAULT_FLUSH_INTERVAL_MS: u64 = 1_000;
 pub const DEFAULT_FLUSH_ROW_LIMIT: u64 = 64;
 /// Default `sync_data` interval while writing (R13).
 pub const DEFAULT_SYNC_INTERVAL_MS: u64 = 10_000;
+/// Default cap on simultaneously open/draining segment writers.
+pub const DEFAULT_MAX_OPEN_SEGMENTS: usize = 64;
+/// Default cap on undrained terminal records before new opens are refused.
+/// Already-open segments may still terminate (adding at most
+/// `max_open_segments` records), so the hard bound is the sum of both limits.
+pub const DEFAULT_MAX_PENDING_RECORDS: usize = 1_024;
 
 const MAX_BINDING_ID_BYTES: usize = 128;
 const WRITE_BUFFER_CAPACITY: usize = 16 * 1024;
@@ -193,6 +223,8 @@ pub enum CoordinatorError {
     DuplicateSegmentSeq(u64),
     /// A binding id was opened twice in this session.
     DuplicateBindingId(String),
+    /// A session-wide ordinal was opened twice in this session.
+    DuplicateOrdinal(u32),
     /// Two segments in this session target the same final XML path.
     DuplicateFinalXmlPath(PathBuf),
     /// A final video path has no file name or already ends in `.xml`.
@@ -206,9 +238,27 @@ pub enum CoordinatorError {
     /// `accept`/`reject` was called for a seq that was never opened.
     UnknownSegment(u64),
     /// `accept`/`reject` was called for a seq that is already terminal (sealed
-    /// or failed). Terminal outcomes live in [`SegmentXmlRecord`]s and
-    /// [`DanmakuSegmentCoordinator::drain_records`].
+    /// or failed). Terminal outcomes are delivered exactly once by
+    /// [`DanmakuSegmentCoordinator::drain_records`]; `record_for` is an
+    /// inspection accessor only.
     SegmentAlreadyClosed(u64),
+    /// The open-segment/writer cap was reached. Close or reject an existing
+    /// segment before opening another.
+    TooManyOpenSegments {
+        /// Maximum simultaneous open/draining segments.
+        limit: usize,
+    },
+    /// Too many terminal records are waiting to be drained. The caller must
+    /// call `drain_records` before opening more segments so terminal delivery
+    /// can stay exactly-once and bounded.
+    PendingRecordsNotDrained {
+        /// Currently undrained terminal records.
+        pending: usize,
+        /// Configured cap.
+        limit: usize,
+    },
+    /// The ordered actor thread that owns the coordinator has stopped.
+    ActorStopped,
     /// The coordinator already reached [`DanmakuSegmentCoordinator::session_end`].
     SessionEnded,
     /// File-system I/O failed. `context` names the operation.
@@ -233,6 +283,9 @@ impl fmt::Display for CoordinatorError {
             }
             Self::DuplicateBindingId(id) => {
                 write!(f, "danmaku binding id {id:?} was opened more than once")
+            }
+            Self::DuplicateOrdinal(ordinal) => {
+                write!(f, "segment ordinal {ordinal} was opened more than once in this session")
             }
             Self::DuplicateFinalXmlPath(path) => write!(
                 f,
@@ -260,6 +313,14 @@ impl fmt::Display for CoordinatorError {
                 write!(f, "segment seq {seq} is already sealed or failed; drain its record instead")
             }
             Self::SessionEnded => f.write_str("the danmaku coordinator session has ended"),
+            Self::TooManyOpenSegments { limit } => {
+                write!(f, "too many open danmaku segments (limit {limit})")
+            }
+            Self::PendingRecordsNotDrained { pending, limit } => write!(
+                f,
+                "{pending} undrained terminal danmaku records exceed the open-gate limit {limit}; drain records first"
+            ),
+            Self::ActorStopped => f.write_str("the danmaku segment actor has stopped"),
             Self::Io { context, source } => write!(f, "{context}: {source}"),
         }
     }
@@ -313,6 +374,10 @@ pub struct SessionCaptureOptions {
     pub flush_row_limit: u64,
     /// Timer `sync_data` interval in host ticks (R13: ~10 s).
     pub sync_interval_ms: u64,
+    /// Cap on simultaneously open/draining segments (and temp writers).
+    pub max_open_segments: usize,
+    /// Cap on undrained terminal records before new segment opens are refused.
+    pub max_pending_records: usize,
 }
 
 impl SessionCaptureOptions {
@@ -336,6 +401,8 @@ impl SessionCaptureOptions {
             flush_interval_ms: DEFAULT_FLUSH_INTERVAL_MS,
             flush_row_limit: DEFAULT_FLUSH_ROW_LIMIT,
             sync_interval_ms: DEFAULT_SYNC_INTERVAL_MS,
+            max_open_segments: DEFAULT_MAX_OPEN_SEGMENTS,
+            max_pending_records: DEFAULT_MAX_PENDING_RECORDS,
         }
     }
 
@@ -393,6 +460,17 @@ impl SessionCaptureOptions {
         self
     }
 
+    /// Replace the open-segment and undrained-record caps.
+    pub fn with_record_limits(
+        mut self,
+        max_open_segments: usize,
+        max_pending_records: usize,
+    ) -> Self {
+        self.max_open_segments = max_open_segments;
+        self.max_pending_records = max_pending_records;
+        self
+    }
+
     fn validate(&self) -> Result<(), CoordinatorError> {
         if self.session_id.trim().is_empty() {
             return Err(CoordinatorError::InvalidOptions(
@@ -427,8 +505,28 @@ pub struct SegmentOpen {
     pub opened_unix_ms: i64,
     /// R4: `false` marks an empty/metadata-only or otherwise suppressed part.
     /// Such a segment is still the event target while open, but never gets a
-    /// final XML and its rows are counted/discarded.
+    /// final XML and its rows are counted/discarded. A known-empty open can
+    /// never be resurrected at accept; when the answer is not known at open use
+    /// `true` and supply the mandatory explicit probe at accept.
     pub has_media: bool,
+}
+
+/// Mandatory media-probe result supplied when accepting a segment.
+///
+/// There is deliberately no default accept that assumes media is present.
+/// Sealing requires both `SegmentOpen::has_media == true` and
+/// [`SegmentMediaProbe::MediaPresent`]; otherwise the segment ends as
+/// `Failed(EmptyMedia)` and no final XML is published.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SegmentMediaProbe {
+    /// The supervisor/media probe confirmed the part is an accepted,
+    /// non-empty video segment. The coordinator still requires that the
+    /// segment was not suppressed at open.
+    MediaPresent,
+    /// The probe found empty, metadata-only, missing or otherwise unusable
+    /// media. The temp is removed, rows are counted as dropped and no final
+    /// XML is published.
+    NoMedia,
 }
 
 impl SegmentOpen {
@@ -704,15 +802,22 @@ pub struct SessionStats {
     pub written_total: u64,
     /// Final XML bytes for sealed XMLs only.
     pub bytes_written: u64,
-    /// Accepted enabled events where `content.raw` was on and raw JSON was
-    /// available (the row would carry `raw="..."`).
+    /// Accepted enabled events where `content.raw` was on and the retained raw
+    /// JSON was usable within `raw_max_bytes` (the row carries `raw="..."`).
     pub raw_events_with_raw: u64,
     /// Accepted enabled events that had retained raw JSON but `content.raw`
-    /// was off (the row `raw` was dropped).
+    /// was off. The raw JSON is discarded at ingestion, so it is neither
+    /// buffered nor included in buffer weight.
     pub raw_events_stripped: u64,
     /// Accepted enabled events where `content.raw` was on but the event had no
-    /// retained raw JSON (parser did not retain it or omitted it as oversized).
+    /// retained raw JSON at all (the parser did not retain it).
     pub raw_events_unavailable: u64,
+    /// Accepted enabled events where `content.raw` was on but the transport/
+    /// parser supplied raw JSON larger than `raw_max_bytes`; the coordinator
+    /// dropped it (never truncated it into invalid JSON) and counted it here.
+    /// `raw_events_with_raw + raw_events_unavailable + raw_events_oversized`
+    /// equals the accepted-event count when the raw option is on.
+    pub raw_events_oversized: u64,
     /// Successful writer `flush` calls, including the header flush at open, the
     /// timer/row-limit flushes and the seal flush.
     pub flush_calls: u64,
@@ -727,9 +832,11 @@ pub struct SessionStats {
 }
 
 impl SessionStats {
-    /// At least one non-empty accepted segment was sealed. This is the "at
-    /// least one non-empty accepted segment is needed for success" condition;
-    /// an empty/metadata-only segment can never seal.
+    /// At least one non-empty accepted segment was sealed with the mandatory
+    /// media probe. This is a necessary-condition helper only: it is **not**
+    /// the attempt/session success verdict. The supervisor owns attempt-level
+    /// success and finalization (including waiting for all accepted video
+    /// segments' XML seals); empty/failed segments never increment this.
     pub fn succeeded(&self) -> bool {
         self.sealed_segments > 0
     }
@@ -740,7 +847,8 @@ impl SessionStats {
 pub struct SessionSummary {
     /// Final session counters.
     pub stats: SessionStats,
-    /// `stats.succeeded()`: at least one non-empty accepted segment sealed.
+    /// `stats.succeeded()`: at least one non-empty accepted segment sealed with
+    /// an explicit `MediaPresent` probe. Not an attempt-level success verdict.
     pub succeeded: bool,
 }
 
@@ -1171,13 +1279,20 @@ impl DedupState {
                 return Some(DuplicateKind::ReplayBusinessId);
             }
         }
-        if let Some(old_server_ts) =
-            self.replay_fingerprints
+        // Fingerprint replay suppression needs a server timestamp to compare.
+        // Events without one (e.g. chat whose send time was missing/invalid, or
+        // room changes) must not be suppressed across a reconnect; stable
+        // business ids above are still idempotent. This keeps legitimate
+        // identical events after reconnect.
+        if let Some(new_server_ts) = event.server_ts_ms {
+            if let Some(old_server_ts) = self
+                .replay_fingerprints
                 .server_ts_if_valid(&fingerprint, now, window)
-        {
-            if !server_timestamp_advances(event.server_ts_ms, old_server_ts) {
-                let _ = self.replay_fingerprints.take_one(&fingerprint, now, window);
-                return Some(DuplicateKind::ReplayFingerprint);
+            {
+                if !server_timestamp_advances(Some(new_server_ts), old_server_ts) {
+                    let _ = self.replay_fingerprints.take_one(&fingerprint, now, window);
+                    return Some(DuplicateKind::ReplayFingerprint);
+                }
             }
         }
         None
@@ -1243,7 +1358,8 @@ struct CoordinatorState {
     terminal: BTreeMap<u64, SegmentXmlRecord>,
     pending_records: VecDeque<SegmentXmlRecord>,
     seen_binding_ids: HashSet<String>,
-    seen_final_xml_paths: HashSet<PathBuf>,
+    seen_ordinals: HashSet<u32>,
+    seen_final_xml_path_keys: HashSet<String>,
     dedup: DedupState,
     uids: UniqueUidTracker,
     buffer: VecDeque<BufferedEvent>,
@@ -1268,7 +1384,8 @@ impl CoordinatorState {
             terminal: BTreeMap::new(),
             pending_records: VecDeque::new(),
             seen_binding_ids: HashSet::new(),
-            seen_final_xml_paths: HashSet::new(),
+            seen_ordinals: HashSet::new(),
+            seen_final_xml_path_keys: HashSet::new(),
             dedup,
             uids,
             buffer: VecDeque::new(),
@@ -1310,18 +1427,28 @@ impl CoordinatorState {
             .saturating_add(counts.sync_data_calls);
     }
 
-    fn note_raw(&mut self, event: &DanmakuEvent) {
-        let has_raw = event.raw.is_some();
-        if self.options.content.raw {
-            if has_raw {
-                self.stats.raw_events_with_raw = self.stats.raw_events_with_raw.saturating_add(1);
-            } else {
+    /// Enforce raw retention for an accepted event at ingestion, before it is
+    /// buffered or written. Unused or oversized raw JSON is discarded (never
+    /// truncated into invalid JSON), so it cannot bloat the buffer or XML.
+    fn prepare_raw(&mut self, event: &mut DanmakuEvent) {
+        let Some(raw_len) = event.raw.as_ref().map(String::len) else {
+            if self.options.content.raw {
                 self.stats.raw_events_unavailable =
                     self.stats.raw_events_unavailable.saturating_add(1);
             }
-        } else if has_raw {
+            return;
+        };
+        if !self.options.content.raw {
             self.stats.raw_events_stripped = self.stats.raw_events_stripped.saturating_add(1);
+            event.raw = None;
+            return;
         }
+        if raw_len > self.options.raw_max_bytes {
+            self.stats.raw_events_oversized = self.stats.raw_events_oversized.saturating_add(1);
+            event.raw = None;
+            return;
+        }
+        self.stats.raw_events_with_raw = self.stats.raw_events_with_raw.saturating_add(1);
     }
 
     fn service_open_segments(&mut self, now_tick_ms: u64) {
@@ -1354,7 +1481,7 @@ impl CoordinatorState {
         failure: SegmentXmlFailure,
         closed_tick_ms: u64,
         remove_temp: bool,
-    ) -> SegmentXmlRecord {
+    ) {
         let segment = self
             .open_segments
             .remove(&seq)
@@ -1362,7 +1489,7 @@ impl CoordinatorState {
         if self.target_seq == Some(seq) {
             self.target_seq = None;
         }
-        self.finish_failed(segment, failure, closed_tick_ms, remove_temp)
+        self.finish_failed(segment, failure, closed_tick_ms, remove_temp);
     }
 
     fn finish_failed(
@@ -1371,7 +1498,7 @@ impl CoordinatorState {
         failure: SegmentXmlFailure,
         closed_tick_ms: u64,
         remove_temp: bool,
-    ) -> SegmentXmlRecord {
+    ) {
         let mut cleanup_error: Option<String> = None;
         if remove_temp {
             if let Some(writer) = segment.writer.take() {
@@ -1451,8 +1578,7 @@ impl CoordinatorState {
             closed_tick_ms,
         };
         self.terminal.insert(record.seq, record.clone());
-        self.pending_records.push_back(record.clone());
-        record
+        self.pending_records.push_back(record);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1463,7 +1589,7 @@ impl CoordinatorState {
         cleanup_error: Option<String>,
         temp_retained: bool,
         closed_tick_ms: u64,
-    ) -> SegmentXmlRecord {
+    ) {
         let rows = segment.rows;
         if cleanup_error.is_some() {
             self.stats.temp_cleanup_failures = self.stats.temp_cleanup_failures.saturating_add(1);
@@ -1494,8 +1620,7 @@ impl CoordinatorState {
             closed_tick_ms,
         };
         self.terminal.insert(record.seq, record.clone());
-        self.pending_records.push_back(record.clone());
-        record
+        self.pending_records.push_back(record);
     }
 
     fn buffer_event(&mut self, event: DanmakuEvent, event_seq: u64) -> EventDisposition {
@@ -1584,7 +1709,7 @@ impl CoordinatorState {
 
     /// Classify, dedup and route one event. Epoch rotation and timer service
     /// have already run for this call.
-    fn classify_and_route(&mut self, event: DanmakuEvent) -> EventDisposition {
+    fn classify_and_route(&mut self, mut event: DanmakuEvent) -> EventDisposition {
         if !event.is_xml_recordable() {
             self.stats.ignored_non_recordable =
                 self.stats.ignored_non_recordable.saturating_add(1);
@@ -1626,7 +1751,7 @@ impl CoordinatorState {
         self.stats.accepted = self.stats.accepted.saturating_add(1);
         self.stats.by_kind.record(&event);
         self.uids.observe(&event);
-        self.note_raw(&event);
+        self.prepare_raw(&mut event);
 
         if let Some(seg_seq) = self.target_seq {
             if self.open_segments.contains_key(&seg_seq) {
@@ -1668,7 +1793,7 @@ impl CoordinatorState {
         seq: u64,
         closed_tick_ms: u64,
         reason: String,
-    ) -> Result<SegmentXmlRecord, CoordinatorError> {
+    ) -> Result<(), CoordinatorError> {
         if self.ended {
             return Err(CoordinatorError::SessionEnded);
         }
@@ -1683,12 +1808,13 @@ impl CoordinatorState {
         if self.target_seq == Some(seq) {
             self.target_seq = None;
         }
-        Ok(self.fail_segment_locked(
+        self.fail_segment_locked(
             seq,
             SegmentXmlFailure::Rejected { reason },
             closed_tick_ms,
             true,
-        ))
+        );
+        Ok(())
     }
 
     fn end_session(&mut self, end_tick_ms: u64) -> SessionSummary {
@@ -1931,9 +2057,11 @@ impl DanmakuSegmentCoordinator {
     /// The XML target is `final_video_path.with_extension("xml")`; the temp is
     /// `<final-dir>/.loom-danmaku/<binding_id>.xml.tmp`. The final XML must not
     /// already exist, the temp must not already exist, and the binding id/seq/
-    /// final XML path must be new in this session. A previous current target (if
-    /// any) becomes draining; the new segment becomes the target. Buffered
-    /// events are drained FIFO into the new segment immediately.
+    /// final XML path and ordinal must be new in this session. A previous
+    /// current target (if any) becomes draining; the new segment becomes the
+    /// target. Buffered events are drained FIFO into the new segment
+    /// immediately. Opening is refused once `max_open_segments` writers or
+    /// `max_pending_records` undrained terminal records would be exceeded.
     ///
     /// A temp creation/header failure returns `Err` and leaves no open
     /// segment. Failures while draining already-buffered rows are reported as
@@ -1943,6 +2071,17 @@ impl DanmakuSegmentCoordinator {
         if state.ended {
             return Err(CoordinatorError::SessionEnded);
         }
+        if state.open_segments.len() >= state.options.max_open_segments {
+            return Err(CoordinatorError::TooManyOpenSegments {
+                limit: state.options.max_open_segments,
+            });
+        }
+        if state.pending_records.len() >= state.options.max_pending_records {
+            return Err(CoordinatorError::PendingRecordsNotDrained {
+                pending: state.pending_records.len(),
+                limit: state.options.max_pending_records,
+            });
+        }
         verify_binding_id(&open.binding_id)?;
         if state.open_segments.contains_key(&open.seq) || state.terminal.contains_key(&open.seq) {
             return Err(CoordinatorError::DuplicateSegmentSeq(open.seq));
@@ -1950,8 +2089,12 @@ impl DanmakuSegmentCoordinator {
         if state.seen_binding_ids.contains(&open.binding_id) {
             return Err(CoordinatorError::DuplicateBindingId(open.binding_id));
         }
+        if state.seen_ordinals.contains(&open.ordinal) {
+            return Err(CoordinatorError::DuplicateOrdinal(open.ordinal));
+        }
         let xml_path = final_xml_path_for(&open.final_video_path)?;
-        if state.seen_final_xml_paths.contains(&xml_path) {
+        let xml_key = comparison_key(&xml_path);
+        if state.seen_final_xml_path_keys.contains(&xml_key) {
             return Err(CoordinatorError::DuplicateFinalXmlPath(xml_path));
         }
         let parent = open.final_video_path.parent().unwrap_or_else(|| Path::new(""));
@@ -2006,9 +2149,8 @@ impl DanmakuSegmentCoordinator {
             state.stats.flush_calls = state.stats.flush_calls.saturating_add(1);
         }
         state.seen_binding_ids.insert(open.binding_id.clone());
-        state
-            .seen_final_xml_paths
-            .insert(xml_path.clone());
+        state.seen_ordinals.insert(open.ordinal);
+        state.seen_final_xml_path_keys.insert(xml_key);
         let segment = OpenSegment {
             binding_id: open.binding_id.clone(),
             seq: open.seq,
@@ -2049,31 +2191,48 @@ impl DanmakuSegmentCoordinator {
         })
     }
 
-    /// Accept a segment as a non-empty video: close the root, flush, `sync_all`
-    /// and atomically promote the temp XML to the final path. If the segment was
-    /// opened with `has_media = false`, this returns an `EmptyMedia` failed
-    /// record and creates no final XML.
+    /// Accept a segment. The media probe is **mandatory**: sealing requires
+    /// both `SegmentOpen::has_media == true` and
+    /// [`SegmentMediaProbe::MediaPresent`]. There is no default that assumes
+    /// media is present. A segment suppressed at open can never be resurrected.
     ///
-    /// A terminal seal/collision failure is returned as `Ok(Failed record)` and
-    /// emitted to `drain_records`; misuse/already-terminal calls are `Err`.
+    /// On `MediaPresent` + open media the root is closed, flushed, `sync_all`ed
+    /// and promoted to the final XML by a no-clobber hard link. On missing media
+    /// (`NoMedia`, or open `has_media == false`) or any terminal XML failure
+    /// (collision/seal/writer) the segment ends `Failed`, no final XML is
+    /// published and the rows are counted in the matching drop bucket.
+    ///
+    /// **Terminal delivery:** this method returns only `Ok(())`/`Err(...)`.
+    /// Every terminal `Sealed`/`Failed` record is delivered exactly once by
+    /// [`Self::drain_records`] (through [`crate::DanmakuSegmentActor::drain_records`]
+    /// when using the actor), never by this return value.
+    /// [`Self::record_for`] is an inspection-only snapshot. `Err` means misuse/
+    /// session end or a terminal call for an already-ended segment; a terminal
+    /// XML failure is still `Ok(())` with a queued `Failed` record.
+    ///
+    /// The old implicit-media forms do not compile:
+    ///
+    /// ```compile_fail
+    /// # use bililiveloom_danmaku::DanmakuSegmentCoordinator;
+    /// # fn demo(coordinator: &DanmakuSegmentCoordinator) {
+    /// // The old default-media call is deliberately gone.
+    /// let _ = coordinator.accept_segment(1, 1_000);
+    /// # }
+    /// ```
+    ///
+    /// ```compile_fail
+    /// # use bililiveloom_danmaku::DanmakuSegmentCoordinator;
+    /// # fn demo(coordinator: &DanmakuSegmentCoordinator) {
+    /// // A bare bool is not an explicit probe result.
+    /// let _ = coordinator.accept_segment(1, 1_000, true);
+    /// # }
+    /// ```
     pub fn accept_segment(
         &self,
         seq: u64,
         closed_tick_ms: u64,
-    ) -> Result<SegmentXmlRecord, CoordinatorError> {
-        self.accept_segment_with_media(seq, closed_tick_ms, true)
-    }
-
-    /// Accept with a late R4 media probe. The effective media flag is
-    /// `open.has_media && has_media`: a segment suppressed at open cannot be
-    /// resurrected, while one opened optimistically can be suppressed when the
-    /// close probe shows an empty/metadata-only part.
-    pub fn accept_segment_with_media(
-        &self,
-        seq: u64,
-        closed_tick_ms: u64,
-        has_media: bool,
-    ) -> Result<SegmentXmlRecord, CoordinatorError> {
+        media: SegmentMediaProbe,
+    ) -> Result<(), CoordinatorError> {
         let mut state = self.lock();
         if state.ended {
             return Err(CoordinatorError::SessionEnded);
@@ -2087,17 +2246,19 @@ impl DanmakuSegmentCoordinator {
             });
         };
         // R4: a segment suppressed at open can never be resurrected at accept.
-        let effective_media = segment.has_media && has_media;
+        let effective_media =
+            segment.has_media && media == SegmentMediaProbe::MediaPresent;
         if state.target_seq == Some(seq) {
             state.target_seq = None;
         }
         if !effective_media {
-            return Ok(state.fail_segment_locked(
+            state.fail_segment_locked(
                 seq,
                 SegmentXmlFailure::EmptyMedia,
                 closed_tick_ms,
                 true,
-            ));
+            );
+            return Ok(());
         }
 
         let mut segment = state
@@ -2106,14 +2267,15 @@ impl DanmakuSegmentCoordinator {
             .expect("checked above");
         let Some(writer) = segment.writer.take() else {
             // A media-bearing open segment always creates its temp writer.
-            return Ok(state.finish_failed(
+            state.finish_failed(
                 segment,
                 SegmentXmlFailure::Writer {
                     message: "segment has has_media=true but no temp XML writer".to_owned(),
                 },
                 closed_tick_ms,
                 false,
-            ));
+            );
+            return Ok(());
         };
         match writer.seal_document() {
             Ok(bytes) => {
@@ -2123,75 +2285,86 @@ impl DanmakuSegmentCoordinator {
                     PromoteOutcome::Linked {
                         cleanup_error,
                         temp_retained,
-                    } => Ok(state.finish_sealed(
+                    } => state.finish_sealed(
                         segment,
                         bytes,
                         cleanup_error,
                         temp_retained,
                         closed_tick_ms,
-                    )),
-                    PromoteOutcome::AlreadyExists => Ok(state.finish_failed(
+                    ),
+                    PromoteOutcome::AlreadyExists => state.finish_failed(
                         segment,
                         SegmentXmlFailure::FinalXmlExists,
                         closed_tick_ms,
                         false,
-                    )),
-                    PromoteOutcome::Io(error) => Ok(state.finish_failed(
+                    ),
+                    PromoteOutcome::Io(error) => state.finish_failed(
                         segment,
                         SegmentXmlFailure::Seal {
                             message: format!("promote temp XML to final path: {error}"),
                         },
                         closed_tick_ms,
                         false,
-                    )),
+                    ),
                 }
+                Ok(())
             }
-            Err(error) => Ok(state.finish_failed(
-                segment,
-                SegmentXmlFailure::Seal {
-                    message: format!("seal XML document: {error}"),
-                },
-                closed_tick_ms,
-                false,
-            )),
+            Err(error) => {
+                state.finish_failed(
+                    segment,
+                    SegmentXmlFailure::Seal {
+                        message: format!("seal XML document: {error}"),
+                    },
+                    closed_tick_ms,
+                    false,
+                );
+                Ok(())
+            }
         }
     }
 
     /// Reject a segment (video failure/missing/empty decided by the caller):
     /// remove the temp, discard/count its rows, never publish a final XML and
     /// never re-home its rows. `closed_tick_ms` is the last tick observed by the
-    /// coordinator (from events/opens/ticks/accepts).
+    /// coordinator (from events/opens/ticks/accepts). The terminal
+    /// `Failed(Rejected)` record is delivered exactly once by [`Self::drain_records`];
+    /// this method returns only `Ok(())`/`Err`.
     pub fn reject_segment(
         &self,
         seq: u64,
         reason: impl Into<String>,
-    ) -> Result<SegmentXmlRecord, CoordinatorError> {
+    ) -> Result<(), CoordinatorError> {
         let mut state = self.lock();
         let closed_tick_ms = state.last_tick_ms;
         state.reject(seq, closed_tick_ms, reason.into())
     }
 
-    /// Reject a segment with an explicit closing tick.
+    /// Reject a segment with an explicit closing tick. The terminal record is
+    /// delivered only by [`Self::drain_records`].
     pub fn reject_segment_at(
         &self,
         seq: u64,
         closed_tick_ms: u64,
         reason: impl Into<String>,
-    ) -> Result<SegmentXmlRecord, CoordinatorError> {
+    ) -> Result<(), CoordinatorError> {
         self.lock().reject(seq, closed_tick_ms, reason.into())
     }
 
     /// End the session: every still-open/draining segment is failed with
     /// [`SegmentXmlFailure::SessionEnded`] (temp removed, rows counted), the
     /// post-roll buffer is dropped/counted and the final counts are returned.
-    /// Idempotent: a second call returns the current summary and emits nothing.
+    /// The `Failed(SessionEnded)` records for those segments are queued for
+    /// [`Self::drain_records`]. Idempotent: a second call returns the current
+    /// summary and queues nothing.
     pub fn session_end(&self, end_tick_ms: u64) -> SessionSummary {
         self.lock().end_session(end_tick_ms)
     }
 
     /// Take all terminal `Sealed`/`Failed` records emitted since the last drain,
-    /// in emission order. Records are also available before draining through the
-    /// return values of accept/reject and `record_for`.
+    /// in emission order. This is the **only** terminal-record delivery path:
+    /// accept/reject return only their `Result`, and `record_for` is an
+    /// inspection-only snapshot that consumes nothing. Each record is handed to
+    /// exactly one drain (a second drain is empty).
     pub fn drain_records(&self) -> Vec<SegmentXmlRecord> {
         self.lock().pending_records.drain(..).collect()
     }
@@ -2201,8 +2374,10 @@ impl DanmakuSegmentCoordinator {
         self.lock().pending_records.len()
     }
 
-    /// Terminal record for a seq, if it already sealed/failed. Helpful when a
-    /// writer failure was observed through `drain_records` and the later
+    /// Terminal record for a seq, if it already sealed/failed. Inspection-only:
+    /// it is a snapshot, does **not** consume the exactly-once delivery queue
+    /// and must not be used to emit the future `DanmakuFileClosed` event. It is
+    /// useful before draining and after a writer failure when a later
     /// accept/reject call returns `SegmentAlreadyClosed`.
     pub fn record_for(&self, seq: u64) -> Option<SegmentXmlRecord> {
         self.lock().terminal.get(&seq).cloned()
@@ -2367,6 +2542,11 @@ mod tests {
         assert!(report.segment_failed);
         let records = coordinator.drain_records();
         assert_eq!(records.len(), 1);
+        // Exactly-once delivery: the drained record is gone from the queue but
+        // remains available to the inspection accessor.
+        assert_eq!(coordinator.pending_record_count(), 0);
+        assert!(coordinator.drain_records().is_empty());
+        assert_eq!(coordinator.record_for(1), Some(records[0].clone()));
         let record = &records[0];
         assert_eq!(record.state, SegmentXmlState::Failed);
         match &record.failure {
@@ -2396,7 +2576,7 @@ mod tests {
             EventDisposition::Buffered { event_seq: 2 }
         );
         assert!(matches!(
-            coordinator.accept_segment(1, 1_300),
+            coordinator.accept_segment(1, 1_300, SegmentMediaProbe::MediaPresent),
             Err(CoordinatorError::SegmentAlreadyClosed(1))
         ));
         let summary = coordinator.session_end(1_400);
@@ -2407,6 +2587,8 @@ mod tests {
         // A terminal XML writer failure keeps its temp for diagnosis.
         assert!(ack.temp_path.exists());
         assert!(!ack.xml_path.exists());
+        // A later session_end must not re-emit the writer-failure record.
+        assert!(coordinator.drain_records().is_empty());
     }
 
     #[test]
@@ -2434,6 +2616,9 @@ mod tests {
         coordinator.tick(2_000);
         let records = coordinator.drain_records();
         assert_eq!(records.len(), 1);
+        assert_eq!(coordinator.pending_record_count(), 0);
+        assert!(coordinator.drain_records().is_empty());
+        assert_eq!(coordinator.record_for(1), Some(records[0].clone()));
         let record = &records[0];
         assert_eq!(record.state, SegmentXmlState::Failed);
         match &record.failure {
@@ -2453,7 +2638,7 @@ mod tests {
         assert_eq!(stats.pending_rows, 0);
         assert_balanced(&stats);
         assert!(matches!(
-            coordinator.accept_segment(1, 2_100),
+            coordinator.accept_segment(1, 2_100, SegmentMediaProbe::MediaPresent),
             Err(CoordinatorError::SegmentAlreadyClosed(1))
         ));
         // The failed target no longer receives rows.
@@ -2465,7 +2650,81 @@ mod tests {
         assert_eq!(summary.stats.dropped_unassigned_at_end_rows, 1);
         assert!(!summary.succeeded);
         assert_balanced(&summary.stats);
+        assert!(coordinator.drain_records().is_empty());
         let _ = ack;
+    }
+
+    #[test]
+    fn retained_writer_failure_temp_is_diagnostic_only_and_never_a_final() {
+        let dir = tempfile::tempdir().unwrap();
+        let coordinator = DanmakuSegmentCoordinator::new(unit_options()).unwrap();
+        let ack = open_unit(&coordinator, &dir, "writer-diag", 1, 1_000);
+        // Write and flush one row, then make the next ~10 s sync_data timer fail.
+        coordinator.on_event(chat_event(1_100));
+        coordinator.tick(2_000);
+        {
+            let mut state = coordinator.lock();
+            state
+                .open_segments
+                .get_mut(&1)
+                .unwrap()
+                .writer
+                .as_mut()
+                .unwrap()
+                .fail_sync_data = true;
+        }
+        coordinator.tick(12_000);
+        let records = coordinator.drain_records();
+        assert_eq!(records.len(), 1);
+        assert_eq!(coordinator.pending_record_count(), 0);
+        assert!(coordinator.drain_records().is_empty());
+        let record = coordinator
+            .record_for(1)
+            .expect("failed record stays inspectable");
+        assert_eq!(record.state, SegmentXmlState::Failed);
+        match &record.failure {
+            Some(SegmentXmlFailure::Writer { message }) => {
+                assert!(message.contains("sync_data XML"), "{message}");
+                assert!(message.contains("injected sync_data failure"), "{message}");
+            }
+            other => panic!("expected writer sync_data failure, got {other:?}"),
+        }
+        assert_eq!(record.rows, 1);
+        assert!(record.temp_retained);
+        assert!(record.temp_path.exists());
+        assert!(!record.xml_path.exists());
+        assert!(!ack.xml_path.exists());
+        let temp_before = fs::read(&record.temp_path).unwrap();
+        assert!(String::from_utf8_lossy(&temp_before).contains("message-1100"));
+        assert_balanced(&coordinator.stats());
+
+        // The core store knows this binding is Failed(Writer). Recovery is told
+        // so explicitly, so the temp may only be copied to a diagnostic
+        // `.failed` sibling: never a normal final XML, and the source temp is
+        // not rewritten or removed.
+        let request = crate::RecoveryRequest::failed_diagnostic(
+            &record.temp_path,
+            &record.xml_path,
+            crate::RecoveryBinding::new("unit-session", "writer-diag"),
+        );
+        let outcome = crate::recover_temp_xml(&request).unwrap();
+        match outcome {
+            crate::TempRecoveryOutcome::DiagnosticSalvaged {
+                diagnostic_path,
+                rows,
+                ..
+            } => {
+                assert_eq!(
+                    diagnostic_path,
+                    PathBuf::from(format!("{}.failed", record.xml_path.display()))
+                );
+                assert_eq!(rows, 1);
+                assert!(diagnostic_path.exists());
+            }
+            other => panic!("expected diagnostic salvage, got {other:?}"),
+        }
+        assert!(!record.xml_path.exists());
+        assert_eq!(fs::read(&record.temp_path).unwrap(), temp_before);
     }
 
     #[test]

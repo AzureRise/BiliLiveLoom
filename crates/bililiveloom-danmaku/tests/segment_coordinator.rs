@@ -6,10 +6,12 @@
 //! here uses only the crate-root API; no network and no sleeps are involved.
 
 use bililiveloom_danmaku::{
-    DanmakuCaptureOptions, DanmakuEvent, DanmakuSegmentCoordinator, EventDisposition,
-    RawRetention, ReceiveStamp, SegmentOpen, SegmentOpened, SegmentXmlFailure, SegmentXmlState,
-    SessionCaptureOptions, SessionStats, XmlRow, parse_notification, recover_temp_xml,
-    salvage_temp_xml_bytes, temp_xml_path_for, xml_path_for_video,
+    CoordinatorError, DanmakuCaptureOptions, DanmakuEvent, DanmakuSegmentActor,
+    DanmakuSegmentCoordinator, EventDisposition, MAX_RECOVERY_ROW_LINE_BYTES, RawRetention,
+    ReceiveStamp, RecoveryBinding, RecoveryError, RecoveryPolicy, RecoveryRequest,
+    SegmentMediaProbe, SegmentOpen, SegmentOpened, SegmentXmlFailure, SegmentXmlState,
+    SessionCaptureOptions, SessionStats, TempRecoveryOutcome, XmlRow, parse_notification,
+    recover_temp_xml, salvage_temp_xml_bytes, temp_xml_path_for, xml_path_for_video,
 };
 use quick_xml::Reader;
 use quick_xml::events::Event;
@@ -357,6 +359,90 @@ fn assert_balanced(stats: &SessionStats) {
     );
 }
 
+/// Exactly-once delivery helper: accept (returning only Result) and take the
+/// single terminal record queued by the actor-less coordinator.
+fn accept_record(
+    coordinator: &DanmakuSegmentCoordinator,
+    seq: u64,
+    closed_tick_ms: u64,
+    media: SegmentMediaProbe,
+) -> bililiveloom_danmaku::SegmentXmlRecord {
+    coordinator
+        .accept_segment(seq, closed_tick_ms, media)
+        .unwrap_or_else(|error| panic!("accept {seq}: {error}"));
+    take_one_record(coordinator)
+}
+
+fn take_one_record(
+    coordinator: &DanmakuSegmentCoordinator,
+) -> bililiveloom_danmaku::SegmentXmlRecord {
+    let mut records = coordinator.drain_records();
+    assert_eq!(
+        records.len(),
+        1,
+        "expected exactly one terminal record, got {records:?}"
+    );
+    assert_eq!(coordinator.pending_record_count(), 0);
+    records.pop().expect("checked exactly one")
+}
+
+fn reject_record(
+    coordinator: &DanmakuSegmentCoordinator,
+    seq: u64,
+    reason: &str,
+) -> bililiveloom_danmaku::SegmentXmlRecord {
+    coordinator
+        .reject_segment(seq, reason)
+        .unwrap_or_else(|error| panic!("reject {seq}: {error}"));
+    take_one_record(coordinator)
+}
+
+fn reject_record_at(
+    coordinator: &DanmakuSegmentCoordinator,
+    seq: u64,
+    closed_tick_ms: u64,
+    reason: &str,
+) -> bililiveloom_danmaku::SegmentXmlRecord {
+    coordinator
+        .reject_segment_at(seq, closed_tick_ms, reason)
+        .unwrap_or_else(|error| panic!("reject {seq}: {error}"));
+    take_one_record(coordinator)
+}
+
+fn interrupted_recovery(
+    temp_path: &Path,
+    final_path: &Path,
+    segment_id: &str,
+) -> RecoveryRequest {
+    RecoveryRequest::interrupted_accepted_video(
+        temp_path,
+        final_path,
+        RecoveryBinding::new(SESSION_ID, segment_id),
+    )
+}
+
+fn diagnostic_recovery(
+    temp_path: &Path,
+    final_path: &Path,
+    segment_id: &str,
+) -> RecoveryRequest {
+    RecoveryRequest::failed_diagnostic(
+        temp_path,
+        final_path,
+        RecoveryBinding::new(SESSION_ID, segment_id),
+    )
+}
+
+#[cfg(unix)]
+fn file_symlink(target: &Path, link: &Path) -> bool {
+    std::os::unix::fs::symlink(target, link).is_ok()
+}
+
+#[cfg(windows)]
+fn file_symlink(target: &Path, link: &Path) -> bool {
+    std::os::windows::fs::symlink_file(target, link).is_ok()
+}
+
 #[test]
 fn same_base_naming_temp_lifecycle_and_sealed_record() {
     let dir = tempfile::tempdir().unwrap();
@@ -437,7 +523,15 @@ fn same_base_naming_temp_lifecycle_and_sealed_record() {
     );
     assert!(!report.segment_failed);
 
-    let record = coordinator.accept_segment(1, 2_000).unwrap();
+    // Terminal outcomes are delivered exactly once via drain_records; accept
+    // itself returns only Ok(()).
+    coordinator
+        .accept_segment(1, 2_000, SegmentMediaProbe::MediaPresent)
+        .unwrap();
+    assert_eq!(coordinator.pending_record_count(), 1);
+    let drained = coordinator.drain_records();
+    assert_eq!(drained.len(), 1);
+    let record = drained.into_iter().next().unwrap();
     assert_eq!(record.state, SegmentXmlState::Sealed);
     assert!(record.is_sealed());
     assert_eq!(record.failure, None);
@@ -478,10 +572,10 @@ fn same_base_naming_temp_lifecycle_and_sealed_record() {
     // options enable server timestamps, so p[4]/ts_src use it.
     assert_eq!(rows[0].attr("ts_src"), "server");
 
-    // The record was emitted once and can be drained/observed deterministically.
-    assert_eq!(coordinator.pending_record_count(), 1);
+    // The record was delivered once; record_for is a non-consuming snapshot and
+    // a second drain yields nothing.
+    assert_eq!(coordinator.pending_record_count(), 0);
     assert_eq!(coordinator.record_for(1), Some(record.clone()));
-    assert_eq!(coordinator.drain_records(), vec![record]);
     assert!(coordinator.drain_records().is_empty());
     let summary = coordinator.session_end(3_000);
     assert!(summary.succeeded);
@@ -545,7 +639,7 @@ fn preopen_fifo_preserves_order_and_clamps_or_keeps_positive_offsets() {
             event_seq: 3
         }
     );
-    let record = coordinator.accept_segment(1, 2_000).unwrap();
+    let record = accept_record(&coordinator, 1, 2_000, SegmentMediaProbe::MediaPresent);
     assert!(record.is_sealed());
     let rows = parse_rows_from_file(&record.xml_path);
     let texts: Vec<&str> = rows.iter().map(|row| row.text.as_str()).collect();
@@ -586,7 +680,7 @@ fn overlapping_segments_route_by_call_order_and_seal_independently() {
         }
     );
     // Closing the non-target seals A without moving B's target.
-    let record_a = coordinator.accept_segment(10, 1_500).unwrap();
+    let record_a = accept_record(&coordinator, 10, 1_500, SegmentMediaProbe::MediaPresent);
     assert!(record_a.is_sealed());
     assert_eq!(record_a.rows, 1);
     assert_eq!(
@@ -598,7 +692,7 @@ fn overlapping_segments_route_by_call_order_and_seal_independently() {
             event_seq: 3
         }
     );
-    let record_b = coordinator.accept_segment(20, 1_700).unwrap();
+    let record_b = accept_record(&coordinator, 20, 1_700, SegmentMediaProbe::MediaPresent);
     assert!(record_b.is_sealed());
     assert_eq!(record_b.rows, 2);
     let rows_a = parse_rows_from_file(&record_a.xml_path);
@@ -637,7 +731,7 @@ fn events_after_close_buffer_for_the_next_segment_without_rehoming() {
     );
     let report = coordinator.on_event(chat("one", 1, 1_767_000_000_000, 1_100));
     assert!(matches!(report.disposition, EventDisposition::Assigned { .. }));
-    let record1 = coordinator.accept_segment(1, 1_200).unwrap();
+    let record1 = accept_record(&coordinator, 1, 1_200, SegmentMediaProbe::MediaPresent);
     assert!(record1.is_sealed());
 
     // Post-close/pre-open event: buffered, not added to the sealed XML.
@@ -669,7 +763,7 @@ fn events_after_close_buffer_for_the_next_segment_without_rehoming() {
             event_seq: 3
         }
     );
-    let record2 = coordinator.accept_segment(2, 1_600).unwrap();
+    let record2 = accept_record(&coordinator, 2, 1_600, SegmentMediaProbe::MediaPresent);
     let rows1 = parse_rows_from_file(&record1.xml_path);
     let rows2 = parse_rows_from_file(&record2.xml_path);
     assert_eq!(
@@ -709,7 +803,7 @@ fn empty_or_metadata_only_segments_never_promote_and_never_resurrect() {
             event_seq: 1
         }
     );
-    let record = coordinator.accept_segment(1, 1_200).unwrap();
+    let record = accept_record(&coordinator, 1, 1_200, SegmentMediaProbe::MediaPresent);
     assert_eq!(record.state, SegmentXmlState::Failed);
     assert_eq!(record.failure, Some(SegmentXmlFailure::EmptyMedia));
     assert_eq!(record.rows, 1);
@@ -730,9 +824,7 @@ fn empty_or_metadata_only_segments_never_promote_and_never_resurrect() {
     let ack2 = open(&coordinator, "late", 2, 1, &video_late, 1_300, true);
     assert!(ack2.temp_path.exists());
     coordinator.on_event(chat("late row", 2, 1_767_000_000_000, 1_400));
-    let record2 = coordinator
-        .accept_segment_with_media(2, 1_500, false)
-        .unwrap();
+    let record2 = accept_record(&coordinator, 2, 1_500, SegmentMediaProbe::NoMedia);
     assert_eq!(record2.failure, Some(SegmentXmlFailure::EmptyMedia));
     assert_eq!(record2.rows, 1);
     assert!(!record2.xml_path.exists());
@@ -740,7 +832,8 @@ fn empty_or_metadata_only_segments_never_promote_and_never_resurrect() {
     assert!(!record2.temp_retained);
     assert_eq!(coordinator.stats().dropped_empty_segment_rows, 2);
 
-    // A segment suppressed at open can never be resurrected by accept(true).
+    // A segment suppressed at open can never be resurrected by a later
+    // MediaPresent probe.
     let ack3 = open(
         &coordinator,
         "still-empty",
@@ -750,9 +843,7 @@ fn empty_or_metadata_only_segments_never_promote_and_never_resurrect() {
         1_600,
         false,
     );
-    let record3 = coordinator
-        .accept_segment_with_media(3, 1_700, true)
-        .unwrap();
+    let record3 = accept_record(&coordinator, 3, 1_700, SegmentMediaProbe::MediaPresent);
     assert_eq!(record3.failure, Some(SegmentXmlFailure::EmptyMedia));
     assert!(!record3.xml_path.exists());
     let summary = coordinator.session_end(1_800);
@@ -775,9 +866,12 @@ fn rejected_segment_discards_rows_without_rehoming_and_reject_releases_target() 
     let ack_a = open(&coordinator, "a", 1, 0, &video_a, 1_000, true);
     coordinator.on_event(chat("lost with rejected video", 1, 1_767_000_000_000, 1_100));
     coordinator.on_event(chat("also lost", 2, 1_767_000_000_000, 1_150));
-    let record = coordinator
-        .reject_segment_at(1, 1_200, "video was rejected by the supervisor")
-        .unwrap();
+    let record = reject_record_at(
+        &coordinator,
+        1,
+        1_200,
+        "video was rejected by the supervisor",
+    );
     assert_eq!(record.state, SegmentXmlState::Failed);
     assert_eq!(
         record.failure,
@@ -810,7 +904,7 @@ fn rejected_segment_discards_rows_without_rehoming_and_reject_releases_target() 
         true,
     );
     coordinator.on_event(chat("new row", 4, 1_767_000_000_000, 1_500));
-    let record_b = coordinator.accept_segment(2, 1_600).unwrap();
+    let record_b = accept_record(&coordinator, 2, 1_600, SegmentMediaProbe::MediaPresent);
     assert!(record_b.is_sealed());
     let rows_b = parse_rows_from_file(&record_b.xml_path);
     assert_eq!(
@@ -901,7 +995,9 @@ fn session_end_discards_open_segments_and_post_roll_then_ignores_later_events() 
     ))
     .is_err());
     assert!(coordinator.reject_segment(7, "late").is_err());
-    assert!(coordinator.accept_segment(7, 1_700).is_err());
+    assert!(coordinator
+        .accept_segment(7, 1_700, SegmentMediaProbe::MediaPresent)
+        .is_err());
 }
 
 #[test]
@@ -918,7 +1014,7 @@ fn post_roll_buffer_is_dropped_at_session_end_while_prior_seals_remain_successfu
         true,
     );
     coordinator.on_event(chat("inside", 1, 1_767_000_000_000, 1_100));
-    let sealed = coordinator.accept_segment(1, 1_200).unwrap();
+    let sealed = accept_record(&coordinator, 1, 1_200, SegmentMediaProbe::MediaPresent);
     assert!(sealed.is_sealed());
     assert_eq!(
         coordinator
@@ -973,7 +1069,7 @@ fn preopen_fifo_overflow_drops_oldest_by_rows_and_bytes_and_keeps_newest() {
         1_000,
         true,
     );
-    let record = coordinator.accept_segment(1, 1_100).unwrap();
+    let record = accept_record(&coordinator, 1, 1_100, SegmentMediaProbe::MediaPresent);
     let rows = parse_rows_from_file(&record.xml_path);
     assert_eq!(
         rows.iter().map(|row| row.text.as_str()).collect::<Vec<_>>(),
@@ -1015,7 +1111,7 @@ fn preopen_fifo_overflow_drops_oldest_by_rows_and_bytes_and_keeps_newest() {
         1_000,
         true,
     );
-    let record = coordinator.accept_segment(1, 1_100).unwrap();
+    let record = accept_record(&coordinator, 1, 1_100, SegmentMediaProbe::MediaPresent);
     let rows = parse_rows_from_file(&record.xml_path);
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].text.len(), 400);
@@ -1103,7 +1199,7 @@ fn disabled_kinds_and_non_recordable_events_are_filtered_before_dedup_and_uid_st
             .disposition,
         EventDisposition::FilteredDisabledKind
     );
-    let record = coordinator.accept_segment(1, 1_600).unwrap();
+    let record = accept_record(&coordinator, 1, 1_600, SegmentMediaProbe::MediaPresent);
     assert!(record.is_sealed());
     let rows = parse_rows_from_file(&record.xml_path);
     assert_eq!(rows.len(), 1);
@@ -1207,7 +1303,7 @@ fn within_one_epoch_only_business_ids_are_deduplicated_and_chat_repeats_are_kept
         EventDisposition::Assigned { .. }
     ));
 
-    let record = coordinator.accept_segment(1, 3_000).unwrap();
+    let record = accept_record(&coordinator, 1, 3_000, SegmentMediaProbe::MediaPresent);
     assert!(record.is_sealed());
     let rows = parse_rows_from_file(&record.xml_path);
     let names: Vec<&str> = rows.iter().map(|row| row.name.as_str()).collect();
@@ -1307,7 +1403,7 @@ fn reconnect_replay_guard_uses_fingerprint_multiplicity_and_never_dedups_new_ser
             .disposition,
         EventDisposition::Assigned { .. }
     ));
-    let record = coordinator.accept_segment(1, 1_100).unwrap();
+    let record = accept_record(&coordinator, 1, 1_100, SegmentMediaProbe::MediaPresent);
     assert_eq!(record.rows, 6);
     let rows = parse_rows_from_file(&record.xml_path);
     assert_eq!(rows.iter().map(|row| row.text.as_str()).collect::<Vec<_>>(), vec!["replayed"; 6]);
@@ -1423,7 +1519,7 @@ fn replay_guard_expires_old_entries_and_business_ids_replay_and_dedup_per_epoch(
         coordinator.on_event(within).disposition,
         EventDisposition::DuplicateSuppressed
     );
-    let record = coordinator.accept_segment(1, 500).unwrap();
+    let record = accept_record(&coordinator, 1, 500, SegmentMediaProbe::MediaPresent);
     let rows = parse_rows_from_file(&record.xml_path);
     assert_eq!(rows.len(), 2);
     assert!(rows.iter().all(|row| row.name == "sc"));
@@ -1465,7 +1561,7 @@ fn unique_uid_stats_are_bounded_and_count_only_accepted_events() {
     content.gift = false;
     let filtered = new_coordinator(SessionCaptureOptions::new(ROOM_ID, SESSION_ID, content));
     filtered.on_event(plain(&gift_json(Some("g"), 400, "g", 1, 1_767_000_005), 100));
-    let record = coordinator.accept_segment(1, 1_500).unwrap();
+    let record = accept_record(&coordinator, 1, 1_500, SegmentMediaProbe::MediaPresent);
     assert!(record.is_sealed());
     let stats = coordinator.session_end(1_600).stats;
     assert_eq!(stats.accepted, 3);
@@ -1516,7 +1612,7 @@ fn raw_flags_and_row_attributes_follow_the_one_frozen_options_value() {
             EventDisposition::Assigned { .. }
         ));
     }
-    let record = coordinator.accept_segment(1, 2_000).unwrap();
+    let record = accept_record(&coordinator, 1, 2_000, SegmentMediaProbe::MediaPresent);
     let xml = fs::read_to_string(&record.xml_path).unwrap();
     assert!(xml.contains("gift=\"1\" super_chat=\"1\" guard=\"1\" room_change=\"1\" server_timestamp=\"1\" raw=\"1\""));
     let rows = parse_rows_from_file(&record.xml_path);
@@ -1558,7 +1654,7 @@ fn raw_flags_and_row_attributes_follow_the_one_frozen_options_value() {
         assert!(event.raw.is_some());
         coordinator.on_event(event);
     }
-    let record = coordinator.accept_segment(1, 2_000).unwrap();
+    let record = accept_record(&coordinator, 1, 2_000, SegmentMediaProbe::MediaPresent);
     let xml = fs::read_to_string(&record.xml_path).unwrap();
     assert!(xml.contains("raw=\"0\""));
     let rows = parse_rows_from_file(&record.xml_path);
@@ -1595,7 +1691,7 @@ fn raw_flags_and_row_attributes_follow_the_one_frozen_options_value() {
         assert!(event.raw.is_none());
         coordinator.on_event(event);
     }
-    let record = coordinator.accept_segment(1, 2_000).unwrap();
+    let record = accept_record(&coordinator, 1, 2_000, SegmentMediaProbe::MediaPresent);
     let xml = fs::read_to_string(&record.xml_path).unwrap();
     assert!(xml.contains("raw=\"1\""));
     assert_eq!(xml.matches(" raw=\"").count(), 1);
@@ -1659,7 +1755,7 @@ fn flush_and_sync_timers_are_driven_by_caller_ticks_not_system_time() {
             .disposition,
         EventDisposition::Assigned { .. }
     ));
-    let record = coordinator.accept_segment(1, 11_000).unwrap();
+    let record = accept_record(&coordinator, 1, 11_000, SegmentMediaProbe::MediaPresent);
     assert!(record.is_sealed());
     let rows = parse_rows_from_file(&record.xml_path);
     assert_eq!(rows.len(), 2);
@@ -1710,7 +1806,7 @@ fn sixty_four_rows_flush_without_any_tick() {
             .contains("row-63"),
         "the 64th row must trigger a flush at the same tick"
     );
-    let record = coordinator.accept_segment(1, 100).unwrap();
+    let record = accept_record(&coordinator, 1, 100, SegmentMediaProbe::MediaPresent);
     assert_eq!(record.rows, 64);
     assert_eq!(parse_rows_from_file(&record.xml_path).len(), 64);
     let stats = coordinator.session_end(200).stats;
@@ -1761,7 +1857,7 @@ fn collisions_invalid_arguments_and_terminal_reuse_fail_closed() {
         Err(bililiveloom_danmaku::CoordinatorError::FinalVideoDirectoryMissing(_))
     ));
     assert!(matches!(
-        coordinator.accept_segment(99, 0),
+        coordinator.accept_segment(99, 0, SegmentMediaProbe::MediaPresent),
         Err(bililiveloom_danmaku::CoordinatorError::UnknownSegment(99))
     ));
     assert!(matches!(
@@ -1848,11 +1944,11 @@ fn collisions_invalid_arguments_and_terminal_reuse_fail_closed() {
         Err(bililiveloom_danmaku::CoordinatorError::DuplicateFinalXmlPath(_))
     ));
     coordinator.on_event(chat("kept", 1, sent, 1_100));
-    let sealed = coordinator.accept_segment(2, 1_200).unwrap();
+    let sealed = accept_record(&coordinator, 2, 1_200, SegmentMediaProbe::MediaPresent);
     assert!(sealed.is_sealed());
     assert!(ack.xml_path.exists());
     assert!(matches!(
-        coordinator.accept_segment(2, 1_300),
+        coordinator.accept_segment(2, 1_300, SegmentMediaProbe::MediaPresent),
         Err(bililiveloom_danmaku::CoordinatorError::SegmentAlreadyClosed(2))
     ));
     assert!(matches!(
@@ -1867,7 +1963,11 @@ fn collisions_invalid_arguments_and_terminal_reuse_fail_closed() {
     let race_ack = open(&coordinator, "race", 4, 1, &race_video, 1_300, true);
     coordinator.on_event(chat("discarded by collision", 2, sent, 1_400));
     fs::write(&race_xml, "foreign final").unwrap();
-    let failed = coordinator.accept_segment(4, 1_500).unwrap();
+    coordinator
+        .accept_segment(4, 1_500, SegmentMediaProbe::MediaPresent)
+        .unwrap();
+    let failed = take_one_record(&coordinator);
+    assert_eq!(failed.seq, 4);
     assert_eq!(failed.state, SegmentXmlState::Failed);
     assert_eq!(failed.failure, Some(SegmentXmlFailure::FinalXmlExists));
     assert_eq!(failed.rows, 1);
@@ -1882,10 +1982,8 @@ fn collisions_invalid_arguments_and_terminal_reuse_fail_closed() {
     assert_eq!(stats.dropped_writer_failed_rows, 1);
     assert!(stats.succeeded());
     assert_balanced(&stats);
-    let drained = coordinator.drain_records();
-    assert_eq!(drained.len(), 2);
-    assert!(drained.iter().any(|record| record.seq == 4
-        && record.failure == Some(SegmentXmlFailure::FinalXmlExists)));
+    assert!(coordinator.drain_records().is_empty());
+    assert_eq!(coordinator.record_for(4), Some(failed.clone()));
     assert!(coordinator.session_end(1_600).succeeded);
     // Collision diagnostics temp remains under .loom-danmaku after session end.
     assert!(race_ack.temp_path.exists());
@@ -1915,7 +2013,8 @@ fn crash_recovery_salvages_temp_quarantines_bad_header_and_never_clobbers() {
     assert!(partial.contains("one") && partial.contains("two"));
     assert!(!partial.contains("</i>"));
     assert!(!ack.xml_path.exists());
-    let salvaged = recover_temp_xml(&ack.temp_path, &ack.xml_path).unwrap();
+    let crash_request = interrupted_recovery(&ack.temp_path, &ack.xml_path, "crash");
+    let salvaged = recover_temp_xml(&crash_request).unwrap();
     match salvaged {
         bililiveloom_danmaku::TempRecoveryOutcome::Salvaged {
             final_path,
@@ -1938,7 +2037,7 @@ fn crash_recovery_salvages_temp_quarantines_bad_header_and_never_clobbers() {
     assert_eq!(rows[0].text, "one");
     assert_eq!(rows[1].text, "two");
     // Second recovery is idempotent and adopts the already-complete final.
-    let adopted = recover_temp_xml(&ack.temp_path, &ack.xml_path).unwrap();
+    let adopted = recover_temp_xml(&crash_request).unwrap();
     assert!(matches!(
         adopted,
         bililiveloom_danmaku::TempRecoveryOutcome::AdoptedExisting { rows: 2, .. }
@@ -1966,7 +2065,8 @@ fn crash_recovery_salvages_temp_quarantines_bad_header_and_never_clobbers() {
         "  <d p=\"0.900,1,25,16777215,0,0,9,0\" user=\"x\">TORN_TAIL_MARKER";
     let before = fs::read_to_string(&ack.temp_path).unwrap();
     fs::write(&ack.temp_path, format!("{before}{torn_line}")).unwrap();
-    let result = recover_temp_xml(&ack.temp_path, &ack.xml_path).unwrap();
+    let torn_request = interrupted_recovery(&ack.temp_path, &ack.xml_path, "torn");
+    let result = recover_temp_xml(&torn_request).unwrap();
     match result {
         bililiveloom_danmaku::TempRecoveryOutcome::Salvaged {
             rows,
@@ -1995,7 +2095,8 @@ fn crash_recovery_salvages_temp_quarantines_bad_header_and_never_clobbers() {
     let garbage = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<i recording_start_time_ms=\"1\"";
     fs::write(&temp_path, garbage).unwrap();
     let final_path = dir.path().join("garbage.xml");
-    let outcome = recover_temp_xml(&temp_path, &final_path).unwrap();
+    let garbage_request = interrupted_recovery(&temp_path, &final_path, "garbage");
+    let outcome = recover_temp_xml(&garbage_request).unwrap();
     match outcome {
         bililiveloom_danmaku::TempRecoveryOutcome::Quarantined {
             temp_path: quarantined_from,
@@ -2031,24 +2132,32 @@ fn crash_recovery_salvages_temp_quarantines_bad_header_and_never_clobbers() {
         true,
     );
     coordinator.on_event(chat("existing final", 1, sent, 1_100));
-    let record = coordinator.accept_segment(1, 1_200).unwrap();
+    let record = accept_record(&coordinator, 1, 1_200, SegmentMediaProbe::MediaPresent);
     assert!(record.is_sealed());
     drop(coordinator);
     let original = fs::read(&record.xml_path).unwrap();
     fs::write(&ack.temp_path, b"leftover temp").unwrap();
-    let adopted = recover_temp_xml(&ack.temp_path, &record.xml_path).unwrap();
+    let existing_request = interrupted_recovery(&ack.temp_path, &record.xml_path, "existing");
+    let adopted = recover_temp_xml(&existing_request).unwrap();
     assert!(matches!(
         adopted,
         bililiveloom_danmaku::TempRecoveryOutcome::AdoptedExisting { rows: 1, .. }
     ));
     assert_eq!(fs::read(&record.xml_path).unwrap(), original);
-    assert!(!ack.temp_path.exists());
+    // Adoption never touches a leftover temp: the helper cannot prove that it
+    // belongs to this binding, so it leaves cleanup to the caller.
+    assert!(ack.temp_path.exists());
+    assert_eq!(
+        fs::read_to_string(&ack.temp_path).unwrap(),
+        "leftover temp"
+    );
 
     let bad_final = dir.path().join("bad-final.xml");
     fs::write(&bad_final, "not a complete document").unwrap();
     let bad_temp = dir.path().join("bad-final.xml.tmp");
     fs::write(&bad_temp, "also junk").unwrap();
-    let conflict = recover_temp_xml(&bad_temp, &bad_final).unwrap();
+    let bad_request = interrupted_recovery(&bad_temp, &bad_final, "bad-final");
+    let conflict = recover_temp_xml(&bad_request).unwrap();
     assert!(matches!(
         conflict,
         bililiveloom_danmaku::TempRecoveryOutcome::FinalConflict { .. }
@@ -2057,8 +2166,12 @@ fn crash_recovery_salvages_temp_quarantines_bad_header_and_never_clobbers() {
     assert_eq!(fs::read_to_string(&bad_temp).unwrap(), "also junk");
 
     // 5. Nothing to recover.
-    let nothing = recover_temp_xml(&dir.path().join("nope.tmp"), &dir.path().join("nope.xml"))
-        .unwrap();
+    let nothing_request = interrupted_recovery(
+        &dir.path().join("nope.tmp"),
+        &dir.path().join("nope.xml"),
+        "nope",
+    );
+    let nothing = recover_temp_xml(&nothing_request).unwrap();
     assert_eq!(nothing, bililiveloom_danmaku::TempRecoveryOutcome::Nothing);
 
     // 6. Pure salvage rejects clearly unusable buffers.
@@ -2108,7 +2221,7 @@ fn later_call_with_earlier_receive_tick_goes_to_current_target_and_clamps_positi
             event_seq: 2
         }
     );
-    let record = coordinator.accept_segment(1, 1_100).unwrap();
+    let record = accept_record(&coordinator, 1, 1_100, SegmentMediaProbe::MediaPresent);
     let rows = parse_rows_from_file(&record.xml_path);
     assert_eq!(
         rows.iter().map(|row| row.text.as_str()).collect::<Vec<_>>(),
@@ -2136,7 +2249,7 @@ fn reject_segment_convenience_uses_last_observed_tick_and_releases_the_target() 
         true,
     );
     coordinator.on_event(chat("lost", 1, 1_767_000_000_000, 1_700));
-    let record = coordinator.reject_segment(1, "trimmed").unwrap();
+    let record = reject_record(&coordinator, 1, "trimmed");
     assert_eq!(
         record.failure,
         Some(SegmentXmlFailure::Rejected {
@@ -2173,7 +2286,7 @@ fn non_empty_accepted_segment_with_zero_rows_still_seals_an_empty_closed_xml() {
         1_000,
         true,
     );
-    let record = coordinator.accept_segment(1, 2_000).unwrap();
+    let record = accept_record(&coordinator, 1, 2_000, SegmentMediaProbe::MediaPresent);
     assert!(record.is_sealed());
     assert_eq!(record.rows, 0);
     assert_eq!(record.from_buffer_rows, 0);
@@ -2191,5 +2304,1027 @@ fn non_empty_accepted_segment_with_zero_rows_still_seals_an_empty_closed_xml() {
     assert_eq!(summary.stats.sealed_segments, 1);
     assert_eq!(summary.stats.written_total, 0);
     assert_eq!(summary.stats.bytes_written, record.bytes);
+    assert_balanced(&summary.stats);
+}
+
+#[test]
+fn explicit_media_probe_is_mandatory_and_empty_parts_never_count_as_success() {
+    let dir = tempfile::tempdir().unwrap();
+    let sent = 1_767_000_000_000;
+    let coordinator = new_coordinator(options(false));
+
+    // Known-empty at open: even MediaPresent at accept cannot resurrect it.
+    let ack = open(
+        &coordinator,
+        "empty-open",
+        1,
+        0,
+        &video(&dir, "empty-open.mp4"),
+        1_000,
+        false,
+    );
+    assert!(!ack.temp_created);
+    coordinator.on_event(chat("discard one", 1, sent, 1_100));
+    let record = accept_record(&coordinator, 1, 1_200, SegmentMediaProbe::MediaPresent);
+    assert_eq!(record.state, SegmentXmlState::Failed);
+    assert_eq!(record.failure, Some(SegmentXmlFailure::EmptyMedia));
+    assert!(!record.temp_retained);
+    assert!(!record.xml_path.exists());
+    let stats = coordinator.stats();
+    assert_eq!(stats.failed_segments, 1);
+    assert_eq!(stats.sealed_segments, 0);
+    assert_eq!(stats.dropped_empty_segment_rows, 1);
+    assert!(!stats.succeeded());
+
+    // Opened optimistically, but the mandatory late probe reports empty: a
+    // metadata-only part must not seal as success.
+    let ack = open(
+        &coordinator,
+        "late-probe",
+        2,
+        1,
+        &video(&dir, "late-probe.mp4"),
+        1_300,
+        true,
+    );
+    assert!(ack.temp_path.exists());
+    coordinator.on_event(chat("discard two", 2, sent, 1_400));
+    let record = accept_record(&coordinator, 2, 1_500, SegmentMediaProbe::NoMedia);
+    assert_eq!(record.state, SegmentXmlState::Failed);
+    assert_eq!(record.failure, Some(SegmentXmlFailure::EmptyMedia));
+    assert!(!record.temp_retained);
+    assert!(!ack.temp_path.exists());
+    assert!(!record.xml_path.exists());
+    let stats = coordinator.stats();
+    assert_eq!(stats.failed_segments, 2);
+    assert_eq!(stats.sealed_segments, 0);
+    assert_eq!(stats.dropped_empty_segment_rows, 2);
+    assert!(!stats.succeeded());
+
+    // Only MediaPresent on a non-suppressed open seals and counts toward the
+    // coordinator's necessary-condition success flag.
+    open(
+        &coordinator,
+        "accepted",
+        3,
+        2,
+        &video(&dir, "accepted.mp4"),
+        1_600,
+        true,
+    );
+    coordinator.on_event(chat("kept", 3, sent, 1_700));
+    let record = accept_record(&coordinator, 3, 1_800, SegmentMediaProbe::MediaPresent);
+    assert!(record.is_sealed());
+    assert_eq!(record.rows, 1);
+    // A terminal segment is never accepted twice and never re-emits.
+    assert!(matches!(
+        coordinator.accept_segment(1, 1_900, SegmentMediaProbe::MediaPresent),
+        Err(CoordinatorError::SegmentAlreadyClosed(1))
+    ));
+    assert!(coordinator.drain_records().is_empty());
+    let summary = coordinator.session_end(1_950);
+    assert!(summary.succeeded);
+    assert_eq!(summary.stats.sealed_segments, 1);
+    assert_eq!(summary.stats.failed_segments, 2);
+    assert_eq!(summary.stats.written_total, 1);
+    assert_balanced(&summary.stats);
+}
+
+#[test]
+fn terminal_records_are_delivered_exactly_once_through_drain_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let sent = 1_767_000_000_000;
+    let coordinator = new_coordinator(options(false));
+    // 1) Sealed: accept returns only an ack; the record is visible for
+    // inspection, is delivered exactly once by drain_records, and a second
+    // drain is empty.
+    open(
+        &coordinator,
+        "sealed",
+        1,
+        0,
+        &video(&dir, "sealed.mp4"),
+        1_000,
+        true,
+    );
+    coordinator.on_event(chat("one", 1, sent, 1_100));
+    coordinator
+        .accept_segment(1, 1_200, SegmentMediaProbe::MediaPresent)
+        .unwrap();
+    assert_eq!(coordinator.pending_record_count(), 1);
+    let sealed_snapshot = coordinator.record_for(1).expect("inspection snapshot");
+    assert!(sealed_snapshot.is_sealed());
+    let first = coordinator.drain_records();
+    assert_eq!(first, vec![sealed_snapshot.clone()]);
+    assert_eq!(coordinator.pending_record_count(), 0);
+    assert!(coordinator.drain_records().is_empty());
+    assert_eq!(coordinator.record_for(1), Some(sealed_snapshot));
+
+    // 2) Rejected: same exactly-once contract for reject.
+    open(
+        &coordinator,
+        "rejected",
+        2,
+        1,
+        &video(&dir, "rejected.mp4"),
+        1_250,
+        true,
+    );
+    coordinator.on_event(chat("two", 2, sent, 1_300));
+    coordinator
+        .reject_segment(2, "supervisor rejected the video")
+        .unwrap();
+    assert_eq!(coordinator.pending_record_count(), 1);
+    let rejected_snapshot = coordinator.record_for(2).expect("inspection snapshot");
+    assert_eq!(
+        rejected_snapshot.failure,
+        Some(SegmentXmlFailure::Rejected {
+            reason: "supervisor rejected the video".to_owned()
+        })
+    );
+    let second = coordinator.drain_records();
+    assert_eq!(second, vec![rejected_snapshot.clone()]);
+    assert_eq!(coordinator.pending_record_count(), 0);
+    assert!(coordinator.drain_records().is_empty());
+    assert_eq!(coordinator.record_for(2), Some(rejected_snapshot));
+
+    // A repeated terminal call is an error and emits nothing.
+    assert!(matches!(
+        coordinator.reject_segment(2, "again"),
+        Err(CoordinatorError::SegmentAlreadyClosed(2))
+    ));
+    assert!(coordinator.drain_records().is_empty());
+
+    // 3) Abandoned: session_end turns the still-open segment into exactly one
+    // Failed record, also delivered through drain_records only.
+    open(
+        &coordinator,
+        "abandoned",
+        3,
+        2,
+        &video(&dir, "abandoned.mp4"),
+        1_400,
+        true,
+    );
+    coordinator.on_event(chat("three", 3, sent, 1_500));
+    let summary = coordinator.session_end(1_600);
+    assert_eq!(coordinator.pending_record_count(), 1);
+    let third = coordinator.drain_records();
+    assert_eq!(third.len(), 1);
+    assert_eq!(third[0].seq, 3);
+    assert_eq!(third[0].state, SegmentXmlState::Failed);
+    assert_eq!(third[0].failure, Some(SegmentXmlFailure::SessionEnded));
+    assert_eq!(coordinator.pending_record_count(), 0);
+    assert!(coordinator.drain_records().is_empty());
+    assert_eq!(coordinator.record_for(3), Some(third[0].clone()));
+    assert_eq!(summary.stats.sealed_segments, 1);
+    assert_eq!(summary.stats.failed_segments, 2);
+    assert_eq!(summary.stats.written_total, 1);
+    assert_eq!(summary.stats.dropped_rejected_segment_rows, 1);
+    assert_eq!(summary.stats.dropped_session_end_rows, 1);
+    assert_balanced(&summary.stats);
+    // Records were unique and each was delivered once: [1, 2, 3].
+    let delivered: Vec<u64> = first
+        .iter()
+        .chain(second.iter())
+        .chain(third.iter())
+        .map(|record| record.seq)
+        .collect();
+    assert_eq!(delivered, vec![1, 2, 3]);
+    // After end, further terminal calls fail with SessionEnded and emit nothing.
+    assert!(matches!(
+        coordinator.accept_segment(1, 1_600, SegmentMediaProbe::MediaPresent),
+        Err(CoordinatorError::SessionEnded)
+    ));
+    assert!(coordinator.drain_records().is_empty());
+}
+
+#[test]
+fn events_without_server_timestamps_are_not_fingerprint_deduped_after_reconnect() {
+    let dir = tempfile::tempdir().unwrap();
+    let coordinator = new_coordinator(options(false));
+    open(
+        &coordinator,
+        "no-ts",
+        1,
+        0,
+        &video(&dir, "no-ts.mp4"),
+        0,
+        true,
+    );
+    // Chat and room changes have no server timestamp in these fixtures. The
+    // business-id SuperChat does have an id, so only that kind may be replayed.
+    let no_ts_chat = chat_json("same no ts", 42, 0);
+    let no_ts_sc = super_chat_json(Some(77), 50, "no ts sc", 0);
+    let room = room_change_json("no ts room");
+    for (json, tick) in [(&no_ts_chat, 100u64), (&no_ts_sc, 110), (&room, 120)] {
+        let event = parse_event(
+            json,
+            tick,
+            1,
+            UNIX_BASE + tick as i64,
+            RawRetention::off(),
+        );
+        assert!(
+            event.server_ts_ms.is_none(),
+            "fixture must not carry a server timestamp"
+        );
+        assert!(matches!(
+            coordinator.on_event(event).disposition,
+            EventDisposition::Assigned { .. }
+        ));
+    }
+    // Reconnect: identical no-timestamp chat and room change are legitimate
+    // new events and must not be replay-suppressed. The SuperChat with the same
+    // business id is still idempotent across the epoch.
+    for (json, tick) in [(&no_ts_chat, 300u64), (&room, 310)] {
+        let event = parse_event(
+            json,
+            tick,
+            2,
+            UNIX_BASE + tick as i64,
+            RawRetention::off(),
+        );
+        assert!(event.server_ts_ms.is_none());
+        assert!(matches!(
+            coordinator.on_event(event).disposition,
+            EventDisposition::Assigned { .. }
+        ));
+    }
+    let replay_sc = parse_event(&no_ts_sc, 320, 2, UNIX_BASE + 320, RawRetention::off());
+    assert_eq!(
+        coordinator.on_event(replay_sc).disposition,
+        EventDisposition::DuplicateSuppressed
+    );
+    // A second identical no-timestamp chat within the same epoch is also kept.
+    let again = parse_event(&no_ts_chat, 400, 2, UNIX_BASE + 400, RawRetention::off());
+    assert!(matches!(
+        coordinator.on_event(again).disposition,
+        EventDisposition::Assigned { .. }
+    ));
+    let record = accept_record(&coordinator, 1, 500, SegmentMediaProbe::MediaPresent);
+    let rows = parse_rows_from_file(&record.xml_path);
+    assert_eq!(rows.len(), 6);
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row.name == "d" && row.text == "same no ts")
+            .count(),
+        3
+    );
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row.name == "roomchange" && row.attr("title") == "no ts room")
+            .count(),
+        2
+    );
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row.name == "sc" && row.text == "no ts sc")
+            .count(),
+        1
+    );
+    let stats = coordinator.session_end(600).stats;
+    assert_eq!(stats.accepted, 6);
+    assert_eq!(stats.duplicates_suppressed, 1);
+    assert_eq!(stats.duplicates_replay_fingerprint, 0);
+    assert_eq!(stats.duplicates_replay_business_id, 1);
+    assert_eq!(stats.duplicates_within_epoch, 0);
+    assert_eq!(stats.by_kind.chat, 3);
+    assert_eq!(stats.by_kind.room_change, 2);
+    assert_eq!(stats.by_kind.super_chat, 1);
+    assert_eq!(stats.duplicates_by_kind.super_chat, 1);
+    assert_eq!(stats.written_total, 6);
+    assert_balanced(&stats);
+}
+
+#[test]
+fn raw_max_bytes_and_buffer_weight_are_enforced_at_ingestion() {
+    let dir = tempfile::tempdir().unwrap();
+    let sent = 1_767_000_000_000;
+    let json = chat_json("raw weight", 1, sent);
+    let raw_less = parse_event(
+        &json,
+        1_100,
+        1,
+        UNIX_BASE + 1_100,
+        RawRetention::off(),
+    );
+
+    // Raw on with a tiny raw_max_bytes: the parser-retained raw JSON is dropped
+    // whole at ingestion and counted oversized. Because the buffer weight is
+    // computed after pruning, a bound sized to the raw-less row still accepts
+    // the event instead of dropping it.
+    let raw_options = options(true);
+    let weight_without_raw = row_weight(&raw_less, &raw_options);
+    let coordinator = new_coordinator(
+        raw_options
+            .with_raw_max_bytes(16)
+            .with_buffer_limits(4, weight_without_raw),
+    );
+    let raw_event = parse_event(
+        &json,
+        1_100,
+        1,
+        UNIX_BASE + 1_100,
+        RawRetention::bounded(8_192),
+    );
+    assert!(raw_event.raw.as_ref().is_some_and(|raw| raw.len() > 16));
+    assert_eq!(
+        coordinator.on_event(raw_event).disposition,
+        EventDisposition::Buffered { event_seq: 1 }
+    );
+    let buffered = coordinator.stats();
+    assert_eq!(buffered.accepted, 1);
+    assert_eq!(buffered.raw_events_oversized, 1);
+    assert_eq!(buffered.raw_events_with_raw, 0);
+    assert_eq!(buffered.raw_events_unavailable, 0);
+    assert_eq!(buffered.raw_events_stripped, 0);
+    assert_eq!(buffered.buffered_rows, 1);
+    assert_eq!(buffered.dropped_buffer_overflow_rows, 0);
+    open(
+        &coordinator,
+        "raw-oversized",
+        1,
+        0,
+        &video(&dir, "raw-oversized.mp4"),
+        1_000,
+        true,
+    );
+    let record = accept_record(&coordinator, 1, 2_000, SegmentMediaProbe::MediaPresent);
+    let xml = fs::read_to_string(&record.xml_path).unwrap();
+    assert!(xml.contains("raw=\"1\""));
+    assert_eq!(
+        xml.matches(" raw=\"").count(),
+        1,
+        "the oversized raw JSON must be dropped whole, never truncated into a row"
+    );
+    let rows = parse_rows_from_file(&record.xml_path);
+    assert_eq!(rows.len(), 1);
+    assert!(!rows[0].has("raw"));
+    assert_eq!(rows[0].text, "raw weight");
+    let stats = coordinator.session_end(2_100).stats;
+    assert_eq!(stats.accepted, 1);
+    assert_eq!(stats.written_total, 1);
+    assert_eq!(stats.raw_events_oversized, 1);
+    assert_eq!(stats.raw_events_with_raw, 0);
+    assert_eq!(stats.raw_events_unavailable, 0);
+    assert_balanced(&stats);
+
+    // Raw off with parser-retained raw: raw is stripped before buffer
+    // accounting, so the same raw-less weight is the correct bound.
+    let off_options = options(false);
+    let weight_without_raw = row_weight(&raw_less, &off_options);
+    let coordinator = new_coordinator(off_options.with_buffer_limits(4, weight_without_raw));
+    let raw_event = parse_event(
+        &json,
+        1_100,
+        1,
+        UNIX_BASE + 1_100,
+        RawRetention::bounded(8_192),
+    );
+    assert!(raw_event.raw.is_some());
+    assert_eq!(
+        coordinator.on_event(raw_event).disposition,
+        EventDisposition::Buffered { event_seq: 1 }
+    );
+    let buffered = coordinator.stats();
+    assert_eq!(buffered.accepted, 1);
+    assert_eq!(buffered.raw_events_stripped, 1);
+    assert_eq!(buffered.raw_events_oversized, 0);
+    assert_eq!(buffered.buffered_rows, 1);
+    assert_eq!(buffered.dropped_buffer_overflow_rows, 0);
+    open(
+        &coordinator,
+        "raw-stripped",
+        1,
+        0,
+        &video(&dir, "raw-stripped.mp4"),
+        1_000,
+        true,
+    );
+    let record = accept_record(&coordinator, 1, 2_000, SegmentMediaProbe::MediaPresent);
+    let xml = fs::read_to_string(&record.xml_path).unwrap();
+    assert!(xml.contains("raw=\"0\""));
+    assert_eq!(xml.matches(" raw=\"").count(), 1);
+    assert_eq!(parse_rows_from_file(&record.xml_path).len(), 1);
+    let stats = coordinator.session_end(2_100).stats;
+    assert_eq!(stats.raw_events_stripped, 1);
+    assert_eq!(stats.written_total, 1);
+    assert_balanced(&stats);
+}
+
+#[test]
+fn duplicate_ordinals_open_caps_and_the_pending_record_gate_fail_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let coordinator = new_coordinator(options(false).with_record_limits(2, 1));
+    open(
+        &coordinator,
+        "a",
+        1,
+        0,
+        &video(&dir, "a.mp4"),
+        1_000,
+        true,
+    );
+    // A duplicate ordinal is rejected even with a fresh seq/binding/path.
+    assert!(matches!(
+        coordinator.open_segment(open_request(
+            "b",
+            2,
+            0,
+            &video(&dir, "b.mp4"),
+            1_010,
+            true
+        )),
+        Err(CoordinatorError::DuplicateOrdinal(0))
+    ));
+    // The failed open did not consume its ordinal or binding.
+    open(
+        &coordinator,
+        "b",
+        2,
+        1,
+        &video(&dir, "b.mp4"),
+        1_020,
+        true,
+    );
+    // Two open/draining writers is the cap.
+    assert!(matches!(
+        coordinator.open_segment(open_request(
+            "c",
+            3,
+            2,
+            &video(&dir, "c.mp4"),
+            1_030,
+            true
+        )),
+        Err(CoordinatorError::TooManyOpenSegments { limit: 2 })
+    ));
+    // Sealing one frees a writer slot but queues an undrained record, so the
+    // pending-record gate refuses a new open until drain_records.
+    coordinator
+        .accept_segment(1, 1_100, SegmentMediaProbe::MediaPresent)
+        .unwrap();
+    assert_eq!(coordinator.pending_record_count(), 1);
+    assert!(matches!(
+        coordinator.open_segment(open_request(
+            "c",
+            3,
+            2,
+            &video(&dir, "c.mp4"),
+            1_110,
+            true
+        )),
+        Err(CoordinatorError::PendingRecordsNotDrained {
+            pending: 1,
+            limit: 1
+        })
+    ));
+    let drained = coordinator.drain_records();
+    assert_eq!(drained.len(), 1);
+    assert_eq!(drained[0].seq, 1);
+    open(
+        &coordinator,
+        "c",
+        3,
+        2,
+        &video(&dir, "c.mp4"),
+        1_120,
+        true,
+    );
+    // Free a slot and drain again: a closed seq and a seen ordinal stay
+    // reserved even after their segment is terminal.
+    coordinator.reject_segment(2, "rejected").unwrap();
+    assert_eq!(coordinator.drain_records().len(), 1);
+    assert!(matches!(
+        coordinator.open_segment(open_request(
+            "d",
+            2,
+            3,
+            &video(&dir, "d.mp4"),
+            1_140,
+            true
+        )),
+        Err(CoordinatorError::DuplicateSegmentSeq(2))
+    ));
+    assert!(matches!(
+        coordinator.open_segment(open_request(
+            "d",
+            4,
+            0,
+            &video(&dir, "d.mp4"),
+            1_150,
+            true
+        )),
+        Err(CoordinatorError::DuplicateOrdinal(0))
+    ));
+    open(
+        &coordinator,
+        "e",
+        4,
+        3,
+        &video(&dir, "e.mp4"),
+        1_160,
+        true,
+    );
+    let summary = coordinator.session_end(1_200);
+    assert!(summary.succeeded);
+    let remaining = coordinator.drain_records();
+    assert_eq!(
+        remaining.iter().map(|record| record.seq).collect::<Vec<_>>(),
+        vec![3, 4]
+    );
+    assert!(remaining
+        .iter()
+        .all(|record| record.failure == Some(SegmentXmlFailure::SessionEnded)));
+    assert!(coordinator.drain_records().is_empty());
+    assert_eq!(summary.stats.sealed_segments, 1);
+    assert_eq!(summary.stats.failed_segments, 3);
+    assert_eq!(summary.stats.written_total, 0);
+    assert_balanced(&summary.stats);
+}
+
+#[test]
+fn duplicate_final_xml_detection_normalizes_lexical_path_aliases() {
+    let dir = tempfile::tempdir().unwrap();
+    let coordinator = new_coordinator(options(false));
+    open(
+        &coordinator,
+        "alias-a",
+        1,
+        0,
+        &video(&dir, "alias.mp4"),
+        1_000,
+        true,
+    );
+    // `sub/..` normalizes to the same final XML path.
+    fs::create_dir_all(dir.path().join("sub")).unwrap();
+    let alias = dir.path().join("sub").join("..").join("alias.mp4");
+    assert!(matches!(
+        coordinator.open_segment(open_request("alias-b", 2, 1, &alias, 1_100, true)),
+        Err(CoordinatorError::DuplicateFinalXmlPath(path)) if path.ends_with("alias.xml")
+    ));
+    // A distinct base is still allowed.
+    open(
+        &coordinator,
+        "fresh",
+        3,
+        2,
+        &video(&dir, "fresh.mp4"),
+        1_200,
+        true,
+    );
+    // On case-insensitive Windows the same directory entry is also an alias.
+    #[cfg(windows)]
+    assert!(matches!(
+        coordinator.open_segment(open_request(
+            "case-alias",
+            4,
+            3,
+            &video(&dir, "Fresh.mp4"),
+            1_300,
+            true
+        )),
+        Err(CoordinatorError::DuplicateFinalXmlPath(_))
+    ));
+    let summary = coordinator.session_end(1_400);
+    let records = coordinator.drain_records();
+    assert_eq!(
+        records.iter().map(|record| record.seq).collect::<Vec<_>>(),
+        vec![1, 3]
+    );
+    assert_eq!(summary.stats.failed_segments, 2);
+    assert_eq!(summary.stats.sealed_segments, 0);
+    assert_balanced(&summary.stats);
+}
+
+#[test]
+fn recovery_policy_and_binding_identity_gate_final_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let sent = 1_767_000_000_000;
+    let coordinator = new_coordinator(options(false));
+    let ack = open(
+        &coordinator,
+        "failed-writer",
+        1,
+        0,
+        &video(&dir, "failed-writer.mp4"),
+        1_000,
+        true,
+    );
+    coordinator.on_event(chat("retained", 1, sent, 1_100));
+    coordinator.tick(2_000);
+    drop(coordinator);
+    let before = fs::read(&ack.temp_path).unwrap();
+    let final_path = ack.xml_path.clone();
+
+    // A failed binding's retained temp is diagnostic only: the normal final
+    // XML is never created, the source temp is untouched, and the copy is a
+    // non-.xml sibling.
+    let diagnostic_request = RecoveryRequest::new(
+        &ack.temp_path,
+        &final_path,
+        RecoveryBinding::new(SESSION_ID, "failed-writer"),
+        RecoveryPolicy::FailedOrRejectedDiagnostic,
+    );
+    let diagnostic = recover_temp_xml(&diagnostic_request).unwrap();
+    match diagnostic {
+        TempRecoveryOutcome::DiagnosticSalvaged {
+            diagnostic_path,
+            size_bytes,
+            rows,
+            dropped_torn_bytes,
+        } => {
+            assert_eq!(
+                diagnostic_path,
+                PathBuf::from(format!("{}.failed", final_path.display()))
+            );
+            assert_eq!(rows, 1);
+            assert_eq!(dropped_torn_bytes, 0);
+            assert_eq!(
+                size_bytes,
+                fs::metadata(&diagnostic_path).unwrap().len()
+            );
+            let diagnostic_xml = fs::read_to_string(&diagnostic_path).unwrap();
+            assert!(diagnostic_xml.ends_with("</i>\n"));
+            assert_eq!(parse_rows(&diagnostic_xml).len(), 1);
+        }
+        other => panic!("expected diagnostic salvage, got {other:?}"),
+    }
+    assert!(!final_path.exists());
+    assert_eq!(fs::read(&ack.temp_path).unwrap(), before);
+
+    // Wrong expected binding on the temp: no publish, no leftover salvage
+    // sibling, and the temp is left byte-for-byte unchanged.
+    let mismatched = recover_temp_xml(&interrupted_recovery(
+        &ack.temp_path,
+        &final_path,
+        "different-segment",
+    ))
+    .unwrap();
+    assert!(matches!(
+        mismatched,
+        TempRecoveryOutcome::TempBindingMismatch { .. }
+    ));
+    assert!(!final_path.exists());
+    assert_eq!(fs::read(&ack.temp_path).unwrap(), before);
+    let salvage_sibling = PathBuf::from(format!("{}.salvaged", ack.temp_path.display()));
+    assert!(!salvage_sibling.exists());
+
+    // Diagnostic salvage with the wrong binding also removes its temporary
+    // `.failed.N` sibling (the original `.failed` file stays).
+    let mismatched = recover_temp_xml(&diagnostic_recovery(
+        &ack.temp_path,
+        &final_path,
+        "different-segment",
+    ))
+    .unwrap();
+    assert!(matches!(
+        mismatched,
+        TempRecoveryOutcome::TempBindingMismatch { .. }
+    ));
+    assert_eq!(fs::read(&ack.temp_path).unwrap(), before);
+    assert!(!PathBuf::from(format!("{}.failed.1", final_path.display())).exists());
+    assert!(PathBuf::from(format!("{}.failed", final_path.display())).exists());
+
+    // A complete existing final that belongs to another binding is never
+    // adopted, overwritten, or used to justify touching the temp.
+    let other = new_coordinator(options(false));
+    let other_ack = open(
+        &other,
+        "existing-final",
+        1,
+        0,
+        &video(&dir, "existing-final.mp4"),
+        1_000,
+        true,
+    );
+    other.on_event(chat("existing", 2, sent, 1_100));
+    other
+        .accept_segment(1, 1_200, SegmentMediaProbe::MediaPresent)
+        .unwrap();
+    let existing_final = other.drain_records().pop().unwrap().xml_path;
+    assert_eq!(existing_final, other_ack.xml_path);
+    let prior_final = fs::read(&existing_final).unwrap();
+    let mismatch = recover_temp_xml(&interrupted_recovery(
+        &ack.temp_path,
+        &existing_final,
+        "failed-writer",
+    ))
+    .unwrap();
+    assert!(matches!(
+        mismatch,
+        TempRecoveryOutcome::FinalBindingMismatch { .. }
+    ));
+    assert_eq!(fs::read(&existing_final).unwrap(), prior_final);
+    assert_eq!(fs::read(&ack.temp_path).unwrap(), before);
+
+    // Diagnostic recovery with no temp is a no-op.
+    let missing = diagnostic_recovery(
+        &dir.path().join("missing.xml.tmp"),
+        &dir.path().join("missing.xml"),
+        "missing",
+    );
+    assert_eq!(
+        recover_temp_xml(&missing).unwrap(),
+        TempRecoveryOutcome::Nothing
+    );
+}
+
+#[test]
+fn recovery_rejects_aliases_and_non_regular_paths_without_modifying_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let sent = 1_767_000_000_000;
+
+    // temp == final is rejected before anything is touched.
+    let same = dir.path().join("same.xml");
+    fs::write(&same, b"precious").unwrap();
+    match recover_temp_xml(&interrupted_recovery(&same, &same, "same")) {
+        Err(RecoveryError::UnsafePath { path, .. }) => assert_eq!(path, same),
+        other => panic!("expected unsafe path, got {other:?}"),
+    }
+    assert_eq!(fs::read(&same).unwrap(), b"precious");
+
+    // A lexical `sub/..` alias is also rejected.
+    let sub = dir.path().join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    let alias_final = sub.join("..").join("same.xml");
+    assert!(matches!(
+        recover_temp_xml(&interrupted_recovery(&same, &alias_final, "same")),
+        Err(RecoveryError::UnsafePath { .. })
+    ));
+    assert_eq!(fs::read(&same).unwrap(), b"precious");
+
+    // A directory temp is not a regular file.
+    let directory_temp = dir.path().join("directory.tmp");
+    fs::create_dir_all(&directory_temp).unwrap();
+    match recover_temp_xml(&interrupted_recovery(
+        &directory_temp,
+        &dir.path().join("directory.xml"),
+        "directory",
+    )) {
+        Err(RecoveryError::UnsafePath { path, .. }) => assert_eq!(path, directory_temp),
+        other => panic!("expected unsafe path, got {other:?}"),
+    }
+    assert!(directory_temp.is_dir());
+    assert!(!dir.path().join("directory.xml").exists());
+
+    // A directory final is not a regular file; the real temp is untouched.
+    let coordinator = new_coordinator(options(false));
+    let ack = open(
+        &coordinator,
+        "dir-final",
+        1,
+        0,
+        &video(&dir, "dir-final.mp4"),
+        1_000,
+        true,
+    );
+    coordinator.on_event(chat("kept", 1, sent, 1_100));
+    drop(coordinator);
+    let before = fs::read(&ack.temp_path).unwrap();
+    let blocking_final = dir.path().join("blocking.xml");
+    fs::create_dir_all(&blocking_final).unwrap();
+    match recover_temp_xml(&interrupted_recovery(
+        &ack.temp_path,
+        &blocking_final,
+        "dir-final",
+    )) {
+        Err(RecoveryError::UnsafePath { path, .. }) => assert_eq!(path, blocking_final),
+        other => panic!("expected unsafe path, got {other:?}"),
+    }
+    assert!(blocking_final.is_dir());
+    assert_eq!(fs::read(&ack.temp_path).unwrap(), before);
+
+    // Symlink temp/final are rejected. On Windows this only runs when the
+    // environment allows creating symlinks.
+    let target = dir.path().join("link-target.xml");
+    fs::write(&target, b"target").unwrap();
+    let link = dir.path().join("link.xml");
+    if file_symlink(&target, &link) {
+        match recover_temp_xml(&interrupted_recovery(
+            &link,
+            &dir.path().join("link-temp-final.xml"),
+            "link",
+        )) {
+            Err(RecoveryError::UnsafePath { path, .. }) => assert_eq!(path, link),
+            other => panic!("expected unsafe symlink temp, got {other:?}"),
+        }
+        match recover_temp_xml(&interrupted_recovery(
+            &dir.path().join("link-final.xml.tmp"),
+            &link,
+            "link",
+        )) {
+            Err(RecoveryError::UnsafePath { path, .. }) => assert_eq!(path, link),
+            other => panic!("expected unsafe symlink final, got {other:?}"),
+        }
+        assert_eq!(fs::read(&target).unwrap(), b"target");
+    }
+}
+
+#[test]
+fn quarantine_and_diagnostic_selection_never_replace_existing_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let temp_dir = dir.path().join(".loom-danmaku");
+    fs::create_dir_all(&temp_dir).unwrap();
+    let final_path = dir.path().join("garbage.xml");
+
+    // An existing quarantine name is never overwritten; the next free suffix
+    // is chosen and the temp is moved there.
+    let temp = temp_dir.join("garbage.xml.tmp");
+    fs::write(&temp, b"not xml").unwrap();
+    let sentinel = temp_dir.join("garbage.xml.tmp.quarantine");
+    fs::write(&sentinel, b"sentinel quarantine").unwrap();
+    let outcome = recover_temp_xml(&interrupted_recovery(&temp, &final_path, "garbage")).unwrap();
+    match outcome {
+        TempRecoveryOutcome::Quarantined {
+            temp_path,
+            quarantine_path,
+        } => {
+            assert_eq!(temp_path, temp);
+            assert_eq!(
+                quarantine_path,
+                temp_dir.join("garbage.xml.tmp.quarantine.1")
+            );
+            assert_eq!(fs::read(&quarantine_path).unwrap(), b"not xml");
+        }
+        other => panic!("expected quarantine, got {other:?}"),
+    }
+    assert_eq!(fs::read(&sentinel).unwrap(), b"sentinel quarantine");
+    assert!(!temp.exists());
+    assert!(!final_path.exists());
+
+    // An existing `.failed` diagnostic name is preserved; diagnostic salvage
+    // takes the next free `.failed.N` name and still never publishes the final.
+    let header = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<i recording_start_time_ms=\"1\" room_id=\"5440\" session_id=\"{SESSION_ID}\" segment_id=\"diag\" loom_version=\"1\" gift=\"1\" super_chat=\"1\" guard=\"1\" room_change=\"1\" server_timestamp=\"1\" raw=\"0\">\n"
+    );
+    let row = "  <d p=\"0.000,1,25,16777215,0,0,1,0\" user=\"u\">diag row</d>\n";
+    let diag_temp = temp_dir.join("diag.xml.tmp");
+    fs::write(&diag_temp, format!("{header}{row}")).unwrap();
+    let diag_final = dir.path().join("diag.xml");
+    let failed_sentinel = dir.path().join("diag.xml.failed");
+    fs::write(&failed_sentinel, b"existing diagnostic").unwrap();
+    let outcome = recover_temp_xml(&diagnostic_recovery(&diag_temp, &diag_final, "diag")).unwrap();
+    match outcome {
+        TempRecoveryOutcome::DiagnosticSalvaged {
+            diagnostic_path,
+            rows,
+            ..
+        } => {
+            assert_eq!(
+                diagnostic_path,
+                dir.path().join("diag.xml.failed.1")
+            );
+            assert_eq!(rows, 1);
+            assert_eq!(
+                parse_rows_from_file(&diagnostic_path)
+                    .iter()
+                    .map(|row| row.text.as_str())
+                    .collect::<Vec<_>>(),
+                ["diag row"]
+            );
+        }
+        other => panic!("expected diagnostic salvage, got {other:?}"),
+    }
+    assert_eq!(fs::read(&failed_sentinel).unwrap(), b"existing diagnostic");
+    assert!(diag_temp.exists());
+    assert!(!diag_final.exists());
+}
+
+#[test]
+fn recovery_bounds_row_reads_and_discards_the_overlong_tail() {
+    let dir = tempfile::tempdir().unwrap();
+    let temp = dir.path().join("overlong.xml.tmp");
+    let final_path = dir.path().join("overlong.xml");
+    let header = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<i recording_start_time_ms=\"1\" room_id=\"5440\" session_id=\"{SESSION_ID}\" segment_id=\"overlong\" loom_version=\"1\" gift=\"1\" super_chat=\"1\" guard=\"1\" room_change=\"1\" server_timestamp=\"1\" raw=\"0\">\n"
+    );
+    let good_row = "  <d p=\"0.000,1,25,16777215,0,0,1,0\" user=\"u\">kept</d>\n";
+    let mut overlong_line = String::with_capacity(MAX_RECOVERY_ROW_LINE_BYTES + 80);
+    overlong_line.push_str("  <d p=\"0.050,1,25,16777215,0,0,1,0\" user=\"u\">");
+    overlong_line.push_str(&"x".repeat(MAX_RECOVERY_ROW_LINE_BYTES));
+    overlong_line.push_str("</d>\n");
+    let later_row = "  <d p=\"0.100,1,25,16777215,0,0,1,0\" user=\"u\">after</d>\n";
+    let closing_root = "</i>\n";
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(header.as_bytes());
+    bytes.extend_from_slice(good_row.as_bytes());
+    bytes.extend_from_slice(overlong_line.as_bytes());
+    bytes.extend_from_slice(later_row.as_bytes());
+    bytes.extend_from_slice(closing_root.as_bytes());
+    fs::write(&temp, &bytes).unwrap();
+    let dropped_tail = overlong_line.len() + later_row.len() + closing_root.len();
+
+    let outcome = recover_temp_xml(&interrupted_recovery(&temp, &final_path, "overlong")).unwrap();
+    match outcome {
+        TempRecoveryOutcome::Salvaged {
+            rows,
+            dropped_torn_bytes,
+            ..
+        } => {
+            assert_eq!(rows, 1, "only the row before the overlong line survives");
+            assert_eq!(dropped_torn_bytes, dropped_tail);
+        }
+        other => panic!("expected salvaged, got {other:?}"),
+    }
+    let final_xml = fs::read_to_string(&final_path).unwrap();
+    assert!(final_xml.ends_with("</i>\n"));
+    assert!(!final_xml.contains("after"));
+    let rows = parse_rows(&final_xml);
+    assert_eq!(
+        rows.iter().map(|row| row.text.as_str()).collect::<Vec<_>>(),
+        ["kept"]
+    );
+    assert!(!temp.exists());
+}
+
+#[test]
+fn actor_orders_events_and_commands_on_one_queue_and_drains_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let sent = 1_767_000_000_000;
+    let actor = DanmakuSegmentActor::spawn(options(false)).unwrap();
+    // Enqueue an event, then synchronously open: the actor must apply the
+    // event first (buffering it, since no target exists), then drain it into
+    // the newly opened segment.
+    actor
+        .enqueue_event(chat("ordered", 1, sent, 1_500))
+        .unwrap();
+    let ack = actor
+        .open_segment(open_request(
+            "actor",
+            1,
+            0,
+            &video(&dir, "actor.mp4"),
+            1_000,
+            true,
+        ))
+        .unwrap();
+    assert_eq!(ack.buffered_rows_routed, 1);
+    // A synchronous event after the open is assigned directly.
+    let report = actor.on_event(chat("assigned", 2, sent, 1_600)).unwrap();
+    assert_eq!(
+        report.disposition,
+        EventDisposition::Assigned {
+            segment_seq: 1,
+            event_seq: 2
+        }
+    );
+    // Fire-and-forget plus barrier: effect is visible in the next snapshot.
+    actor
+        .enqueue_event(chat("barrier", 3, sent, 1_700))
+        .unwrap();
+    actor.barrier().unwrap();
+    let stats = actor.stats().unwrap();
+    assert_eq!(stats.events_received, 3);
+    assert_eq!(stats.accepted, 3);
+    assert_eq!(stats.buffered_rows, 0);
+    assert_eq!(stats.pending_rows, 3);
+    assert_eq!(stats.sealed_segments, 0);
+    assert_eq!(actor.options().unwrap(), options(false));
+
+    // Accept returns only an ack; the single terminal record is drained once.
+    actor
+        .accept_segment(1, 1_800, SegmentMediaProbe::MediaPresent)
+        .unwrap();
+    assert_eq!(actor.pending_record_count().unwrap(), 1);
+    let record = {
+        let mut records = actor.drain_records().unwrap();
+        assert_eq!(records.len(), 1);
+        records.pop().unwrap()
+    };
+    assert!(record.is_sealed());
+    assert_eq!(record.seq, 1);
+    assert_eq!(record.rows, 3);
+    assert!(actor.drain_records().unwrap().is_empty());
+    assert_eq!(actor.record_for(1).unwrap(), Some(record.clone()));
+    let rows = parse_rows_from_file(&record.xml_path);
+    assert_eq!(
+        rows.iter().map(|row| row.text.as_str()).collect::<Vec<_>>(),
+        ["ordered", "assigned", "barrier"]
+    );
+    // "ordered" was buffered before the open at tick 1000; its receive tick
+    // was 1500, so its offset is 0.500 s, not clamped or re-homed.
+    assert_eq!(rows[0].attr("p").split(',').next(), Some("0.500"));
+
+    let summary = actor.session_end(1_900).unwrap();
+    assert!(summary.succeeded);
+    assert_eq!(summary.stats.sealed_segments, 1);
+    assert_eq!(summary.stats.written_total, 3);
+    assert!(actor.drain_records().unwrap().is_empty());
+    assert_eq!(actor.summary().unwrap().stats, summary.stats);
+    assert_eq!(actor.stats().unwrap(), summary.stats);
+    // The ended actor still serves ordered errors and snapshots.
+    assert!(matches!(
+        actor.open_segment(open_request(
+            "late",
+            2,
+            1,
+            &video(&dir, "late.mp4"),
+            2_000,
+            true
+        )),
+        Err(CoordinatorError::SessionEnded)
+    ));
     assert_balanced(&summary.stats);
 }
