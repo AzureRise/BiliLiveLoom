@@ -2722,6 +2722,10 @@ impl Backend {
             .iter()
             .map(|room| (room.room_id, self.room_auto_record(room.room_id)))
             .collect();
+        let stored_covers: HashMap<u32, String> = lock(&self.inner.recording_store)
+            .as_ref()
+            .map(|store| store.rooms.iter().map(|room| (room.room_id, room.cover.clone())).collect())
+            .unwrap_or_default();
         let views: Vec<RecorderRoom> = rooms.iter().map(|room| {
             let info = cache.get(&room.room_id);
             let recording = active_engines.contains_key(&room.room_id);
@@ -2739,6 +2743,9 @@ impl Backend {
                 group_id: None,
                 name: info.map(|i| i.uname.clone()).filter(|s| !s.trim().is_empty()).unwrap_or_else(|| room.name.clone()),
                 title: info.map(|i| i.title.clone()).filter(|s| !s.trim().is_empty()).unwrap_or_else(|| room.title.clone()),
+                cover: info.map(|i| i.cover.clone()).filter(|s| !s.trim().is_empty())
+                    .or_else(|| stored_covers.get(&room.room_id).cloned())
+                    .unwrap_or_default(),
                 parent_area_name: None, area_name: None, is_streaming: false,
                 is_recording: recording, auto_record,
             };
@@ -7571,6 +7578,10 @@ impl Backend {
         } else {
             let rooms = lock(&self.inner.ffmpeg_rooms).clone();
             let cache = lock(&self.inner.room_cache).clone();
+            let stored_covers: std::collections::HashMap<u32, String> = lock(&self.inner.recording_store)
+                .as_ref()
+                .map(|store| store.rooms.iter().map(|room| (room.room_id, room.cover.clone())).collect())
+                .unwrap_or_default();
             let views: Vec<RecorderRoom> = rooms.iter().map(|room| {
                 let info = cache.get(&room.room_id);
                 let engine = self.room_engine(&settings, room.room_id);
@@ -7581,6 +7592,9 @@ impl Backend {
                     group_id: None,
                     name: info.map(|i| i.uname.clone()).filter(|s| !s.trim().is_empty()).unwrap_or_else(|| room.name.clone()),
                     title: info.map(|i| i.title.clone()).filter(|s| !s.trim().is_empty()).unwrap_or_else(|| room.title.clone()),
+                    cover: info.map(|i| i.cover.clone()).filter(|s| !s.trim().is_empty())
+                        .or_else(|| stored_covers.get(&room.room_id).cloned())
+                        .unwrap_or_default(),
                     parent_area_name: None, area_name: None, is_streaming: false,
                     is_recording: false, auto_record,
                 };

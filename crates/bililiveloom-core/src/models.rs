@@ -2785,6 +2785,10 @@ pub struct RecorderRoom {
     pub group_id: Option<String>,
     pub name: String,
     pub title: String,
+    /// Latest known room cover URL (empty when unknown). Mirrors the
+    /// canonical `Room.cover` / `LiveRoomInfo.cover` so the desktop card can
+    /// render it without waiting for room info to arrive.
+    pub cover: String,
     pub parent_area_name: Option<String>,
     pub area_name: Option<String>,
     pub is_streaming: bool,
