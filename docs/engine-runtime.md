@@ -58,12 +58,25 @@ recording. It follows these rules:
   explicit error; it must not loop.
 * Stop requests, offline transitions, and normal completion with usable output
   are not fallback triggers. FLV repair never falls back.
-* The failed attempt remains in history as failed. The fallback start is a new
-  attempt (trigger `fallback`) in the same session, with requested engine,
-  actual engine and the structured fallback trigger/reason recorded.
+* History is preserved: a pre-start fallback has no preferred attempt to
+  rewrite; a runtime failure records the preferred attempt as `Failed` (or, if
+  it produced usable media before an abnormal live exit, keeps it `Completed`
+  with that media). The fallback start is a new attempt (trigger `fallback`) in
+  the same session, with requested engine, actual engine and the structured
+  fallback trigger/reason recorded.
 * Only one active recording per room is permitted. A fallback start waits for
   the failed attempt to be fully reaped/finalized; it must not race another
   start or double-emit output-closed events.
+* Starting — including the live-confirmation/play-info/fallback preparation
+  window — holds a per-room reservation that stop, remove-room and shutdown can
+  see. After every blocking network wait the supervisor re-checks shutdown,
+  manual-stop, room membership, engine generation and the concurrency slot
+  immediately before spawning. A rejected stop must never be followed by a
+  recording starting.
+* Requests FFmpeg cannot serve (`only_audio` with an explicit target container,
+  AV1 video into MPEG-TS) are rejected during validation or preflight before
+  any one-shot fallback allowance is consumed. The settings layer must not
+  advertise a combination the engine cannot execute.
 
 `engine::FallbackTracker` is the in-memory one-shot allowance keyed by a fault
 chain (normally the LiveSession id). Persistent history comes from the attempt
