@@ -397,6 +397,10 @@ pub(crate) struct Inner {
     /// preparation/commit and ticks must not create a new runtime in that
     /// window, even if they captured the new generation.
     recorder_stopping: std::sync::atomic::AtomicUsize,
+    /// Embedded `_PARTnnn` crash recovery is attempted at most once per
+    /// process. After the first attempt, later supervisor restarts cannot
+    /// rename files that a manual or detached native writer may still hold.
+    embedded_recovery_done: AtomicBool,
     /// Set on shutdown so an in-flight auto-start cannot spawn/keep a recorder
     /// after the window has closed.
     shutting_down: AtomicBool,
@@ -1147,6 +1151,7 @@ impl Backend {
             ffmpeg_tick_lock: Mutex::new(()),
             engine_generation: AtomicU64::new(0),
             recorder_stopping: std::sync::atomic::AtomicUsize::new(0),
+            embedded_recovery_done: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
             room_cache: Mutex::new(HashMap::new()),
             room_last_poll: Mutex::new(HashMap::new()),
@@ -1927,9 +1932,11 @@ impl Backend {
         true
     }
 
-    /// Start whichever recording engine is selected in Settings. The desktop
-    /// app calls this automatically at startup and after settings changes;
-    /// users never need to press a global "start recorder" button.
+    /// Start the shared supervisor, which can run FFmpeg, mesio and embedded
+    /// rooms concurrently under their effective room configuration. The desktop
+    /// app calls this at startup; settings changes are applied live or at the
+    /// next attempt and do not restart it. Calling it while running only
+    /// refreshes the default-engine indicator.
     pub fn start_recorder(&self) -> Result<RecorderCached, String> {
         if self.inner.shutting_down.load(Ordering::SeqCst) {
             return Err("应用正在退出，取消启动录制引擎".into());
@@ -2055,8 +2062,19 @@ impl Backend {
         // corrupt attribution of the recording. Leftovers from an active-session
         // crash are recovered at the next supervisor start, after shutdown has
         // drained every runtime.
+        // At most one attempt per process. Even "cached.running == false" is not
+        // enough: a manual start can run before the supervisor is started, and
+        // a timed-out native stop deliberately detaches a worker that may still
+        // be writing. Once this flag is set, no later supervisor restart can
+        // rename those files; leftovers are recovered by the next process.
+        if self.inner.embedded_recovery_done.swap(true, Ordering::SeqCst) {
+            return;
+        }
         if lock(&self.inner.recorder).cached.running
             || self.inner.recorder_stopping.load(Ordering::SeqCst) > 0
+            || self.inner.shutting_down.load(Ordering::SeqCst)
+            || !lock(&self.inner.ffmpeg_active).is_empty()
+            || !lock(&self.inner.start_reservations).is_empty()
         {
             return;
         }
@@ -8953,14 +8971,31 @@ mod tests {
         assert!(part.exists(), "active part was renamed during recovery");
         assert!(!final_path.exists(), "active part was promoted during recovery");
 
-        // Once the supervisor is stopped every runtime is drained; the same
-        // leftover is safe to recover on the next start.
+        // Recovery is attempted once per process. A later supervisor restart in
+        // the same process must not scan either, because a manual/detached
+        // native writer could still hold files outside the supervisor maps.
         lock(&b.inner.recorder).cached.running = false;
         b.recover_embedded_parts(&settings);
-        assert!(!part.exists(), "leftover part was not finalized after stop");
-        assert!(final_path.exists(), "leftover part was not recovered after stop");
+        assert!(part.exists(), "the process's one recovery attempt ran twice");
+        assert!(!final_path.exists());
         b.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
+
+        // A fresh process (fresh backend) with no active runtime still recovers
+        // leftovers on its first supervisor start.
+        let (fresh, fresh_dir) = backend();
+        let fresh_records = fresh_dir.join("embedded-recovery-fresh");
+        std::fs::create_dir_all(&fresh_records).unwrap();
+        let fresh_part = fresh_records.join("live_PART000.flv");
+        let fresh_final = fresh_records.join("live.flv");
+        std::fs::write(&fresh_part, vec![4u8; 64]).unwrap();
+        let mut fresh_settings = fresh.snapshot().settings;
+        fresh_settings.records_dir = fresh_records.to_string_lossy().into_owned();
+        fresh.recover_embedded_parts(&fresh_settings);
+        assert!(!fresh_part.exists(), "first-start recovery did not finalize the part");
+        assert!(fresh_final.exists(), "first-start recovery did not promote the part");
+        fresh.shutdown();
+        let _ = std::fs::remove_dir_all(&fresh_dir);
     }
 
     #[test]
@@ -9253,14 +9288,15 @@ mod tests {
     }
 
     #[test]
-    fn same_engine_ffmpeg_restart_preserves_independent_danmaku_state() {
+    fn supervisor_stop_without_danmaku_cleanup_preserves_manual_suppression() {
         let (b, dir) = backend();
         let mut settings = b.snapshot().settings;
         settings.recorder_engine = RecorderEngine::Ffmpeg;
         b.save_settings(settings).unwrap();
         lock(&b.inner.danmaku_manual_stop).insert(5440, ());
-        // Unrelated recording-setting changes restart FFmpeg but must not stop
-        // or resurrect independent danmaku captures.
+        // A supervisor-wide stop that does not own danmaku cleanup must not
+        // stop or resurrect independent danmaku captures (settings saves no
+        // longer trigger this path at all).
         b.stop_recorder_inner(true, false);
         assert!(
             lock(&b.inner.danmaku_manual_stop).contains_key(&5440),

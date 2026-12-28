@@ -168,9 +168,10 @@ Phase-0 measurements are in `experiments/phase0-media/REPORT.md`:
   names must be predictable by enumerating the configured template, not by
   parsing localized logs.
 * The embedded 录播姬 engine has native time/size/manual-cut callbacks. Its
-  `<base>_PARTnnn.flv` naming and empty-part flags are engine facts; the
-  supervisor maps them to the product's per-segment MediaFile naming and XML
-  bindings.
+  `<base>_PARTnnn.flv` naming and empty-part flags are engine facts. The
+  supervisor currently adopts each valid closed part as a media file but still
+  renames parts to a first/extra final naming; per-segment naming and XML
+  binding are pending.
 
 Formats/segmentation and manual cut are only complete when: settings/room
 overrides are wired to engine arguments; MediaFile rows are created per part;
@@ -186,8 +187,9 @@ At the time of this document:
 * full v2 CLI engine removal — implemented;
 * engine capability matrix and per-room `engine` override — implemented;
 * FFmpeg/mesio output-container and time-segment argument helpers — implemented;
-  the supervisor now wires the explicit FFmpeg output container, while segment
-  policy is still not wired and remains the remaining gap in this group;
+  the supervisor wires the explicit FFmpeg output container and passes
+  time/size segmentation to the embedded engine. FFmpeg/mesio segmentation,
+  manual cut, and fallback preservation are still not wired;
 * Rust embedded-engine host — implemented and tested via hostfxr (six host
   tests including the product embedded adapter); NativeAOT build/CI is wired
   but its first linked run remains pending;
