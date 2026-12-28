@@ -470,8 +470,7 @@ fn real_ffmpeg_danmaku_and_queue_pipeline() {
     // 8. FLV repair through BiliLive-Tools-aligned engines: embedded
     // BililiveRecorder and mesio. Engine artifacts/tools are optional in this
     // E2E environment, so exercise each only when it is actually available.
-    let repair_settings = backend.snapshot().settings;
-    if bililiveloom_core::embedded_engine::resolve(&repair_settings).is_ok() {
+    if bililiveloom_core::embedded_engine::resolve().is_ok() {
         let repaired = assets.join("修复 录播姬.flv");
         submit_and_wait(&backend, TaskSpec::Repair(RepairSpec {
             input: flv.to_string_lossy().into(), output: repaired.to_string_lossy().into(),

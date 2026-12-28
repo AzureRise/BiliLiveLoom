@@ -24,15 +24,16 @@
 //! Run with:
 //! `$env:BLT_E2E_NETWORK='1'`
 //! `$env:BLT_REAL_BACKEND_ENGINE='ffmpeg' | 'mesio' | 'embedded'` (default ffmpeg),
-//! optional: `BILILIVELOOM_REAL_BACKEND_ROOM` (real room id, not the short id),
+//! optional: `BILILIVELOOM_REAL_BACKEND_ROOM` (a live room id; a short id is
+//! resolved to its canonical room id through `fetch_room_info`),
 //! `BLT_REAL_BACKEND_STREAM_FORMAT` (`auto` (default) | `flv` | `hls` | `fmp4`
 //! | `flv_only` | `hls_only` | `fmp4_only`; only FFmpeg supports the HLS
 //! preferences and forced formats, mesio/embedded record FLV only),
 //! `BLT_REAL_BACKEND_RECORD_SECS` (default 35), `BLT_FFMPEG`, `BLT_FFPROBE`,
 //! `BLT_DANMAKU_FACTORY`, `BLT_KEEP_REAL_BACKEND_E2E=1` (keep the temp dir).
 //! `mesio` requires `BLT_MESIO` to point at an existing mesio CLI; `embedded`
-//! takes `BILILIVELOOM_NATIVE_ENGINE_DIR` as `settings.bililive_engine_dir`
-//! when set (otherwise the embedded engine's normal asset resolution applies).
+//! uses `BILILIVELOOM_NATIVE_ENGINE_DIR` when set (otherwise the embedded
+//! engine's normal asset resolution applies; there is no engine-dir setting).
 //! Both non-FFmpeg engines record FLV (`recorder_output_format = Auto`), so a
 //! non-auto stream format with them skips with a clear message. For FFmpeg the
 //! output container stays `Auto` (follows the source: HLS-TS -> TS, HLS-fMP4 ->
@@ -254,7 +255,10 @@ fn xml_with_rows(records: &Path) -> Option<PathBuf> {
     })
 }
 
-fn pick_live_room() -> Option<u32> {
+/// Returns `(entered_reference, canonical_room_id)`. The entered reference is
+/// what the user typed (possibly a short id); the canonical id comes from
+/// `fetch_room_info(...).room_id`.
+fn pick_live_room() -> Option<(u32, u32)> {
     let mut candidates: Vec<u32> = Vec::new();
     if let Ok(text) = std::env::var("BILILIVELOOM_REAL_BACKEND_ROOM") {
         match text.trim().parse::<u32>() {
@@ -274,7 +278,7 @@ fn pick_live_room() -> Option<u32> {
         match bili_api::fetch_room_info(room) {
             Ok(info) if info.live_status == 1 => {
                 println!("live room {room}: {} / {}", info.uname, info.title);
-                return Some(room);
+                return Some((room, info.room_id));
             }
             Ok(info) => println!("room {room}: not live (status {})", info.live_status),
             Err(err) => println!("room {room}: {err}"),
@@ -357,16 +361,10 @@ fn real_backend_records_live_room_with_anonymous_danmaku_and_danmaku_factory_con
             settings.mesio_path = mesio.trim().to_string();
         }
         TestEngine::Embedded => {
-            // An explicit engine dir from the environment is written into the
-            // settings (same directory the embedded resolver would pick from
-            // the environment); a bad explicit dir is reported, not silently
-            // replaced. With no env var the normal asset resolution applies.
-            if let Ok(value) = std::env::var("BILILIVELOOM_NATIVE_ENGINE_DIR") {
-                if !value.trim().is_empty() {
-                    settings.bililive_engine_dir = value.trim().to_string();
-                }
-            }
-            match embedded_engine::resolve(&settings) {
+            // The embedded resolver reads BILILIVELOOM_NATIVE_ENGINE_DIR
+            // itself; a bad env dir is reported, not silently replaced. With
+            // no env var the normal asset resolution applies.
+            match embedded_engine::resolve() {
                 Ok(assets) => {
                     println!(
                         "embedded engine dir: {} (layout={}, source={})",
@@ -391,13 +389,12 @@ fn real_backend_records_live_room_with_anonymous_danmaku_and_danmaku_factory_con
         return;
     }
     println!(
-        "settings: recorder_engine={:?} stream_format={:?} output_format={:?} segment_mode={:?} mesio_path={:?} bililive_engine_dir={:?} embedded_assets={:?} ffmpeg={:?} ffprobe={:?} danmaku_factory={:?}",
+        "settings: recorder_engine={:?} stream_format={:?} output_format={:?} segment_mode={:?} mesio_path={:?} embedded_assets={:?} ffmpeg={:?} ffprobe={:?} danmaku_factory={:?}",
         settings.recorder_engine,
         settings.recorder_stream_format,
         settings.recorder_output_format,
         settings.recorder_segment_mode,
         settings.mesio_path,
-        settings.bililive_engine_dir,
         embedded_assets.as_ref().map(|assets| assets.engine_dir.display().to_string()),
         resolved.ffmpeg.as_ref().map(|path| path.display().to_string()),
         resolved.ffprobe.as_ref().map(|path| path.display().to_string()),
@@ -409,7 +406,7 @@ fn real_backend_records_live_room_with_anonymous_danmaku_and_danmaku_factory_con
     )
     .unwrap();
 
-    let Some(room) = pick_live_room() else {
+    let Some((room, canonical_room)) = pick_live_room() else {
         println!("skip: no live Bilibili room found right now");
         let _ = std::fs::remove_dir_all(&dir);
         return;
@@ -427,6 +424,10 @@ fn real_backend_records_live_room_with_anonymous_danmaku_and_danmaku_factory_con
     let added = backend
         .add_room(&room.to_string(), true)
         .expect("add live room");
+    assert_eq!(
+        added.room_id, canonical_room,
+        "adding room reference {room} must resolve to the canonical room id"
+    );
     println!(
         "added room {} name={} auto={}",
         added.room_id, added.name, added.auto_record
@@ -437,7 +438,7 @@ fn real_backend_records_live_room_with_anonymous_danmaku_and_danmaku_factory_con
             .recorder_cached()
             .rooms
             .iter()
-            .any(|r| r.room_id == room && r.is_recording)
+            .any(|r| r.room_id == canonical_room && r.is_recording)
     });
     let cached = backend.recorder_cached();
     println!(
@@ -453,7 +454,7 @@ fn real_backend_records_live_room_with_anonymous_danmaku_and_danmaku_factory_con
     if !started {
         dump_logs(&dir);
         backend.shutdown();
-        panic!("supervisor did not start recording room {room}");
+        panic!("supervisor did not start recording room {canonical_room}");
     }
 
     // Let the session collect real danmaku rows before closing the single
@@ -463,9 +464,9 @@ fn real_backend_records_live_room_with_anonymous_danmaku_and_danmaku_factory_con
         .recorder_cached()
         .rooms
         .iter()
-        .any(|r| r.room_id == room && r.is_recording);
+        .any(|r| r.room_id == canonical_room && r.is_recording);
     println!("after {record_secs}s still_recording={still_recording}");
-    let stop = backend.stop_room_recording(room);
+    let stop = backend.stop_room_recording(canonical_room);
     println!("stop_room_recording={stop:?}");
 
     let records = dir.join("recordings");
@@ -486,7 +487,7 @@ fn real_backend_records_live_room_with_anonymous_danmaku_and_danmaku_factory_con
             .recording
             .sessions
             .iter()
-            .any(|session| session.room_id == room && session.state.is_terminal());
+            .any(|session| session.room_id == canonical_room && session.state.is_terminal());
         sealed && session_ended
     });
     if !finalized {
@@ -497,7 +498,7 @@ fn real_backend_records_live_room_with_anonymous_danmaku_and_danmaku_factory_con
             println!("FILE {} size={:?}", file.display(), std::fs::metadata(file).map(|m| m.len()));
         }
         let snap = backend.snapshot();
-        for session in snap.recording.sessions.iter().filter(|s| s.room_id == room) {
+        for session in snap.recording.sessions.iter().filter(|s| s.room_id == canonical_room) {
             println!(
                 "session {} state={:?} attempts={:?} media={:?} danmaku={:?}",
                 session.id, session.state, session.attempts, session.media_files, session.danmaku_session
@@ -525,10 +526,25 @@ fn real_backend_records_live_room_with_anonymous_danmaku_and_danmaku_factory_con
 
     let snap = backend.snapshot();
     let store = &snap.recording;
+    // Stored room + session rows use the canonical room id, never the short id
+    // the user typed.
+    assert!(
+        store.rooms.iter().any(|row| row.room_id == canonical_room),
+        "recording store room row must use the canonical room id {canonical_room}"
+    );
+    assert!(
+        store.sessions.iter().all(|session| session.room_id == canonical_room),
+        "every session of this run must use the canonical room id: {:?}",
+        store.sessions.iter().map(|s| (s.id.clone(), s.room_id)).collect::<Vec<_>>()
+    );
+    assert!(
+        store.attempts.iter().all(|attempt| attempt.room_id == canonical_room),
+        "every attempt of this run must use the canonical room id"
+    );
     let session = store
         .sessions
         .iter()
-        .filter(|session| session.room_id == room)
+        .filter(|session| session.room_id == canonical_room)
         .max_by_key(|session| session.created_at)
         .expect("recorded session row");
     assert!(
@@ -677,7 +693,7 @@ fn real_backend_records_live_room_with_anonymous_danmaku_and_danmaku_factory_con
         .find(|row| row.id == danmaku_id)
         .expect("danmaku session row");
     assert_eq!(danmaku.session_id, session.id);
-    assert_eq!(danmaku.room_id, room);
+    assert_eq!(danmaku.room_id, canonical_room);
     assert_eq!(danmaku.auth, DanmakuAuthMode::Anonymous);
     assert!(danmaku.auth_account_id.is_none());
     assert_eq!(danmaku.state, DanmakuSessionState::Stopped);
@@ -712,7 +728,10 @@ fn real_backend_records_live_room_with_anonymous_danmaku_and_danmaku_factory_con
     // 3) Root shape of the XML.
     assert!(xml_text.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>"), "{xml_text:.200}");
     assert!(xml_text.trim_end().ends_with("</i>"), "XML root is not closed");
-    assert!(xml_text.contains(&format!("room_id=\"{room}\"")), "XML root lacks room_id");
+    assert!(
+        xml_text.contains(&format!("room_id=\"{canonical_room}\"")),
+        "XML root lacks the canonical room_id"
+    );
     assert!(
         xml_text.contains(&format!("session_id=\"{}\"", session.id)),
         "XML root lacks the live session id"

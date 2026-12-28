@@ -33,10 +33,7 @@ pub use model::{
     DanmakuSessionStopReason, EngineKind, LiveEndReason, LiveSession, LiveSessionState, MediaFile,
     MediaFileKind, MediaFileOwner, MediaFileState, RecordingAttempt, Room, TransitionError,
 };
-pub use monitor::{
-    CONFIRMED_OFFLINE_POLLS, MonitorMode, PollObservation, SkipMarker, observe_poll,
-    project_recorder_room,
-};
+pub use monitor::project_recorder_room;
 pub use store::{
     FFMPEG_ROOMS_FILE, FileObservation, ImportReport, LegacyManagedRoom, LoadOutcome, OpenOutcome,
     RecoveryReport, RecordingStore, SCHEMA_VERSION, STORE_DIR, STORE_FILE, StoreError,

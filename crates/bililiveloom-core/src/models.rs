@@ -346,12 +346,6 @@ pub struct Settings {
     /// mesio CLI (rust-srec) executable for the FLV recorder engine.
     #[serde(default)]
     pub mesio_path: String,
-    /// Directory containing the embedded BililiveRecorder FLV engine
-    /// (`BililiveFlvEngine.dll`, plus `runtime/` for the hostfxr layout).
-    /// Empty means auto: packaged `tools/bililive-engine`, then known
-    /// development outputs. An explicitly configured directory is authoritative.
-    #[serde(default)]
-    pub bililive_engine_dir: String,
     pub biliup_path: String,
     pub biliup_account: String,
     pub max_concurrent: usize,
@@ -579,7 +573,6 @@ impl Default for Settings {
             recorder_notify_start: false,
             recorder_notify_end: false,
             mesio_path: String::new(),
-            bililive_engine_dir: String::new(),
             biliup_path: String::new(),
             biliup_account: String::new(),
             max_concurrent: 2,
@@ -2796,12 +2789,9 @@ pub struct RecorderRoom {
     pub area_name: Option<String>,
     pub is_streaming: bool,
     pub is_recording: bool,
+    /// Authoritative per-room auto-record switch from the recording store.
+    /// Every room is polled; `true` auto-starts recording while live.
     pub auto_record: bool,
-    /// Effective per-room monitoring mode projected from the recording store.
-    /// `Off` rooms are not polled and always report `is_streaming: false`.
-    pub monitor_mode: crate::recording::MonitorMode,
-    /// The persisted "skip this live" marker is present for this room.
-    pub skip_current_live: bool,
 }
 
 impl RecorderRoom {
@@ -2821,25 +2811,10 @@ impl RecorderRoom {
 #[serde(default)]
 pub struct FfmpegManagedRoom {
     pub room_id: u32,
-    /// Compatibility projection of `monitor_mode` (`true` only for Auto).
+    /// Auto-record switch mirrored from the authoritative recording store.
     pub auto_record: bool,
     pub name: String,
     pub title: String,
-    /// Mirror of the store-authoritative monitoring intent. Older readers
-    /// ignore it and only see `auto_record`.
-    #[serde(default)]
-    pub monitor_mode: Option<crate::recording::MonitorMode>,
-    /// Mirror of the store-authoritative skip marker.
-    #[serde(default)]
-    pub skip_live: Option<crate::recording::SkipMarker>,
-}
-
-impl FfmpegManagedRoom {
-    /// Effective mode carried by this mirror row (legacy rows follow
-    /// `auto_record`).
-    pub fn effective_monitor_mode(&self) -> crate::recording::MonitorMode {
-        crate::recording::MonitorMode::resolve(self.auto_record, self.monitor_mode)
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -2870,8 +2845,7 @@ pub struct LiveRoomInfo {
     pub online: u64,
     pub cover: String,
     /// Bilibili `live_time` parsed as the broadcast start (Beijing time, UTC
-    /// stored). `None` when the API returned a zero/unparsable value. Used
-    /// only to key "skip this live" across polls/restarts.
+    /// stored). `None` when the API returned a zero/unparsable value.
     #[serde(default)]
     pub live_started_at: Option<DateTime<Utc>>,
 }

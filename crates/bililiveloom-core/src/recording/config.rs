@@ -135,17 +135,15 @@ pub fn danmaku_account_id_is_valid(account_id: &str) -> bool {
 /// Every field is optional and defaults to `None` ("inherit"). The fields map
 /// to the existing `Settings` fields named in their docs. A room may override
 /// the engine; the global `recorder_engine` is the default for rooms that do
-/// not override it. Engine-specific knobs that are not part of the unified
-/// recording contract, and danmaku content-type options, are intentionally
-/// absent; the per-room danmaku fields are the enable flag and the capture
-/// account selection.
+/// not override it. The output root (`records_dir`) and file name template
+/// (`recorder_name_rule`) are always global: rooms do not override them, and
+/// legacy JSON keys for those two fields are ignored on load.
 ///
 /// Unknown fields are rejected instead of silently inheriting: a typo must not
 /// turn an intended override into "use the global value". Serialization skips
 /// unset fields, so `{}` is a valid, fully-inheriting override object and
 /// explicit `null` is treated as inherit as well.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct RoomOverrides {
     /// Preferred recording engine for this room. Maps to
     /// `Settings::recorder_engine`. When the engine cannot satisfy the
@@ -153,9 +151,6 @@ pub struct RoomOverrides {
     /// FFmpeg (recorded on the attempt as the actual engine).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub engine: Option<RecorderEngine>,
-    /// Output root. Maps to `Settings::records_dir`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub records_dir: Option<String>,
     /// Preferred source quality qn. Maps to `Settings::recorder_quality`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quality: Option<u32>,
@@ -177,9 +172,6 @@ pub struct RoomOverrides {
     /// Segment size threshold in MiB. Maps to `Settings::recorder_segment_size_mb`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub segment_size_mb: Option<u64>,
-    /// File name template. Maps to `Settings::recorder_name_rule`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub name_rule: Option<String>,
     /// Save the room cover next to the recording. Maps to `Settings::recorder_save_cover`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub save_cover: Option<bool>,
@@ -200,6 +192,29 @@ pub struct RoomOverrides {
     /// once at LiveSession start and frozen for that session (R11).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub danmaku_enabled: Option<bool>,
+    /// Capture gift messages. `None` inherits `Settings::recorder_danmaku_gift`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub danmaku_gift: Option<bool>,
+    /// Capture super-chat messages. `None` inherits
+    /// `Settings::recorder_danmaku_superchat`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub danmaku_superchat: Option<bool>,
+    /// Capture guard (舰长) messages. `None` inherits
+    /// `Settings::recorder_danmaku_guard`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub danmaku_guard: Option<bool>,
+    /// Capture room-change messages. `None` inherits
+    /// `Settings::recorder_danmaku_room_change`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub danmaku_room_change: Option<bool>,
+    /// Use server timestamps for captured rows. `None` inherits
+    /// `Settings::recorder_danmaku_server_timestamp`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub danmaku_server_timestamp: Option<bool>,
+    /// Retain raw danmaku content. `None` inherits
+    /// `Settings::recorder_danmaku_raw`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub danmaku_raw: Option<bool>,
     /// Danmaku capture account for this room. `None` inherits the global
     /// `Settings.recorder_danmaku_account_id`; `Some(Anonymous)` is an explicit
     /// anonymous choice; `Some(Account(id))` is an explicit application
@@ -234,6 +249,111 @@ pub struct RoomOverrides {
     pub monitor_interval_secs: Option<u64>,
 }
 
+impl<'de> Deserialize<'de> for RoomOverrides {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        // Legacy JSON may still carry `records_dir` / `name_rule` from the
+        // time those were room overrides. They are no longer honored (rooms
+        // always use the global values), but old stores must keep loading.
+        let mut value = serde_json::Value::deserialize(deserializer)?;
+        if let Some(object) = value.as_object_mut() {
+            object.remove("records_dir");
+            object.remove("name_rule");
+        }
+        #[derive(Deserialize)]
+        #[serde(default, deny_unknown_fields)]
+        struct Strict {
+            engine: Option<RecorderEngine>,
+            quality: Option<u32>,
+            stream_format: Option<RecorderStreamFormat>,
+            stream_codec: Option<RecorderStreamCodec>,
+            output_format: Option<RecorderOutputFormat>,
+            segment_mode: Option<RecorderSegmentMode>,
+            segment_minutes: Option<u32>,
+            segment_size_mb: Option<u64>,
+            save_cover: Option<bool>,
+            quality_retry: Option<u32>,
+            record_retry_immediately: Option<bool>,
+            only_audio: Option<bool>,
+            danmaku_enabled: Option<bool>,
+            danmaku_gift: Option<bool>,
+            danmaku_superchat: Option<bool>,
+            danmaku_guard: Option<bool>,
+            danmaku_room_change: Option<bool>,
+            danmaku_server_timestamp: Option<bool>,
+            danmaku_raw: Option<bool>,
+            danmaku_account: Option<DanmakuAccountSelection>,
+            custom_host: Option<String>,
+            title_keywords: Option<String>,
+            handle_time_start: Option<String>,
+            handle_time_end: Option<String>,
+            monitor_interval_secs: Option<u64>,
+        }
+        impl Default for Strict {
+            fn default() -> Self {
+                Self {
+                    engine: None,
+                    quality: None,
+                    stream_format: None,
+                    stream_codec: None,
+                    output_format: None,
+                    segment_mode: None,
+                    segment_minutes: None,
+                    segment_size_mb: None,
+                    save_cover: None,
+                    quality_retry: None,
+                    record_retry_immediately: None,
+                    only_audio: None,
+                    danmaku_enabled: None,
+                    danmaku_gift: None,
+                    danmaku_superchat: None,
+                    danmaku_guard: None,
+                    danmaku_room_change: None,
+                    danmaku_server_timestamp: None,
+                    danmaku_raw: None,
+                    danmaku_account: None,
+                    custom_host: None,
+                    title_keywords: None,
+                    handle_time_start: None,
+                    handle_time_end: None,
+                    monitor_interval_secs: None,
+                }
+            }
+        }
+        let strict =
+            Strict::deserialize(value).map_err(|err| serde::de::Error::custom(err.to_string()))?;
+        Ok(Self {
+            engine: strict.engine,
+            quality: strict.quality,
+            stream_format: strict.stream_format,
+            stream_codec: strict.stream_codec,
+            output_format: strict.output_format,
+            segment_mode: strict.segment_mode,
+            segment_minutes: strict.segment_minutes,
+            segment_size_mb: strict.segment_size_mb,
+            save_cover: strict.save_cover,
+            quality_retry: strict.quality_retry,
+            record_retry_immediately: strict.record_retry_immediately,
+            only_audio: strict.only_audio,
+            danmaku_enabled: strict.danmaku_enabled,
+            danmaku_gift: strict.danmaku_gift,
+            danmaku_superchat: strict.danmaku_superchat,
+            danmaku_guard: strict.danmaku_guard,
+            danmaku_room_change: strict.danmaku_room_change,
+            danmaku_server_timestamp: strict.danmaku_server_timestamp,
+            danmaku_raw: strict.danmaku_raw,
+            danmaku_account: strict.danmaku_account,
+            custom_host: strict.custom_host,
+            title_keywords: strict.title_keywords,
+            handle_time_start: strict.handle_time_start,
+            handle_time_end: strict.handle_time_end,
+            monitor_interval_secs: strict.monitor_interval_secs,
+        })
+    }
+}
+
 /// Fully resolved FFmpeg-relevant recording configuration for one room.
 ///
 /// `max_concurrent` and `wait_ms` are pool-level scheduler knobs; they have no
@@ -255,6 +375,12 @@ pub struct EffectiveConfig {
     pub record_retry_immediately: Resolved<bool>,
     pub only_audio: Resolved<bool>,
     pub danmaku_enabled: Resolved<bool>,
+    pub danmaku_gift: Resolved<bool>,
+    pub danmaku_superchat: Resolved<bool>,
+    pub danmaku_guard: Resolved<bool>,
+    pub danmaku_room_change: Resolved<bool>,
+    pub danmaku_server_timestamp: Resolved<bool>,
+    pub danmaku_raw: Resolved<bool>,
     /// Resolved danmaku capture account id: empty means anonymous; otherwise an
     /// application `Account.id` (never an alias, cookie or upload account).
     /// Source is `Room` when an override is present (including explicit
@@ -334,11 +460,8 @@ impl EffectiveConfig {
                 None,
                 overrides.engine,
             ),
-            records_dir: pick(
-                settings.records_dir.clone(),
-                None,
-                overrides.records_dir.clone(),
-            ),
+            // The output root is global-only; rooms never override it.
+            records_dir: Resolved::new(settings.records_dir.clone(), ConfigSource::Global),
             quality: pick(settings.recorder_quality, None, overrides.quality),
             stream_format: pick(
                 settings.recorder_stream_format,
@@ -370,11 +493,8 @@ impl EffectiveConfig {
                 None,
                 overrides.segment_size_mb,
             ),
-            name_rule: pick(
-                settings.recorder_name_rule.clone(),
-                None,
-                overrides.name_rule.clone(),
-            ),
+            // The name template is global-only; rooms never override it.
+            name_rule: Resolved::new(settings.recorder_name_rule.clone(), ConfigSource::Global),
             save_cover: pick(settings.recorder_save_cover, None, overrides.save_cover),
             quality_retry: pick(
                 settings.recorder_quality_retry,
@@ -388,6 +508,24 @@ impl EffectiveConfig {
             ),
             only_audio: pick(settings.recorder_only_audio, None, overrides.only_audio),
             danmaku_enabled: pick(settings.recorder_danmaku, None, overrides.danmaku_enabled),
+            danmaku_gift: pick(settings.recorder_danmaku_gift, None, overrides.danmaku_gift),
+            danmaku_superchat: pick(
+                settings.recorder_danmaku_superchat,
+                None,
+                overrides.danmaku_superchat,
+            ),
+            danmaku_guard: pick(settings.recorder_danmaku_guard, None, overrides.danmaku_guard),
+            danmaku_room_change: pick(
+                settings.recorder_danmaku_room_change,
+                None,
+                overrides.danmaku_room_change,
+            ),
+            danmaku_server_timestamp: pick(
+                settings.recorder_danmaku_server_timestamp,
+                None,
+                overrides.danmaku_server_timestamp,
+            ),
+            danmaku_raw: pick(settings.recorder_danmaku_raw, None, overrides.danmaku_raw),
             danmaku_account: match &overrides.danmaku_account {
                 Some(DanmakuAccountSelection::Anonymous) => {
                     Resolved::new(String::new(), ConfigSource::Room)
@@ -800,11 +938,9 @@ mod tests {
         let settings = sample_settings();
         let overrides = RoomOverrides {
             engine: Some(RecorderEngine::Ffmpeg),
-            records_dir: Some("E:/room-rec".into()),
             quality: Some(25_000),
             stream_format: Some(RecorderStreamFormat::Fmp4Only),
             stream_codec: Some(RecorderStreamCodec::HevcOnly),
-            name_rule: None,
             save_cover: Some(true),
             quality_retry: Some(0),
             record_retry_immediately: Some(false),
@@ -825,9 +961,10 @@ mod tests {
             effective.engine,
             Resolved::new(RecorderEngine::Ffmpeg, ConfigSource::Room)
         );
+        // The output root and name template are global-only.
         assert_eq!(
             effective.records_dir,
-            Resolved::new("E:/room-rec".into(), ConfigSource::Room)
+            Resolved::new("D:/rec".to_string(), ConfigSource::Global)
         );
         assert_eq!(effective.quality, Resolved::new(25_000, ConfigSource::Room));
         assert_eq!(
@@ -1048,6 +1185,21 @@ mod tests {
     fn unknown_or_removed_override_fields_are_rejected() {
         // Typos must not silently inherit the global value.
         assert!(serde_json::from_str::<RoomOverrides>(r#"{"quality_typo":100}"#).is_err());
+        // The removed `records_dir` / `name_rule` room overrides are legacy
+        // keys: old stores keep loading and the keys are simply ignored.
+        let legacy = serde_json::from_str::<RoomOverrides>(
+            r#"{"records_dir":"E:/legacy","name_rule":"{owner}/{title}","quality":8000}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy, RoomOverrides { quality: Some(8000), ..RoomOverrides::default() });
+        let serialized = serde_json::to_value(&legacy).unwrap();
+        assert!(serialized.get("records_dir").is_none());
+        assert!(serialized.get("name_rule").is_none());
+        // Unknown keys next to the ignored legacy keys are still rejected.
+        assert!(serde_json::from_str::<RoomOverrides>(
+            r#"{"records_dir":"E:/legacy","still_a_typo":true}"#
+        )
+        .is_err());
         // Engines are room-selectable; an unknown engine name is still rejected.
         let engine = serde_json::from_str::<RoomOverrides>(r#"{"engine":"mesio"}"#).unwrap();
         assert_eq!(engine.engine, Some(RecorderEngine::Mesio));
@@ -1097,9 +1249,6 @@ mod tests {
             assert!(EffectiveConfig::resolve(&settings, &overrides).is_ok());
         }
 
-        let errors = errors_for(&settings, |o| o.records_dir = Some("   ".into()));
-        assert!(fields(&errors).contains(&"records_dir"));
-
         for quality in [0, 79, 30001] {
             let errors = errors_for(&settings, |o| o.quality = Some(quality));
             assert!(fields(&errors).contains(&"quality"), "quality {quality}");
@@ -1107,12 +1256,6 @@ mod tests {
 
         let errors = errors_for(&settings, |o| o.quality_retry = Some(11));
         assert!(fields(&errors).contains(&"quality_retry"));
-
-        let errors = errors_for(&settings, |o| o.name_rule = Some(String::new()));
-        assert!(fields(&errors).contains(&"name_rule"));
-        let long_name = "x".repeat(241);
-        let errors = errors_for(&settings, |o| o.name_rule = Some(long_name.clone()));
-        assert!(fields(&errors).contains(&"name_rule"));
 
         let errors = errors_for(&settings, |o| o.custom_host = Some("bad host".into()));
         assert!(fields(&errors).contains(&"custom_host"));
@@ -1259,6 +1402,86 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn per_room_danmaku_content_flags_inherit_global_and_override_individually() {
+        let mut settings = sample_settings();
+        settings.recorder_danmaku_gift = true;
+        settings.recorder_danmaku_superchat = true;
+        settings.recorder_danmaku_guard = true;
+        settings.recorder_danmaku_room_change = true;
+        settings.recorder_danmaku_server_timestamp = true;
+        settings.recorder_danmaku_raw = false;
+
+        // No room override: every flag inherits the global switch.
+        let inherited = EffectiveConfig::resolve(&settings, &RoomOverrides::default()).unwrap();
+        assert_eq!(inherited.danmaku_gift, Resolved::new(true, ConfigSource::Global));
+        assert_eq!(inherited.danmaku_superchat, Resolved::new(true, ConfigSource::Global));
+        assert_eq!(inherited.danmaku_guard, Resolved::new(true, ConfigSource::Global));
+        assert_eq!(inherited.danmaku_room_change, Resolved::new(true, ConfigSource::Global));
+        assert_eq!(
+            inherited.danmaku_server_timestamp,
+            Resolved::new(true, ConfigSource::Global)
+        );
+        assert_eq!(inherited.danmaku_raw, Resolved::new(false, ConfigSource::Global));
+
+        // Flipping a global applies to rooms without an override.
+        settings.recorder_danmaku_gift = false;
+        settings.recorder_danmaku_superchat = false;
+        settings.recorder_danmaku_guard = false;
+        settings.recorder_danmaku_room_change = false;
+        settings.recorder_danmaku_server_timestamp = false;
+        settings.recorder_danmaku_raw = true;
+        let inherited = EffectiveConfig::resolve(&settings, &RoomOverrides::default()).unwrap();
+        assert_eq!(inherited.danmaku_gift, Resolved::new(false, ConfigSource::Global));
+        assert_eq!(inherited.danmaku_superchat, Resolved::new(false, ConfigSource::Global));
+        assert_eq!(inherited.danmaku_guard, Resolved::new(false, ConfigSource::Global));
+        assert_eq!(inherited.danmaku_room_change, Resolved::new(false, ConfigSource::Global));
+        assert_eq!(
+            inherited.danmaku_server_timestamp,
+            Resolved::new(false, ConfigSource::Global)
+        );
+        assert_eq!(inherited.danmaku_raw, Resolved::new(true, ConfigSource::Global));
+
+        // Explicit room values override the global in both directions.
+        let overrides = RoomOverrides {
+            danmaku_gift: Some(true),
+            danmaku_superchat: Some(true),
+            danmaku_guard: Some(true),
+            danmaku_room_change: Some(true),
+            danmaku_server_timestamp: Some(true),
+            danmaku_raw: Some(false),
+            ..RoomOverrides::default()
+        };
+        let effective = EffectiveConfig::resolve(&settings, &overrides).unwrap();
+        assert_eq!(effective.danmaku_gift, Resolved::new(true, ConfigSource::Room));
+        assert_eq!(effective.danmaku_superchat, Resolved::new(true, ConfigSource::Room));
+        assert_eq!(effective.danmaku_guard, Resolved::new(true, ConfigSource::Room));
+        assert_eq!(effective.danmaku_room_change, Resolved::new(true, ConfigSource::Room));
+        assert_eq!(
+            effective.danmaku_server_timestamp,
+            Resolved::new(true, ConfigSource::Room)
+        );
+        assert_eq!(effective.danmaku_raw, Resolved::new(false, ConfigSource::Room));
+
+        // Explicit false overrides a globally enabled switch.
+        settings.recorder_danmaku_raw = true;
+        let disabled = RoomOverrides { danmaku_raw: Some(false), ..RoomOverrides::default() };
+        let effective = EffectiveConfig::resolve(&settings, &disabled).unwrap();
+        assert_eq!(effective.danmaku_raw, Resolved::new(false, ConfigSource::Room));
+
+        // Tri-state JSON: unset/null inherit, booleans serialize explicitly.
+        let json = serde_json::to_value(&overrides).unwrap();
+        assert_eq!(json["danmaku_gift"], true);
+        assert_eq!(json["danmaku_raw"], false);
+        let round: RoomOverrides = serde_json::from_value(json).unwrap();
+        assert_eq!(round, overrides);
+        let nulls: RoomOverrides = serde_json::from_str(
+            r#"{"danmaku_gift":null,"danmaku_superchat":null,"danmaku_guard":null,"danmaku_room_change":null,"danmaku_server_timestamp":null,"danmaku_raw":null}"#,
+        )
+        .unwrap();
+        assert_eq!(nulls, RoomOverrides::default());
+    }
+
     #[test]
     fn attempt_config_snapshot_defaults_mirror_settings_and_round_trip() {
         let defaults = Settings::default();

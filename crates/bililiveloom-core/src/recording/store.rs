@@ -4459,16 +4459,13 @@ mod tests {
     }
 
     #[test]
-    fn monitor_fields_and_attempt_snapshot_round_trip_without_schema_bump() {
-        use crate::recording::{AttemptConfigSnapshot, MonitorMode, SkipMarker};
+    fn legacy_monitor_fields_load_cleanly_and_attempt_snapshot_round_trips_without_schema_bump() {
+        use crate::recording::AttemptConfigSnapshot;
 
         let dir = TempDir::new();
         let mut store = sample_store();
-        store.rooms[0].set_monitor_mode(MonitorMode::Off);
-        store.rooms[0].skip_live = Some(SkipMarker {
-            live_started_at: Some(at(10)),
-            skipped_at: at(20),
-        });
+        // Old Manual/Off rows had auto_record=false; that stays authoritative.
+        store.rooms[0].auto_record = false;
         // Deliberately invalid content values: a snapshot is immutable
         // historical evidence, never validated or used to resume work.
         let snapshot = AttemptConfigSnapshot {
@@ -4485,25 +4482,38 @@ mod tests {
             "config snapshot values must not be validated: {:?}",
             store.validate()
         );
-        store.save(dir.path()).unwrap();
-
-        let saved: Value =
-            serde_json::from_str(&fs::read_to_string(store_path(dir.path())).unwrap()).unwrap();
-        assert_eq!(saved["schema_version"], 2, "monitor fields are additive");
-        assert_eq!(saved["rooms"][0]["monitor_mode"], "off");
-        assert_eq!(saved["rooms"][0]["auto_record"], false);
-        assert_eq!(saved["rooms"][0]["skip_live"]["skipped_at"].is_string(), true);
-        assert_eq!(saved["attempts"][0]["config"]["save_cover"], true);
+        // Write raw JSON carrying the removed legacy monitor keys.
+        let mut value = serde_json::to_value(&store).unwrap();
+        value["rooms"][0]["monitor_mode"] = serde_json::json!("off");
+        value["rooms"][0]["skip_live"] = serde_json::json!({
+            "live_started_at": null,
+            "skipped_at": "2026-12-28T10:00:00Z"
+        });
+        write_raw_store(dir.path(), &value.to_string());
 
         let loaded = RecordingStore::load(dir.path(), EngineKind::Ffmpeg)
             .unwrap()
             .store;
         let room = &loaded.rooms[0];
-        assert_eq!(room.effective_monitor_mode(), MonitorMode::Off);
-        assert_eq!(room.monitor_mode, Some(MonitorMode::Off));
-        assert_eq!(room.skip_live, store.rooms[0].skip_live);
+        assert!(!room.auto_record, "legacy Off rows stay auto_record=false");
         assert_eq!(loaded.attempts[0].config, Some(snapshot));
         assert!(loaded.validate().is_empty(), "{:?}", loaded.validate());
+        // Re-saving the loaded store writes only the current shape.
+        loaded.save(dir.path()).unwrap();
+
+        let saved: Value =
+            serde_json::from_str(&fs::read_to_string(store_path(dir.path())).unwrap()).unwrap();
+        assert_eq!(saved["schema_version"], 2, "removing the fields is schema-compatible");
+        assert_eq!(saved["rooms"][0]["auto_record"], false);
+        assert!(
+            saved["rooms"][0].get("monitor_mode").is_none(),
+            "removed monitor_mode is not written back: {saved}"
+        );
+        assert!(
+            saved["rooms"][0].get("skip_live").is_none(),
+            "removed skip_live is not written back: {saved}"
+        );
+        assert_eq!(saved["attempts"][0]["config"]["save_cover"], true);
     }
 
     #[test]

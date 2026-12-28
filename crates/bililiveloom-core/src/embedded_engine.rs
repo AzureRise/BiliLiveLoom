@@ -4,8 +4,9 @@
 //! product contract around it:
 //!
 //! * engine asset discovery (NativeAOT preferred, hostfxr as the fallback
-//!   layout), with an explicit directory setting, environment/CI overrides and
-//!   the packaged `tools/bililive-engine` directory;
+//!   layout) from the development/CI environment override or the packaged
+//!   `tools/bililive-engine` directory (there is no user-selectable engine
+//!   directory);
 //! * mapping Loom's effective recording request onto the engine options;
 //! * the engine's `<base>_PARTnnn.flv` writer layout (part names are final),
 //!   including the `PartOpened` and `PartClosed`/`hasMedia` facts needed to
@@ -15,7 +16,7 @@
 //! No child CLI or daemon participates in this engine.
 
 use crate::ffmpeg_recorder::{StreamChoice, RECORD_REFERER, RECORD_USER_AGENT};
-use crate::models::{RecorderSegmentMode, Settings};
+use crate::models::RecorderSegmentMode;
 use crate::recording::AttemptConfigSnapshot;
 use std::env;
 use std::fs;
@@ -54,8 +55,6 @@ impl EngineLayout {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AssetSource {
-    /// Explicit `Settings::bililive_engine_dir`.
-    Configured,
     /// `BILILIVELOOM_NATIVE_ENGINE_DIR` (development/CI override).
     Environment,
     /// `<exe dir>/tools/bililive-engine` in the packaged application.
@@ -67,7 +66,6 @@ pub enum AssetSource {
 impl AssetSource {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Configured => "设置指定目录",
             Self::Environment => "环境变量指定目录",
             Self::Packaged => "应用 tools 目录",
             Self::Development => "开发目录",
@@ -93,23 +91,62 @@ impl EngineAssets {
 
 /// Resolve the embedded engine directory and layout for this process.
 ///
-/// Precedence: explicit setting, `BILILIVELOOM_NATIVE_ENGINE_DIR`, packaged
+/// Precedence: `BILILIVELOOM_NATIVE_ENGINE_DIR`, packaged
 /// `tools/bililive-engine` beside the executable, then repository development
-/// outputs (`native/dist/engine/win-x64/aot` preferred over hostfxr). An
-/// explicitly configured value never silently falls through to another
-/// location: a bad directory is reported as a configuration error.
-pub fn resolve(settings: &Settings) -> Result<EngineAssets, String> {
+/// outputs (`native/dist/engine/win-x64/aot` preferred over hostfxr). A bad
+/// environment directory is reported as an error, never silently replaced.
+/// There is no user-selectable engine directory.
+pub fn resolve() -> Result<EngineAssets, String> {
+    // Unit tests can force a specific (or missing) engine directory on the
+    // calling thread without touching the process-wide environment override.
+    #[cfg(test)]
+    if let Some(forced) = TEST_ENGINE_DIR.with(|slot| slot.borrow().clone()) {
+        let env_runtime = env::var_os(RUNTIME_DIR_ENV).map(PathBuf::from);
+        return match forced {
+            Some(dir) => assets_at(
+                &dir,
+                AssetSource::Environment,
+                env_runtime,
+            ),
+            None => Err("测试强制：内嵌录播姬引擎不可用".to_string()),
+        };
+    }
     let env_engine = env::var_os(ENGINE_DIR_ENV).map(PathBuf::from);
     let env_runtime = env::var_os(RUNTIME_DIR_ENV).map(PathBuf::from);
     let exe_dir = crate::tools::exe_dir();
     let dev_roots = development_roots(&exe_dir);
-    resolve_with(
-        settings,
-        env_engine.as_deref(),
-        env_runtime.as_deref(),
-        &exe_dir,
-        &dev_roots,
-    )
+    resolve_with(env_engine.as_deref(), env_runtime.as_deref(), &exe_dir, &dev_roots)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// `None`: no override; `Some(None)`: force unavailable;
+    /// `Some(Some(dir))`: force this engine directory.
+    static TEST_ENGINE_DIR: std::cell::RefCell<Option<Option<PathBuf>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Test guard: force the embedded engine directory on the current thread.
+/// Restores the previous override when dropped.
+#[cfg(test)]
+pub(crate) struct TestEngineDirGuard {
+    previous: Option<Option<PathBuf>>,
+}
+
+#[cfg(test)]
+impl Drop for TestEngineDirGuard {
+    fn drop(&mut self) {
+        TEST_ENGINE_DIR.with(|slot| *slot.borrow_mut() = self.previous.take());
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn force_test_engine_dir(dir: Option<&Path>) -> TestEngineDirGuard {
+    let previous = TEST_ENGINE_DIR.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        std::mem::replace(&mut *slot, Some(dir.map(Path::to_path_buf)))
+    });
+    TestEngineDirGuard { previous }
 }
 
 /// Result of one embedded FLV repair.
@@ -128,13 +165,12 @@ pub struct EmbeddedRepair {
 /// Parts explicitly flagged `outputHasMedia=false` are not returned. This is a
 /// synchronous call; cancellation is not exposed by the current repair ABI.
 pub fn repair_flv(
-    settings: &Settings,
     input: &Path,
     output_base: &Path,
 ) -> Result<EmbeddedRepair, String> {
     #[cfg(windows)]
     {
-        let assets = resolve(settings)?;
+        let assets = resolve()?;
         let engine = native_engine::load(&assets.engine_dir, assets.runtime_root.as_deref())?;
         let outcome = engine.repair(input, output_base)?;
         let mut outputs = Vec::new();
@@ -154,7 +190,7 @@ pub fn repair_flv(
     }
     #[cfg(not(windows))]
     {
-        let _ = (settings, input, output_base);
+        let _ = (input, output_base);
         Err("内嵌录播姬引擎当前仅支持 Windows".to_string())
     }
 }
@@ -200,18 +236,11 @@ fn repair_log_lines(result: &native_engine::FixResult, media_outputs: &[PathBuf]
 }
 
 fn resolve_with(
-    settings: &Settings,
     env_engine: Option<&Path>,
     env_runtime: Option<&Path>,
     exe_dir: &Path,
     dev_roots: &[PathBuf],
 ) -> Result<EngineAssets, String> {
-    let configured = settings.bililive_engine_dir.trim();
-    if !configured.is_empty() {
-        let dir = PathBuf::from(configured);
-        return assets_at(&dir, AssetSource::Configured, env_runtime.map(Path::to_path_buf))
-            .map_err(|err| format!("配置的内嵌录播姬引擎目录无效：{err}"));
-    }
     if let Some(dir) = env_engine {
         return assets_at(dir, AssetSource::Environment, env_runtime.map(Path::to_path_buf))
             .map_err(|err| format!("环境变量 {ENGINE_DIR_ENV} 指向的内嵌录播姬引擎目录无效：{err}"));
@@ -246,7 +275,7 @@ fn resolve_with(
         }
     }
     Err(format!(
-        "未找到内嵌录播姬引擎（{ENGINE_DLL}）。请将引擎放在程序旁 `{PACKAGED_ENGINE_REL}` 目录，或在“设置 → 工具与引擎”配置引擎目录；开发/CI 可设置 {ENGINE_DIR_ENV}。"
+        "未找到内嵌录播姬引擎（{ENGINE_DLL}）。请将引擎放在程序旁 `{PACKAGED_ENGINE_REL}` 目录；开发/CI 可设置 {ENGINE_DIR_ENV}。"
     ))
 }
 
@@ -1050,6 +1079,7 @@ pub fn recover_leftover_parts(root: &Path) -> RecoveryReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::Settings;
 
     fn temp_dir(label: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -1075,26 +1105,16 @@ mod tests {
     }
 
     #[test]
-    fn explicit_environment_packaged_and_development_assets_resolve_in_order() {
+    fn environment_packaged_and_development_assets_resolve_in_order() {
         let base = temp_dir("assets");
-        let explicit = base.join("explicit");
-        write_aot(&explicit);
         let env_dir = base.join("env-hostfxr");
         write_hostfxr(&env_dir);
         let exe_dir = base.join("app");
         let packaged = exe_dir.join(PACKAGED_ENGINE_REL);
         write_aot(&packaged);
 
-        let mut settings = Settings::default();
-        settings.bililive_engine_dir = explicit.to_string_lossy().into_owned();
-        let assets = resolve_with(&settings, Some(&env_dir), None, &exe_dir, &[]).unwrap();
-        assert_eq!(assets.engine_dir, std::path::absolute(&explicit).unwrap());
-        assert_eq!(assets.layout, EngineLayout::NativeAot);
-        assert_eq!(assets.source, AssetSource::Configured);
-        assert_eq!(assets.runtime_root, None);
-
-        settings.bililive_engine_dir.clear();
-        let assets = resolve_with(&settings, Some(&env_dir), None, &exe_dir, &[]).unwrap();
+        // The environment override wins over the packaged directory.
+        let assets = resolve_with(Some(&env_dir), None, &exe_dir, &[]).unwrap();
         assert_eq!(assets.engine_dir, std::path::absolute(&env_dir).unwrap());
         assert_eq!(assets.layout, EngineLayout::HostFxr);
         assert_eq!(assets.source, AssetSource::Environment);
@@ -1103,7 +1123,7 @@ mod tests {
             Some(std::path::absolute(env_dir.join("runtime")).unwrap().as_path())
         );
 
-        let assets = resolve_with(&settings, None, None, &exe_dir, &[]).unwrap();
+        let assets = resolve_with(None, None, &exe_dir, &[]).unwrap();
         assert_eq!(assets.engine_dir, std::path::absolute(&packaged).unwrap());
         assert_eq!(assets.layout, EngineLayout::NativeAot);
         assert_eq!(assets.source, AssetSource::Packaged);
@@ -1115,13 +1135,13 @@ mod tests {
         let hostfxr = native.join("dist/engine/win-x64/hostfxr/engine");
         write_aot(&aot);
         write_hostfxr(&hostfxr);
-        let assets = resolve_with(&settings, None, None, &base.join("no-app"), &[native.clone()]).unwrap();
+        let assets = resolve_with(None, None, &base.join("no-app"), &[native.clone()]).unwrap();
         assert_eq!(assets.engine_dir, std::path::absolute(&aot).unwrap());
         assert_eq!(assets.layout, EngineLayout::NativeAot);
         assert_eq!(assets.source, AssetSource::Development);
 
         fs::remove_file(aot.join(ENGINE_DLL)).unwrap();
-        let assets = resolve_with(&settings, None, None, &base.join("no-app"), &[native]).unwrap();
+        let assets = resolve_with(None, None, &base.join("no-app"), &[native]).unwrap();
         assert_eq!(assets.engine_dir, std::path::absolute(&hostfxr).unwrap());
         assert_eq!(assets.layout, EngineLayout::HostFxr);
         assert_eq!(assets.source, AssetSource::Development);
@@ -1129,16 +1149,14 @@ mod tests {
     }
 
     #[test]
-    fn invalid_explicit_dir_does_not_fall_back_and_missing_assets_explain_the_contract() {
+    fn invalid_environment_dir_does_not_fall_back_and_missing_assets_explain_the_contract() {
         let base = temp_dir("assets-invalid");
-        let mut settings = Settings::default();
-        settings.bililive_engine_dir = base.join("missing").to_string_lossy().into_owned();
-        let err = resolve_with(&settings, None, None, &base.join("app"), &[]).unwrap_err();
-        assert!(err.contains("配置的内嵌录播姬引擎目录无效"), "{err}");
+        let missing = base.join("missing");
+        let err = resolve_with(Some(&missing), None, &base.join("app"), &[]).unwrap_err();
+        assert!(err.contains("环境变量"), "{err}");
         assert!(err.contains(ENGINE_DLL), "{err}");
 
-        settings.bililive_engine_dir.clear();
-        let err = resolve_with(&settings, None, None, &base.join("app"), &[]).unwrap_err();
+        let err = resolve_with(None, None, &base.join("app"), &[]).unwrap_err();
         assert!(err.contains("未找到内嵌录播姬引擎"), "{err}");
         assert!(err.contains(PACKAGED_ENGINE_REL), "{err}");
         fs::remove_dir_all(&base).ok();

@@ -277,7 +277,7 @@ pub fn probe(settings: &Settings) -> ToolsStatus {
     // against. Report the resolved layout and directory; the first actual
     // start performs the loader/ABI checks and reports failures as a per-room
     // FFmpeg fallback reason.
-    tools.push(embedded_engine_tool_info(settings));
+    tools.push(embedded_engine_tool_info());
     let mut ffmpeg_encoders = Vec::new();
     if let Some(ffmpeg) = &resolved.ffmpeg {
         let mut cmd = Command::new(ffmpeg);
@@ -311,10 +311,10 @@ pub fn probe(settings: &Settings) -> ToolsStatus {
     }
 }
 
-fn embedded_engine_tool_info(settings: &Settings) -> ToolInfo {
+fn embedded_engine_tool_info() -> ToolInfo {
     let label = "内嵌录播姬引擎";
     let purpose = "B 站直播 FLV 录制与 FLV 修复（进程内嵌；NativeAOT 优先，hostfxr 回退）";
-    match crate::embedded_engine::resolve(settings) {
+    match crate::embedded_engine::resolve() {
         Ok(assets) => {
             let mut detail = assets.source.label().to_string();
             if let Some(runtime) = &assets.runtime_root {

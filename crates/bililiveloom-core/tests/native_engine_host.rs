@@ -629,7 +629,7 @@ fn product_repair_task_uses_embedded_engine_and_publishes_flv() {
     };
     let data_dir = scratch("repair-task");
     let settings = bililiveloom_core::models::Settings::for_dir(&data_dir);
-    if bililiveloom_core::embedded_engine::resolve(&settings).is_err() {
+    if bililiveloom_core::embedded_engine::resolve().is_err() {
         eprintln!("skipped: development engine assets are not resolvable from this test process");
         let _ = std::fs::remove_dir_all(&data_dir);
         return;

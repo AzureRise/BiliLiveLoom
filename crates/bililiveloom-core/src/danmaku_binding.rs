@@ -259,8 +259,9 @@ struct LastPersist {
     at: Option<Instant>,
 }
 
-/// Frozen content switches for a new LiveSession: the global
-/// `Settings.recorder_danmaku_*` fields, gated by the room's effective
+/// Frozen content switches for a new LiveSession: the resolved
+/// `EffectiveConfig` danmaku fields (room overrides inherit the global
+/// `Settings.recorder_danmaku_*` values), gated by the room's effective
 /// `danmaku_enabled` flag. Returns `None` when capture is disabled.
 pub(crate) fn capture_options_for_room(
     inner: &Arc<Inner>,
@@ -273,12 +274,12 @@ pub(crate) fn capture_options_for_room(
         return None;
     }
     Some(DanmakuCaptureOptions {
-        gift: settings.recorder_danmaku_gift,
-        super_chat: settings.recorder_danmaku_superchat,
-        guard: settings.recorder_danmaku_guard,
-        room_changes: settings.recorder_danmaku_room_change,
-        server_timestamp: settings.recorder_danmaku_server_timestamp,
-        raw: settings.recorder_danmaku_raw,
+        gift: effective.danmaku_gift.value,
+        super_chat: effective.danmaku_superchat.value,
+        guard: effective.danmaku_guard.value,
+        room_changes: effective.danmaku_room_change.value,
+        server_timestamp: effective.danmaku_server_timestamp.value,
+        raw: effective.danmaku_raw.value,
     })
 }
 

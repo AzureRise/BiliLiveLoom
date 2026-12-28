@@ -457,6 +457,40 @@ fn write_subtitle_blacklist(tmpdir: &Path, options: &DanmakuOptions) -> Result<O
     }
 }
 
+/// Resolve the XML file a `DanmakuConvert` task should feed to DanmakuFactory.
+///
+/// The workbench may hand over the recorded video (e.g. the FLV/TS file) as
+/// the task input. A `.xml` input is used as-is; a video input resolves to the
+/// same-base `.xml` sidecar recorded next to it. Anything else is rejected
+/// before DanmakuFactory is spawned.
+fn resolve_danmaku_xml_input(input: &Path) -> Result<PathBuf, String> {
+    if extension_lower(&input.to_string_lossy()) == "xml" {
+        return Ok(input.to_path_buf());
+    }
+    let sidecar = input.with_extension("xml");
+    if sidecar.is_file() {
+        return Ok(sidecar);
+    }
+    Err(format!(
+        "弹幕转换需要 XML 文件：{} 不是 .xml，且未找到同名 .xml 文件",
+        input.display()
+    ))
+}
+
+/// Reject an XML that has no `<d p="...">` danmaku rows (empty file, header
+/// only, or a recording where no danmaku was received) before invoking
+/// DanmakuFactory. DanmakuFactory otherwise fails with an obscure error, and
+/// the task would surface a missing-output error instead.
+fn ensure_xml_has_danmaku_rows(path: &Path) -> Result<(), String> {
+    let text = fs::read_to_string(path)
+        .map_err(|e| format!("无法读取弹幕 XML {}：{e}", path.display()))?;
+    if text.contains("<d p=") {
+        Ok(())
+    } else {
+        Err("XML 中没有弹幕记录（录制期间未收到弹幕），无法转换/压制".into())
+    }
+}
+
 fn convert_xml_to_ass(
     inner: &Arc<Inner>,
     id: &str,
@@ -467,6 +501,7 @@ fn convert_xml_to_ass(
     blacklist: Option<&Path>,
     cancel: &CancelToken,
 ) -> Result<(), ExecError> {
+    ensure_xml_has_danmaku_rows(input).map_err(ExecError::Failed)?;
     let args = build_convert_args(input, output, options, blacklist)?;
     let mut cmd = Command::new(danmaku_factory);
     cmd.args(&args);
@@ -491,7 +526,9 @@ fn convert_xml_to_ass(
 }
 
 fn run_convert(inner: &Arc<Inner>, id: &str, spec: &DanmakuConvertSpec, cancel: &CancelToken) -> Result<(Vec<String>, String), ExecError> {
-    let input = Path::new(&spec.input);
+    let resolved_input =
+        resolve_danmaku_xml_input(Path::new(&spec.input)).map_err(ExecError::Failed)?;
+    let input = resolved_input.as_path();
     check_source(input, "XML 弹幕文件")?;
     let dest = Path::new(&spec.output);
     check_destination(dest, spec.overwrite)?;
@@ -1315,7 +1352,7 @@ fn run_repair(
     let outputs = match spec.engine {
         RepairEngine::Bililive => {
             inner.progress_task(id, 0.1, "使用内嵌录播姬库修复 FLV");
-            let repaired = embedded_engine::repair_flv(&settings, input, &workspace.path().join("repair"))
+            let repaired = embedded_engine::repair_flv(input, &workspace.path().join("repair"))
                 .map_err(ExecError::Failed)?;
             for line in &repaired.log_lines {
                 inner.log_task(id, line);
@@ -2239,6 +2276,62 @@ mod tests {
         configure_download_account(&mut named, &dir, &anonymous).unwrap();
         assert!(named.get_envs().all(|(key, _)| key != "BILIUP_CONFIG_DIR"));
         assert!(named.get_current_dir().is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn danmaku_convert_input_resolves_xml_video_sidecar_and_rejects_missing_sidecar() {
+        let dir = std::env::temp_dir().join(format!("blt-dm-input-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let xml = dir.join("show.xml");
+        fs::write(&xml, "<i><d p=\"1.0,1,25,0,0,0,0,0\">a</d></i>").unwrap();
+        // XML input: used as-is.
+        assert_eq!(resolve_danmaku_xml_input(&xml).unwrap(), xml);
+        // Uppercase extension is still XML.
+        let upper = dir.join("SHOW.XML");
+        fs::write(&upper, "<i></i>").unwrap();
+        assert_eq!(resolve_danmaku_xml_input(&upper).unwrap(), upper);
+
+        // Video input with a same-base XML sidecar resolves to the sidecar.
+        let video = dir.join("show.flv");
+        fs::write(&video, b"video").unwrap();
+        assert_eq!(resolve_danmaku_xml_input(&video).unwrap(), xml);
+
+        // Video input without a sidecar fails with an actionable message.
+        let missing = dir.join("other.flv");
+        fs::write(&missing, b"video").unwrap();
+        let err = resolve_danmaku_xml_input(&missing).unwrap_err();
+        assert!(err.contains("弹幕转换需要 XML 文件"), "{err}");
+        assert!(err.contains("other.flv"), "{err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn empty_or_header_only_xml_is_rejected_before_danmaku_factory() {
+        let dir = std::env::temp_dir().join(format!("blt-dm-empty-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        for (name, body) in [
+            ("empty.xml", ""),
+            ("whitespace.xml", "  \n\t \n"),
+            ("header.xml", "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<i></i>\n"),
+            ("header-open.xml", "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<i>\n</i>\n"),
+        ] {
+            let path = dir.join(name);
+            fs::write(&path, body).unwrap();
+            let err = ensure_xml_has_danmaku_rows(&path).unwrap_err();
+            assert!(err.contains("XML 中没有弹幕记录"), "{name}: {err}");
+        }
+        let with_rows = dir.join("rows.xml");
+        fs::write(
+            &with_rows,
+            "<?xml version=\"1.0\"?>\n<i>\n<d p=\"1.0,1,25,0,0,0,0,0\">a</d>\n</i>\n",
+        )
+        .unwrap();
+        assert!(ensure_xml_has_danmaku_rows(&with_rows).is_ok());
+        // A rejected input never surfaces as a missing-output error.
+        let empty = dir.join("empty.xml");
+        let err = ensure_xml_has_danmaku_rows(&empty).unwrap_err();
+        assert!(!err.contains("未找到任务输出"), "{err}");
         let _ = fs::remove_dir_all(&dir);
     }
 }
