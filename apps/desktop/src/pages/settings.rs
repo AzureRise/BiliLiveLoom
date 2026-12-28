@@ -296,11 +296,11 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                     }
                 });
                 let tool_keys = [
-                    ("ffmpeg", "FFmpeg", "settings.ffmpeg", "转码、压制、音频、切片、合并、修复重封装"),
+                    ("ffmpeg", "FFmpeg", "settings.ffmpeg", "转码、压制、音频、切片、合并、转封装"),
                     ("ffprobe", "FFprobe", "settings.ffprobe", "读取时长、编码、分辨率等媒体信息"),
                     ("danmaku", "DanmakuFactory", "settings.danmaku", "XML 弹幕转 ASS 与压制前转换"),
-                    ("mesio", "mesio CLI", "settings.mesio", "直播 FLV 录制（实验性引擎）；需配置 mesio 0.9.x 可执行文件"),
-                    ("bililive_engine", "内嵌录播姬引擎", "settings.bililive_engine", "直播 FLV 录制（进程内嵌）；NativeAOT 优先，hostfxr + 随附运行时回退"),
+                    ("mesio", "mesio CLI", "settings.mesio", "直播 FLV 录制（实验性引擎）与 FLV 修复；需配置 mesio 0.9.x 可执行文件"),
+                    ("bililive_engine", "内嵌录播姬引擎", "settings.bililive_engine", "直播 FLV 录制与 FLV 修复（进程内嵌）；NativeAOT 优先，hostfxr + 随附运行时回退"),
                     ("biliup", "biliup CLI", "settings.biliup", "B 站账户登录、上传、下载"),
                 ];
                 for (key, label, dialog_key, purpose) in tool_keys {
