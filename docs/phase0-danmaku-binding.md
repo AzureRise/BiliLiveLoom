@@ -1963,10 +1963,14 @@ no-bytes tests still pass.
 
 `RecordingStore::load`/`from_text`/`save` stay strict. `RecordingStore::open`
 (the backend startup path) now falls back, only on `InvalidInvariants`, to
-parse-without-validation → `repair_inconsistent_state` → normal
-`recover_after_restart` + `recover_danmaku_bindings` → `validate` → save. A
-store that is still invalid after repair + recovery is rejected and left
-byte-for-byte untouched (tested with a dangling attempt reference).
+parse-without-validation → `repair_inconsistent_state` → in-memory
+`recover_after_restart` → validate a **projection** that resolves every pending
+binding to its expected terminal shape → `recover_danmaku_bindings` (the only
+pass that renames/promotes/quarantines/deletes temp XML) → `validate` → save. A
+store that would still be invalid is rejected before XML recovery, so its temp
+XML files are left byte-for-byte untouched (tested with a dangling reference
+plus a recoverable temp XML, `rejected_open_repair_does_not_touch_recoverable_temp_xml`;
+a repairable store's temp is still salvaged).
 Repairs:
 
 * **Pre-fix H4 (Completed attempt + Closed non-empty Video + session-bound
@@ -2002,6 +2006,16 @@ block future recordings. Defensive: a non-terminal binding with no runtime and
 no pending record is failed visibly instead of retrying forever. Tested by
 injecting repeated terminal-record save failures through the test seam
 (`finish_stays_retryable_when_terminal_xml_record_saves_keep_failing`).
+If the store write that creates a binding fails and the runtime is then gone
+(for example Phase 2 persistence fails and Phase 3 removes the runtime), the
+finish backfills a durable terminal `Failed` binding plus its same-base
+`Failed` `.xml` media row (`RecordingStore::backfill_failed_binding_for_video`,
+shared with `repair_inconsistent_state`; no file is fabricated on disk) once no
+runtime exists for the session, so H4 validation can pass and the attempt/
+session can complete. This never happens while the session still has a live
+runtime or the video already has a (possibly unsealed) binding; those keep
+their normal seal/fail paths. Tested by
+`retried_finish_backfills_a_terminal_binding_after_the_runtime_is_gone`.
 Residual: a persistent store failure keeps the attempt non-terminal and the
 session open until the store accepts writes again (bounded by the queue caps).
 
@@ -2092,9 +2106,12 @@ types (`legacy_document_arrays_default_when_absent_but_strict_types_still_reject
   mode/marker. The tick's poll-driven clear passes `(expected Auto, expected
   marker)` and only removes the barrier when the conditional update applied.
   Manual-start skip clear, `clear_skip_current_live`, `skip_current_live` and
-  `stop_room_recording` are skip-only too; `stop_room_recording` conditions on
-  the mode observed before its blocking stop and now returns an error if the
-  skip marker could not be persisted instead of swallowing it.
+  `stop_room_recording` are skip-only too; `stop_room_recording` captures the
+  per-room monitor generation before its blocking stop and re-checks it (plus
+  the expected mode) under the transition lock before writing, so a mode change
+  or an Auto re-enable that cleared the marker/barrier during the wait always
+  wins; it still returns an error if the skip marker could not be persisted
+  instead of swallowing it.
 * **MEDIUM — mode transitions vs. start/resume:** `Inner::monitor_transition_lock`
   serializes mode/skip mutations with the automatic start gate and
   `commit_start`; `StartGuard` carries the monitor generation, and automatic
@@ -2103,8 +2120,17 @@ types (`legacy_document_arrays_default_when_absent_but_strict_types_still_reject
   tick start and passes it through the start gate, so a stale poll cache cannot
   start a room after Off→Auto. Entering Auto (or leaving Off) clears the room's
   poll cache / last-poll / offline streak **before** publishing the new mode.
+  A tick no longer writes a whole pre-poll cache snapshot back: it inserts only
+  the rooms it actually polled successfully, under the transition lock and only
+  when the room's monitor generation is still the one captured before that
+  poll, so an in-flight tick cannot restore a pre-switch live entry (or apply
+  the stale observation's offline/skip rules) after Off/Manual→Auto.
   Tested by `mode_switch_during_automatic_start_preparation_wins_and_stale_generation_is_rejected`
+  and `tick_in_flight_across_off_to_auto_switch_cannot_restore_a_stale_live_cache`,
   and `stale_skip_clear_cannot_resurrect_auto_over_a_newer_mode_choice`.
+  A stop that blocks while Auto is re-enabled (or Manual/Off→Auto is switched)
+  no longer writes its marker afterwards:
+  `stop_blocked_while_auto_is_re_enabled_does_not_write_a_stale_skip_marker`.
 * **MEDIUM — runtime fallback vs. mode-leave:** `StartReservation.fallback`
   marks runtime fallback continuations; `cancel_non_manual_starts` (Auto→
   Manual/Off) cancels only unprotected automatic reservations. Stop/remove/
@@ -2144,34 +2170,37 @@ types (`legacy_document_arrays_default_when_absent_but_strict_types_still_reject
   persistence is not batched.
 
 An independent read-only follow-up review (2026-12-28, after `ca001d3` /
-`33905cf`) found no High issues and four confirmed Medium ones, recorded here
-for the next hardening pass (not fixed yet):
+`33905cf`) found no High issues and four confirmed Medium ones. All four are
+now fixed:
 
-* `tick` snapshots the whole room cache and writes the whole snapshot back
-  after polling (`backend.rs` around 4721/4764). A room switched Off → Auto
-  clears the cache at publication (around 7563–7571); a concurrent tick can
-  restore the pre-switch `live_status == 1` entry, so a later failed poll with
-  the new generation could auto-start from a stale observation. Fix direction:
-  update only actually polled rooms under the cache lock, or reject cache
-  entries older than the current generation.
-* A pending-finish retry cannot recreate a missing H4 binding after
-  `stop_session` removed the runtime (`backend.rs` around 7183/7201/7269–7359,
-  `danmaku_binding.rs` around 1267). If the store transiently fails while
-  Phase 2 creates the binding for an accepted closed video, the runtime is
-  removed before the row persists and later retries skip `open_binding_for_video`
-  and fail H4 forever with a healthy store. Fix direction: let finish
-  create/backfill a durable (possibly Failed) binding for a closed non-empty
-  video without a runtime.
-* `stop_room_recording` writes the skip marker after the blocking stop only
-  when the mode still matches the pre-stop value (`backend.rs` around
-  7748/7773–7779). Re-enabling Auto (which clears the marker/barrier) or
-  switching Off → Auto during the wait can still be followed by the old marker,
-  suppressing auto-record for the current live. Fix direction: capture the
-  monitor generation before the wait and write only if it is unchanged (check
-  under the transition lock).
-* `RecordingStore::open_repairing` runs `recover_danmaku_bindings` before
-  validation (`recording/store.rs` around 745–750). That recovery may rename,
-  promote, quarantine or delete temp XML files, so a store that is ultimately
-  rejected can still mutate those files. Fix direction: repair and in-memory
-  recovery first, validate, then run filesystem-mutating XML recovery (or
-  whitelist exactly the violations a repair may trigger).
+* **tick stale whole-cache write-back — FIXED.** `ffmpeg_tick` no longer writes
+  a pre-poll `room_cache` snapshot back. It captures each room's monitor
+  generation before polling, and after polling inserts only the successfully
+  polled rooms under `monitor_transition_lock`, only if that generation is
+  unchanged (so an Off/Manual→Auto switch or skip/mode mutation during the poll
+  discards the stale observation entirely, including its offline/skip rules).
+  Off rooms are still not polled, last-poll bookkeeping is unchanged and
+  confirmed-offline clearing still works. Test:
+  `tick_in_flight_across_off_to_auto_switch_cannot_restore_a_stale_live_cache`.
+* **pending-finish retry missing H4 binding — FIXED.** `finish_attempt_inner`
+  now backfills a durable terminal `Failed` binding + same-base `Failed` `.xml`
+  media row (never creating a file) via
+  `RecordingStore::backfill_failed_binding_for_video` when a Closed non-empty
+  video of the attempt has no binding and the session has no live runtime. It
+  never runs while a runtime exists (which could still seal normally), and a
+  video with an existing non-terminal binding keeps the existing
+  seal/pending/fail-stalled path. Test:
+  `retried_finish_backfills_a_terminal_binding_after_the_runtime_is_gone`.
+* **stop marker after mode change during blocking stop — FIXED.**
+  `stop_room_recording` captures the per-room monitor generation before the
+  blocking stop and re-checks generation + mode under the transition lock
+  before persisting; an Auto re-enable or Off/Manual→Auto switch during the
+  wait wins and no stale marker is written. Normal Auto/Manual/Off stops are
+  unchanged. Test:
+  `stop_blocked_while_auto_is_re_enabled_does_not_write_a_stale_skip_marker`.
+* **`open_repairing` mutating XML before validation — FIXED.** After repair +
+  in-memory recovery it validates a projection of the pending-binding terminal
+  state and rejects an otherwise-invalid store before
+  `recover_danmaku_bindings`, so rejected stores touch no temp XML; strict
+  `load`/`save` and XML recovery for valid/repairable stores are unchanged.
+  Test: `rejected_open_repair_does_not_touch_recoverable_temp_xml`.

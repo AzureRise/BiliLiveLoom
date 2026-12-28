@@ -744,6 +744,58 @@ impl RecordingStore {
         let (mut store, migrated) = Self::read_unvalidated(&path)?;
         let repaired = store.repair_inconsistent_state(now);
         let mut recovery = store.recover_after_restart(now);
+        // Validate the state XML recovery is expected to be able to produce
+        // BEFORE touching any XML file. `recover_danmaku_bindings` renames,
+        // promotes, quarantines and deletes temp XML files, so a store that
+        // will still be rejected (for example a dangling reference elsewhere)
+        // must never reach it. Project every non-terminal binding to the
+        // terminal shape recovery resolves it to: Sealed when its video is
+        // accepted and its XML media is already Closed, otherwise Failed plus
+        // a Failed XML media row.
+        {
+            let mut projected = store.clone();
+            for binding in &mut projected.danmaku_bindings {
+                if binding.state.is_terminal() {
+                    continue;
+                }
+                let video_accepted = projected
+                    .media_files
+                    .iter()
+                    .find(|media| media.id == binding.video_media_id)
+                    .is_some_and(|media| {
+                        media.kind == MediaFileKind::Video
+                            && media.state == MediaFileState::Closed
+                            && media.size_bytes > 0
+                    });
+                let xml_closed = projected
+                    .media_files
+                    .iter()
+                    .find(|media| media.id == binding.xml_media_id)
+                    .is_some_and(|media| media.state == MediaFileState::Closed);
+                binding.state = if video_accepted && xml_closed {
+                    DanmakuBindingState::Sealed
+                } else {
+                    DanmakuBindingState::Failed
+                };
+                if let Some(xml) = projected
+                    .media_files
+                    .iter_mut()
+                    .find(|media| media.id == binding.xml_media_id)
+                {
+                    if !xml.state.is_terminal() {
+                        let _ = xml.fail(now, "待恢复的弹幕 XML");
+                    }
+                }
+            }
+            let violations = projected.validate();
+            if !violations.is_empty() {
+                let actual = store.validate();
+                return Err(StoreError::InvalidInvariants {
+                    path,
+                    violations: if actual.is_empty() { violations } else { actual },
+                });
+            }
+        }
         recovery += store.recover_danmaku_bindings(now);
         let violations = store.validate();
         if !violations.is_empty() {
@@ -940,30 +992,13 @@ impl RecordingStore {
         }
         // (b) Backfill terminal Failed bindings for Completed attempts'
         // accepted videos when the LiveSession has session-bound danmaku.
-        let mut next_ordinal: HashMap<String, u32> = HashMap::new();
-        for binding in &self.danmaku_bindings {
-            let slot = next_ordinal.entry(binding.session_id.clone()).or_insert(0);
-            *slot = (*slot).max(binding.ordinal.saturating_add(1));
-        }
-        struct Backfill {
-            attempt_id: String,
-            session_id: String,
-            danmaku_session_id: String,
-            engine: EngineKind,
-            ordinal: u32,
-            video_media_id: String,
-            video_path: String,
-            relative_path: String,
-            segment_index: Option<u32>,
-            video_opened_at: DateTime<Utc>,
-        }
-        let mut planned: Vec<Backfill> = Vec::new();
-        {
+        let missing: Vec<String> = {
             let session_by_id: HashMap<&str, &LiveSession> = self
                 .sessions
                 .iter()
                 .map(|session| (session.id.as_str(), session))
                 .collect();
+            let mut missing = Vec::new();
             for attempt in &self.attempts {
                 if attempt.state != AttemptState::Completed {
                     continue;
@@ -989,108 +1024,153 @@ impl RecordingStore {
                         )
                         && media.session_id == session.id
                 }) {
-                    if self
-                        .danmaku_bindings
-                        .iter()
-                        .any(|binding| binding.video_media_id == video.id)
-                        || planned
-                            .iter()
-                            .any(|entry| entry.video_media_id == video.id)
-                    {
-                        continue;
-                    }
-                    let ordinal = next_ordinal.entry(session.id.clone()).or_insert(0);
-                    let assigned = *ordinal;
-                    *ordinal = ordinal.saturating_add(1);
-                    planned.push(Backfill {
-                        attempt_id: attempt.id.clone(),
-                        session_id: session.id.clone(),
-                        danmaku_session_id: danmaku_session_id.to_string(),
-                        engine: attempt.engine,
-                        ordinal: assigned,
-                        video_media_id: video.id.clone(),
-                        video_path: video.path.clone(),
-                        relative_path: video.relative_path.clone(),
-                        segment_index: video.segment_index,
-                        video_opened_at: video.opened_at,
-                    });
+                    missing.push(video.id.clone());
                 }
             }
-        }
-        for entry in planned {
-            let xml_media_id = uuid::Uuid::new_v4().to_string();
-            let binding_id = uuid::Uuid::new_v4().to_string();
-            let xml_path = Path::new(&entry.video_path).with_extension("xml");
-            let relative = Path::new(&entry.relative_path)
-                .with_extension("xml")
-                .to_string_lossy()
-                .replace('\\', "/");
-            let mut xml = MediaFile::new(
-                xml_media_id.clone(),
-                entry.session_id.clone(),
-                MediaFileOwner::attempt(entry.attempt_id.clone()),
-                MediaFileKind::Danmaku,
-                xml_path.to_string_lossy().into_owned(),
-                relative,
-                now,
-            );
-            xml.segment_index = entry.segment_index;
-            let _ = xml.fail(
+            missing
+        };
+        for video_media_id in missing {
+            if self.backfill_failed_binding_for_video(
+                &video_media_id,
                 now,
                 "历史数据修复：完成尝试的视频缺少弹幕绑定，已补记失败（未生成 XML）",
-            );
-            self.media_files.push(xml);
-            if let Some(attempt) = self
-                .attempts
-                .iter_mut()
-                .find(|attempt| attempt.id == entry.attempt_id)
-            {
-                if !attempt.media_files.contains(&xml_media_id) {
-                    attempt.media_files.push(xml_media_id.clone());
-                }
+            ) {
+                repaired += 1;
             }
-            if let Some(session) = self
-                .sessions
-                .iter_mut()
-                .find(|session| session.id == entry.session_id)
-            {
-                if !session.media_files.contains(&xml_media_id) {
-                    session.media_files.push(xml_media_id.clone());
-                }
-            }
-            self.danmaku_bindings.push(DanmakuBinding {
-                id: binding_id.clone(),
-                session_id: entry.session_id.clone(),
-                danmaku_session_id: entry.danmaku_session_id.clone(),
-                attempt_id: entry.attempt_id.clone(),
-                engine: entry.engine,
-                ordinal: entry.ordinal,
-                video_media_id: entry.video_media_id,
-                xml_media_id,
-                state: DanmakuBindingState::Failed,
-                anchor_quality: crate::recording::DanmakuAnchorQuality::Observed,
-                anchor_tick_ms: 0,
-                anchor_unix_ms: entry.video_opened_at.timestamp_millis(),
-                opened_at: entry.video_opened_at,
-                closed_at: Some(now),
-                error: Some(
-                    "历史数据修复：完成尝试的视频缺少弹幕绑定，已补记失败（未生成 XML）"
-                        .to_string(),
-                ),
-                ..Default::default()
-            });
-            if let Some(danmaku) = self
-                .danmaku_sessions
-                .iter_mut()
-                .find(|danmaku| danmaku.id == entry.danmaku_session_id)
-            {
-                if !danmaku.bindings.contains(&binding_id) {
-                    danmaku.bindings.push(binding_id);
-                }
-            }
-            repaired += 1;
         }
         repaired
+    }
+
+    /// Backfill one terminal `Failed` `DanmakuBinding` plus its same-base
+    /// `.xml` `MediaFile` row (state `Failed`; no file is created on disk) for
+    /// an accepted (`Closed`, non-empty) video that has no binding yet.
+    ///
+    /// The shape matches [`Self::repair_inconsistent_state`]'s pre-fix repair:
+    /// the rows are linked to the owning attempt, LiveSession and
+    /// `DanmakuSession`, and the error records the missing XML evidence
+    /// without fabricating an XML file. Returns `true` when rows were added;
+    /// the caller persists (and `save` still validates the result).
+    pub fn backfill_failed_binding_for_video(
+        &mut self,
+        video_media_id: &str,
+        now: DateTime<Utc>,
+        error: &str,
+    ) -> bool {
+        if self
+            .danmaku_bindings
+            .iter()
+            .any(|binding| binding.video_media_id == video_media_id)
+        {
+            return false;
+        }
+        let Some(video) = self
+            .media_files
+            .iter()
+            .find(|media| media.id == video_media_id)
+            .cloned()
+        else {
+            return false;
+        };
+        if video.kind != MediaFileKind::Video
+            || video.state != MediaFileState::Closed
+            || video.size_bytes == 0
+        {
+            return false;
+        }
+        let MediaFileOwner::Attempt(attempt_id) = &video.owner;
+        let Some(attempt) = self
+            .attempts
+            .iter()
+            .find(|attempt| &attempt.id == attempt_id && attempt.session_id == video.session_id)
+            .cloned()
+        else {
+            return false;
+        };
+        let Some(danmaku_session_id) = self
+            .sessions
+            .iter()
+            .find(|session| session.id == video.session_id)
+            .and_then(|session| session.danmaku_session.clone())
+        else {
+            return false;
+        };
+        if !self.danmaku_sessions.iter().any(|danmaku| {
+            danmaku.id == danmaku_session_id && danmaku.session_id == video.session_id
+        }) {
+            return false;
+        }
+        let ordinal = self
+            .danmaku_bindings
+            .iter()
+            .filter(|binding| binding.session_id == video.session_id)
+            .map(|binding| binding.ordinal.saturating_add(1))
+            .max()
+            .unwrap_or(0);
+        let xml_media_id = uuid::Uuid::new_v4().to_string();
+        let binding_id = uuid::Uuid::new_v4().to_string();
+        let xml_path = Path::new(&video.path).with_extension("xml");
+        let relative = Path::new(&video.relative_path)
+            .with_extension("xml")
+            .to_string_lossy()
+            .replace('\\', "/");
+        let mut xml = MediaFile::new(
+            xml_media_id.clone(),
+            video.session_id.clone(),
+            MediaFileOwner::attempt(attempt.id.clone()),
+            MediaFileKind::Danmaku,
+            xml_path.to_string_lossy().into_owned(),
+            relative,
+            now,
+        );
+        xml.segment_index = video.segment_index;
+        let _ = xml.fail(now, error);
+        self.media_files.push(xml);
+        if let Some(slot) = self
+            .attempts
+            .iter_mut()
+            .find(|slot| slot.id == attempt.id)
+        {
+            if !slot.media_files.contains(&xml_media_id) {
+                slot.media_files.push(xml_media_id.clone());
+            }
+        }
+        if let Some(session) = self
+            .sessions
+            .iter_mut()
+            .find(|session| session.id == video.session_id)
+        {
+            if !session.media_files.contains(&xml_media_id) {
+                session.media_files.push(xml_media_id.clone());
+            }
+        }
+        self.danmaku_bindings.push(DanmakuBinding {
+            id: binding_id.clone(),
+            session_id: video.session_id.clone(),
+            danmaku_session_id: danmaku_session_id.clone(),
+            attempt_id: attempt.id.clone(),
+            engine: attempt.engine,
+            ordinal,
+            video_media_id: video.id.clone(),
+            xml_media_id,
+            state: DanmakuBindingState::Failed,
+            anchor_quality: crate::recording::DanmakuAnchorQuality::Observed,
+            anchor_tick_ms: 0,
+            anchor_unix_ms: video.opened_at.timestamp_millis(),
+            opened_at: video.opened_at,
+            closed_at: Some(now),
+            error: Some(error.to_string()),
+            ..Default::default()
+        });
+        if let Some(danmaku) = self
+            .danmaku_sessions
+            .iter_mut()
+            .find(|danmaku| danmaku.id == danmaku_session_id)
+        {
+            if !danmaku.bindings.contains(&binding_id) {
+                danmaku.bindings.push(binding_id);
+            }
+        }
+        true
     }
 
     /// Validate entity identities, uniqueness, ownership and references.
@@ -3693,6 +3773,81 @@ mod tests {
         let second = RecordingStore::open(dir.path(), EngineKind::Ffmpeg, at(11)).unwrap();
         assert!(!second.recovery.changed());
         assert_eq!(second.store, outcome.store);
+    }
+
+    #[test]
+    fn rejected_open_repair_does_not_touch_recoverable_temp_xml() {
+        fn prepared(with_dangling: bool) -> (TempDir, PathBuf, PathBuf, Vec<u8>) {
+            let dir = TempDir::new();
+            let rec = dir.path().join("rec");
+            fs::create_dir_all(&rec).unwrap();
+            let video = rec.join("a.flv");
+            fs::write(&video, vec![1u8; 128]).unwrap();
+            let mut store = binding_store();
+            // Strict load rejects this pre-fix state (Ended session with a
+            // still-Sealing binding), so open routes it through open_repairing,
+            // whose XML recovery can resolve the binding from the temp XML.
+            store.sessions[0].state = LiveSessionState::Ended;
+            store.sessions[0].ended_at = Some(at(5));
+            store.sessions[0].end_reason = Some(LiveEndReason::Offline);
+            store.danmaku_sessions[0].state = DanmakuSessionState::Stopped;
+            store.danmaku_sessions[0].ended_at = Some(at(5));
+            store.danmaku_sessions[0].stop_reason = Some(DanmakuSessionStopReason::SessionEnded);
+            let video_path = video.to_string_lossy().into_owned();
+            let xml_path = video.with_extension("xml").to_string_lossy().into_owned();
+            {
+                let v = store.media_files.iter_mut().find(|m| m.id == "v-dm").unwrap();
+                v.path = video_path;
+                v.state = MediaFileState::Writing;
+            }
+            {
+                let x = store.media_files.iter_mut().find(|m| m.id == "x-dm").unwrap();
+                x.path = xml_path;
+                x.state = MediaFileState::Writing;
+            }
+            let temp = bililiveloom_danmaku::temp_xml_path_for(&video, "b-dm").unwrap();
+            fs::create_dir_all(temp.parent().unwrap()).unwrap();
+            let temp_bytes = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<i recording_start_time_ms=\"1767000000000\" room_id=\"1\" session_id=\"s-dm\" segment_id=\"b-dm\">\n<d p=\"0.500,1,25,16777215,1767000000500,0,1001,0\">kept</d>\n<d p=\"1.000,1,25,16777215,1767000001000,0,1001,0\">torn".to_vec();
+            fs::write(&temp, &temp_bytes).unwrap();
+            store.danmaku_bindings[0].temp_path = Some(temp.to_string_lossy().into_owned());
+            if with_dangling {
+                // A dangling reference that XML recovery cannot repair.
+                store.sessions[0].media_files.push("missing-media".into());
+                assert!(has_violation(&store.validate(), "dangling_media_reference"));
+            }
+            write_raw_store(dir.path(), &serde_json::to_string(&store).unwrap());
+            (dir, video, temp, temp_bytes)
+        }
+
+        // Rejected store: open must fail and leave the temp XML byte-for-byte
+        // untouched, with no final XML published.
+        let (dir, video, temp, temp_bytes) = prepared(true);
+        let err = RecordingStore::open(dir.path(), EngineKind::Ffmpeg, at(10)).unwrap_err();
+        assert!(matches!(err, StoreError::InvalidInvariants { .. }), "{err:?}");
+        assert_eq!(
+            fs::read(&temp).unwrap(),
+            temp_bytes,
+            "a rejected store must not rename/promote/quarantine/delete the temp XML"
+        );
+        assert!(
+            !video.with_extension("xml").exists(),
+            "a rejected store must not publish a final XML"
+        );
+        drop(dir);
+
+        // Repairable store: strict load still rejects, but open repairs it and
+        // the same recoverable temp is salvaged as before.
+        let (dir, video, temp, _) = prepared(false);
+        assert!(matches!(
+            RecordingStore::load(dir.path(), EngineKind::Ffmpeg).unwrap_err(),
+            StoreError::InvalidInvariants { .. }
+        ));
+        let outcome = RecordingStore::open(dir.path(), EngineKind::Ffmpeg, at(10)).unwrap();
+        assert_eq!(outcome.recovery.xml_salvaged, 1, "{:?}", outcome.recovery);
+        assert_eq!(outcome.store.danmaku_bindings[0].state, DanmakuBindingState::Sealed);
+        assert!(video.with_extension("xml").is_file());
+        assert!(!temp.exists());
+        assert!(outcome.store.validate().is_empty(), "{:?}", outcome.store.validate());
     }
 
     #[test]

@@ -1037,6 +1037,13 @@ pub(crate) fn fail_next_record_applies(inner: &Arc<Inner>, times: usize) {
     inner.test_fail_record_applies.store(times, Ordering::SeqCst);
 }
 
+/// Test seam: make the next `times` binding-persistence writes fail as if the
+/// store rejected them (exercises the pending-finish retry without a binding).
+#[cfg(test)]
+pub(crate) fn fail_next_binding_persists(inner: &Arc<Inner>, times: usize) {
+    inner.test_fail_binding_persists.store(times, Ordering::SeqCst);
+}
+
 /// True when a drained terminal record for `binding_id` is waiting for a
 /// successful store write. Callers must not overwrite such a binding with a
 /// generic failure.
@@ -1395,6 +1402,23 @@ pub(crate) fn open_binding_for_video(
         {
             if !danmaku.bindings.contains(&binding_id) {
                 danmaku.bindings.push(binding_id.clone());
+            }
+        }
+        #[cfg(test)]
+        {
+            let fail = inner
+                .test_fail_binding_persists
+                .load(Ordering::SeqCst);
+            if fail > 0 {
+                inner
+                    .test_fail_binding_persists
+                    .store(fail - 1, Ordering::SeqCst);
+                drop(guard);
+                inner.note_error(format!(
+                    "保存弹幕绑定失败（视频 {}）：模拟存储写入失败",
+                    context.video_path.display()
+                ));
+                return;
             }
         }
         if let Err(err) = next.save(&inner.data_dir) {
