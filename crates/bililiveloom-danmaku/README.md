@@ -1,6 +1,6 @@
 # `bililiveloom-danmaku`
 
-Independent, blocking Bilibili live danmaku engine for BiliLiveLoom. It has three
+Independent, blocking Bilibili live danmaku engine for BiliLiveLoom. It has four
 layers:
 
 1. The **standalone `Recorder`** (existing API, kept compatible): connects to a
@@ -12,7 +12,7 @@ layers:
    exposes `DanmakuCaptureOptions`, deterministic XML rows, the phase-0
    header/root flags, bounded raw JSON and bounded UID/kind stats; and supports
    opt-in authenticated token acquisition. It is **not yet wired** into the
-   recorder or the future segment-bound session.
+   standalone recorder; the live transport consumes it.
 3. The **deterministic segment coordinator/writer** (additive, library only):
    `DanmakuSegmentCoordinator` owns the per-session segment state — temp XML
    writers, the bounded pre-open FIFO, dedup (business ids + reconnect replay
@@ -20,6 +20,13 @@ layers:
    records; `DanmakuSegmentActor` adds one ordered single-ingress thread; and
    binding/policy-aware `recover_temp_xml`/`salvage_temp_xml_bytes` handle
    crash leftovers. It has no network or backend/store wiring yet.
+4. The **live full-content transport** (additive, library only):
+   `DanmakuLiveSession` owns one worker thread and at most one WebSocket for a
+   room, obtains a token and advertised hosts, parses every notification with
+   the full parser and delivers all normalized events to a sink or channel. It
+   reconnects with bounded backoff, refreshes the token/host list per attempt,
+   and exposes lifecycle/auth/error/counter status. It is not yet wired to the
+   backend session, store or recovery pass.
 
 It has **no dependency on FFmpeg or the video recording pipeline**.
 
@@ -48,8 +55,8 @@ it.
   budget, and immediate wake-up on stop (socket shutdown + condition variable).
 - Progress callback and final outcome: connecting, connected, disconnected,
   stopped, final XML path, message count and clock origin.
-- Single background thread, no async runtime, no unbounded event/message queue,
-  and bounded framing/decompression limits.
+- Standalone recorder: single background thread, no async runtime, no unbounded
+  event/message queue, and bounded framing/decompression limits.
 - Full-content parser/data layer: `DANMU_MSG`, `SEND_GIFT`, `GUARD_BUY`,
   `SUPER_CHAT_MESSAGE`, `ROOM_CHANGE`, plus non-XML `INTERACT_WORD`, room
   lifecycle and room-stats events. Known duplicate/aggregate commands
@@ -60,6 +67,23 @@ it.
   character filtering follow the existing writer.
 - Never reads cookies, keychains, browser data or environment credentials; an
   account cookie is only used when a caller explicitly supplies one.
+- Live full-content transport: `DanmakuLiveSession` owns one dedicated worker
+  thread and at most one WebSocket per room, fetches a fresh room token and
+  advertised host list per attempt (the WBI `nav` key is cached), parses every
+  notification with the full parser and delivers all normalized events —
+  including kinds with no XML row — to a sink or channel. Raw retention follows
+  the same `SessionCaptureOptions`; event ticks use the process-wide
+  `host_tick_ms()` time base.
+- Live reconnect/auth/status: bounded exponential backoff with reset on success,
+  advertised-host rotation with configured-endpoint fallback, prompt stop during
+  connect/backoff/read (an in-flight token HTTP request and OS DNS lookup are
+  not cancelled), retry exhaustion as an explicit
+  `LiveStopReason::RetriesExhausted` plus `LiveDisconnectReason`, a
+  session-stable `buvid`, and a one-time anonymous fallback on failed
+  authenticated token acquisition or WebSocket `AuthRejected` of a
+  credentials-fetched token (`LiveAuthMode::Degraded`). `status()` exposes
+  connecting/connected/reconnecting/stopped, auth mode, endpoint, last error
+  and counters; `join()` returns the final outcome.
 - Deterministic, mutex-serialized `DanmakuSegmentCoordinator` (no background
   thread, no system-clock reads): call-order segment assignment with
   `max(0, recv_tick - open_tick)` positions, overlapping open/draining
@@ -173,6 +197,11 @@ natural `RetriesExhausted`/`Fatal` ending, wait for
 | `SessionCaptureOptions` | The one immutable per-session options value (room/session ids, frozen `DanmakuCaptureOptions`, raw/buffer/dedup/timing/UID limits, `max_open_segments`/`max_pending_records`). Derives root/row flags, filtering and `RawRetention`; `with_record_limits` replaces the caps. |
 | `DanmakuSegmentCoordinator` | `new`, `on_event`, `tick`, `open_segment`, `accept_segment(seq, closed_tick_ms, SegmentMediaProbe)`, `reject_segment`, `reject_segment_at`, `session_end`, `drain_records`, `pending_record_count`, `record_for`, `stats`, `summary`, `options`. Accept/reject return `Result<(), CoordinatorError>`; terminals come only from `drain_records`. |
 | `DanmakuSegmentActor` | `spawn`, `enqueue_event`/`on_event`, `barrier`, `open_segment`, `accept_segment`, `reject_segment*`, `tick`, `session_end`, `drain_records`, `pending_record_count`, `record_for`, `stats`, `summary`, `options`. Owns one coordinator on one thread; every call is a command on one ordered queue. |
+| `LiveSessionConfig` | `new(SessionCaptureOptions)` plus `with_retry`, `with_timeouts`, `with_endpoints`, `with_identity`, `with_credentials`, `with_anonymous_fallback`, `validate`. Frozen capture/room options, auth, retry, timeouts and fallback endpoints. |
+| `DanmakuLiveSession` | `start(config, sink)`, `start_with_channel(config)`, `stop`, `join`, `status`, `stats`, `auth_mode`, `is_running`, `is_connected`, `is_stop_requested`, `room_id`. Owns one transport worker thread and at most one WebSocket. |
+| `LiveSessionStatus`, `LiveSessionOutcome`, `LiveSessionStats` | Snapshot (state, auth mode, endpoint, last error, counters) and final outcome (stop reason, auth mode, counters, explicit error). |
+| `LiveSessionState`, `LiveAuthMode`, `LiveDisconnectReason`, `LiveStopReason`, `LiveSessionError` | `Connecting`/`Connected`/`Reconnecting`/`Stopped`; `Anonymous`/`Authenticated`/`Degraded`; connection/token/auth/protocol/idle/internal errors; `Requested`/`RetriesExhausted`/`Fatal`; start errors. |
+| `host_tick_ms` | Process-wide monotonic host tick used for `DanmakuEvent::recv_tick_ms`; use the same function for `SegmentOpen::opened_tick_ms` and close/tick commands. |
 | `SegmentOpen`, `SegmentOpened`, `SegmentMediaProbe` | Open request (binding id, seq, ordinal, final video path, anchor tick/unix, `has_media`), acknowledgement (final XML/temp paths, buffered rows routed, `temp_created`), and the mandatory accept-time probe result (`MediaPresent`/`NoMedia`). |
 | `SegmentXmlRecord`, `SegmentXmlState`, `SegmentXmlFailure` | Terminal sealed/failed record: session/binding/seq/ordinal, paths, rows/bytes, by-kind, event-seq range, ticks, `temp_retained`/`cleanup_error`, and failure reason (`Rejected`/`EmptyMedia`/`FinalXmlExists`/`Writer`/`Seal`/`SessionEnded`). |
 | `SessionStats`, `SessionSummary`, `EventDisposition`, `EventReport` | Session counters (classification, by-kind, raw incl. `raw_events_oversized`, buffer/overflow, drops, UID snapshot, flush/sync/temp-cleanup) and the per-event disposition/failure report; `succeeded` requires ≥1 sealed segment with explicit `MediaPresent` (necessary condition, not attempt success). |
@@ -225,8 +254,8 @@ The standalone `Recorder` described above still records only text `DANMU_MSG`
 notifications; it ignores gifts, SuperChats, guards, enter messages and room
 status and does not use the full-content options. That is intentional
 compatibility for the current backend capture path. The additive data layer
-below provides the full parser/XML support that the future segment-bound
-session will use.
+below provides the full parser/XML support that the live transport and segment
+coordinator use.
 
 ## Full-content data layer (additive, not wired to `Recorder` yet)
 
@@ -306,7 +335,7 @@ sequence and accounting state machine built on these keys is
 `DanmakuSegmentCoordinator` (see the next section); it also uses
 `UniqueUidTracker`/`KindCounts` for bounded UID and per-kind stats.
 
-## Segment coordinator and writer (deterministic, no transport/backend wiring)
+## Segment coordinator and writer (deterministic core, no backend wiring)
 
 `DanmakuSegmentCoordinator::new(SessionCaptureOptions)` freezes the options for
 the session (R11) and performs no I/O until `open_segment`. Every method takes
@@ -620,17 +649,188 @@ hard links within one directory; filesystems without hard-link support fail
 closed with an I/O error and no clobber. Parent-directory fsync after promotion
 is Unix-only (a no-op on Windows).
 
+## Live full-content session (transport only, no backend wiring)
+
+`DanmakuLiveSession` is the live transport/parser layer. It owns one room's
+WebSocket, token acquisition and event parsing; it never opens files, writers or
+segments. Give it the same frozen `SessionCaptureOptions` value used for the
+`DanmakuSegmentActor` so room id, raw retention and all coordinator options
+agree.
+
+```rust
+use bililiveloom_danmaku::{
+    DanmakuCaptureOptions, DanmakuLiveSession, DanmakuSegmentActor, LiveSessionConfig,
+    SessionCaptureOptions,
+};
+use std::sync::Arc;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let options = SessionCaptureOptions::new(
+        5440,
+        "live-session-id",
+        DanmakuCaptureOptions::default(),
+    );
+    let _actor = Arc::new(DanmakuSegmentActor::spawn(options.clone())?);
+    let actor_for_events = Arc::clone(&actor);
+    let session = DanmakuLiveSession::start(
+        LiveSessionConfig::new(options),
+        move |event| {
+            // Non-blocking: the actor queue is the event ingress.
+            let _ = actor_for_events.enqueue_event(event);
+        },
+    )?;
+
+    // Supervisor side (later): use the same host_tick_ms() time base.
+    // let opened = _actor.open_segment(SegmentOpen::new(..., host_tick_ms(), unix_ms))?;
+    // ... the transport never receives segment commands ...
+
+    session.stop();
+    let outcome = session.join();
+    eprintln!(
+        "live session stopped: {:?} (auth {:?})",
+        outcome.stop_reason, outcome.auth_mode
+    );
+    Ok(())
+}
+```
+
+### Threading, lifecycle and status
+
+- `start(config, sink)` validates the config, spawns one worker and returns.
+  The sink runs on that worker for every normalized event; a panicking sink is
+  contained. Keep the sink quick: call `enqueue_event` (or send on your own
+  queue) rather than doing blocking work on the transport thread.
+- `start_with_channel(config)` returns a `std::sync::mpsc::Receiver<DanmakuEvent>`
+  instead. That channel is unbounded; the sink API lets the backend choose its
+  own handoff/backpressure. Dropping the receiver does not stop the session.
+- `LiveSessionState`: `Connecting` for the initial attempt before any failure;
+  `Connected` after a WebSocket authenticated; `Reconnecting` after any failed
+  attempt or dropped connection (including backoff and retry attempts);
+  `Stopped` after the worker ends. `status()` is a lock-only snapshot and never
+  waits for network or disk I/O.
+- `stop()` is non-blocking: it sets the flag, wakes backoff and shuts the current
+  socket. It ends promptly while connecting, reading or reconnecting. An
+  in-flight token HTTP request and OS DNS lookup are not cancelled; `join()` and
+  `Drop` may wait for them (the HTTP calls are bounded by `timeouts.connect` and
+  `timeouts.handshake`). `join()` returns the final `LiveSessionOutcome`.
+- `LiveSessionStats` exposes attempts (attempt cycles, including token
+  acquisition), successful connections, successful reconnects after the first,
+  the current transport epoch, notification counters (delivered/ignored/
+  unsupported/malformed), raw-omitted notifications and heartbeats sent.
+  `notifications == events_delivered + events_ignored + events_unsupported +
+  events_malformed`.
+- `LiveAuthMode` is `Anonymous`, `Authenticated` (account credentials or a
+  non-zero-uid caller token) or `Degraded` (credentials configured but now
+  using anonymous). `status().last_error` carries the latest failure and is
+  cleared by a successful connection; `LiveSessionOutcome` reports the final
+  stop reason and the error that ended the session (none for a requested stop).
+
+### Reconnect, token and host refresh
+
+- One worker owns at most one live WebSocket. After a failure it waits with the
+  configured exponential backoff (jittered, capped) and tries again. A
+  successful authentication resets the failure count and starts a new
+  `transport_epoch` (1, 2, ...) in the same session; counters are cumulative and
+  no new session or queue is created. The retry budget counts consecutive failed
+  attempts; exhaustion stops with `LiveStopReason::RetriesExhausted` and the last
+  `LiveDisconnectReason`. A requested stop is `Requested` with no error.
+- Unless the caller supplied a token, every attempt fetches a **fresh token**
+  from `getDanmuInfo` (the WBI mixin key from `nav` is cached for two hours).
+  The response's `host_list` is preferred and rotated across attempts; the
+  configured `endpoints` are used only when `host_list` is empty. A changed host
+  list therefore takes effect on the next attempt without a new session.
+  `host_list` entries are validated/bounded by the existing token parser.
+- A caller-supplied `DanmakuIdentity` with a non-empty token skips both HTTP
+  calls and is used unchanged for every attempt; the caller owns its refresh.
+  The configured `endpoints` are used in that mode. A token identity with
+  `uid != 0` selects `Authenticated`; `uid == 0` is an anonymous pre-fetched
+  token. A caller token takes precedence over `credentials` (the credentials
+  are then never sent).
+- With `credentials` and no caller token, each attempt calls `getDanmuInfo` with
+  the account `Cookie` (OAuth refresh tokens stripped, `buvid3` present) and
+  uses the returned non-zero account uid, token and the session buvid in the
+  WebSocket auth body. The `Cookie` is placed only on that HTTP request; the
+  WebSocket upgrade never carries cookies. Tokens/cookies are never written to
+  status/outcomes/errors and are redacted from `Debug`.
+- The `buvid` is chosen once per session: with credentials and no caller token,
+  the credentials' buvid3 (or its generated fallback, matching the
+  `getDanmuInfo` Cookie); otherwise a caller-supplied value; otherwise a
+  locally generated value. It is reused on every reconnect and auth body, never
+  regenerated per attempt.
+- If authenticated token acquisition fails and `anonymous_fallback` is enabled
+  (default), the same attempt falls back to the anonymous token flow and
+  `auth_mode` becomes `Degraded` for the rest of the session. With fallback
+  disabled the attempt fails under the normal retry policy.
+- If a WebSocket attempt authenticated with an account token fetched from
+  `credentials` is answered with a non-zero `AUTH_REPLY` code (auth rejection)
+  and `anonymous_fallback` is enabled, the session switches to `Degraded` and
+  makes one immediate anonymous retry (fresh anonymous token, no backoff, not
+  consuming the retry budget). Once degraded it never retries the account
+  credentials. A rejection of a caller-supplied token, or with fallback
+  disabled, is an ordinary failure under the retry policy. The legacy
+  `Recorder` is unchanged: it still caches its first token and uses configured
+  endpoints.
+
+### Events, ticks and raw content
+
+- Every `OP_NOTIFICATION` body is parsed with the existing
+  `parse_notification`, using `RawRetention` derived from
+  `SessionCaptureOptions::raw_retention()` (the same `content.raw`/
+  `raw_max_bytes` as the coordinator). All `Event(...)` outcomes are delivered,
+  including `Interact`, `RoomStatus` and `RoomStats`; the transport does not
+  filter by content options or XML recordability. Disabled/ignored/
+  non-recordable handling belongs to the coordinator. `Ignored`, `Unsupported`
+  and `Malformed` notifications are counted and not delivered; they do not end
+  the connection.
+- `recv_tick_ms` is `host_tick_ms()` sampled when the WebSocket binary message
+  is read; every notification in that message shares the tick. `recv_unix_ms`
+  is sampled with it. `transport_epoch` increments per successful connection;
+  `transport_seq` starts at 1 per epoch and counts every `OP_NOTIFICATION` body
+  processed (including ignored/unsupported/malformed ones).
+- **Supervisor contract:** use `host_tick_ms()` for
+  `SegmentOpen::opened_tick_ms`, `accept_segment`/`reject_segment*` closing
+  ticks and `DanmakuSegmentActor::tick`. Do not derive segment anchors from a
+  separate `Instant` origin; only matching host ticks make `p[0]`/`ts` offsets
+  correct. The process-wide tick origin is the first call in the process (it
+  may start at 0) and is unaffected by wall-clock changes.
+- Heartbeats: one is sent immediately after auth, then every
+  `timeouts.heartbeat`; any inbound message resets the idle deadline. No
+  message for `timeouts.idle` (and no successful auth reply within
+  `timeouts.handshake`) fails the attempt and triggers the normal reconnect.
+  WebSocket ping frames are answered with pong; protocol/framing errors close
+  the socket (best-effort 1002/1007/1009) and reconnect.
+- Bounded handling is unchanged: `DecodeLimits`/`WsLimits` apply to every
+  message and notification parse; a malformed Bilibili frame ends that
+  connection. The parser's per-notification raw strings are bounded by
+  `raw_max_bytes`, and an over-limit raw is omitted (`raw_omitted`), never
+  truncated.
+
+### Actor bridge
+
+The bridge is the sink closure shown above: transport events are enqueued with
+`DanmakuSegmentActor::enqueue_event`, which waits only for queue insertion and
+does not touch the coordinator lock. The backend still has to keep transport
+events and supervisor Open/Close commands in the intended order (one
+dispatcher); the actor queue's order is enqueue order. Segment Open/Close
+commands never go to the live session and never open a new socket. A unit test
+covers the full mock live server → sink → actor → sealed XML path.
+
+The live session does not tick the coordinator. The backend should call
+`DanmakuSegmentActor::tick(host_tick_ms())` periodically (and/or rely on event
+ticks) so writers flush and `sync_data` during quiet periods.
+
 ## Protocol choices
 
 - Endpoint: `wss://broadcastlv.chat.bilibili.com/sub` by default; the caller
   may supply additional `wss://` endpoints and retries rotate through them. An
   omitted endpoint path defaults to `/sub`.
 - Anonymous token: current Bilibili servers close a WebSocket whose auth
-  `key` is empty, so with an empty token each attempt first performs two
-  public HTTPS calls. `GET https://api.bilibili.com/x/web-interface/nav` yields
-  the WBI key URLs (accepted even though the anonymous response says "not
-  logged in"); their stems are mixed with the standard permutation table and
-  cached for two hours in the session. Then `getDanmuInfo` is called with
+  `key` is empty, so with an empty token the first attempt performs two public
+  HTTPS calls (later attempts reuse the cached WBI key and fetch only a fresh
+  token). `GET https://api.bilibili.com/x/web-interface/nav` yields the WBI key
+  URLs (accepted even though the anonymous response says "not logged in");
+  their stems are mixed with the standard permutation table and cached for two
+  hours in the session. Then `getDanmuInfo` is called with
   `id`, `type=0`, `web_location=444.8`, `wts` and `w_rid = md5(sorted,`
   `percent-encoded query + mixin_key)`. The returned token goes into the auth
   packet `key`. Anonymous token requests carry only
@@ -639,9 +839,11 @@ is Unix-only (a no-op on Windows).
   `DanmakuCredentials`) adds `Cookie: buvid3=...; <account cookies>` (OAuth
   `refresh_token` entries are stripped); anonymous-mode requests never send
   cookies. The WebSocket upgrade/authenticated socket handshake never carries
-  cookies. The returned `host_list` is parsed and exposed on `DanmuToken` but
-  endpoint selection still uses the configured list. A caller-supplied token
-  skips both HTTP calls.
+  cookies. `DanmuToken::hosts` exposes the returned `host_list`. The legacy
+  `Recorder` continues to select its configured endpoint list; the new
+  `DanmakuLiveSession` prefers and rotates the advertised hosts and uses its
+  configured endpoints only when `host_list` is empty. A caller-supplied token
+  skips both HTTP calls (the configured endpoints are then used).
 - Packet: 16-byte big-endian header (`packet_len`, `header_len`, `version`,
   `operation`, `sequence`). Auth (`op=7`) and heartbeat (`op=2`) use version 1
   and sequence 1. Notifications are `op=5`; auth replies are `op=8`; heartbeat
@@ -649,7 +851,9 @@ is Unix-only (a no-op on Windows).
 - Auth body: `{"uid":0,"roomid":<id>,"protover":2,"platform":"web","type":2,"key":"<token>"}`
   plus `"buvid":"<buvid3>"` when available/generated (the recorder always adds
   one when the caller did not supply it; BililiveRecorder and rust-srec send a
-  `buvid` too). `protover: 2` keeps compressed notifications on zlib. The auth
+  `buvid` too; both the legacy recorder and the live session use a
+  session-stable value). `protover: 2` keeps compressed notifications on zlib.
+  The auth
   reply must be JSON with a numeric `code`; `0` succeeds, any other value is
   `AuthRejected { code }`.
 - Heartbeat body: `[object Object]` (15 bytes, 31-byte packet). One heartbeat
@@ -662,7 +866,7 @@ is Unix-only (a no-op on Windows).
   framing, oversized packets and oversized messages drop the connection and
   trigger a normal reconnect.
 - Invalid or non-text notification JSON is ignored (one odd message does not
-  end the recording).
+  end the connection; the live session counts it as malformed).
 
 ### Bounds (defaults)
 
@@ -684,8 +888,11 @@ Segment-coordinator defaults (`SessionCaptureOptions`): 8,192 buffered rows /
 8 MiB, 8 MiB raw max, 16,384 dedup entries, 120 s replay window, 100,000 UIDs
 per kind, 64 open/draining writers and 1,024 undrained terminal records.
 Recovery bounds the header line to 64 KiB and a row line to 8 MiB.
+The live transport uses the same `DecodeLimits`/`WsLimits` and raw bound, one
+worker thread and at most one active socket; its `start_with_channel`
+convenience is an unbounded `mpsc` queue.
 
-## Lifecycle and threading
+## Standalone recorder lifecycle and threading
 
 1. `start` validates the configuration, reserves the capture file, writes and
    flushes the XML header and clock origin, then spawns one worker thread.
@@ -728,6 +935,10 @@ round.
 
 ## Anonymous mode and authentication
 
+These helpers and rules are shared by the standalone `Recorder` and
+`DanmakuLiveSession`; the live session's per-attempt token/host refresh and its
+WebSocket-`AuthRejected` degradation are described in its section.
+
 `DanmakuIdentity::default()` is `uid = 0` with an empty token. That triggers
 the anonymous token fetch described under Protocol choices. The crate never
 reads cookies, keychains, browser data or environment credentials, and the
@@ -743,9 +954,10 @@ WebSocket handshake never sends cookies. Two opt-in paths exist:
 2. **Account cookie.** Build `DanmakuCredentials::from_cookie(cookie)` and pass
    it with `RecorderConfig::with_credentials`. The cookie must contain a
    non-empty `SESSDATA` and a positive numeric `DedeUserID` (conflicting or
-   invalid values are rejected without echoing the cookie). Each connection
-   attempt then calls `TokenSource::authenticated_danmu_token(room_id,
-   &credentials)`: the WBI-signed `getDanmuInfo` query is unchanged, and the
+   invalid values are rejected without echoing the cookie). The first attempt
+   (and, in `DanmakuLiveSession`, every attempt) then calls
+   `TokenSource::authenticated_danmu_token(room_id, &credentials)`: the
+   WBI-signed `getDanmuInfo` query is unchanged, and the
    request adds the account cookies plus a `buvid3` as a `Cookie` header. The
    returned token is paired with `uid = DedeUserID` and the account/request
    `buvid3` in the auth body. The cookie is held only in memory, is not
@@ -773,7 +985,7 @@ are covered with fake fixture values.
 ## Testing
 
 ```sh
-# All offline tests (unit + in-crate mock TLS/WebSocket server + doctest)
+# All offline tests (unit + in-crate mock HTTP/TLS/WebSocket servers + doctest)
 cargo test --locked -p bililiveloom-danmaku
 ```
 
@@ -844,6 +1056,21 @@ Coverage highlights:
   inspectable), a retained `Failed(Writer)` temp being diagnostic-only through
   recovery (no final XML, source temp unchanged), temp-creation failure leaving
   no open state, and option validation;
+- live session transport (unit tests in `src/live_session.rs` against local mock
+  HTTP and TLS/WebSocket servers): all eight `DanmakuEvent` kinds delivered from
+  one compressed batch with host ticks/epoch/seq and raw retention while
+  ignored/unsupported/malformed notifications are only counted; anonymous token
+  and advertised-host refresh across a socket drop and host change with a
+  session-stable buvid; account Cookie only on `getDanmuInfo` (absent from the
+  WebSocket upgrade and from `Debug`/status/outcome); WebSocket `AuthRejected`
+  one-time degradation to anonymous (and no credential retry afterwards),
+  fallback-disabled explicit failure, configured-endpoint fallback when no host
+  is advertised; prompt stop during TLS connect, connected reads and reconnect
+  backoff; idle-timeout failure under a zero retry budget; unreachable-endpoint
+  and token-fetch retry exhaustion with explicit errors; no additional socket
+  attempt while connected; and the mock live
+  server → sink → `DanmakuSegmentActor` → sealed XML bridge (including
+  non-recordable events being counted by the actor);
 - end-to-end against a local TLS/WebSocket mock (using a caller-supplied
   fixture token so it stays offline): anonymous auth body, compressed
   notifications, event order, reconnect into the same XML, prompt stop, `Drop`
@@ -886,10 +1113,10 @@ depends on Bilibili being reachable and the room being live.
 Local verification on 2026-12-28 (Windows, rustc 1.101.0, public Bilibili
 endpoints reachable):
 
-- `cargo test --locked -p bililiveloom-danmaku`: 153 unit tests, 2
+- `cargo test --locked -p bililiveloom-danmaku`: 167 unit tests, 2
   full-content API integration tests, 33 segment-coordinator integration tests,
-  1 runnable doctest and 2 compile-fail doctests passed; the live test is
-  ignored by default. The compile-fail doctests pin that the removed
+  3 compiled doctests and 2 compile-fail doctests passed; the network live test
+  is ignored by default. The compile-fail doctests pin that the removed
   two-argument/boolean implicit-media `accept_segment` forms do not compile.
 - Earlier standalone-recorder verification (before the full-content API
   addition): the ignored live test against public room 22490788 connected on
@@ -908,22 +1135,32 @@ The mock tests use a test-only self-signed loopback certificate under
 
 ## Out of scope for this round
 
-- Wiring the actor into the backend live session: `DanmakuSegmentActor`
-  provides an ordered single-ingress queue and thread, but there is no
-  transport-thread integration, backend dispatcher, supervisor adapter,
-  `DanmakuBinding`/XML media id allocation, store transaction, persistence,
-  startup recovery pass, or `DanmakuFileClosed` event emission in this crate
-  yet. The actor queue is an unbounded `mpsc` channel; the backend remains
-  responsible for bounding/draining it (including terminal records) and for
-  enqueueing transport events and supervisor commands in one order. The
-  standalone `Recorder` also does not use the coordinator/full-content options;
-  it deliberately remains chat-only.
+- Wiring the live transport and actor into the backend live session:
+  `DanmakuLiveSession` now provides the transport/parser worker (token/host
+  acquisition, one socket, reconnect, full events) and `DanmakuSegmentActor`
+  the ordered coordinator queue, but there is still no backend dispatcher,
+  supervisor adapter, `DanmakuBinding`/XML media id allocation, store
+  transaction, persistence, startup recovery pass, or `DanmakuFileClosed`
+  event emission in this crate. The backend remains responsible for feeding
+  transport events and supervisor commands into the actor in one intended
+  order, for choosing/bounding the sink queue and draining terminal records.
+  The standalone `Recorder` also does not use the live session,
+  coordinator or full-content options; it deliberately remains chat-only.
 - The bare `DanmakuSegmentCoordinator` is still synchronous and holds its mutex
   across temp-file I/O (including `sync_all` at seal); calling it directly from
   the WebSocket/transport callback can block. Use `DanmakuSegmentActor` so disk
   I/O runs on its thread and snapshots never take the core lock on the caller
   thread. The actor gives ordering, not channel backpressure: if the caller
   outpaces the actor, `enqueue_event` grows its unbounded queue.
+- Live transport limits: `start_with_channel` uses an unbounded channel and the
+  actor queue is also unbounded, so there is no backpressure from a slow
+  consumer back to the transport. The sink runs synchronously on the transport
+  worker; a long-blocking sink can delay reads/heartbeats and cause an idle
+  timeout/reconnect. `stop()` is prompt for sockets/backoff, but an in-flight
+  token HTTP request and OS DNS lookup are not cancellable and can delay
+  `join()`/`Drop`. The session is not connected to the backend store, does not
+  persist events or cursors, and has no live "resume from last event/epoch"
+  semantics beyond the coordinator's replay dedup.
 - No-clobber promotion and quarantine rely on hard links within one directory;
   filesystems without hard-link support fail closed (the normal-temp writer
   keeps the temp; recovery returns an I/O error). Directory fsync is
@@ -941,21 +1178,26 @@ The mock tests use a test-only self-signed loopback certificate under
 - Protobuf `SEND_GIFT_V2`, `GUARD_MSG`/other commands not listed above,
   aggregate/combo rows.
 - Brotli (`protover: 3`) decoding.
-- A host account lease (choosing/refreshing/revoking an account), using the
-  `getDanmuInfo` `host_list` for endpoint selection, HTTP proxies, and caching
-  anonymous tokens across sessions. Cookie-based room-token acquisition and
-  `buvid` handling are implemented and unit-tested with fixture values, but no
-  live authenticated-account capture was run.
+- A host account lease (choosing/refreshing/revoking an account), HTTP proxies,
+  and caching anonymous tokens across sessions. `DanmakuLiveSession` uses
+  `getDanmuInfo`'s `host_list`; the legacy `Recorder` still uses its configured
+  endpoints. Cookie-based room-token acquisition and `buvid` handling are
+  implemented and unit-tested with fixture values, and the live transport is
+  covered by local mock HTTP/TLS-WebSocket servers, but **no real-network run
+  of `DanmakuLiveSession` and no live authenticated-account capture were
+  performed** in this round.
 - A fallback for strict DanmakuFactory consumers that reject `<roomchange>`
   (phase-0 R9): the extension is accepted/ignored by the bundled version but
   not yet separated into a sidecar.
 - A bounded/injectable DNS resolver: OS DNS lookup is not cancelled or bounded
-  by `stop()`/`timeouts.connect` (see the caveat under Lifecycle).
+  by `stop()`/`timeouts.connect` (see the caveats under "Standalone recorder
+  lifecycle and threading" and the live session section).
 - Resuming/appending to an earlier capture, multiple files per session, or
   deleting empty captures after a total connection failure (an empty but
   well-formed XML document is left behind).
-- Live progress events for individual messages (use `messages_recorded()`), and
-  a full WebSocket server/general-purpose HTTP client.
+- Recorder live progress events for individual messages (use
+  `messages_recorded()`), and a full WebSocket server/general-purpose HTTP
+  client.
 
 ## Attribution and license
 

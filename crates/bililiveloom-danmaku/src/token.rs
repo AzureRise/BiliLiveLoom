@@ -41,8 +41,9 @@ use std::fmt;
 use std::io::Read;
 use std::time::{Duration, Instant};
 
-const NAV_URL: &str = "https://api.bilibili.com/x/web-interface/nav";
-const DANMU_INFO_URL: &str = "https://api.live.bilibili.com/xlive/web-room/v1/index/getDanmuInfo";
+pub(crate) const NAV_URL: &str = "https://api.bilibili.com/x/web-interface/nav";
+pub(crate) const DANMU_INFO_URL: &str =
+    "https://api.live.bilibili.com/xlive/web-room/v1/index/getDanmuInfo";
 const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 const REFERER: &str = "https://live.bilibili.com/";
 /// Upper bound for either JSON API response we parse.
@@ -277,7 +278,9 @@ impl TokenSource {
         Self::with_urls(timeouts, NAV_URL, DANMU_INFO_URL)
     }
 
-    fn with_urls(timeouts: &Timeouts, nav_url: &str, danmu_info_url: &str) -> Self {
+    /// Create a source for explicit API URLs. Crate-internal: production code
+    /// uses [`Self::new`]; unit tests point this at a local mock HTTP server.
+    pub(crate) fn with_urls(timeouts: &Timeouts, nav_url: &str, danmu_info_url: &str) -> Self {
         let agent = ureq::AgentBuilder::new()
             .timeout_connect(timeouts.connect)
             .timeout(timeouts.handshake)

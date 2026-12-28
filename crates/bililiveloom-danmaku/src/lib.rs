@@ -8,7 +8,7 @@
 
 //! Independent Bilibili live danmaku transport, parser and XML data layer.
 //!
-//! The crate has three layers:
+//! The crate has four layers:
 //!
 //! 1. **Legacy standalone recorder** ([`Recorder`]) — connects to a public
 //!    Bilibili live room's danmaku WebSocket, records text chat (`DANMU_MSG`)
@@ -24,7 +24,7 @@
 //!    an XML row, and [`XmlHeader`]/[`render_document`] render the phase-0
 //!    root flags and row extensions. [`UniqueUidTracker`] and [`KindCounts`]
 //!    provide bounded UID/kind statistics. These APIs are additive and are not
-//!    yet wired into [`Recorder`] or the future segment-bound live session.
+//!    wired into [`Recorder`]; the live transport below uses this parser.
 //! 3. **Deterministic segment coordinator/writer** — [`DanmakuSegmentCoordinator`]
 //!    owns per-segment streaming temp XML writers, the bounded pre-open FIFO,
 //!    dedup (business-id suppression within an epoch plus a bounded fingerprint
@@ -40,6 +40,13 @@
 //!    "verified interrupted accepted video" policy may publish a final `.xml`.
 //!    It performs no network I/O, reads no clock (all ticks are caller supplied)
 //!    and is not yet wired to the backend store or transport.
+//! 4. **Live full-content transport** — [`DanmakuLiveSession`] drives one room's
+//!    root WebSocket on a dedicated worker thread: per-attempt token/host
+//!    acquisition with the existing helpers, automatic reconnect with bounded
+//!    backoff and one active socket, and every parsed [`DanmakuEvent`] delivered
+//!    to a sink or channel with host receive ticks and the frozen raw retention.
+//!    [`DanmakuLiveSession::status`] exposes lifecycle, auth mode, errors and
+//!    counters. It is not yet wired to the backend session or store.
 //!
 //! # Standalone recorder lifecycle
 //!
@@ -135,6 +142,71 @@
 //! store or probe video media, so the policy choice remains the caller's
 //! responsibility. See the crate README for details and limitations.
 //!
+//! # Live transport session
+//!
+//! [`DanmakuLiveSession`] is the full-content transport for one room. It owns
+//! one worker thread and at most one WebSocket, obtains a token (and the
+//! advertised host list) with the existing token helpers, reconnects with
+//! bounded backoff and parses every notification into [`DanmakuEvent`]s that
+//! are delivered to a sink or a channel. It is the producer for a
+//! [`DanmakuSegmentActor`]:
+//!
+//! ```no_run
+//! use bililiveloom_danmaku::{
+//!     DanmakuCaptureOptions, DanmakuLiveSession, DanmakuSegmentActor,
+//!     LiveSessionConfig, SessionCaptureOptions,
+//! };
+//! use std::sync::Arc;
+//!
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let options = SessionCaptureOptions::new(
+//!     5440,
+//!     "live-session-id",
+//!     DanmakuCaptureOptions::default(),
+//! );
+//! let actor = Arc::new(DanmakuSegmentActor::spawn(options.clone())?);
+//! let actor_for_events = Arc::clone(&actor);
+//! let session = DanmakuLiveSession::start(
+//!     LiveSessionConfig::new(options),
+//!     move |event| {
+//!         let _ = actor_for_events.enqueue_event(event);
+//!     },
+//! )?;
+//! // Supervisor commands go to the same actor queue; the transport never
+//! // receives segment commands and never opens a socket because a segment
+//! // changed.
+//! session.stop();
+//! let outcome = session.join();
+//! # let _ = (actor, outcome);
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! Events carry `recv_tick_ms` from [`host_tick_ms`], the process-wide monotonic
+//! clock. The supervisor must use the same function for
+//! [`SegmentOpen::opened_tick_ms`], accept/reject closing ticks and
+//! [`DanmakuSegmentActor::tick`]; there is no separate clock origin per segment.
+//! `transport_epoch` increments on every successfully authenticated connection
+//! and `transport_seq` counts every processed notification in that epoch. The
+//! transport does not filter kinds: all parsed event kinds, including those
+//! with no XML row, are delivered and the coordinator counts disabled or
+//! non-recordable ones. Raw retention is derived from the same
+//! [`SessionCaptureOptions`].
+//!
+//! Authentication follows the same rules as the standalone recorder (anonymous
+//! token flow, or account credentials with the Cookie placed only on
+//! `getDanmuInfo` and uid/buvid in the WebSocket auth body). Unlike the legacy
+//! recorder, the live session refreshes the token and advertised hosts for each
+//! attempt, reuses one session-stable buvid, and — when
+//! `anonymous_fallback` is enabled — degrades once to anonymous after a failed
+//! authenticated token acquisition or a WebSocket `AuthRejected` of a
+//! credentials-fetched token, reported as [`LiveAuthMode::Degraded`]. A
+//! caller-supplied token is used unchanged and the caller owns its refresh.
+//! Calling [`DanmakuLiveSession::stop`] is non-blocking and interrupts socket
+//! connect/read/backoff promptly; an in-flight OS DNS lookup or token HTTP
+//! request is not cancellable and can delay `join`/`Drop`. See the crate README
+//! for the full state, counter and limitation list.
+//!
 //! # Bilibili protocol and authentication
 //!
 //! The client authenticates with `protover: 2`, which makes the server send
@@ -202,6 +274,7 @@ mod auth;
 mod backoff;
 mod config;
 mod event;
+mod live_session;
 mod md5;
 mod message;
 mod paths;
@@ -216,6 +289,11 @@ mod ws;
 mod xml;
 
 pub use auth::{DanmakuCredentials, generate_buvid3};
+pub use live_session::{
+    DanmakuLiveSession, LiveAuthMode, LiveDisconnectReason, LiveSessionConfig, LiveSessionError,
+    LiveSessionOutcome, LiveSessionState, LiveSessionStats, LiveSessionStatus, LiveStopReason,
+    host_tick_ms,
+};
 pub use actor::DanmakuSegmentActor;
 pub use config::{
     ConfigError, DanmakuCaptureOptions, DanmakuIdentity, DEFAULT_WS_ENDPOINT, OutputTarget,
