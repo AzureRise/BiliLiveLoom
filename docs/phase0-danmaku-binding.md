@@ -1461,10 +1461,18 @@ the legacy path).
   counted in `DanmakuSessionCounters::dropped_transport_overflow_events`
   (persisted/visible). The dispatcher ticks the actor with `host_tick_ms()`
   every 250 ms for flush/`sync_data`, drains terminal records, and checkpoints
-  counters/transport status. Because control has priority, an already queued
-  `Open`/`Accept` is applied before not-yet-forwarded rows; those rows then
-  land in the new target/buffer at offsets clamped to zero. No row is written
-  twice or moved after writing.
+  counters/transport status. A `Barrier` snapshots the ingress sequence total
+  when it is enqueued and only waits for rows accepted before that snapshot
+  (`pop_batch_until`), so a continuous producer cannot make it loop forever.
+  Rows dropped when `enqueue_event`/`barrier` fails because the actor stopped
+  are counted together with the ring remainder. Terminal records drained from
+  the actor are retained in the runtime until their store write succeeds and
+  retried on later dispatcher passes (a transient save failure never turns a
+  known seal into a generic failure). `DanmakuFileClosed` publish failures are
+  surfaced in `state_error` (failed subscriber count). Because control has
+  priority, an already queued `Open`/`Accept` is applied before
+  not-yet-forwarded rows; those rows then land in the new target/buffer at
+  offsets clamped to zero. No row is written twice or moved after writing.
 * **Per-segment XML binding.** `RecordingStore` gains additive
   `danmaku_sessions` and `danmaku_bindings` arrays plus
   `LiveSession.danmaku_session`. Binding + same-base XML `MediaFile` rows are
@@ -1472,21 +1480,35 @@ the legacy path).
   (`<final-dir>/.loom-danmaku/<binding-id>.xml.tmp`). The temp is sealed with
   `sync_all` + no-clobber hard-link promotion only after the explicit
   `SegmentMediaProbe::MediaPresent`; empty/metadata-only/rejected parts pass
-  `NoMedia` and never get a video row or XML (rows buffered into the
-  transient empty target are discarded and counted). Each terminal record is
-  drained exactly once and applied to binding/XML media state plus the new
-  internal `LoomEvent::Danmaku(DanmakuFileClosed)` (sealed/failed, rows,
-  dropped, error) — distinct from the video-only `FileClosed`.
+  `NoMedia` and never get a final XML. Embedded parts are opened as segment
+  targets from `PartOpened` (video row + binding + temp XML while the part is
+  open, so rows are routed immediately); a part that turns out empty at
+  `PartClosed` (`hasMedia=false`/zero size/missing) has its provisional
+  row/binding retracted and its assigned rows discarded in the empty-segment
+  counter. A closed empty record with no row (never observed open) is a no-op:
+  no ephemeral actor target is opened, so the shared pre-open FIFO is never
+  drained for an empty part. Closed empty records that repeat every tick are
+  therefore handled once. Each terminal record is drained exactly once and
+  applied to binding/XML media state plus the new internal
+  `LoomEvent::Danmaku(DanmakuFileClosed)` (sealed/failed, rows, dropped,
+  error) — distinct from the video-only `FileClosed`.
 * **Completion barrier (R6).** An attempt is finalized `Completed` only after
   every accepted video segment's XML binding is terminal (`Sealed` or
   visibly `Failed`), while video `FileClosed` events are still emitted
   earlier. Store validation rejects a `Completed` attempt with a non-terminal
-  binding and requires at least one closed `Video` media row. An XML terminal
-  failure is visible through the binding error, `state_error`, the internal
-  event and the retained temp/diagnostic; it never blocks video completion.
-* **All video sources.** Off single-file FFmpeg/mesio (binding opens at first
-  observed bytes), FFmpeg/mesio time segments (per-part media rows + same-base
-  XML), embedded single/multi-part, manual cuts, size mode, and
+  binding, requires at least one closed `Video` media row, and (when the
+  LiveSession has session-bound danmaku) requires a binding for every Closed
+  non-empty `Video` owned by the attempt. Phase 2 of the finish path backfills
+  a binding for any accepted video row that lacks one, then seals it. An XML
+  terminal failure is visible through the binding error, `state_error`, the
+  internal event and the retained temp/diagnostic; it never blocks video
+  completion.
+* **All video sources.** Off single-file FFmpeg/mesio binds at attempt start
+  (its eager video row already exists; a quick exit/offline/user stop within
+  the first supervisor tick still gets its XML, and a zero-byte/never-created
+  file fails the binding visibly with no XML), FFmpeg/mesio time segments
+  (per-part media rows + same-base XML), embedded single/multi-part (rows and
+  bindings created at `PartOpened`), manual cuts, size mode, and
   embedded→FFmpeg fallback (same session, session-wide ordinals). Pause/marker
   events never create segments or XML.
 * **Persistence, validation, recovery.** `RecordingStore::validate` rejects
@@ -1494,14 +1516,21 @@ the legacy path).
   one video, duplicate XML refs, non-same-base XML paths, mismatched
   owners/sessions/attempts, inconsistent terminal states, multiple `Open`
   bindings in a `DanmakuSession`, unlisted bindings, and attempt-owned
-  `Danmaku` media without a binding. `RecordingStore::recover_after_restart_with`
+  `Danmaku` media without a binding. Session-level invariants: a `Stopped`
+  `DanmakuSession` has `ended_at` + `stop_reason`; an `Ended` `LiveSession` that
+  has a `danmaku_session` requires that session to be `Stopped` and all its
+  bindings terminal (backend paths stop the danmaku runtime before saving the
+  Ended session; sessions without danmaku and old stores are unaffected).
+  `RecordingStore::recover_after_restart_with`
   skips binding-owned XML media, stops non-terminal `DanmakuSession`s and
   preserves video/legacy behaviour; `recover_danmaku_bindings` (called by
   `RecordingStore::open`) runs the `recover_temp_xml` policy: verified
   interrupted accepted video → salvage/adopt final; missing/empty/unaccepted
   video → fail binding, delete temp, never publish; failed-binding temps get
-  one `.failed` diagnostic; orphan `.loom-danmaku/*.xml.tmp` are removed.
-  The pass is idempotent.
+  one `.failed` diagnostic; orphan `.loom-danmaku/*.xml.tmp` under surviving
+  media parents are removed. `prune_finished_sessions` additionally removes
+  retained temp files of pruned failed bindings (only regular `*.xml.tmp`
+  files directly inside a `.loom-danmaku` directory). The pass is idempotent.
 * **Settings.** `Settings` gains global `recorder_danmaku_gift`,
   `recorder_danmaku_superchat`, `recorder_danmaku_guard`,
   `recorder_danmaku_room_change`, `recorder_danmaku_server_timestamp`
@@ -1564,6 +1593,92 @@ the legacy path).
   the persisted session summary; with `raw` off the coordinator's
   `raw_events_stripped` is always 0 and oversized parsed raw shows as
   `raw_events_unavailable` (known crate semantics).
+
+#### 11.2.1 Independent-review follow-up (second commit on this branch)
+
+An independent review of the merged binding commit found the following; all
+are fixed on `feat/danmaku-binding` in a follow-up commit (not rebased; details
+of the review IDs are preserved here for traceability):
+
+* **H1 anchor tick vs wall anchor.** `open_binding_for_video` now derives the
+  anchor tick from the anchor wall time: `observation_tick -
+  max(0, observation_wall - anchor_wall)`, so `recv_tick - anchor_tick` and the
+  XML root's `recording_start_time_ms` describe the same instant. Rows of
+  embedded parts observed at `PartClosed` no longer collapse to `0.000`, and
+  FFmpeg Off/time rows keep their true offset from file creation/attempt
+  start. Tests assert the tick age matches the wall age and the exact `p[0]`
+  for a synthetic old anchor, the embedded `PartOpened` anchor, and Off/anchor
+  rows.
+* **H2 embedded rows only at PartClosed.** `observe_parts` now turns every
+  `opened_parts` fact without a closed/scanned observation into an open-only
+  observation; `reconcile_recording_parts` creates the video row and opens the
+  XML binding/temp at that point (idempotently), so rows are routed to the
+  open part immediately. At `PartClosed` a non-empty part is accepted/sealed;
+  an empty/metadata-only/missing part has its provisional video row, binding
+  and XML media row **retracted** (`retract_empty_video_part`) and its actor
+  segment failed with `NoMedia` (rows counted in `dropped_empty_segment_rows`,
+  no `DanmakuFileClosed` event). Opened parts still open at `finished` with no
+  `PartClosed`/file are retracted instead of left dangling.
+* **H3 empty parts replayed every tick.** Removed the ephemeral `has_media =
+  false` actor target: a closed empty record without a row (never observed
+  open) is a no-op and never drains the shared pre-open FIFO; a part observed
+  open has a real target and is retracted exactly once (subsequent replays find
+  no row). Tested with an opened empty part followed by buffer preservation
+  and a valid next part receiving the preserved buffered row.
+* **H4 Off/single-file attempts could complete without XML.** Off/single-file
+  attempts now open their binding at attempt start (primary and fallback),
+  Phase 2 of `recording_finish_ffmpeg_attempt` backfills a binding for every
+  Closed non-empty video row that lacks one (anchor from the row's open time)
+  before sealing, and store validation rejects a `Completed` attempt in a
+  danmaku-enabled LiveSession that has a Closed non-empty Video without a
+  binding. Tested for early user stop, zero-byte/never-created file, and the
+  Phase-2 backfill path (binding rows removed before finish).
+* **M1 stop_session leaks on early return.** The final persist step now uses a
+  labelled block; the runtime map entry, dispatcher join and bump happen
+  unconditionally (missing row or save error included). Tested.
+* **M2 terminal records lost on save failure.** Drained records are kept in
+  `DanmakuRuntime.unsaved_records` until `apply_records` writes them; later
+  dispatcher passes retry. `fail_binding_if_open` does not overwrite a binding
+  whose terminal record is pending, so a sealed XML is never rewritten as
+  Failed by the "no terminal record" fallback. Tested by forcing the store
+  save to fail, repairing it, and asserting the retry seals/publishes once.
+* **M3 session-level invariants.** Validate now requires a stopped
+  `DanmakuSession` to have `ended_at` + `stop_reason`, and an Ended
+  `LiveSession` with a `danmaku_session` to have that session Stopped and all
+  its bindings terminal. `recording_record_failed_attempt`,
+  `recording_end_open_session` and `recording_finish_ffmpeg_attempt` stop the
+  runtime before saving the Ended session. Old stores/LiveSessions without a
+  `danmaku_session` are unaffected (tested).
+* **M4 pruned sessions' retained temps.** `prune_finished_sessions` removes
+  retained `binding.temp_path` files for pruned sessions, only when the path is
+  a regular `*.xml.tmp` directly inside a `.loom-danmaku` directory. Tested
+  with an outside file and a non-temp file left untouched.
+* **L1 unbounded Barrier.** Barrier targets the ingress sequence snapshot taken
+  when it is enqueued and only forwards rows below it; rows arriving later stay
+  queued. Unit test for bounded `pop_batch_until` under a continuous producer
+  and a runtime test with a producer thread and repeated barriers.
+* **L2 open/close race.** `close_binding_for_video` now takes the runtime
+  `open_lock` (re-reading the binding under it), serializing open/close/retract
+  for the runtime so Accept cannot overtake Open.
+* **L3 uncounted drops on actor failure.** Rows not delivered because
+  `enqueue_event` failed mid-batch (the failed event and the rest of the batch)
+  plus the ring remainder, and rows enqueued but unacknowledged when
+  `barrier` fails, are added to the dropped counter.
+* **L4 ignored publish failures.** `DanmakuFileClosed` publish reports are
+  checked; failed subscriber count and messages are surfaced through
+  `state_error` (tested with a panicking subscriber; the seal itself still
+  succeeds).
+
+Remaining limitations after this follow-up: L2/L3 are verified by construction
+and code review (inducing actor death or a deterministic open/close race in a
+unit test is not practical here); a persistently failing store write keeps the
+drained records pending and makes the subsequent attempt-completion save fail
+validation (visible error; retry happens on later dispatcher ticks/restart
+recovery) rather than silently losing or mis-marking the seal; the real
+embedded-engine test still relies on synthetic tests for danmaku row content
+(it now also asserts the binding anchor tick tracks the PartOpened wall age);
+and real-network E2E / a dedicated `Backend::cut_recording` E2E remain out of
+scope of this offline environment.
 
 ### 11.3 Remaining / not done in this branch
 

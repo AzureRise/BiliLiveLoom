@@ -407,11 +407,18 @@ parser, segment writer and recovery used by that wiring.
   (8,192 rows), and the dispatcher ticks the actor with `host_tick_ms()` every
   250 ms so quiet rooms flush/`sync_data`. Rows dropped by ring overflow are
   counted in `DanmakuSessionCounters::dropped_transport_overflow_events`
-  (persisted with the other session counters). Control priority means an
-  `Open`/`Accept` queued while rows wait in the ring is applied before those
-  not-yet-forwarded rows; the rows then land in the new target/buffer with
-  offsets clamped to zero. Memory is bounded by the ring plus one 256-row batch
-  waiting in the actor's own queue.
+  (persisted with the other session counters and shown in the session stats).
+  A `Barrier` snapshots the ingress sequence total when enqueued and only
+  waits for rows accepted before that snapshot, so a continuous producer
+  cannot block it. Rows lost when `enqueue_event`/`barrier` fails because the
+  actor stopped are counted too (batch remainder + ring remainder). Drained
+  terminal records are retained until their store write succeeds and retried on
+  later dispatcher passes; failed `DanmakuFileClosed` subscriber calls are
+  surfaced in `state_error`.
+  Control priority means an `Open`/`Accept` queued while rows wait in the ring
+  is applied before those not-yet-forwarded rows; the rows then land in the
+  new target/buffer with offsets clamped to zero. Memory is bounded by the
+  ring plus one 256-row batch waiting in the actor's own queue.
 - Per-video-segment bindings: binding + same-base XML `MediaFile` are
   persisted before the temp XML is created; the temp is
   `<final-dir>/.loom-danmaku/<binding-id>.xml.tmp`; sealing uses the mandatory
@@ -420,24 +427,42 @@ parser, segment writer and recovery used by that wiring.
   once and persisted as `DanmakuBinding` state plus the internal
   `LoomEvent::Danmaku(DanmakuFileClosed)` event, distinct from the video-only
   `FileClosed` WebHook event. No XML is published for an empty/metadata-only
-  part; buffered rows are counted in the empty-segment drop bucket.
+  part. Embedded parts get their video row + binding + temp XML at `PartOpened`
+  (rows are routed to them immediately); an opened part that turns out empty
+  at `PartClosed` has those provisional rows retracted and its rows counted in
+  the empty-segment drop bucket. A closed empty record with no row (never
+  observed open) is a no-op and never drains the shared pre-open FIFO. The
+  binding anchor tick is derived from the anchor wall time
+  (`observation_tick - max(0, observation_wall - anchor_wall)`), so
+  `recv_tick - anchor_tick` and the XML root's `recording_start_time_ms`
+  describe the same instant (embedded `PartOpened`, file creation, or attempt
+  start). Off/single-file attempts bind at attempt start; the finish path also
+  backfills a binding for any Closed non-empty video without one.
 - Completion barrier: a failed XML seal/failure is visible (binding error,
   `state_error`, internal event) and never blocks the video `FileClosed` or
   attempt completion; a completed attempt always has every binding terminal
-  (`Sealed`/`Failed`), enforced by store validation.
+  (`Sealed`/`Failed`), enforced by store validation, and (when the LiveSession
+  has session-bound danmaku) every Closed non-empty video it owns has a
+  binding. An Ended LiveSession's DanmakuSession must be Stopped with
+  `ended_at`/`stop_reason` and terminal bindings; stopped sessions always carry
+  `ended_at`/`stop_reason`. Sessions without a `danmaku_session` and old stores
+  are unaffected.
 - Recovery: `RecordingStore::recover_danmaku_bindings` runs at startup after
   the media-state pass. Non-terminal bindings whose video is a verified
   accepted non-empty file go through `recover_temp_xml`
   (`InterruptedAcceptedVideo` — salvage or adopt an existing complete final);
   missing/empty/unaccepted videos fail the binding, delete the temp and never
   publish XML. Retained failed temps get one diagnostic `.failed` sibling;
-  unreferenced `.loom-danmaku/*.xml.tmp` orphans are removed. The pass is
+  unreferenced `.loom-danmaku/*.xml.tmp` orphans are removed; pruning a
+  finished session also removes retained temps of its failed bindings (only
+  regular `*.xml.tmp` files directly inside `.loom-danmaku`). The pass is
   idempotent.
-- All video sources go through the same hooks: embedded parts (including
-  metadata-only suppression and manual cuts), FFmpeg/mesio time segments, and
-  single-file FFmpeg/mesio (Off). Size mode gets XML like any other accepted
-  segment. Engine fallback keeps the same LiveSession/`DanmakuSession` and
-  ordinals are session-wide.
+- All video sources go through the same hooks: embedded parts
+  (row+binding at `PartOpened`, metadata-only suppression/retraction and manual
+  cuts), FFmpeg/mesio time segments, and single-file FFmpeg/mesio (Off bound at
+  attempt start). Size mode gets XML like any other accepted segment. Engine
+  fallback keeps the same LiveSession/`DanmakuSession` and ordinals are
+  session-wide.
 - Embedded part discovery/naming (`embedded_engine::part_paths`,
   `unique_output_path`, `recover_leftover_parts`) is case-insensitive for the
   `_PART` marker and `.flv`/`.FLV`; the supervisor keys part tracking and

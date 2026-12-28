@@ -2359,23 +2359,82 @@ impl Backend {
                     }
                 }
             };
-            let mut reported_closed: HashSet<String> = HashSet::new();
             let mut observations = Vec::new();
+            let reported_closed: HashSet<String> = snapshot
+                .closed_parts
+                .iter()
+                .map(|record| embedded_engine::part_path_key(&record.path))
+                .collect();
+            let scanned_paths = if finished {
+                embedded_engine::part_paths(&ctx.output)
+            } else {
+                Vec::new()
+            };
+            let scanned_keys: HashSet<String> = scanned_paths
+                .iter()
+                .map(|path| embedded_engine::part_path_key(path))
+                .collect();
+            // H2: a part the engine has opened is a real segment target from
+            // `PartOpened` on (its final `<base>_PARTnnn` path is already
+            // known). Its video row and XML binding are created at the next
+            // supervisor observation, so rows arriving while it is open are
+            // routed to it instead of waiting in the pre-open FIFO until
+            // `PartClosed`. Parts that also have a closed/reported/scanned
+            // observation are handled by the closed loops below.
+            for open in &snapshot.opened_parts {
+                let key = embedded_engine::part_path_key(&open.path);
+                if reported_closed.contains(&key) || scanned_keys.contains(&key) {
+                    continue;
+                }
+                let path = embedded_engine::on_disk_spelling(&open.path);
+                let metadata = fs::metadata(&path);
+                let size = metadata.as_ref().map(|meta| meta.len()).unwrap_or(0);
+                let (opened_at, anchor_quality) = match open.opened_at {
+                    Some(opened_at) => (opened_at, recording::DanmakuAnchorQuality::Callback),
+                    None => {
+                        let created = metadata
+                            .as_ref()
+                            .ok()
+                            .and_then(|meta| meta.created().ok())
+                            .is_some();
+                        (
+                            Self::part_opened_at(&path, ctx.started_at),
+                            if created {
+                                recording::DanmakuAnchorQuality::FileCreation
+                            } else {
+                                recording::DanmakuAnchorQuality::Observed
+                            },
+                        )
+                    }
+                };
+                observations.push(PartObservation {
+                    path,
+                    index: embedded_engine::part_index(&ctx.output, &open.path),
+                    opened_at,
+                    close: false,
+                    size,
+                    empty: false,
+                    anchor_quality,
+                });
+            }
             for record in &snapshot.closed_parts {
-                reported_closed.insert(embedded_engine::part_path_key(&record.path));
                 let metadata = fs::metadata(&record.path);
                 let size = metadata.as_ref().map(|meta| meta.len()).unwrap_or(0);
                 let index = embedded_engine::part_index(&ctx.output, &record.path);
-                if record.has_media == Some(false) || size == 0 {
+                let (opened_at, anchor_quality) = anchor_for(&record.path, ctx.started_at);
+                if record.has_media == Some(false)
+                    || size == 0
+                    || !metadata.as_ref().is_ok_and(|meta| meta.is_file())
+                {
                     if metadata.is_ok() {
                         self.remove_empty_part(&record.path);
                     }
-                    // R4: empty/metadata-only part. No media row and no XML,
-                    // but the actor is told through a transient empty target so
-                    // rows buffered for this part are discarded and counted.
-                    let (opened_at, anchor_quality) = anchor_for(&record.path, ctx.started_at);
+                    // R4/H3: empty or metadata-only part. If it was observed
+                    // open, `reconcile_recording_parts` retracts its row/binding
+                    // and discards its rows; otherwise this is a no-op and the
+                    // shared pre-open buffer is left untouched.
                     observations.push(PartObservation {
-                        path: record.path.clone(),
+                        path: embedded_engine::on_disk_spelling(&record.path),
                         index,
                         opened_at,
                         close: true,
@@ -2385,10 +2444,6 @@ impl Backend {
                     });
                     continue;
                 }
-                if !metadata.as_ref().is_ok_and(|meta| meta.is_file()) {
-                    continue;
-                }
-                let (opened_at, anchor_quality) = anchor_for(&record.path, ctx.started_at);
                 observations.push(PartObservation {
                     path: embedded_engine::on_disk_spelling(&record.path),
                     index,
@@ -2404,7 +2459,7 @@ impl Backend {
             // filesystem once the runtime has finished; an active part may
             // still be empty.
             if finished {
-                for scanned in embedded_engine::part_paths(&ctx.output) {
+                for scanned in scanned_paths {
                     if reported_closed.contains(&embedded_engine::part_path_key(&scanned)) {
                         continue;
                     }
@@ -2412,7 +2467,7 @@ impl Backend {
                     let size = metadata.as_ref().map(|meta| meta.len()).unwrap_or(0);
                     let (opened_at, anchor_quality) = anchor_for(&scanned, ctx.started_at);
                     let index = embedded_engine::part_index(&ctx.output, &scanned);
-                    if size == 0 {
+                    if size == 0 || !metadata.as_ref().is_ok_and(|meta| meta.is_file()) {
                         if metadata.is_ok() {
                             self.remove_empty_part(&scanned);
                         }
@@ -2434,6 +2489,33 @@ impl Backend {
                         close: true,
                         size,
                         empty: false,
+                        anchor_quality,
+                    });
+                }
+                // An opened part with neither a PartClosed callback nor a file
+                // on disk at the end must not leave an open video row/binding
+                // and temp XML behind: treat it as empty (retract).
+                for open in &snapshot.opened_parts {
+                    let key = embedded_engine::part_path_key(&open.path);
+                    if reported_closed.contains(&key) || scanned_keys.contains(&key) {
+                        continue;
+                    }
+                    let (opened_at, anchor_quality) = match open.opened_at {
+                        Some(opened_at) => {
+                            (opened_at, recording::DanmakuAnchorQuality::Callback)
+                        }
+                        None => (
+                            Self::part_opened_at(&open.path, ctx.started_at),
+                            recording::DanmakuAnchorQuality::Observed,
+                        ),
+                    };
+                    observations.push(PartObservation {
+                        path: embedded_engine::on_disk_spelling(&open.path),
+                        index: embedded_engine::part_index(&ctx.output, &open.path),
+                        opened_at,
+                        close: true,
+                        size: 0,
+                        empty: true,
                         anchor_quality,
                     });
                 }
@@ -2698,13 +2780,16 @@ impl Backend {
         for observation in self.observe_parts(ctx, finished) {
             let close = observation.close || finished;
             if observation.empty {
-                // R4: no video media row, no XML; the transient empty actor
-                // target discards buffered rows with the empty-segment counter.
-                crate::danmaku_binding::empty_video_part(
+                // R4/H3: an empty/metadata-only part never becomes a media row
+                // or XML. If it was observed open, retract the row/binding and
+                // fail its segment with NoMedia (rows assigned to it are
+                // discarded and counted). A closed empty record without a row
+                // is a no-op: no actor target is opened, so the shared pre-open
+                // buffer is never drained for an empty part.
+                crate::danmaku_binding::retract_empty_video_part(
                     &self.inner,
-                    &ctx.session_id,
+                    &ctx.attempt_id,
                     &observation.path,
-                    Some(observation.opened_at.timestamp_millis()),
                 );
                 continue;
             }
@@ -2717,7 +2802,14 @@ impl Backend {
                 observation.size,
             ) {
                 Ok(result) => {
-                    if emit_events && result.created {
+                    // An embedded part observed only at PartOpened is still
+                    // provisional (it may turn out metadata-only and be
+                    // retracted). Defer its FileOpening event until PartClosed
+                    // confirms media, so an empty part leaves neither a file
+                    // row nor a dangling FileOpening event.
+                    let provisional_embedded_open =
+                        ctx.engine == RecorderEngine::BililiveFlv && !close;
+                    if emit_events && result.created && !provisional_embedded_open {
                         self.ffmpeg_emit_part_event(
                             ctx,
                             "recording.output.opened",
@@ -2727,6 +2819,17 @@ impl Backend {
                         );
                     }
                     if emit_events && result.closed_now {
+                        if ctx.engine == RecorderEngine::BililiveFlv && !result.created {
+                            // The row was created at PartOpened; announce its
+                            // opening together with the close confirmation.
+                            self.ffmpeg_emit_part_event(
+                                ctx,
+                                "recording.output.opened",
+                                &observation.path,
+                                None,
+                                None,
+                            );
+                        }
                         let duration = result.closed_at.map(|closed| {
                             (closed - observation.opened_at).num_milliseconds().max(0) as f64
                                 / 1000.0
@@ -2740,20 +2843,21 @@ impl Backend {
                         );
                     }
                     // Session-bound danmaku binding: open after the video row
-                    // is durable (and after the video FileOpening event), close
-                    // after the video FileClosed event. XML seal/failure is
-                    // signalled separately through the internal Danmaku event.
-                    if result.created || close {
-                        crate::danmaku_binding::sync_video_segment(
-                            &self.inner,
-                            &result.media_id,
-                            result.created && !result.media_id.is_empty(),
-                            close,
-                            observation.size > 0,
-                            observation.opened_at.timestamp_millis(),
-                            observation.anchor_quality,
-                        );
-                    }
+                    // is durable, close after the video FileClosed event. XML
+                    // seal/failure is signalled separately through the internal
+                    // Danmaku event.
+                    // `created=true` makes the open idempotent: an existing row
+                    // keeps its binding, a missing binding (for example after a
+                    // failed store write) is created. `closing` then seals it.
+                    crate::danmaku_binding::sync_video_segment(
+                        &self.inner,
+                        &result.media_id,
+                        !result.media_id.is_empty(),
+                        close,
+                        observation.size > 0,
+                        observation.opened_at.timestamp_millis(),
+                        observation.anchor_quality,
+                    );
                 }
                 Err(err) => self.inner.note_error(format!(
                     "登记录制分段 {} 失败：{err}",
@@ -4473,6 +4577,20 @@ impl Backend {
                 content,
             );
         }
+        // H4: Off/single-file attempts own an eager video media row from the
+        // start. Bind its XML at attempt start too, so a room that goes offline,
+        // a user stop or a quick engine exit within the first supervisor tick
+        // still gets the same-base XML (or a visibly Failed binding for a
+        // zero-byte/never-created file). Segmented attempts have no eager row
+        // here; their parts bind when observed.
+        if !media_id.is_empty() {
+            crate::danmaku_binding::open_binding_for_video(
+                &self.inner,
+                &media_id,
+                None,
+                recording::DanmakuAnchorQuality::Observed,
+            );
+        }
         Ok((attempt_id, media_id))
     }
 
@@ -4574,6 +4692,18 @@ impl Backend {
         next.prune_finished_sessions(recording::store::FINISHED_SESSION_HISTORY_LIMIT);
         next.save(&self.inner.data_dir).map_err(|err| err.to_string())?;
         *store = next;
+        drop(guard);
+        if !media_id.is_empty() {
+            // Same as a primary Off attempt: bind the eager single-file row at
+            // attempt start so the fallback continuation cannot finish without
+            // its XML.
+            crate::danmaku_binding::open_binding_for_video(
+                &self.inner,
+                &media_id,
+                None,
+                recording::DanmakuAnchorQuality::Observed,
+            );
+        }
         Ok((attempt_id, media_id))
     }
 
@@ -4612,6 +4742,40 @@ impl Backend {
             .filter(|title| !title.is_empty())
             .or_else(|| managed.as_ref().map(|room| room.title.trim().to_string()).filter(|title| !title.is_empty()))
             .unwrap_or_default();
+        // M3: an Ended LiveSession must have its DanmakuSession stopped and its
+        // bindings terminal. Stop the session-bound runtime (which closes any
+        // pending bindings and marks the DanmakuSession Stopped) BEFORE the
+        // transaction that ends the LiveSession. Only do this when this call is
+        // actually going to record+end the session (same preconditions as below).
+        if let Some(id) = session_id {
+            let should_stop = {
+                let guard = lock(&self.inner.recording_store);
+                guard.as_ref().is_some_and(|store| {
+                    let Some(session) = store
+                        .sessions
+                        .iter()
+                        .find(|session| session.id == id && session.room_id == room_id)
+                    else {
+                        return false;
+                    };
+                    !session.state.is_terminal()
+                        && session.danmaku_session.is_some()
+                        && !store.attempts.iter().any(|attempt| {
+                            attempt.session_id == id && attempt.fallback_reason.is_some()
+                        })
+                        && !store.attempts.iter().any(|attempt| {
+                            attempt.session_id == id && !attempt.state.is_terminal()
+                        })
+                })
+            };
+            if should_stop {
+                crate::danmaku_binding::stop_session(
+                    &self.inner,
+                    id,
+                    recording::DanmakuSessionStopReason::SessionEnded,
+                );
+            }
+        }
         let mut guard = lock(&self.inner.recording_store);
         let Some(store) = guard.as_mut() else { return };
         let mut next = store.clone();
@@ -4686,10 +4850,8 @@ impl Backend {
         }
         next.sessions[session_idx].attempts.push(attempt_id);
         next.attempts.push(attempt);
-        let mut ended_danmaku_session = false;
         if !next.sessions[session_idx].state.is_terminal() {
             let _ = next.sessions[session_idx].end(recording::LiveEndReason::Interrupted, stamp);
-            ended_danmaku_session = next.sessions[session_idx].danmaku_session.is_some();
         }
         next.prune_finished_sessions(recording::store::FINISHED_SESSION_HISTORY_LIMIT);
         if let Err(err) = next.save(&self.inner.data_dir) {
@@ -4698,13 +4860,6 @@ impl Backend {
         }
         *store = next;
         drop(guard);
-        if ended_danmaku_session {
-            crate::danmaku_binding::stop_session(
-                &self.inner,
-                &sid,
-                recording::DanmakuSessionStopReason::SessionEnded,
-            );
-        }
         lock(&self.inner.fallback_session).finish(&sid);
         self.inner.bump();
     }
@@ -4714,7 +4869,29 @@ impl Backend {
     /// shutdown during fallback preparation). No fabricated attempt is added.
     fn recording_end_open_session(&self, room_id: u32, session_id: &str) {
         let stamp = now();
-        let mut ended_danmaku_session = false;
+        // M3: stop the session-bound danmaku runtime before the LiveSession is
+        // saved as Ended so the persisted state satisfies the session-level
+        // invariant (Ended LiveSession => Stopped DanmakuSession + terminal
+        // bindings).
+        let should_stop = {
+            let guard = lock(&self.inner.recording_store);
+            guard.as_ref().is_some_and(|store| {
+                store
+                    .sessions
+                    .iter()
+                    .find(|session| session.id == session_id && session.room_id == room_id)
+                    .is_some_and(|session| {
+                        !session.state.is_terminal() && session.danmaku_session.is_some()
+                    })
+            })
+        };
+        if should_stop {
+            crate::danmaku_binding::stop_session(
+                &self.inner,
+                session_id,
+                recording::DanmakuSessionStopReason::SessionEnded,
+            );
+        }
         let mut guard = lock(&self.inner.recording_store);
         if let Some(store) = guard.as_mut() {
             let mut next = store.clone();
@@ -4728,7 +4905,6 @@ impl Backend {
                     match session.end(recording::LiveEndReason::Interrupted, stamp) {
                         Ok(()) => {
                             changed = true;
-                            ended_danmaku_session = session.danmaku_session.is_some();
                         }
                         Err(err) => self
                             .inner
@@ -4746,13 +4922,6 @@ impl Backend {
             }
         }
         drop(guard);
-        if ended_danmaku_session {
-            crate::danmaku_binding::stop_session(
-                &self.inner,
-                session_id,
-                recording::DanmakuSessionStopReason::SessionEnded,
-            );
-        }
         lock(&self.inner.fallback_session).finish(session_id);
         self.inner.bump();
     }
@@ -4820,7 +4989,7 @@ impl Backend {
         // from the files that actually exist. Rows whose file is empty/missing
         // fail and never count as valid output. XML (Danmaku) media rows are
         // owned by the binding lifecycle below, not by filesystem probing.
-        let closed_videos: Vec<(String, bool)>;
+        let closed_videos: Vec<(String, bool, i64)>;
         {
             let mut guard = lock(&self.inner.recording_store);
             let Some(store) = guard.as_mut() else { return };
@@ -4877,6 +5046,7 @@ impl Backend {
                     (
                         media.id.clone(),
                         media.state == recording::MediaFileState::Closed && media.size_bytes > 0,
+                        media.opened_at.timestamp_millis(),
                     )
                 })
                 .collect();
@@ -4898,7 +5068,20 @@ impl Backend {
         // segment's XML binding and wait for its terminal record (Sealed or
         // visibly Failed) before the attempt/session may be finalized complete.
         // Video FileClosed events were already emitted by the caller/reconcile.
-        for (video_media_id, accepted) in &closed_videos {
+        for (video_media_id, accepted, opened_unix_ms) in &closed_videos {
+            if *accepted {
+                // H4 backfill: a Closed non-empty video row without a binding
+                // (for example a single-file attempt finalized before its first
+                // tick observed `started_now`) gets its binding here, with an
+                // anchor derived from the media row's open time (H1), and is
+                // sealed before the attempt can complete.
+                crate::danmaku_binding::open_binding_for_video(
+                    &self.inner,
+                    video_media_id,
+                    Some(*opened_unix_ms),
+                    recording::DanmakuAnchorQuality::Observed,
+                );
+            }
             crate::danmaku_binding::close_binding_for_video(&self.inner, video_media_id, *accepted);
         }
         // Phase 3: a LiveSession that ends stops its danmaku transport/actor
@@ -11952,6 +12135,7 @@ mod tests {
             }
             let text1 = std::fs::read_to_string(part(1).with_extension("xml")).unwrap();
             assert!(text1.contains("in-part-1"), "row is in the segment that was target: {text1}");
+            assert!(text1.contains("p=\"0.700,"), "row offset is measured from the part's anchor tick (H1): {text1}");
             let snap = b.snapshot();
             let bindings: Vec<_> = snap.recording.danmaku_bindings.iter().filter(|binding| binding.session_id == "dm-time-segments").collect();
             assert_eq!(bindings.len(), 3, "one binding per accepted part");
@@ -12021,15 +12205,21 @@ mod tests {
         assert!(crate::danmaku_binding::push_transport_event(
             &b.inner,
             "dm-embedded-empty",
-            danmaku_chat_event(bililiveloom_danmaku::host_tick_ms() + 50, "dropped-with-empty-part"),
+            danmaku_chat_event(bililiveloom_danmaku::host_tick_ms() + 50, "buffered-for-next"),
         ));
-        // The engine reports a duplicate valid part plus a metadata-only part
-        // flagged has_media=false: no row/XML for it, buffered rows discarded.
+        // The engine reports duplicate valid records plus a metadata-only part
+        // flagged has_media=false that was never observed open (not in
+        // opened_parts). H3: that empty record must not open an ephemeral
+        // target that drains the shared pre-open buffer, and it must not be
+        // counted twice.
         let second = proc_with(vec![
             embedded_engine::NativePartRecord { path: part0.clone(), has_media: Some(true) },
             embedded_engine::NativePartRecord { path: part0.clone(), has_media: Some(true) },
             embedded_engine::NativePartRecord { path: part1.clone(), has_media: Some(false) },
         ]);
+        // Recording events are published through the EventHub now that the
+        // legacy live ledger is gone; capture them for the duplicate check.
+        let captured = capture_events(&b);
         let summary = b.finalize_recording_parts(&second, true);
         assert_eq!(summary.valid_count, 1, "duplicate PartClosed records are counted once");
         assert_eq!(summary.total_bytes, 32);
@@ -12041,12 +12231,29 @@ mod tests {
         assert!(owned.iter().all(|media| Path::new(&media.path) != part1), "empty part never reaches media rows");
         assert_eq!(snap.recording.danmaku_bindings.len(), 1, "no binding for the empty part");
         let stats = &snap.recording.danmaku_sessions.first().unwrap().stats;
-        assert_eq!(stats.dropped_empty_segment_rows, 1, "buffered row discarded with the empty part: {stats:?}");
+        assert_eq!(stats.dropped_empty_segment_rows, 0, "a never-opened empty part must not drain the shared buffer: {stats:?}");
+        assert_eq!(stats.buffered_rows, 1, "the row stays buffered for the next segment: {stats:?}");
         assert_eq!(stats.written_total, 0);
+        let events_before = captured
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|record| record.event.event_type == "FileClosed")
+            .count();
         b.recording_finish_ffmpeg_attempt(&second, false, true);
         let snap = b.snapshot();
         let attempt = snap.recording.attempts.iter().find(|a| a.id == attempt_id).unwrap();
         assert_eq!(attempt.state, recording::AttemptState::Completed, "at least one non-empty part succeeds the attempt");
+        let stats = &snap.recording.danmaku_sessions.first().unwrap().stats;
+        assert_eq!(stats.dropped_unassigned_at_end_rows, 1, "post-roll buffer dropped at session end: {stats:?}");
+        assert_eq!(stats.dropped_empty_segment_rows, 0);
+        let events_after = captured
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|record| record.event.event_type == "FileClosed")
+            .count();
+        assert_eq!(events_after, events_before, "duplicate PartClosed records never emit extra FileClosed events");
         assert!(snap.recording.validate().is_empty(), "{:?}", snap.recording.validate());
         b.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
@@ -12504,6 +12711,16 @@ mod tests {
                 .expect("every accepted embedded part has a binding");
             assert_eq!(binding.state, recording::DanmakuBindingState::Sealed);
             assert_eq!(binding.xml_media_id, snap.recording.media_files.iter().find(|media| media.path == xml.to_string_lossy()).unwrap().id);
+            // H1: the persisted anchor tick tracks the anchor wall time (a
+            // PartOpened callback observed a tick later must not shift rows).
+            let now_tick = bililiveloom_danmaku::host_tick_ms();
+            let now_wall = chrono::Utc::now().timestamp_millis();
+            let tick_age = now_tick.saturating_sub(binding.anchor_tick_ms);
+            let wall_age = (now_wall - binding.anchor_unix_ms).max(0) as u64;
+            assert!(
+                tick_age.abs_diff(wall_age) <= 2_000,
+                "H1: embedded anchor tick age {tick_age}ms must track anchor wall age {wall_age}ms"
+            );
         }
         let session = snap.recording.sessions.iter().find(|session| session.id == attempt.session_id).unwrap();
         assert!(!session.danmaku_session.as_deref().is_some_and(|id| id.is_empty()));
@@ -12802,6 +13019,881 @@ mod tests {
         assert_eq!(stats.active_recordings, 1, "only the non-ended session is active");
         assert_eq!(stats.recorded_bytes, 4096, "video media only");
         assert_eq!(stats.recordings_duration, 65.0, "video media only");
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- Review fixes: H1-H4, M1/M2, L1/L4 ---------------------------------
+
+    /// Create a video media row (Writing) for an attempt/session that was
+    /// started without an eager media row (used by the anchor/retry tests).
+    #[allow(clippy::too_many_arguments)]
+    fn attach_manual_video_row(
+        b: &Backend,
+        session_id: &str,
+        attempt_id: &str,
+        room_id: u32,
+        records: &Path,
+        file_name: &str,
+        bytes: &[u8],
+        opened_at: chrono::DateTime<chrono::Utc>,
+    ) -> (String, PathBuf) {
+        let room_dir = records.join(room_id.to_string());
+        std::fs::create_dir_all(&room_dir).unwrap();
+        let path = room_dir.join(file_name);
+        std::fs::write(&path, bytes).unwrap();
+        let media_id = uuid::Uuid::new_v4().to_string();
+        let relative = path
+            .strip_prefix(records)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        {
+            let mut guard = lock(&b.inner.recording_store);
+            let store = guard.as_mut().unwrap();
+            let mut next = store.clone();
+            let mut media = recording::MediaFile::new(
+                media_id.clone(),
+                session_id,
+                recording::MediaFileOwner::attempt(attempt_id.to_string()),
+                recording::MediaFileKind::Video,
+                path.to_string_lossy().into_owned(),
+                relative,
+                opened_at,
+            );
+            media.mark_writing().unwrap();
+            next.media_files.push(media);
+            next.attempts
+                .iter_mut()
+                .find(|attempt| attempt.id == attempt_id)
+                .unwrap()
+                .media_files
+                .push(media_id.clone());
+            next.sessions
+                .iter_mut()
+                .find(|session| session.id == session_id)
+                .unwrap()
+                .media_files
+                .push(media_id.clone());
+            next.save(&b.inner.data_dir).unwrap();
+            *store = next;
+        }
+        (media_id, path)
+    }
+
+    fn first_danmaku_row_offset(text: &str) -> String {
+        text.split("<d p=\"")
+            .nth(1)
+            .expect("a <d> row")
+            .split(',')
+            .next()
+            .unwrap()
+            .to_string()
+    }
+
+    fn expected_offset_ms(ms: u64) -> String {
+        format!("{}.{:03}", ms / 1000, ms % 1000)
+    }
+
+    #[test]
+    fn h1_anchor_tick_is_derived_from_anchor_wall_time_for_row_offsets() {
+        let (b, dir) = backend();
+        enable_danmaku(&b, |_| {});
+        let records = dir.join("h1-records");
+        let room_dir = records.join("5440");
+        std::fs::create_dir_all(&room_dir).unwrap();
+        let output = room_dir.join("anchor.flv");
+        let started = now();
+        let (attempt_id, _) = b
+            .recording_begin_ffmpeg_attempt(
+                5440, "dm-anchor", &output, None, &records, "主播", "标题",
+                recording::AttemptTrigger::Manual, started, RecorderEngine::Ffmpeg,
+                RecorderEngine::Ffmpeg, None,
+            )
+            .unwrap();
+        let (video_id, video_path) = attach_manual_video_row(
+            &b, "dm-anchor", &attempt_id, 5440, &records, "anchor.flv", &[4u8; 40], started,
+        );
+        // The anchor wall time is 3.5 s old when the binding is opened (for
+        // example an embedded PartOpened observed a tick later, or a time part
+        // whose creation time precedes the first observation).
+        let anchor_wall = chrono::Utc::now().timestamp_millis() - 3_500;
+        crate::danmaku_binding::open_binding_for_video(
+            &b.inner,
+            &video_id,
+            Some(anchor_wall),
+            recording::DanmakuAnchorQuality::FileCreation,
+        );
+        let binding = b
+            .snapshot()
+            .recording
+            .danmaku_bindings
+            .into_iter()
+            .find(|binding| binding.video_media_id == video_id)
+            .unwrap();
+        let now_tick = bililiveloom_danmaku::host_tick_ms();
+        let now_wall = chrono::Utc::now().timestamp_millis();
+        let tick_age = now_tick.saturating_sub(binding.anchor_tick_ms);
+        let wall_age = (now_wall - binding.anchor_unix_ms).max(0) as u64;
+        assert!(
+            tick_age.abs_diff(wall_age) <= 500,
+            "H1: anchor tick age {tick_age}ms must match the anchor wall age {wall_age}ms"
+        );
+        assert!(tick_age >= 3_000, "H1: the old anchor must back-date the tick, got {tick_age}ms");
+        let recv_tick = bililiveloom_danmaku::host_tick_ms();
+        assert!(crate::danmaku_binding::push_transport_event(
+            &b.inner,
+            "dm-anchor",
+            danmaku_chat_event(recv_tick, "anchored-row"),
+        ));
+        crate::danmaku_binding::tick_active_sessions(&b.inner);
+        close_video_row(&b, &video_id, 40);
+        crate::danmaku_binding::close_binding_for_video(&b.inner, &video_id, true);
+        let text = std::fs::read_to_string(video_path.with_extension("xml")).unwrap();
+        let expected_ms = recv_tick.saturating_sub(binding.anchor_tick_ms);
+        assert_eq!(
+            first_danmaku_row_offset(&text),
+            expected_offset_ms(expected_ms),
+            "H1: row position must be recv_tick - anchor_tick: {text}"
+        );
+        assert!(
+            expected_ms >= 3_000,
+            "H1: the row must keep its ~3.5 s offset instead of collapsing to 0.000: {text}"
+        );
+        let proc = danmaku_proc(
+            &attempt_id, "dm-anchor", 5440, &records, &video_path, "",
+            RecorderEngine::Ffmpeg, RecorderSegmentMode::Off, started, None,
+        );
+        b.recording_finish_ffmpeg_attempt(&proc, false, true);
+        assert!(b.snapshot().recording.validate().is_empty(), "{:?}", b.snapshot().recording.validate());
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn h1_h2_embedded_part_opened_creates_row_and_binding_and_routes_rows() {
+        let (b, dir) = backend();
+        enable_danmaku(&b, |_| {});
+        let records = dir.join("h2-records");
+        let room_dir = records.join("6700");
+        std::fs::create_dir_all(&room_dir).unwrap();
+        let output = room_dir.join("show.flv");
+        let part0 = room_dir.join("show_PART000.flv");
+        std::fs::write(&part0, vec![3u8; 24]).unwrap();
+        let started = now();
+        let (attempt_id, _) = b
+            .recording_begin_ffmpeg_attempt(
+                6700, "dm-emb-open", &output, None, &records, "主播", "标题",
+                recording::AttemptTrigger::Manual, started, RecorderEngine::BililiveFlv,
+                RecorderEngine::BililiveFlv, None,
+            )
+            .unwrap();
+        let part_opened_wall = chrono::Utc::now() - chrono::Duration::milliseconds(3_200);
+        let report_open = embedded_engine::NativeReportHandle::new(embedded_engine::NativeReport {
+            started: true,
+            opened_parts: vec![embedded_engine::NativeOpenPart {
+                path: part0.clone(),
+                session_id: Some("native-session".into()),
+                opened_at: Some(part_opened_wall),
+            }],
+            ..Default::default()
+        });
+        let proc_open = danmaku_proc(
+            &attempt_id, "dm-emb-open", 6700, &records, &output, "",
+            RecorderEngine::BililiveFlv, RecorderSegmentMode::Off, started, Some(report_open),
+        );
+        b.reconcile_recording_parts(&proc_open.part_context(), false, true);
+        let snap = b.snapshot();
+        let video = snap
+            .recording
+            .media_files
+            .iter()
+            .find(|media| {
+                media.owner == recording::MediaFileOwner::attempt(attempt_id.clone())
+                    && media.kind == recording::MediaFileKind::Video
+            })
+            .expect("H2: PartOpened must create the video row");
+        assert_eq!(video.path, part0.to_string_lossy());
+        assert_eq!(video.state, recording::MediaFileState::Writing, "an open part is not closed yet");
+        let binding = snap
+            .recording
+            .danmaku_bindings
+            .iter()
+            .find(|binding| binding.video_media_id == video.id)
+            .expect("H2: PartOpened must open a binding");
+        assert_eq!(binding.state, recording::DanmakuBindingState::Open);
+        assert_eq!(binding.anchor_quality, recording::DanmakuAnchorQuality::Callback);
+        let now_tick = bililiveloom_danmaku::host_tick_ms();
+        let now_wall = chrono::Utc::now().timestamp_millis();
+        let tick_age = now_tick.saturating_sub(binding.anchor_tick_ms);
+        let wall_age = (now_wall - binding.anchor_unix_ms).max(0) as u64;
+        assert!(
+            tick_age.abs_diff(wall_age) <= 500,
+            "H1: embedded anchor tick age {tick_age}ms vs PartOpened wall age {wall_age}ms"
+        );
+        assert!(tick_age >= 2_700, "H1: PartOpened wall time must back-date the anchor tick: {tick_age}ms");
+        let temp = PathBuf::from(binding.temp_path.clone().unwrap());
+        assert!(temp.is_file(), "temp XML exists while the part is open");
+        assert!(!part0.with_extension("xml").exists(), "final XML waits for PartClosed");
+        // A row received while the part is open is assigned to its temp XML
+        // instead of waiting in the pre-open FIFO until PartClosed.
+        let recv_tick = bililiveloom_danmaku::host_tick_ms();
+        assert!(crate::danmaku_binding::push_transport_event(
+            &b.inner,
+            "dm-emb-open",
+            danmaku_chat_event(recv_tick, "during-open-part"),
+        ));
+        crate::danmaku_binding::tick_active_sessions(&b.inner);
+        let temp_text = std::fs::read_to_string(&temp).unwrap();
+        assert!(temp_text.contains("during-open-part"), "row routed to the open part immediately: {temp_text}");
+        // PartClosed with media closes the row and seals the XML.
+        let report_closed = embedded_engine::NativeReportHandle::new(embedded_engine::NativeReport {
+            started: true,
+            opened_parts: vec![embedded_engine::NativeOpenPart {
+                path: part0.clone(),
+                session_id: Some("native-session".into()),
+                opened_at: Some(part_opened_wall),
+            }],
+            closed_parts: vec![embedded_engine::NativePartRecord {
+                path: part0.clone(),
+                has_media: Some(true),
+            }],
+            ..Default::default()
+        });
+        let proc_closed = danmaku_proc(
+            &attempt_id, "dm-emb-open", 6700, &records, &output, "",
+            RecorderEngine::BililiveFlv, RecorderSegmentMode::Off, started, Some(report_closed),
+        );
+        let summary = b.finalize_recording_parts(&proc_closed, true);
+        assert_eq!(summary.valid_count, 1);
+        let snap = b.snapshot();
+        let binding = snap
+            .recording
+            .danmaku_bindings
+            .iter()
+            .find(|binding| binding.video_media_id == video.id)
+            .unwrap();
+        assert_eq!(binding.state, recording::DanmakuBindingState::Sealed);
+        let text = std::fs::read_to_string(part0.with_extension("xml")).unwrap();
+        assert!(text.contains("during-open-part") && text.trim_end().ends_with("</i>"), "{text}");
+        let expected_ms = recv_tick.saturating_sub(binding.anchor_tick_ms);
+        assert_eq!(
+            first_danmaku_row_offset(&text),
+            expected_offset_ms(expected_ms),
+            "H1: embedded row offset is recv_tick - PartOpened anchor tick: {text}"
+        );
+        b.recording_finish_ffmpeg_attempt(&proc_closed, false, true);
+        let snap = b.snapshot();
+        assert_eq!(
+            snap.recording.attempts.iter().find(|a| a.id == attempt_id).unwrap().state,
+            recording::AttemptState::Completed
+        );
+        assert!(snap.recording.validate().is_empty(), "{:?}", snap.recording.validate());
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn h2_h3_embedded_opened_empty_part_is_retracted_without_stealing_buffered_rows() {
+        let (b, dir) = backend();
+        enable_danmaku(&b, |_| {});
+        let records = dir.join("h3-records");
+        let room_dir = records.join("6701");
+        std::fs::create_dir_all(&room_dir).unwrap();
+        let output = room_dir.join("show.flv");
+        let part_empty = room_dir.join("show_PART000.flv");
+        let part_valid = room_dir.join("show_PART001.flv");
+        std::fs::write(&part_empty, Vec::<u8>::new()).unwrap();
+        let started = now();
+        let (attempt_id, _) = b
+            .recording_begin_ffmpeg_attempt(
+                6701, "dm-emb-empty2", &output, None, &records, "主播", "标题",
+                recording::AttemptTrigger::Manual, started, RecorderEngine::BililiveFlv,
+                RecorderEngine::BililiveFlv, None,
+            )
+            .unwrap();
+        let opened_wall = chrono::Utc::now();
+        let report = |opened: Vec<PathBuf>, closed: Vec<embedded_engine::NativePartRecord>| {
+            embedded_engine::NativeReportHandle::new(embedded_engine::NativeReport {
+                started: true,
+                opened_parts: opened
+                    .into_iter()
+                    .map(|path| embedded_engine::NativeOpenPart {
+                        path,
+                        session_id: Some("native-session".into()),
+                        opened_at: Some(opened_wall),
+                    })
+                    .collect(),
+                closed_parts: closed,
+                ..Default::default()
+            })
+        };
+        // 1. PartOpened for an empty part (its emptiness is only known at
+        // PartClosed): row + binding + temp XML are created, it is the target.
+        let proc_a = danmaku_proc(
+            &attempt_id, "dm-emb-empty2", 6701, &records, &output, "",
+            RecorderEngine::BililiveFlv, RecorderSegmentMode::Off, started,
+            Some(report(vec![part_empty.clone()], Vec::new())),
+        );
+        b.reconcile_recording_parts(&proc_a.part_context(), false, true);
+        let snap = b.snapshot();
+        assert_eq!(snap.recording.danmaku_bindings.len(), 1, "empty part is provisionally bound while open");
+        assert_eq!(snap.recording.danmaku_bindings[0].state, recording::DanmakuBindingState::Open);
+        assert!(!part_empty.with_extension("xml").exists());
+        let recv_tick = bililiveloom_danmaku::host_tick_ms();
+        assert!(crate::danmaku_binding::push_transport_event(
+            &b.inner,
+            "dm-emb-empty2",
+            danmaku_chat_event(recv_tick, "row-for-empty-part"),
+        ));
+        crate::danmaku_binding::tick_active_sessions(&b.inner);
+        // 2. PartClosed with hasMedia=false: no media row, no binding, no XML;
+        // the row assigned to it is discarded with the empty-segment counter.
+        let proc_b = danmaku_proc(
+            &attempt_id, "dm-emb-empty2", 6701, &records, &output, "",
+            RecorderEngine::BililiveFlv, RecorderSegmentMode::Off, started,
+            Some(report(
+                vec![part_empty.clone()],
+                vec![embedded_engine::NativePartRecord { path: part_empty.clone(), has_media: Some(false) }],
+            )),
+        );
+        b.finalize_recording_parts(&proc_b, true);
+        let snap = b.snapshot();
+        assert!(!part_empty.exists(), "metadata-only part removed");
+        assert!(!part_empty.with_extension("xml").exists(), "no XML for the empty part");
+        assert!(snap.recording.danmaku_bindings.is_empty(), "binding retracted for the empty part");
+        assert!(
+            snap.recording.media_files.iter().all(|media| {
+                media.owner != recording::MediaFileOwner::attempt(attempt_id.clone())
+            }),
+            "no video/XML media row survives for an empty part"
+        );
+        let stats = &snap.recording.danmaku_sessions.first().unwrap().stats;
+        assert_eq!(stats.dropped_empty_segment_rows, 1, "row routed to the empty target is discarded: {stats:?}");
+        assert_eq!(stats.written_total, 0);
+        assert!(snap.recording.validate().is_empty(), "{:?}", snap.recording.validate());
+        // 3. A new row arrives while no target is open → buffered. The empty
+        // PartClosed record is replayed (recorded_parts is cumulative) and must
+        // not open a target that drains this shared buffer.
+        let next_tick = bililiveloom_danmaku::host_tick_ms();
+        assert!(crate::danmaku_binding::push_transport_event(
+            &b.inner,
+            "dm-emb-empty2",
+            danmaku_chat_event(next_tick, "row-for-next-part"),
+        ));
+        std::fs::write(&part_valid, vec![5u8; 20]).unwrap();
+        let proc_c = danmaku_proc(
+            &attempt_id, "dm-emb-empty2", 6701, &records, &output, "",
+            RecorderEngine::BililiveFlv, RecorderSegmentMode::Off, started,
+            Some(report(
+                vec![part_empty.clone(), part_valid.clone()],
+                vec![
+                    embedded_engine::NativePartRecord { path: part_empty.clone(), has_media: Some(false) },
+                    embedded_engine::NativePartRecord { path: part_empty.clone(), has_media: Some(false) },
+                    embedded_engine::NativePartRecord { path: part_valid.clone(), has_media: Some(true) },
+                ],
+            )),
+        );
+        // Replay once while the valid part is not yet reported (only empty
+        // replay + buffered row): the buffer must survive.
+        let proc_replay = danmaku_proc(
+            &attempt_id, "dm-emb-empty2", 6701, &records, &output, "",
+            RecorderEngine::BililiveFlv, RecorderSegmentMode::Off, started,
+            Some(report(
+                vec![part_empty.clone()],
+                vec![embedded_engine::NativePartRecord { path: part_empty.clone(), has_media: Some(false) }],
+            )),
+        );
+        b.reconcile_recording_parts(&proc_replay.part_context(), false, true);
+        let snap = b.snapshot();
+        let stats = &snap.recording.danmaku_sessions.first().unwrap().stats;
+        assert_eq!(stats.buffered_rows, 1, "replayed empty record must not drain the shared buffer (H3): {stats:?}");
+        assert_eq!(stats.dropped_empty_segment_rows, 1, "replayed empty record is not counted again (H3): {stats:?}");
+        // Now the valid part is reported closed: it becomes the next target and
+        // receives the preserved buffered row.
+        let summary = b.finalize_recording_parts(&proc_c, true);
+        assert_eq!(summary.valid_count, 1);
+        let snap = b.snapshot();
+        let bindings: Vec<_> = snap.recording.danmaku_bindings.iter().collect();
+        assert_eq!(bindings.len(), 1, "only the valid part has a binding");
+        assert_eq!(bindings[0].state, recording::DanmakuBindingState::Sealed);
+        let text = std::fs::read_to_string(part_valid.with_extension("xml")).unwrap();
+        assert!(text.contains("row-for-next-part"), "buffered row went to the next valid part: {text}");
+        assert!(!text.contains("row-for-empty-part"), "row of the empty part was discarded, not re-homed: {text}");
+        let stats = &snap.recording.danmaku_sessions.first().unwrap().stats;
+        assert_eq!(stats.dropped_empty_segment_rows, 1);
+        assert_eq!(stats.written_total, 1);
+        b.recording_finish_ffmpeg_attempt(&proc_c, false, true);
+        let snap = b.snapshot();
+        assert_eq!(
+            snap.recording.attempts.iter().find(|a| a.id == attempt_id).unwrap().state,
+            recording::AttemptState::Completed
+        );
+        assert!(snap.recording.validate().is_empty(), "{:?}", snap.recording.validate());
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn h4_off_single_file_attempt_binds_at_start_and_early_stop_seals_xml() {
+        let (b, dir) = backend();
+        enable_danmaku(&b, |_| {});
+        let (attempt_id, media_id, video, records) =
+            begin_danmaku_attempt(&b, &dir, 6710, "dm-off-early", RecorderEngine::Ffmpeg);
+        let snap = b.snapshot();
+        let binding = snap
+            .recording
+            .danmaku_bindings
+            .iter()
+            .find(|binding| binding.video_media_id == media_id)
+            .expect("H4: the Off attempt must be bound at attempt start");
+        assert_eq!(binding.state, recording::DanmakuBindingState::Open);
+        let anchor_tick = binding.anchor_tick_ms;
+        let temp = PathBuf::from(binding.temp_path.clone().unwrap());
+        assert!(temp.is_file(), "temp XML already exists at attempt start");
+        assert!(!video.with_extension("xml").exists());
+        let recv_tick = bililiveloom_danmaku::host_tick_ms();
+        assert!(crate::danmaku_binding::push_transport_event(
+            &b.inner,
+            "dm-off-early",
+            danmaku_chat_event(recv_tick, "early-row"),
+        ));
+        crate::danmaku_binding::tick_active_sessions(&b.inner);
+        let proc = danmaku_proc(
+            &attempt_id, "dm-off-early", 6710, &records, &video, &media_id,
+            RecorderEngine::Ffmpeg, RecorderSegmentMode::Off, now(), None,
+        );
+        // User stop / room offline before any supervisor tick observed
+        // `started_now`: the attempt must still complete with its XML.
+        b.recording_finish_ffmpeg_attempt(&proc, true, true);
+        let snap = b.snapshot();
+        assert_eq!(
+            snap.recording.attempts.iter().find(|a| a.id == attempt_id).unwrap().state,
+            recording::AttemptState::Completed
+        );
+        let binding = snap
+            .recording
+            .danmaku_bindings
+            .iter()
+            .find(|binding| binding.video_media_id == media_id)
+            .unwrap();
+        assert_eq!(binding.state, recording::DanmakuBindingState::Sealed);
+        let text = std::fs::read_to_string(video.with_extension("xml")).unwrap();
+        assert!(text.contains("early-row") && text.trim_end().ends_with("</i>"), "{text}");
+        assert!(text.contains(&format!("recording_start_time_ms=\"{}\"", binding.anchor_unix_ms)));
+        assert_eq!(
+            first_danmaku_row_offset(&text),
+            expected_offset_ms(recv_tick.saturating_sub(anchor_tick)),
+            "H1: Off row offset is recv_tick - attempt-start anchor tick: {text}"
+        );
+        assert!(snap.recording.validate().is_empty(), "{:?}", snap.recording.validate());
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn h4_short_off_attempt_without_bytes_fails_binding_and_publishes_no_xml() {
+        let (b, dir) = backend();
+        enable_danmaku(&b, |_| {});
+        let records = dir.join("off-short");
+        let room_dir = records.join("6711");
+        std::fs::create_dir_all(&room_dir).unwrap();
+        let video = room_dir.join("never.flv");
+        let started = now();
+        let (attempt_id, media_id) = b
+            .recording_begin_ffmpeg_attempt(
+                6711, "dm-off-short", &video, Some(&video), &records, "主播", "标题",
+                recording::AttemptTrigger::Manual, started, RecorderEngine::Ffmpeg,
+                RecorderEngine::Ffmpeg, None,
+            )
+            .unwrap();
+        let events: Arc<Mutex<Vec<crate::events::DanmakuFileClosed>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = events.clone();
+        let sub = b.subscribe_events(move |event| {
+            if let LoomEvent::Danmaku(closed) = event {
+                sink.lock().unwrap().push(closed.clone());
+            }
+        });
+        let snap = b.snapshot();
+        let binding = snap
+            .recording
+            .danmaku_bindings
+            .iter()
+            .find(|binding| binding.video_media_id == media_id)
+            .expect("H4: Off attempt is bound at start even before the file exists");
+        assert_eq!(binding.state, recording::DanmakuBindingState::Open);
+        let proc = danmaku_proc(
+            &attempt_id, "dm-off-short", 6711, &records, &video, &media_id,
+            RecorderEngine::Ffmpeg, RecorderSegmentMode::Off, started, None,
+        );
+        b.recording_finish_ffmpeg_attempt(&proc, false, true);
+        let snap = b.snapshot();
+        assert_eq!(
+            snap.recording.attempts.iter().find(|a| a.id == attempt_id).unwrap().state,
+            recording::AttemptState::Failed,
+            "no valid media means the attempt fails"
+        );
+        let binding = snap
+            .recording
+            .danmaku_bindings
+            .iter()
+            .find(|binding| binding.video_media_id == media_id)
+            .unwrap();
+        assert_eq!(binding.state, recording::DanmakuBindingState::Failed);
+        assert!(
+            binding.error.as_deref().unwrap_or_default().contains("无媒体"),
+            "visible failure reason: {:?}",
+            binding.error
+        );
+        let xml_media = snap
+            .recording
+            .media_files
+            .iter()
+            .find(|media| media.id == binding.xml_media_id)
+            .unwrap();
+        assert_eq!(xml_media.state, recording::MediaFileState::Failed);
+        assert!(!video.with_extension("xml").exists(), "no XML for a video that never existed");
+        assert!(
+            binding.temp_path.as_deref().is_none_or(|path| !Path::new(path).exists()),
+            "temp removed for the rejected video"
+        );
+        let recorded = events.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 1, "terminal XML failure is signalled");
+        assert_eq!(recorded[0].state, recording::DanmakuBindingState::Failed);
+        assert!(snap.recording.validate().is_empty(), "{:?}", snap.recording.validate());
+        b.unsubscribe_events(sub);
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn m2_drained_terminal_record_survives_a_failed_store_write_and_is_retried() {
+        let (b, dir) = backend();
+        enable_danmaku(&b, |_| {});
+        let records = dir.join("m2-records");
+        let room_dir = records.join("6720");
+        std::fs::create_dir_all(&room_dir).unwrap();
+        let output = room_dir.join("retry.flv");
+        let started = now();
+        let (attempt_id, _) = b
+            .recording_begin_ffmpeg_attempt(
+                6720, "dm-retry", &output, None, &records, "主播", "标题",
+                recording::AttemptTrigger::Manual, started, RecorderEngine::Ffmpeg,
+                RecorderEngine::Ffmpeg, None,
+            )
+            .unwrap();
+        let (video_id, video_path) = attach_manual_video_row(
+            &b, "dm-retry", &attempt_id, 6720, &records, "retry.flv", &[6u8; 64], started,
+        );
+        crate::danmaku_binding::open_binding_for_video(
+            &b.inner,
+            &video_id,
+            Some(chrono::Utc::now().timestamp_millis()),
+            recording::DanmakuAnchorQuality::Observed,
+        );
+        let anchor = b
+            .snapshot()
+            .recording
+            .danmaku_bindings
+            .iter()
+            .find(|binding| binding.video_media_id == video_id)
+            .unwrap()
+            .anchor_tick_ms;
+        assert!(crate::danmaku_binding::push_transport_event(
+            &b.inner,
+            "dm-retry",
+            danmaku_chat_event(anchor + 400, "retry-row"),
+        ));
+        crate::danmaku_binding::tick_active_sessions(&b.inner);
+        let events: Arc<Mutex<Vec<crate::events::DanmakuFileClosed>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = events.clone();
+        let sub = b.subscribe_events(move |event| {
+            if let LoomEvent::Danmaku(closed) = event {
+                sink.lock().unwrap().push(closed.clone());
+            }
+        });
+        // Force every store save to fail validation (duplicate rooms) while the
+        // actor seals the XML.
+        {
+            let mut guard = lock(&b.inner.recording_store);
+            let store = guard.as_mut().unwrap();
+            store.rooms.push(recording::Room::new(9999, true, now()));
+            store.rooms.push(recording::Room::new(9999, true, now()));
+        }
+        close_video_row_ignoring_save(&b, &video_id, 64);
+        crate::danmaku_binding::close_binding_for_video(&b.inner, &video_id, true);
+        let snap = b.snapshot();
+        let binding = snap
+            .recording
+            .danmaku_bindings
+            .iter()
+            .find(|binding| binding.video_media_id == video_id)
+            .unwrap();
+        assert!(!binding.state.is_terminal(), "the store write failed, so the terminal state is not persisted yet: {:?}", binding.state);
+        assert_ne!(
+            binding.state,
+            recording::DanmakuBindingState::Failed,
+            "M2: a known sealed XML must not be overwritten as Failed while its record waits for a retry"
+        );
+        assert!(binding.error.is_none());
+        assert!(events.lock().unwrap().is_empty(), "no event before the terminal state is persisted");
+        assert!(
+            lock(&b.inner.state_error)
+                .as_deref()
+                .unwrap_or_default()
+                .contains("保存弹幕绑定终结状态失败"),
+            "the save failure is visible"
+        );
+        assert!(video_path.with_extension("xml").is_file(), "the actor already sealed the XML");
+        // Repair the store; the dispatcher retries the retained record and
+        // publishes the event exactly once.
+        {
+            let mut guard = lock(&b.inner.recording_store);
+            guard.as_mut().unwrap().rooms.retain(|room| room.room_id != 9999);
+        }
+        crate::danmaku_binding::tick_active_sessions(&b.inner);
+        let snap = b.snapshot();
+        let binding = snap
+            .recording
+            .danmaku_bindings
+            .iter()
+            .find(|binding| binding.video_media_id == video_id)
+            .unwrap();
+        assert_eq!(binding.state, recording::DanmakuBindingState::Sealed);
+        assert!(binding.error.is_none());
+        assert_eq!(binding.rows, 1);
+        let recorded = events.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 1, "terminal event published exactly once after the retry");
+        assert_eq!(recorded[0].state, recording::DanmakuBindingState::Sealed);
+        assert!(!lock(&b.inner.state_error).as_deref().unwrap_or_default().contains("没有收到终结记录"));
+        let proc = danmaku_proc(
+            &attempt_id, "dm-retry", 6720, &records, &output, "",
+            RecorderEngine::Ffmpeg, RecorderSegmentMode::Off, started, None,
+        );
+        b.recording_finish_ffmpeg_attempt(&proc, false, true);
+        let snap = b.snapshot();
+        assert_eq!(
+            snap.recording.attempts.iter().find(|a| a.id == attempt_id).unwrap().state,
+            recording::AttemptState::Completed
+        );
+        assert!(snap.recording.validate().is_empty(), "{:?}", snap.recording.validate());
+        b.unsubscribe_events(sub);
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Close a video row even while the store validation is intentionally
+    /// broken (the in-memory store is updated directly so the M2 test can make
+    /// the subsequent terminal-record save fail).
+    fn close_video_row_ignoring_save(b: &Backend, media_id: &str, size: u64) {
+        let mut guard = lock(&b.inner.recording_store);
+        let store = guard.as_mut().unwrap();
+        let media = store.media_files.iter_mut().find(|m| m.id == media_id).unwrap();
+        if matches!(media.state, recording::MediaFileState::Opening | recording::MediaFileState::Writing) {
+            media.begin_finalizing().unwrap();
+        }
+        if media.state == recording::MediaFileState::Finalizing {
+            media.close(now(), size.max(1), None).unwrap();
+        }
+    }
+
+    #[test]
+    fn m1_stop_session_always_removes_the_runtime_even_on_missing_row_or_save_error() {
+        let (b, dir) = backend();
+        enable_danmaku(&b, |_| {});
+        let records = dir.join("m1-records");
+        let room_dir = records.join("6730");
+        std::fs::create_dir_all(&room_dir).unwrap();
+        let output = room_dir.join("s.flv");
+        let started = now();
+        // Case A: the DanmakuSession row is missing when the LiveSession ends.
+        let (_attempt_a, _) = b
+            .recording_begin_ffmpeg_attempt(
+                6730, "dm-m1a", &output, None, &records, "主播", "标题",
+                recording::AttemptTrigger::Manual, started, RecorderEngine::Ffmpeg,
+                RecorderEngine::Ffmpeg, None,
+            )
+            .unwrap();
+        {
+            let mut guard = lock(&b.inner.recording_store);
+            let store = guard.as_mut().unwrap();
+            let mut next = store.clone();
+            next.danmaku_sessions.clear();
+            for session in &mut next.sessions {
+                session.danmaku_session = None;
+            }
+            next.save(&b.inner.data_dir).unwrap();
+            *store = next;
+        }
+        crate::danmaku_binding::stop_session(
+            &b.inner,
+            "dm-m1a",
+            recording::DanmakuSessionStopReason::SessionEnded,
+        );
+        assert!(lock(&b.inner.danmaku_runtimes).is_empty(), "M1: map entry removed when the row is missing");
+        assert!(crate::danmaku_binding::active_session_ids(&b.inner).is_empty());
+
+        // Case B: the final save in stop_session fails (invalid store state).
+        let output_b = room_dir.join("s2.flv");
+        let (_attempt_b, _) = b
+            .recording_begin_ffmpeg_attempt(
+                6731, "dm-m1b", &output_b, None, &records, "主播", "标题",
+                recording::AttemptTrigger::Manual, started, RecorderEngine::Ffmpeg,
+                RecorderEngine::Ffmpeg, None,
+            )
+            .unwrap();
+        {
+            let mut guard = lock(&b.inner.recording_store);
+            let store = guard.as_mut().unwrap();
+            store.rooms.push(recording::Room::new(9998, true, now()));
+            store.rooms.push(recording::Room::new(9998, true, now()));
+        }
+        crate::danmaku_binding::stop_session(
+            &b.inner,
+            "dm-m1b",
+            recording::DanmakuSessionStopReason::SessionEnded,
+        );
+        assert!(
+            lock(&b.inner.danmaku_runtimes).is_empty(),
+            "M1: map entry removed even when the stopping save fails"
+        );
+        assert!(crate::danmaku_binding::active_session_ids(&b.inner).is_empty());
+        {
+            let mut guard = lock(&b.inner.recording_store);
+            guard.as_mut().unwrap().rooms.retain(|room| room.room_id != 9998);
+        }
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn l4_danmaku_event_publish_failures_are_surfaced() {
+        let (b, dir) = backend();
+        enable_danmaku(&b, |_| {});
+        let (attempt_id, media_id, video, records) =
+            begin_danmaku_attempt(&b, &dir, 6740, "dm-pubfail", RecorderEngine::Ffmpeg);
+        let sub = b.subscribe_events(|event| {
+            if matches!(event, LoomEvent::Danmaku(_)) {
+                panic!("subscriber exploded");
+            }
+        });
+        let proc = danmaku_proc(
+            &attempt_id, "dm-pubfail", 6740, &records, &video, &media_id,
+            RecorderEngine::Ffmpeg, RecorderSegmentMode::Off, now(), None,
+        );
+        b.recording_finish_ffmpeg_attempt(&proc, true, true);
+        let snap = b.snapshot();
+        let binding = snap
+            .recording
+            .danmaku_bindings
+            .iter()
+            .find(|binding| binding.video_media_id == media_id)
+            .unwrap();
+        assert_eq!(binding.state, recording::DanmakuBindingState::Sealed, "a panicking subscriber cannot change the seal");
+        let error = lock(&b.inner.state_error).clone().unwrap_or_default();
+        assert!(
+            error.contains("弹幕文件关闭事件有 1 个订阅者处理失败"),
+            "L4: publish failure must be surfaced: {error}"
+        );
+        assert!(error.contains("subscriber exploded"), "{error}");
+        b.unsubscribe_events(sub);
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn l1_barrier_terminates_while_a_transport_producer_keeps_pushing_rows() {
+        let (b, dir) = backend();
+        enable_danmaku(&b, |_| {});
+        let (attempt_id, media_id, video, records) =
+            begin_danmaku_attempt(&b, &dir, 6741, "dm-barrier-live", RecorderEngine::Ffmpeg);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_writer = stop.clone();
+        let inner = b.inner.clone();
+        let producer = std::thread::spawn(move || {
+            let mut tick = bililiveloom_danmaku::host_tick_ms();
+            while !stop_writer.load(Ordering::SeqCst) {
+                tick = tick.saturating_add(1);
+                let _ = crate::danmaku_binding::push_transport_event(
+                    &inner,
+                    "dm-barrier-live",
+                    danmaku_chat_event(tick.max(bililiveloom_danmaku::host_tick_ms()), "continuous"),
+                );
+            }
+        });
+        std::thread::sleep(Duration::from_millis(60));
+        let started = Instant::now();
+        for _ in 0..5 {
+            crate::danmaku_binding::tick_active_sessions(&b.inner);
+        }
+        let elapsed = started.elapsed();
+        stop.store(true, Ordering::SeqCst);
+        producer.join().unwrap();
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "L1: barriers must terminate under a continuous producer, took {elapsed:?}"
+        );
+        let proc = danmaku_proc(
+            &attempt_id, "dm-barrier-live", 6741, &records, &video, &media_id,
+            RecorderEngine::Ffmpeg, RecorderSegmentMode::Off, now(), None,
+        );
+        b.recording_finish_ffmpeg_attempt(&proc, true, true);
+        let snap = b.snapshot();
+        assert_eq!(
+            snap.recording.attempts.iter().find(|a| a.id == attempt_id).unwrap().state,
+            recording::AttemptState::Completed
+        );
+        assert!(snap.recording.validate().is_empty(), "{:?}", snap.recording.validate());
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn h4_completion_barrier_backfills_a_binding_for_a_closed_video_without_one() {
+        let (b, dir) = backend();
+        enable_danmaku(&b, |_| {});
+        let records = dir.join("h4-backfill");
+        let room_dir = records.join("6750");
+        std::fs::create_dir_all(&room_dir).unwrap();
+        let output = room_dir.join("backfill.flv");
+        let started = now();
+        // Start without an eager media row (segmented-shaped); then add a
+        // Closed non-empty video row with NO binding, as if the binding had
+        // never been opened for it (the H4 pre-fix state).
+        let (attempt_id, _) = b
+            .recording_begin_ffmpeg_attempt(
+                6750, "dm-backfill", &output, None, &records, "主播", "标题",
+                recording::AttemptTrigger::Manual, started, RecorderEngine::Ffmpeg,
+                RecorderEngine::Ffmpeg, None,
+            )
+            .unwrap();
+        let (media_id, video) = attach_manual_video_row(
+            &b, "dm-backfill", &attempt_id, 6750, &records, "backfill.flv", &[8u8; 48], started,
+        );
+        close_video_row(&b, &media_id, 48);
+        assert!(b.snapshot().recording.danmaku_bindings.is_empty(), "no binding exists before finish");
+        // Finish without any tick: the backfilled binding is created, opened
+        // and sealed before the attempt may complete.
+        let proc = danmaku_proc(
+            &attempt_id, "dm-backfill", 6750, &records, &video, &media_id,
+            RecorderEngine::Ffmpeg, RecorderSegmentMode::Off, now(), None,
+        );
+        b.recording_finish_ffmpeg_attempt(&proc, false, true);
+        let snap = b.snapshot();
+        assert_eq!(
+            snap.recording.attempts.iter().find(|a| a.id == attempt_id).unwrap().state,
+            recording::AttemptState::Completed
+        );
+        let binding = snap
+            .recording
+            .danmaku_bindings
+            .iter()
+            .find(|binding| binding.video_media_id == media_id)
+            .expect("H4: Phase 2 must backfill the binding for the Closed non-empty video");
+        assert_eq!(binding.state, recording::DanmakuBindingState::Sealed);
+        let text = std::fs::read_to_string(video.with_extension("xml")).unwrap();
+        assert!(text.trim_end().ends_with("</i>"), "{text}");
+        assert!(snap.recording.validate().is_empty(), "{:?}", snap.recording.validate());
         b.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }

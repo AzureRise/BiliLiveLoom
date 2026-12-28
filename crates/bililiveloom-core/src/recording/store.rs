@@ -35,7 +35,8 @@ use std::path::{Path, PathBuf};
 
 use super::model::{
     AttemptState, DanmakuBinding, DanmakuBindingState, DanmakuSession,
-    DanmakuSessionStopReason, EngineKind, LiveEndReason, LiveSession, LiveSessionState, MediaFile,
+    DanmakuSessionState, DanmakuSessionStopReason, EngineKind, LiveEndReason, LiveSession,
+    LiveSessionState, MediaFile,
     MediaFileKind, MediaFileOwner, MediaFileState, RecordingAttempt, Room,
 };
 use crate::fsutil::write_json;
@@ -627,6 +628,20 @@ impl RecordingStore {
                 .take(remove_count)
                 .map(|(_, id)| id)
                 .collect();
+            // M4: retained temp XML files of failed bindings in pruned sessions
+            // would otherwise become unreferenced leftovers that the recovery
+            // sweep (which scans surviving media parents) can never find. Clean
+            // them up here, but only regular `.xml.tmp` files inside a
+            // `.loom-danmaku` directory.
+            for binding in self
+                .danmaku_bindings
+                .iter()
+                .filter(|binding| remove.contains(&binding.session_id))
+            {
+                if let Some(temp) = binding.temp_path.as_deref() {
+                    let _ = remove_retained_danmaku_temp(temp);
+                }
+            }
             self.sessions.retain(|session| !remove.contains(&session.id));
             self.attempts.retain(|attempt| !remove.contains(&attempt.session_id));
             self.media_files.retain(|media| !remove.contains(&media.session_id));
@@ -1490,6 +1505,95 @@ impl RecordingStore {
             }
         }
 
+        // M3: session-level barrier. A Stopped DanmakuSession always carries
+        // ended_at and stop_reason; an Ended LiveSession that has a
+        // DanmakuSession requires that session to be Stopped and every one of
+        // its bindings to be terminal. Sessions without a danmaku_session (old
+        // stores, external engines, danmaku-disabled sessions) are unaffected.
+        for danmaku in &self.danmaku_sessions {
+            if danmaku.state == DanmakuSessionState::Stopped
+                && (danmaku.ended_at.is_none() || danmaku.stop_reason.is_none())
+            {
+                violations.push(StoreViolation::new(
+                    "stopped_danmaku_missing_reason",
+                    format!(
+                        "已停止的 DanmakuSession {} 缺少 ended_at 或 stop_reason",
+                        danmaku.id
+                    ),
+                ));
+            }
+        }
+        for session in &self.sessions {
+            let Some(danmaku_id) = session.danmaku_session.as_deref() else {
+                continue;
+            };
+            let Some(danmaku) = danmaku_session_by_id.get(danmaku_id) else {
+                continue;
+            };
+            if session.state != LiveSessionState::Ended {
+                continue;
+            }
+            if danmaku.state != DanmakuSessionState::Stopped {
+                violations.push(StoreViolation::new(
+                    "ended_session_with_active_danmaku",
+                    format!(
+                        "已结束的 LiveSession {} 的 DanmakuSession {} 仍为 {}",
+                        session.id,
+                        danmaku.id,
+                        danmaku.state.as_str()
+                    ),
+                ));
+            }
+            for binding in self
+                .danmaku_bindings
+                .iter()
+                .filter(|binding| binding.danmaku_session_id == danmaku.id)
+            {
+                if !binding.state.is_terminal() {
+                    violations.push(StoreViolation::new(
+                        "ended_session_with_open_binding",
+                        format!(
+                            "已结束的 LiveSession {} 仍有未终结的 DanmakuBinding {}（{}）",
+                            session.id,
+                            binding.id,
+                            binding.state.as_str()
+                        ),
+                    ));
+                }
+            }
+        }
+        // H4: a Completed attempt whose LiveSession has session-bound danmaku
+        // must have a binding for every Closed non-empty Video it owns. This
+        // catches a single-file attempt that would otherwise complete with no
+        // XML at all.
+        for attempt in &self.attempts {
+            if attempt.state != AttemptState::Completed {
+                continue;
+            }
+            let has_danmaku = session_by_id
+                .get(attempt.session_id.as_str())
+                .is_some_and(|session| session.danmaku_session.is_some());
+            if !has_danmaku {
+                continue;
+            }
+            for file in &self.media_files {
+                if file.kind == MediaFileKind::Video
+                    && file.state == MediaFileState::Closed
+                    && file.size_bytes > 0
+                    && matches!(&file.owner, MediaFileOwner::Attempt(owner) if owner == &attempt.id)
+                    && !bound_video_ids.contains(file.id.as_str())
+                {
+                    violations.push(StoreViolation::new(
+                        "completed_video_without_danmaku_binding",
+                        format!(
+                            "RecordingAttempt {} 已完成，但视频片段 {} 没有 DanmakuBinding",
+                            attempt.id, file.id
+                        ),
+                    ));
+                }
+            }
+        }
+
         violations
     }
 
@@ -1962,6 +2066,30 @@ fn observe_media_path(path: &str) -> FileObservation {
     }
 }
 
+/// Remove one retained danmaku temp file while pruning a session (M4). Only a
+/// regular file named `*.xml.tmp` directly inside a `.loom-danmaku` directory is
+/// ever removed; any other path is left untouched. Best effort.
+fn remove_retained_danmaku_temp(path: &str) -> bool {
+    let path = Path::new(path);
+    if path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_none_or(|name| !name.ends_with(".xml.tmp"))
+    {
+        return false;
+    }
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    if parent.file_name().and_then(|name| name.to_str()) != Some(TEMP_XML_DIR_NAME) {
+        return false;
+    }
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_file() => fs::remove_file(path).is_ok(),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2243,6 +2371,7 @@ mod tests {
                 {
                     "id": "ds-bound", "session_id": "s-bound", "room_id": 5441,
                     "state": "stopped", "stop_reason": "session_ended",
+                    "ended_at": "2026-12-26T12:05:00Z",
                     "bindings": ["b-bound"]
                 }
             ],
@@ -3586,5 +3715,121 @@ mod tests {
             MediaFileState::Closed
         );
         assert!(store.validate().is_empty(), "{:?}", store.validate());
+    }
+
+    #[test]
+    fn m3_session_level_invariants_and_old_store_compatibility() {
+        let store = binding_store();
+        assert!(store.validate().is_empty(), "{:?}", store.validate());
+        // Ended LiveSession with a still-receiving DanmakuSession and an open
+        // binding fails both session-level rules (M3).
+        let mut bad = store.clone();
+        bad.sessions[0].state = LiveSessionState::Ended;
+        bad.sessions[0].ended_at = Some(at(5));
+        let violations = bad.validate();
+        assert!(has_violation(&violations, "ended_session_with_active_danmaku"), "{violations:?}");
+        assert!(has_violation(&violations, "ended_session_with_open_binding"), "{violations:?}");
+        // Stopped DanmakuSession must carry ended_at + stop_reason.
+        bad.danmaku_sessions[0].state = DanmakuSessionState::Stopped;
+        bad.danmaku_sessions[0].stop_reason = Some(DanmakuSessionStopReason::SessionEnded);
+        bad.danmaku_sessions[0].ended_at = None;
+        bad.danmaku_bindings[0].state = DanmakuBindingState::Failed;
+        bad.media_files
+            .iter_mut()
+            .find(|m| m.id == "x-dm")
+            .unwrap()
+            .state = MediaFileState::Failed;
+        assert!(has_violation(&bad.validate(), "stopped_danmaku_missing_reason"));
+        // Complete stopped state validates.
+        let mut good = bad.clone();
+        good.danmaku_sessions[0].ended_at = Some(at(5));
+        assert!(good.validate().is_empty(), "{:?}", good.validate());
+        let mut missing_reason = good.clone();
+        missing_reason.danmaku_sessions[0].stop_reason = None;
+        assert!(has_violation(&missing_reason.validate(), "stopped_danmaku_missing_reason"));
+        // Old stores: an Ended LiveSession without a danmaku_session is untouched.
+        let mut old = RecordingStore::default();
+        let mut session = LiveSession::start("old-ended", 1, at(0));
+        session.state = LiveSessionState::Ended;
+        session.ended_at = Some(at(1));
+        old.sessions.push(session);
+        assert!(old.validate().is_empty(), "{:?}", old.validate());
+        // Saving an invalid Ended+active-danmaku store is refused.
+        let dir = TempDir::new();
+        let mut invalid = store.clone();
+        invalid.sessions[0].state = LiveSessionState::Ended;
+        invalid.sessions[0].ended_at = Some(at(5));
+        assert!(invalid.save(dir.path()).is_err());
+    }
+
+    #[test]
+    fn h4_completed_attempt_with_danmaku_requires_a_binding_for_every_closed_video() {
+        let mut store = binding_store();
+        store.attempts[0].state = AttemptState::Completed;
+        store.danmaku_bindings[0].state = DanmakuBindingState::Sealed;
+        store
+            .media_files
+            .iter_mut()
+            .find(|m| m.id == "x-dm")
+            .unwrap()
+            .state = MediaFileState::Closed;
+        assert!(store.validate().is_empty(), "{:?}", store.validate());
+        // Remove the binding + its XML media: the Closed non-empty video now has
+        // no binding while the session has session-bound danmaku.
+        let mut bad = store.clone();
+        bad.danmaku_bindings.clear();
+        bad.danmaku_sessions[0].bindings.clear();
+        bad.media_files.retain(|m| m.id != "x-dm");
+        bad.attempts[0].media_files.retain(|id| id != "x-dm");
+        bad.sessions[0].media_files.retain(|id| id != "x-dm");
+        let violations = bad.validate();
+        assert!(has_violation(&violations, "completed_video_without_danmaku_binding"), "{violations:?}");
+        // A session without session-bound danmaku is not affected.
+        let mut legacy = bad.clone();
+        legacy.sessions[0].danmaku_session = None;
+        legacy.danmaku_sessions.clear();
+        assert!(legacy.validate().is_empty(), "{:?}", legacy.validate());
+    }
+
+    #[test]
+    fn m4_pruning_a_failed_danmaku_session_removes_its_retained_temp_safely() {
+        let dir = TempDir::new();
+        let rec = dir.path().join("rec");
+        fs::create_dir_all(&rec).unwrap();
+        let mut store = binding_store();
+        let temp_dir = rec.join(TEMP_XML_DIR_NAME);
+        fs::create_dir_all(&temp_dir).unwrap();
+        let temp = temp_dir.join("b-dm.xml.tmp");
+        fs::write(&temp, b"partial").unwrap();
+        let outside = rec.join("outside.xml.tmp");
+        fs::write(&outside, b"keep").unwrap();
+        let wrong_name = temp_dir.join("keep.txt");
+        fs::write(&wrong_name, b"keep").unwrap();
+        store.sessions[0].state = LiveSessionState::Ended;
+        store.sessions[0].ended_at = Some(at(5));
+        store.sessions[0].end_reason = Some(LiveEndReason::Offline);
+        store.danmaku_sessions[0].state = DanmakuSessionState::Stopped;
+        store.danmaku_sessions[0].ended_at = Some(at(5));
+        store.danmaku_sessions[0].stop_reason = Some(DanmakuSessionStopReason::SessionEnded);
+        store.danmaku_bindings[0].state = DanmakuBindingState::Failed;
+        store.danmaku_bindings[0].temp_path = Some(temp.to_string_lossy().into_owned());
+        store.danmaku_bindings[0].error = Some("collision".into());
+        store
+            .media_files
+            .iter_mut()
+            .find(|m| m.id == "x-dm")
+            .unwrap()
+            .state = MediaFileState::Failed;
+        assert!(store.validate().is_empty(), "{:?}", store.validate());
+        let removed = store.prune_finished_sessions(0);
+        assert_eq!(removed, 1);
+        assert!(!temp.exists(), "M4: retained temp of the pruned failed session is removed");
+        assert!(outside.exists(), "only .loom-danmaku/*.xml.tmp paths are ever removed");
+        assert!(wrong_name.exists(), "non-.xml.tmp files are untouched");
+        assert!(store.sessions.is_empty() && store.danmaku_sessions.is_empty() && store.danmaku_bindings.is_empty());
+        assert!(store.validate().is_empty(), "{:?}", store.validate());
+        // The media row for the pruned session is gone, so a later recovery
+        // sweep would no longer have found the temp; pruning did.
+        fs::remove_dir_all(dir.path()).unwrap();
     }
 }
