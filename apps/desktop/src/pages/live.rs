@@ -29,6 +29,34 @@ enum LiveAct {
     ConfigRoom(u32),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RecordingSwitchChange {
+    Start,
+    Stop,
+}
+
+/// Direction of the card's recording switch. ON starts a manual recording;
+/// OFF stops the current one. This is independent of the persisted
+/// auto-record switch.
+fn recording_switch_change(on: bool) -> RecordingSwitchChange {
+    if on {
+        RecordingSwitchChange::Start
+    } else {
+        RecordingSwitchChange::Stop
+    }
+}
+
+/// Whether the card renders its recording switch as ON.
+fn recording_switch_on(room: &RecorderRoom) -> bool {
+    room.is_recording
+}
+
+/// Whether the card renders the "自动录制" badge. Stopping the recording
+/// switch never clears the persisted auto-record switch, so the badge stays.
+fn auto_record_badge(room: &RecorderRoom) -> bool {
+    room.auto_record
+}
+
 pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
     if app.sheet_room_open {
         app.sheet_room_open = false;
@@ -313,7 +341,10 @@ fn rooms_tab(
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| room.cover.clone());
             app.ensure_room_cover(room.room_id, &cover_url);
-            let cover_bitmap = app.live.cover_bitmap(room.room_id, &cover_url).cloned();
+            // Sticky: keep the last successfully loaded bitmap even when the
+            // snapshot cover URL is temporarily empty or changed to a URL that
+            // has not loaded yet.
+            let cover_bitmap = app.live.cover_bitmap(room.room_id).cloned();
             let cover_bg = if room.is_recording {
                 theme::live_bg(&t)
             } else if live_now {
@@ -366,7 +397,7 @@ fn rooms_tab(
                             } else {
                                 widgets::badge(ui, "未开播", widgets::Tone::Neutral);
                             }
-                            if room.auto_record {
+                            if auto_record_badge(room) {
                                 widgets::badge(ui, "自动录制", widgets::Tone::Success);
                             }
                             if let Some((state, auth, account_label, _)) = &danmaku_status {
@@ -449,12 +480,24 @@ fn rooms_tab(
                 ui.container(Style::row().w_fill().h(1.0).bg(t.border)).children(|_| {});
                 ui.row().w_fill().gap(4).items_center().children(|ui| {
                     ui.spacer();
-                    if room.is_recording {
-                        if ui.button("停止").icon(IconName::Stop).outline().small().clicked() {
-                            *act = LiveAct::StopRoom(room.room_id);
+                    // The card control is the recording switch: ON starts a
+                    // manual recording, OFF stops the current one. It never
+                    // changes the persisted auto-record switch; stopping while
+                    // auto-record is on skips only the current live.
+                    let mut recording = recording_switch_on(room);
+                    if ui
+                        .switch(&mut recording, "录制")
+                        .aria_label(format!("录制开关：直播间 {}", room.room_id))
+                        .changed()
+                    {
+                        match recording_switch_change(recording) {
+                            RecordingSwitchChange::Start => {
+                                *act = LiveAct::StartRoom(room.room_id);
+                            }
+                            RecordingSwitchChange::Stop => {
+                                *act = LiveAct::StopRoom(room.room_id);
+                            }
                         }
-                    } else if ui.button("录制").icon(IconName::Play).outline().small().clicked() {
-                        *act = LiveAct::StartRoom(room.room_id);
                     }
             // FFmpeg, mesio and the embedded engine all use the per-room managed
                     // supervisor, so inherited room configuration applies.
@@ -497,7 +540,7 @@ fn rooms_tab(
                         if room.auto_record {
                             if ui
                                 .menu_item("关闭自动录制")
-                                .description("关闭后开播时不会自动开始录制；仍会检查开播状态，可手动开始")
+                                .description("不自动录制；不会停止正在进行的录制，仍监控开播状态，可手动开始")
                                 .clicked()
                             {
                                 return Some(LiveAct::SetAutoRecord(room.room_id, false));
@@ -505,7 +548,7 @@ fn rooms_tab(
                         } else {
                             if ui
                                 .menu_item("开启自动录制")
-                                .description("开播时自动开始录制")
+                                .description("开播自动录制；会清除本场跳过并在下一次检查后恢复自动录制")
                                 .clicked()
                             {
                                 return Some(LiveAct::SetAutoRecord(room.room_id, true));
@@ -1510,5 +1553,43 @@ fn override_select<T: Copy + PartialEq>(
             .map(|(_, label)| *label)
             .unwrap_or("全局设置");
         widgets::hint(ui, format!("继承：{inherited_label}"));
+    }
+}
+
+#[cfg(test)]
+mod recording_switch_tests {
+    use super::*;
+
+    fn card(is_recording: bool, auto_record: bool) -> RecorderRoom {
+        RecorderRoom { is_recording, auto_record, ..RecorderRoom::default() }
+    }
+
+    #[test]
+    fn recording_switch_is_independent_from_the_auto_record_badge() {
+        // Live but not recording, auto-record on: the switch is OFF and the
+        // auto-record badge is still shown.
+        let idle = card(false, true);
+        assert!(!recording_switch_on(&idle));
+        assert!(auto_record_badge(&idle));
+        assert_eq!(recording_switch_change(false), RecordingSwitchChange::Stop);
+
+        // Right after the user stops the recording switch while auto-record is
+        // on: switch OFF, auto-record badge STAYS ON (the next live records
+        // automatically again).
+        let stopped = card(false, true);
+        assert!(!recording_switch_on(&stopped));
+        assert!(auto_record_badge(&stopped));
+
+        // Recording with auto-record on: both the switch and the badge are ON.
+        let recording = card(true, true);
+        assert!(recording_switch_on(&recording));
+        assert!(auto_record_badge(&recording));
+        assert_eq!(recording_switch_change(true), RecordingSwitchChange::Start);
+
+        // Manual recording with auto-record off: switch ON, badge OFF.
+        let manual = card(true, false);
+        assert!(recording_switch_on(&manual));
+        assert!(!auto_record_badge(&manual));
+        assert_eq!(recording_switch_change(false), RecordingSwitchChange::Stop);
     }
 }

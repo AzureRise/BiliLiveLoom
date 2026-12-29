@@ -117,6 +117,18 @@ impl std::error::Error for TransitionError {}
 // Room pool
 // ---------------------------------------------------------------------------
 
+/// Per-live skip marker written when the user stops a recording while the
+/// room's auto-record switch is on. It suppresses auto-starting only that
+/// live; a new live, a confirmed offline state, re-enabling auto-record or an
+/// explicit manual start clears it. `live_started_at = None` means the live
+/// identity was unknown, so the marker applies to any live until cleared.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkippedLive {
+    #[serde(default)]
+    pub live_started_at: Option<DateTime<Utc>>,
+    pub skipped_at: DateTime<Utc>,
+}
+
 /// A pooled room. `overrides` is the room layer of recording configuration;
 /// every field left `None` inherits from the platform/global layer.
 ///
@@ -147,6 +159,9 @@ pub struct Room {
     pub created_at: DateTime<Utc>,
     #[serde(default = "utc_now")]
     pub updated_at: DateTime<Utc>,
+    /// Current-live skip marker from the recording switch. `None` = no skip.
+    #[serde(default)]
+    pub skip_live: Option<SkippedLive>,
 }
 
 impl Default for Room {
@@ -164,6 +179,7 @@ impl Default for Room {
             overrides: RoomOverrides::default(),
             created_at: now,
             updated_at: now,
+            skip_live: None,
         }
     }
 }

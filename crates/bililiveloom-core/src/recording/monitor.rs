@@ -33,19 +33,22 @@ mod tests {
 
     #[test]
     fn legacy_room_rows_with_removed_monitor_fields_load_cleanly() {
-        // Old stores carried `monitor_mode` and `skip_live`; serde ignores the
-        // unknown keys and `auto_record` stays authoritative
-        // (old Auto -> true, old Manual/Off -> false).
+        // Old stores carried `monitor_mode`; serde ignores the unknown key and
+        // `auto_record` stays authoritative (old Auto -> true, old
+        // Manual/Off -> false). A persisted `skip_live` marker is real state
+        // and must load again.
         let legacy_auto: Room = serde_json::from_str(
             r#"{"room_id":5440,"auto_record":true,"monitor_mode":"auto","skip_live":{"live_started_at":null,"skipped_at":"2026-12-28T10:00:00Z"}}"#,
         )
         .unwrap();
         assert!(legacy_auto.auto_record);
+        assert!(legacy_auto.skip_live.is_some());
         let legacy_manual: Room = serde_json::from_str(
             r#"{"room_id":5441,"auto_record":false,"monitor_mode":"manual"}"#,
         )
         .unwrap();
         assert!(!legacy_manual.auto_record);
+        assert!(legacy_manual.skip_live.is_none(), "old JSON without skip_live loads None");
         let legacy_off: Room = serde_json::from_str(
             r#"{"room_id":5442,"auto_record":false,"monitor_mode":"off","skip_live":{"live_started_at":null,"skipped_at":"2026-12-28T10:00:00Z"}}"#,
         )
@@ -60,7 +63,7 @@ mod tests {
 
         let json = serde_json::to_value(&legacy_auto).unwrap();
         assert!(json.get("monitor_mode").is_none(), "removed field must not be written");
-        assert!(json.get("skip_live").is_none(), "removed field must not be written");
+        assert_eq!(json["skip_live"]["skipped_at"], "2026-12-28T10:00:00Z");
         assert_eq!(json["auto_record"], true);
     }
 
@@ -71,9 +74,10 @@ mod tests {
         )
         .unwrap();
         assert!(mirror.auto_record);
+        assert!(mirror.skip_live.is_some());
         let json = serde_json::to_value(&mirror).unwrap();
         assert!(json.get("monitor_mode").is_none());
-        assert!(json.get("skip_live").is_none());
+        assert_eq!(json["skip_live"]["skipped_at"], "2026-12-28T10:00:00Z");
         mirror.auto_record = false;
 
         let off: crate::models::FfmpegManagedRoom = serde_json::from_str(
@@ -81,6 +85,7 @@ mod tests {
         )
         .unwrap();
         assert!(!off.auto_record);
+        assert!(off.skip_live.is_none());
     }
 
     #[test]

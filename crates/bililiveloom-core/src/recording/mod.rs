@@ -31,7 +31,8 @@ pub use model::{
     DanmakuAuthSnapshot, DanmakuBinding, DanmakuBindingState, DanmakuCaptureOptions,
     DanmakuKindCounts, DanmakuSession, DanmakuSessionCounters, DanmakuSessionState,
     DanmakuSessionStopReason, EngineKind, LiveEndReason, LiveSession, LiveSessionState, MediaFile,
-    MediaFileKind, MediaFileOwner, MediaFileState, RecordingAttempt, Room, TransitionError,
+    MediaFileKind, MediaFileOwner, MediaFileState, RecordingAttempt, Room, SkippedLive,
+    TransitionError,
 };
 pub use monitor::project_recorder_room;
 pub use store::{

@@ -975,9 +975,11 @@ pub struct LiveForm {
     pub room_config_id: Option<u32>,
     pub room_overrides: RoomOverrides,
     pub room_config_error: Option<String>,
-    /// Live cover thumbnails keyed by room id: `(cover_url, bitmap)`. A
-    /// missing/None bitmap means the cover is loading or failed; cards show a
-    /// flat placeholder in both cases and never block the UI.
+    /// Live cover thumbnails keyed by room id: `(last requested/successful
+    /// cover_url, bitmap)`. A loaded bitmap is sticky: an empty or changed
+    /// snapshot URL, or a later loader failure, never blanks it; only a
+    /// successful load of a new URL replaces it. A missing/None bitmap means
+    /// no cover has loaded yet; cards show a flat placeholder and never block.
     pub covers: std::collections::HashMap<u32, (String, Option<Bitmap>)>,
     /// Last cover URL requested for a room, so a failed/empty cover is not
     /// re-downloaded every frame until the room's cover URL changes.
@@ -1005,14 +1007,21 @@ impl LiveForm {
         }
     }
 
-    pub fn cover_bitmap(&self, room_id: u32, url: &str) -> Option<&Bitmap> {
-        self.covers.get(&room_id).and_then(|(cached_url, bitmap)| {
-            (cached_url == url).then_some(bitmap.as_ref()).flatten()
-        })
+    pub fn cover_bitmap(&self, room_id: u32) -> Option<&Bitmap> {
+        self.covers.get(&room_id).and_then(|(_, bitmap)| bitmap.as_ref())
     }
 
     pub fn set_cover(&mut self, room_id: u32, url: String, bitmap: Option<Bitmap>) {
-        self.covers.insert(room_id, (url, bitmap));
+        match bitmap {
+            Some(bitmap) => {
+                self.covers.insert(room_id, (url, Some(bitmap)));
+            }
+            // A failed/empty load must not blank an already-loaded cover.
+            None if self.covers.get(&room_id).is_some_and(|(_, bitmap)| bitmap.is_some()) => {}
+            None => {
+                self.covers.insert(room_id, (url, None));
+            }
+        }
     }
 }
 
@@ -1475,6 +1484,49 @@ mod live_form_tests {
         assert_eq!(json["danmaku_gift"], false);
         assert_eq!(json["danmaku_raw"], true);
         assert_eq!(json["save_cover"], true);
+    }
+
+    #[test]
+    fn cover_bitmap_is_sticky_until_a_new_url_loads_successfully() {
+        let mut form = LiveForm::new();
+        assert!(form.cover_bitmap(1).is_none());
+        form.set_cover(
+            1,
+            "https://example.invalid/a.jpg".into(),
+            Some(Bitmap::from_rgba(1, 1, vec![255, 0, 0, 255]).unwrap()),
+        );
+        assert!(form.cover_bitmap(1).is_some());
+
+        // A failed loader result (or a snapshot cover URL that went empty)
+        // never blanks an already-loaded bitmap.
+        form.set_cover(1, "https://example.invalid/b.jpg".into(), None);
+        assert!(form.cover_bitmap(1).is_some(), "loader failure keeps the loaded cover");
+        // The card now asks with an empty URL; the bitmap is still returned.
+        assert!(form.cover_bitmap(1).is_some(), "empty snapshot URL keeps the loaded cover");
+
+        // Only a new URL that loads successfully replaces the bitmap.
+        form.set_cover(
+            1,
+            "https://example.invalid/c.jpg".into(),
+            Some(Bitmap::from_rgba(1, 1, vec![0, 0, 255, 255]).unwrap()),
+        );
+        assert!(form.cover_bitmap(1).is_some());
+        assert_eq!(
+            form.covers.get(&1).map(|(url, _)| url.as_str()),
+            Some("https://example.invalid/c.jpg"),
+            "the successfully loaded URL replaced the cached one"
+        );
+
+        // A room with no bitmap yet still shows the placeholder on failure...
+        form.set_cover(2, "https://example.invalid/d.jpg".into(), None);
+        assert!(form.cover_bitmap(2).is_none());
+        // ...and shows the first successfully loaded bitmap.
+        form.set_cover(
+            2,
+            "https://example.invalid/e.jpg".into(),
+            Some(Bitmap::from_rgba(1, 1, vec![0, 255, 0, 255]).unwrap()),
+        );
+        assert!(form.cover_bitmap(2).is_some());
     }
 }
 

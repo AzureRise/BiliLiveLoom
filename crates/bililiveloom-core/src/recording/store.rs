@@ -4482,7 +4482,8 @@ mod tests {
             "config snapshot values must not be validated: {:?}",
             store.validate()
         );
-        // Write raw JSON carrying the removed legacy monitor keys.
+        // Write raw JSON carrying the removed legacy monitor key and a
+        // current-live skip marker.
         let mut value = serde_json::to_value(&store).unwrap();
         value["rooms"][0]["monitor_mode"] = serde_json::json!("off");
         value["rooms"][0]["skip_live"] = serde_json::json!({
@@ -4496,6 +4497,12 @@ mod tests {
             .store;
         let room = &loaded.rooms[0];
         assert!(!room.auto_record, "legacy Off rows stay auto_record=false");
+        assert_eq!(
+            room.skip_live.as_ref().and_then(|skip| skip.live_started_at),
+            None,
+            "skip_live loads across restart"
+        );
+        assert!(room.skip_live.is_some());
         assert_eq!(loaded.attempts[0].config, Some(snapshot));
         assert!(loaded.validate().is_empty(), "{:?}", loaded.validate());
         // Re-saving the loaded store writes only the current shape.
@@ -4509,9 +4516,10 @@ mod tests {
             saved["rooms"][0].get("monitor_mode").is_none(),
             "removed monitor_mode is not written back: {saved}"
         );
-        assert!(
-            saved["rooms"][0].get("skip_live").is_none(),
-            "removed skip_live is not written back: {saved}"
+        assert_eq!(
+            saved["rooms"][0]["skip_live"]["skipped_at"],
+            "2026-12-28T10:00:00Z",
+            "skip_live round-trips: {saved}"
         );
         assert_eq!(saved["attempts"][0]["config"]["save_cover"], true);
     }

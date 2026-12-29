@@ -2819,6 +2819,9 @@ pub struct FfmpegManagedRoom {
     pub auto_record: bool,
     pub name: String,
     pub title: String,
+    /// Mirror of the recording-store `Room.skip_live` current-live skip marker.
+    #[serde(default)]
+    pub skip_live: Option<crate::recording::SkippedLive>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

@@ -462,7 +462,9 @@ impl DesktopApp {
                     .get(&room_id)
                     .is_some_and(|requested| requested == &url)
                 {
-                    self.live.covers.insert(room_id, (url, bitmap));
+                    // Sticky: a failed fetch keeps the already-loaded cover;
+                    // only a successful load of a new URL replaces it.
+                    self.live.set_cover(room_id, url, bitmap);
                 }
             }
             (key, Payload::Subscription(sub)) if key == "publish.sub.add" => {
@@ -862,9 +864,11 @@ impl DesktopApp {
     }
 
     /// Kick off an async cover fetch for a room card when the room's cover URL
-    /// changed and no cached bitmap exists for it. A missing waker (offscreen
+    /// changed and no cached bitmap exists for it. An already-loaded bitmap is
+    /// kept until a new URL loads successfully. A missing waker (offscreen
     /// screenshot warm-up frames) or an already-requested URL skips; the card
-    /// keeps its placeholder without blocking or retrying every frame.
+    /// keeps its current bitmap/placeholder without blocking or retrying every
+    /// frame.
     pub fn ensure_room_cover(&mut self, room_id: u32, url: &str) {
         let url = url.trim();
         if url.is_empty() {
@@ -1728,12 +1732,32 @@ impl DesktopApp {
             }
         }
         if let Some(room_id) = self.confirm_stop_room {
+            let auto_record = self
+                .snapshot
+                .recorder
+                .rooms
+                .iter()
+                .find(|room| room.room_id == room_id)
+                .map(|room| room.auto_record)
+                .or_else(|| {
+                    self.snapshot
+                        .recording
+                        .rooms
+                        .iter()
+                        .find(|room| room.room_id == room_id)
+                        .map(|room| room.auto_record)
+                })
+                .unwrap_or(false);
             if !ui.is_dialog_open("confirm.stop_room") {
                 ui.open_dialog("confirm.stop_room");
             }
             let confirmed = ui
                 .alert_dialog("confirm.stop_room", format!("停止直播间 {room_id} 的录制？"))
-                .description("已写入的录制文件会保留。停止录制同时会关闭该直播间的“自动录制”；之后仍可手动开始，或再次开启自动录制（开播时会自动开始录制）。")
+                .description(if auto_record {
+                    "已写入的录制文件会保留。停止只跳过本场直播，“自动录制”保持开启；下次开播会再次自动录制，也可以随时在房间卡片上手动重新开始。"
+                } else {
+                    "已写入的录制文件会保留。停止只结束本次录制，“自动录制”保持关闭；之后仍可在房间卡片上手动开始录制。"
+                })
                 .cancel("继续录制")
                 .confirm("停止录制")
                 .danger()
@@ -1741,7 +1765,12 @@ impl DesktopApp {
             if confirmed {
                 self.confirm_stop_room = None;
                 let key = format!("live.room.stop.{room_id}");
-                self.async_rt.spawn(self.backend.clone(), key, false, Some("已请求停止录制"), move |b| {
+                let done = if auto_record {
+                    "已停止本场录制；下次开播将自动录制"
+                } else {
+                    "已停止本场录制"
+                };
+                self.async_rt.spawn(self.backend.clone(), key, false, Some(done), move |b| {
                     b.stop_room_recording(room_id).map(|_| Payload::None)
                 });
             } else if !ui.is_dialog_open("confirm.stop_room") {
@@ -2196,13 +2225,15 @@ mod lifecycle_tests {
         use bililiveloom_core::models::RecorderRoom;
         use bililiveloom_core::recording::{project_recorder_room, Room};
 
-        // Old room rows carrying removed monitor/skip keys still load;
-        // auto_record is authoritative and removed keys are never written back.
+        // Old room rows carrying the removed monitor_mode key and a
+        // current-live skip marker still load; auto_record is authoritative,
+        // monitor_mode is never written back, and skip_live round-trips.
         let legacy: Room = serde_json::from_str(
             r#"{"room_id":5440,"auto_record":true,"monitor_mode":"auto","skip_live":{"skipped_at":"2026-12-28T10:00:00Z"}}"#,
         )
         .unwrap();
         assert!(legacy.auto_record);
+        assert!(legacy.skip_live.is_some());
         let disabled: Room =
             serde_json::from_str(r#"{"room_id":5441,"auto_record":false,"monitor_mode":"manual"}"#)
                 .unwrap();
@@ -2211,7 +2242,7 @@ mod lifecycle_tests {
             serde_json::from_str(&serde_json::to_string(&legacy).unwrap()).unwrap();
         let value = serde_json::to_value(&round).unwrap();
         assert!(value.get("monitor_mode").is_none());
-        assert!(value.get("skip_live").is_none());
+        assert_eq!(value["skip_live"]["skipped_at"], "2026-12-28T10:00:00Z");
 
         // Every room is polled: auto_record only controls the auto start, not
         // whether live status is reported/shown.
