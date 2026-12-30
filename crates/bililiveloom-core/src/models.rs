@@ -1574,6 +1574,18 @@ fn default_upload_limit() -> u32 {
     3
 }
 
+/// Post-upload plan attached to a new submission: optional season section,
+/// a comment (optionally pinned) and whether approved source files may be moved
+/// to the application trash. Everything defaults to off/empty.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct UploadPost {
+    pub season_section: String,
+    pub comment: String,
+    pub pin_comment: bool,
+    pub recycle_source: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct UploadSpec {
     pub files: Vec<String>,
@@ -1645,6 +1657,9 @@ pub struct UploadSpec {
     /// submissions use it; append mode never edits the existing video.
     #[serde(default)]
     pub no_watermark: bool,
+    /// Post-upload plan (season/comment/pin/recycle). Ignored in append mode.
+    #[serde(default)]
+    pub post: UploadPost,
 }
 
 fn default_tid() -> u32 { 171 }
@@ -1775,6 +1790,9 @@ pub struct Subscription {
     pub last_error: Option<String>,
     /// How many download tasks the last check queued.
     pub last_found: usize,
+    /// How many archives the platform returned in the last successful check.
+    #[serde(default)]
+    pub last_listed: usize,
     pub created_at: DateTime<Utc>,
 }
 
@@ -1798,6 +1816,7 @@ impl Default for Subscription {
             last_checked: None,
             last_error: None,
             last_found: 0,
+            last_listed: 0,
             created_at: now(),
         }
     }
@@ -2101,7 +2120,8 @@ mod redaction_tests {
             submit: "app".into(), dynamic: String::new(), no_reprint: false,
             only_self: false, dolby: false, hires: false, up_selection_reply: false, up_close_reply: false, up_close_danmu: false, dtime: 0, append_to: String::new(), append_only: false, line: String::new(), limit: 3,
             no_watermark: false,
-};
+            post: Default::default(),
+        };
         assert!(validate_spec(&TaskSpec::Upload(spec.clone())).is_ok());
         spec.dtime = Utc::now().timestamp() + 5 * 3600;
         assert!(validate_spec(&TaskSpec::Upload(spec.clone())).is_ok());
@@ -2122,7 +2142,8 @@ mod redaction_tests {
             account_id: String::new(), account: String::new(), submit: "app".into(), dynamic: "ignored".into(),
             no_reprint: true, only_self: true, dolby: false, hires: false, up_selection_reply: false, up_close_reply: false, up_close_danmu: false, dtime: -1, append_to: "BV1GJ411x7h7".into(), append_only: true, line: String::new(), limit: 3,
             no_watermark: false,
-};
+            post: Default::default(),
+        };
         // Metadata that would be invalid for a new post is deliberately ignored in append mode.
         validate_spec(&TaskSpec::Upload(spec.clone())).unwrap();
         spec.append_to = "av170001".into();
@@ -2169,6 +2190,7 @@ mod redaction_tests {
             submit: "app".into(), dynamic: String::new(), no_reprint: false, only_self: false, dolby: false, hires: false, up_selection_reply: false, up_close_reply: false, up_close_danmu: false,
             dtime: 0, append_to: String::new(), append_only: false, line: String::new(), limit: 3,
             no_watermark: false,
+            post: Default::default(),
 };
         validate_spec(&TaskSpec::Upload(spec.clone())).unwrap();
         spec.tags = (1..=12).map(|i| format!("标签{i}")).collect::<Vec<_>>().join("，");
@@ -2414,6 +2436,18 @@ pub fn validate_spec(spec: &TaskSpec) -> Result<(), String> {
             }
             if s.dtime > 0 && s.dtime < now().timestamp() + 4 * 3600 {
                 return Err("定时发布时间需至少比当前时间晚 4 小时".into());
+            }
+            let section = s.post.season_section.trim();
+            if !section.is_empty()
+                && (section.len() > 24 || !section.chars().all(|c| c.is_ascii_digit()))
+            {
+                return Err("合集小节 ID 只能是数字（可留空表示不加入合集）".into());
+            }
+            if s.post.comment.chars().count() > 1000 {
+                return Err("投稿后评论不能超过 1000 个字符".into());
+            }
+            if s.post.pin_comment && s.post.comment.trim().is_empty() {
+                return Err("勾选置顶评论时必须填写评论内容".into());
             }
         }
         TaskSpec::Download(s) => {
@@ -3068,7 +3102,8 @@ pub struct AutomationRule {
 
 fn default_rule_event() -> String { "FileClosed".into() }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct RuleRun {
     pub id: String,
     pub rule_id: String,
@@ -3079,6 +3114,27 @@ pub struct RuleRun {
     #[serde(default)]
     pub task_id: Option<String>,
     pub created_at: DateTime<Utc>,
+    /// Notification created by a `notify` action (for inbox navigation/tests).
+    #[serde(default)]
+    pub notification_id: Option<String>,
+    /// Event summary for display and for retrying a failed action.
+    #[serde(default)]
+    pub event_type: String,
+    #[serde(default)]
+    pub room_id: Option<u32>,
+    #[serde(default)]
+    pub event_title: String,
+    #[serde(default)]
+    pub relative_path: Option<String>,
+    /// Snapshots needed to retry the failed step exactly once.
+    #[serde(default)]
+    pub event: Option<WebhookEvent>,
+    #[serde(default)]
+    pub rule: Option<AutomationRule>,
+    #[serde(default)]
+    pub retry_count: u32,
+    #[serde(default)]
+    pub updated_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -3180,6 +3236,9 @@ pub struct AppSnapshot {
     pub inbox: InboxStore,
     #[serde(default)]
     pub subscriptions: Vec<Subscription>,
+    /// Persistent submission records (outcome, audit, post steps, recycle).
+    #[serde(default)]
+    pub upload_records: Vec<crate::upload_records::UploadRecord>,
     pub recorder: RecorderCached,
     pub tools: ToolsStatus,
     pub webhook: WebhookStatus,

@@ -344,7 +344,8 @@ pub fn plan_action(
                 append_only: false,
                 line: String::new(),
                 limit: 3,
-            })))
+            post: Default::default(),
+        })))
         }
         RuleAction::Notify { title_template, body_template } => Ok(RuleEffect::Notify {
             title: render_template(title_template, event, file.as_deref()),

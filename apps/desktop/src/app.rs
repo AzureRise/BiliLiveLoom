@@ -388,6 +388,8 @@ impl DesktopApp {
                         "publish.categories" => "获取投稿分区失败",
                         "publish.recommend_tags" => "获取推荐标签失败",
                         "publish.upload" => "加入上传队列失败",
+                        "automation.retry_run" => "重试规则运行失败",
+                        k if k.starts_with("publish.record.") => "投稿记录操作失败",
                         "publish.download" => "加入下载队列失败",
                         "publish.sub.add" => "添加订阅失败",
                         "publish.webdav" => "加入 WebDAV 同步失败",
@@ -1131,6 +1133,73 @@ impl DesktopApp {
         }
     }
 
+    pub fn check_upload_record(&mut self, id: &str) {
+        let key = format!("publish.record.check.{id}");
+        if self.async_rt.is_pending(&key) {
+            return;
+        }
+        let id = id.to_string();
+        self.async_rt.spawn(self.backend.clone(), key, false, None, move |b| {
+            b.check_upload_record(&id).map(|_| Payload::None)
+        });
+    }
+
+    pub fn run_upload_post_step(&mut self, id: &str, kind: &str) {
+        let key = format!("publish.record.step.{id}.{kind}");
+        if self.async_rt.is_pending(&key) {
+            return;
+        }
+        let id = id.to_string();
+        let kind = kind.to_string();
+        self.async_rt.spawn(self.backend.clone(), key, false, None, move |b| {
+            b.run_upload_post_step(&id, &kind).map(|_| Payload::None)
+        });
+    }
+
+    pub fn recycle_upload_sources(&mut self, id: &str, explicit: bool) {
+        let key = format!("publish.record.recycle.{id}");
+        if self.async_rt.is_pending(&key) {
+            return;
+        }
+        let id = id.to_string();
+        self.async_rt.spawn(self.backend.clone(), key, false, None, move |b| {
+            b.recycle_upload_sources(&id, explicit).map(|_| Payload::None)
+        });
+    }
+
+    pub fn confirm_upload_record_not_submitted(&mut self, id: &str) {
+        let key = format!("publish.record.confirm.{id}");
+        if self.async_rt.is_pending(&key) {
+            return;
+        }
+        let id = id.to_string();
+        self.async_rt.spawn(self.backend.clone(), key, false, None, move |b| {
+            b.confirm_upload_record_not_submitted(&id).map(|_| Payload::None)
+        });
+    }
+
+    pub fn retry_upload_record(&mut self, id: &str) {
+        let key = format!("publish.record.retry.{id}");
+        if self.async_rt.is_pending(&key) {
+            return;
+        }
+        let id = id.to_string();
+        self.async_rt.spawn(self.backend.clone(), key, false, None, move |b| {
+            b.retry_upload_record(&id).map(|_| Payload::None)
+        });
+    }
+
+    pub fn retry_rule_run(&mut self, run_id: &str) {
+        let key = format!("automation.retry_run.{run_id}");
+        if self.async_rt.is_pending(&key) {
+            return;
+        }
+        let run_id = run_id.to_string();
+        self.async_rt.spawn(self.backend.clone(), key, false, None, move |b| {
+            b.retry_rule_run(&run_id).map(|_| Payload::None)
+        });
+    }
+
     pub fn upload_account_uid(&self, account_id: &str) -> Option<u64> {
         self.snapshot
             .accounts
@@ -1842,6 +1911,7 @@ fn sidebar(app: &mut DesktopApp, ui: &mut Ui<'_>, width: f32) {
                                 (PublishTab::Upload, "B站投稿"),
                                 (PublishTab::Download, "视频下载"),
                                 (PublishTab::Subscribe, "视频订阅"),
+                                (PublishTab::Records, "投稿记录"),
                             ] {
                                 if sidebar_subitem(ui, label, app.page == Page::Publish && app.publish.tab == tab) {
                                     menu_action = SidebarAction::PublishTab(tab);

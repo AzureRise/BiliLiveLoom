@@ -1,7 +1,7 @@
 use crate::app::DesktopApp;
 use crate::async_rt::ToastTone;
 use crate::forms::{
-    path_file_name, upload_source_issues, upload_tag_values, PublishForm, UploadLocalMetadata,
+    path_file_name, upload_source_issues, upload_tag_values, UploadLocalMetadata,
     UploadTextPreview,
 };
 use crate::{pages, widgets};
@@ -954,6 +954,36 @@ fn publication_fields(app: &mut DesktopApp, ui: &mut Ui<'_>, dtime_errors: &[Str
         let can_toggle_danmaku = client || form.upload_up_close_danmu;
         ui.switch(&mut form.upload_up_close_danmu, "关闭弹幕").disabled(!can_toggle_danmaku);
     });
+    ui.separator();
+    widgets::section_header(ui, "投稿后处理（可选）", "");
+    ui.grid(260.0).w_fill().gap(12).children(|ui| {
+        ui.field("审核通过后加入合集小节 ID（可选）").children(|ui| {
+            ui.text_input(&mut form.upload_post.season_section)
+                .w_fill()
+                .placeholder("数字小节 ID，留空不加入合集");
+            widgets::hint(ui, "需要授权账号并已创建合集小节；失败可单独重试此步骤。");
+        });
+    });
+    ui.field("审核通过后发布评论（可选）").children(|ui| {
+        ui.textarea(&mut form.upload_post.comment)
+            .multiline(2)
+            .max_rows(4)
+            .max_length(1000)
+            .w_fill()
+            .placeholder("留空不发布评论；最高 1000 字");
+        ui.text(format!("{} / 1000 字", form.upload_post.comment.chars().count()))
+            .text_sm()
+            .muted();
+        ui.switch(&mut form.upload_post.pin_comment, "审核通过后置顶该评论");
+    });
+    ui.switch(
+        &mut form.upload_post.recycle_source,
+        "审核通过后将本次上传的源文件移至应用回收站（默认关闭）",
+    );
+    widgets::hint(
+        ui,
+        "回收只在稿件审核通过、本次为新投稿、源文件未被修改或替换，且未被其他投稿或任务引用时执行；追加分 P 永不回收。评论、置顶与合集为真实写操作，仅在填写/选择后才会执行，失败只重试对应步骤，已成功的步骤不会重复执行。",
+    );
 }
 
 fn transfer_fields(app: &mut DesktopApp, ui: &mut Ui<'_>) {

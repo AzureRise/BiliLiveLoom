@@ -15,6 +15,20 @@ const SPACE_REFERER: &str = "https://space.bilibili.com/";
 const PAGE_SIZE: usize = 30;
 pub const MAX_SCAN_PAGES: usize = 5;
 
+/// Next scheduled check time for the UI: disabled subscriptions have none,
+/// never-checked enabled ones are due immediately.
+pub fn next_check_at(
+    sub: &Subscription,
+    interval_minutes: u64,
+    now: DateTime<Utc>,
+) -> Option<DateTime<Utc>> {
+    if !sub.enabled {
+        return None;
+    }
+    let interval = chrono::Duration::minutes(interval_minutes.max(1) as i64);
+    Some(sub.last_checked.map(|last| last + interval).unwrap_or(now))
+}
+
 pub fn is_due(sub: &Subscription, interval_minutes: u64, now: DateTime<Utc>) -> bool {
     if !sub.enabled {
         return false;
@@ -319,4 +333,19 @@ mod tests {
         assert_eq!(safe_folder_name("a/b\\c"), "a_b_c");
         assert!(safe_folder_name(&"长".repeat(200)).chars().count() <= 80);
     }
+    #[test]
+    fn next_check_at_is_none_when_paused_and_immediate_before_first_check() {
+        let now = Utc::now();
+        let mut sub = Subscription::default();
+        sub.enabled = true;
+        assert_eq!(super::next_check_at(&sub, 30, now), Some(now));
+        sub.last_checked = Some(now - chrono::Duration::minutes(10));
+        assert_eq!(
+            super::next_check_at(&sub, 30, now),
+            Some(now + chrono::Duration::minutes(20))
+        );
+        sub.enabled = false;
+        assert_eq!(super::next_check_at(&sub, 30, now), None);
+    }
+
 }

@@ -1,6 +1,6 @@
 use crate::app::DesktopApp;
 use crate::async_rt::{Payload, ToastTone};
-use crate::forms::{PublishTab, DOWNLOAD_QUALITY_LABELS, SUB_QUALITIES};
+use crate::forms::{path_file_name, PublishTab, DOWNLOAD_QUALITY_LABELS, SUB_QUALITIES};
 use crate::pages;
 use crate::widgets;
 use bililiveloom_core::models::*;
@@ -47,6 +47,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                 &mut do_remove_sub,
             ),
             PublishTab::Webdav => webdav_tab(app, ui, &mut do_webdav),
+            PublishTab::Records => records_tab(app, ui),
         }
     });
 
@@ -387,7 +388,24 @@ fn subscribe_tab(
                 let last = sub.last_checked.map(|t| widgets::ago(t)).unwrap_or_else(|| "尚未检查".into());
                 let last_label = if sub.last_error.is_some() { "上次尝试" } else { "上次检查" };
                 ui.text(format!("{last_label}：{last}")).text_sm().muted();
-                ui.text(format!("已记录 {} 条 · 清晰度 {}", sub.seen.len(), sub_quality_label(&sub.quality))).text_sm().muted();
+                ui.text(format!(
+                    "已记录 {} 条 · 上次扫描 {} 条 · 清晰度 {}",
+                    sub.seen.len(),
+                    sub.last_listed,
+                    sub_quality_label(&sub.quality)
+                )).text_sm().muted();
+                if let Some(next) = bililiveloom_core::subscription::next_check_at(
+                    &sub,
+                    app.snapshot.settings.subscription_check_minutes,
+                    chrono::Utc::now(),
+                ) {
+                    let next_label = if sub.last_checked.is_none() {
+                        "下次检查：立即".to_string()
+                    } else {
+                        format!("下次检查：{}", widgets::short_time(next))
+                    };
+                    ui.text(next_label).text_sm().muted();
+                }
                 if sub.last_found > 0 {
                     widgets::badge(ui, format!("上次新增 {}", sub.last_found), widgets::Tone::Accent);
                 }
@@ -514,6 +532,262 @@ fn subscribe_tab(
                 widgets::inline_error(ui, &format!("上次检查失败：{short}"));
             }
         });
+    }
+}
+
+enum RecordAct {
+    Check(String),
+    Step(String, String),
+    Recycle(String),
+    Confirm(String),
+    Retry(String),
+}
+
+fn record_status_tone(status: bililiveloom_core::upload_records::UploadRecordStatus) -> widgets::Tone {
+    use bililiveloom_core::upload_records::UploadRecordStatus as S;
+    match status {
+        S::Approved => widgets::Tone::Success,
+        S::Submitted | S::Pending => widgets::Tone::Accent,
+        S::Unknown => widgets::Tone::Warning,
+        S::Rejected => widgets::Tone::Danger,
+        S::Failed => widgets::Tone::Danger,
+        S::NotSubmitted => widgets::Tone::Neutral,
+    }
+}
+
+fn record_step_tone(status: bililiveloom_core::upload_records::PostStepStatus) -> widgets::Tone {
+    use bililiveloom_core::upload_records::PostStepStatus as S;
+    match status {
+        S::Succeeded => widgets::Tone::Success,
+        S::Failed => widgets::Tone::Danger,
+        S::Pending => widgets::Tone::Accent,
+        S::Blocked | S::Skipped => widgets::Tone::Neutral,
+    }
+}
+
+fn records_tab(app: &mut DesktopApp, ui: &mut Ui<'_>) {
+    use bililiveloom_core::upload_records::{
+        step_label, PostStepStatus, RecycleStatus, UploadRecordStatus,
+    };
+    let records = app.snapshot.upload_records.clone();
+    if records.is_empty() {
+        widgets::card(ui, |ui| {
+            widgets::empty_block(
+                ui,
+                IconName::Inbox,
+                "还没有投稿记录",
+                "从「B站投稿」提交或追加分 P 后，会在这里保存提交结果、稿件审核状态、投稿后处理步骤与源文件回收记录。",
+                None,
+            );
+        });
+        return;
+    }
+    let mut action: Option<RecordAct> = None;
+    widgets::card(ui, |ui| {
+        ui.row().w_fill().items_center().children(|ui| {
+            ui.column().w_fill().gap(2).children(|ui| {
+                ui.heading("投稿记录与审核跟踪");
+                ui.text("记录提交结果、审核状态、合集/评论/置顶步骤和源文件回收。结果未知的记录会阻止重复投稿，先核对或确认未提交后再重试。")
+                    .text_sm()
+                    .muted();
+            });
+        });
+    });
+    for record in &records {
+        let id = record.id.clone();
+        let target = record.target.trim().to_string();
+        let has_vid = record.bvid.as_deref().is_some_and(|v| !v.trim().is_empty())
+            || target.to_ascii_lowercase().starts_with("bv")
+            || target.to_ascii_lowercase().starts_with("av");
+        let check_pending = app.async_rt.is_pending(&format!("publish.record.check.{id}"));
+        let recycle_pending = app.async_rt.is_pending(&format!("publish.record.recycle.{id}"));
+        let confirm_pending = app.async_rt.is_pending(&format!("publish.record.confirm.{id}"));
+        let retry_pending = app.async_rt.is_pending(&format!("publish.record.retry.{id}"));
+        widgets::card(ui, |ui| {
+            ui.column().w_fill().gap(5).children(|ui| {
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    widgets::badge(ui, record.status.label(), record_status_tone(record.status));
+                    widgets::badge(
+                        ui,
+                        if record.is_append() { "追加分 P" } else { "新投稿" },
+                        widgets::Tone::Neutral,
+                    );
+                    ui.text(if record.title.trim().is_empty() { "（无标题）" } else { record.title.trim() })
+                        .font_medium()
+                        .w_fill()
+                        .truncate();
+                    ui.text(widgets::ago(record.created_at)).text_sm().muted();
+                });
+                if let Some(link) = record.link() {
+                    ui.row().w_fill().gap(6).items_center().children(|ui| {
+                        ui.text(&link).text_sm().mono().muted().w_fill().truncate();
+                        if ui.button("复制链接").icon(IconName::Copy).ghost().small().clicked() {
+                            ui.copy_text(&link);
+                        }
+                    });
+                }
+                if !record.status_message.trim().is_empty() {
+                    ui.text(&record.status_message).text_sm().muted().w_fill();
+                }
+                if !record.reject_reason.trim().is_empty() {
+                    widgets::inline_error(ui, &format!("退回原因：{}", record.reject_reason));
+                }
+                if let Some(err) = &record.last_check_error {
+                    widgets::inline_error(ui, &format!("最近一次审核查询失败：{err}"));
+                }
+                let mut meta = format!(
+                    "源文件 {} 个 · 已记录分 P {} 个",
+                    record.files.len(),
+                    record.parts.len()
+                );
+                if let Some(checked) = record.last_checked_at {
+                    meta.push_str(&format!(" · 上次核对 {}", widgets::ago(checked)));
+                }
+                ui.text(meta).text_sm().muted();
+                if !record.files.is_empty() {
+                    let names: Vec<String> = record
+                        .files
+                        .iter()
+                        .take(3)
+                        .map(|file| path_file_name(&file.path))
+                        .collect();
+                    let more = if record.files.len() > 3 {
+                        format!(" 等 {} 个", record.files.len())
+                    } else {
+                        String::new()
+                    };
+                    ui.text(format!("源文件：{}{more}", names.join("、")))
+                        .text_sm()
+                        .muted()
+                        .w_fill()
+                        .truncate();
+                }
+                if !record.steps.is_empty() {
+                    widgets::hint(ui, "投稿后处理（各步骤独立记录，失败只重试对应步骤）：");
+                    for step in &record.steps {
+                        let step_key = format!("publish.record.step.{id}.{}", step.kind);
+                        let step_pending = app.async_rt.is_pending(&step_key);
+                        let pin_waiting = step.kind == bililiveloom_core::upload_records::STEP_PIN
+                            && record
+                                .step(bililiveloom_core::upload_records::STEP_COMMENT)
+                                .is_none_or(|comment| comment.status != PostStepStatus::Succeeded);
+                        ui.row().w_fill().gap(8).items_center().children(|ui| {
+                            ui.text(step_label(&step.kind)).text_sm().font_medium();
+                            widgets::badge(ui, step.status.label(), record_step_tone(step.status));
+                            if step.attempts > 0 {
+                                ui.text(format!("尝试 {} 次", step.attempts)).text_sm().muted();
+                            }
+                            ui.text(&step.message).text_sm().muted().w_fill().truncate();
+                            if record.status == UploadRecordStatus::Approved
+                                && step.status != PostStepStatus::Succeeded
+                            {
+                                if pin_waiting {
+                                    widgets::hint(ui, "等待评论步骤成功");
+                                } else {
+                                    let label = if step.status == PostStepStatus::Failed {
+                                        "重试此步骤"
+                                    } else {
+                                        "执行此步骤"
+                                    };
+                                    if ui.button(label).outline().small().disabled(step_pending).clicked() {
+                                        action = Some(RecordAct::Step(id.clone(), step.kind.clone()));
+                                    }
+                                }
+                            }
+                        });
+                    }
+                }
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    ui.text(format!(
+                        "源文件回收：{}",
+                        record.recycle.status.label()
+                    ))
+                    .text_sm()
+                    .muted();
+                    if !record.recycle.message.trim().is_empty() {
+                        ui.text(&record.recycle.message).text_sm().muted().w_fill().truncate();
+                    }
+                });
+                if !record.recycle.receipts.is_empty() {
+                    widgets::hint(
+                        ui,
+                        format!("已移至回收站 {} 个文件，可在素材库回收站还原。", record.recycle.receipts.len()),
+                    );
+                }
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    if has_vid
+                        && matches!(
+                            record.status,
+                            UploadRecordStatus::Submitted
+                                | UploadRecordStatus::Approved
+                                | UploadRecordStatus::Rejected
+                                | UploadRecordStatus::Unknown
+                        )
+                    {
+                        if ui
+                            .button(if check_pending { "查询中…" } else { "检查审核状态" })
+                            .icon(IconName::Refresh)
+                            .outline()
+                            .small()
+                            .disabled(check_pending)
+                            .clicked()
+                        {
+                            action = Some(RecordAct::Check(id.clone()));
+                        }
+                    }
+                    if record.status == UploadRecordStatus::Unknown {
+                        if ui
+                            .button(if confirm_pending { "确认中…" } else { "确认未提交" })
+                            .outline()
+                            .small()
+                            .disabled(confirm_pending)
+                            .tooltip("仅在已核对平台确认没有该稿件时使用；确认后允许重新投稿")
+                            .clicked()
+                        {
+                            action = Some(RecordAct::Confirm(id.clone()));
+                        }
+                    }
+                    if record.status.can_retry() {
+                        if ui
+                            .button(if retry_pending { "提交中…" } else { "按原参数重新投稿" })
+                            .icon(IconName::Upload)
+                            .primary()
+                            .small()
+                            .disabled(retry_pending)
+                            .clicked()
+                        {
+                            action = Some(RecordAct::Retry(id.clone()));
+                        }
+                    }
+                    if record.status == UploadRecordStatus::Approved
+                        && !record.is_append()
+                        && record.recycle.status != RecycleStatus::Done
+                    {
+                        if ui
+                            .button(if recycle_pending { "回收中…" } else { "回收源文件…" })
+                            .outline()
+                            .small()
+                            .disabled(recycle_pending)
+                            .tooltip("移至应用回收站；会先核对文件身份与其他引用")
+                            .clicked()
+                        {
+                            action = Some(RecordAct::Recycle(id.clone()));
+                        }
+                    }
+                });
+                if record.status == UploadRecordStatus::Pending {
+                    widgets::hint(ui, "上传任务仍在排队或执行中，完成后会自动更新此记录。");
+                }
+            });
+        });
+    }
+    match action {
+        Some(RecordAct::Check(id)) => app.check_upload_record(&id),
+        Some(RecordAct::Step(id, kind)) => app.run_upload_post_step(&id, &kind),
+        Some(RecordAct::Recycle(id)) => app.recycle_upload_sources(&id, true),
+        Some(RecordAct::Confirm(id)) => app.confirm_upload_record_not_submitted(&id),
+        Some(RecordAct::Retry(id)) => app.retry_upload_record(&id),
+        None => {}
     }
 }
 

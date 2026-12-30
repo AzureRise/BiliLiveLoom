@@ -1140,6 +1140,8 @@ mod tests {
             stats: DashboardStats::default(),
             room_cache: Vec::new(),
             state_error: None,
+        
+            upload_records: Vec::new(),
         };
         let json = serde_json::to_string(&snapshot).unwrap();
         assert_no_secrets(&json, "AppSnapshot JSON");

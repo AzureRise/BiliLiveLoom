@@ -4,6 +4,7 @@
 //! here so the same behavior can be exercised without a window in tests.
 
 pub mod automation;
+pub mod break_merge;
 pub mod accounts;
 pub mod autostart;
 pub mod backend;
@@ -48,3 +49,4 @@ pub use models::*;
 pub fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
+pub mod upload_records;

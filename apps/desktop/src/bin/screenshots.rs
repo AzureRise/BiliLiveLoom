@@ -395,6 +395,8 @@ fn run() -> Result<(), String> {
         app.publish.sub_edit_dir = outputs.join("订阅新目录").to_string_lossy().into_owned();
         capture(&mut app, light, &out_dir.join("25-publish-subscription-edit-light.png"))?;
         app.publish.sub_edit_id = None;
+        app.publish.tab = PublishTab::Records;
+        capture(&mut app, light, &out_dir.join("36-publish-records-light.png"))?;
         app.publish.tab = PublishTab::Download;
         app.publish.download_url = "https://www.bilibili.com/video/BV1demo0000001".into();
         app.publish.download_dir = outputs.to_string_lossy().into_owned();
@@ -607,6 +609,7 @@ fn apply_display(
     snap.automation = synthetic_automation();
     snap.inbox = synthetic_inbox();
     snap.subscriptions = synthetic_subscriptions(outputs);
+    snap.upload_records = synthetic_upload_records(outputs);
     snap.room_cache = synthetic_rooms();
     snap.recorder = synthetic_recorder(recorder);
     snap.stats = dashboard_stats(&snap);
@@ -628,6 +631,70 @@ fn synthetic_notification_channels() -> Vec<NotificationChannel> {
             enabled: false, url: "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=demo".into(), token: String::new(), target: String::new(), username: String::new(),
         },
     ]
+}
+
+fn synthetic_upload_records(outputs: &Path) -> Vec<bililiveloom_core::upload_records::UploadRecord> {
+    use bililiveloom_core::upload_records::*;
+    let now = Utc::now();
+    let file = |name: &str, size: u64| UploadFileFingerprint {
+        path: outputs.join(name).to_string_lossy().into_owned(),
+        size,
+        modified_ms: 0,
+    };
+    let approved = UploadRecord {
+        id: "rec-demo-approved".into(),
+        task_id: Some("t-upload-0002".into()),
+        account_id: "main".into(),
+        kind: "new".into(),
+        target: "BV1demo0000001".into(),
+        bvid: Some("BV1demo0000001".into()),
+        title: "【弹幕版】周五夜谈 · 读评论".into(),
+        status: UploadRecordStatus::Approved,
+        status_message: "审核通过".into(),
+        reject_reason: String::new(),
+        parts: vec![UploadPartInfo { index: 1, title: "周五夜谈_成片".into(), cid: 1 }],
+        files: vec![file("周五夜谈_成片.mp4", 96 * 1024)],
+        plan: UploadPost {
+            season_section: "12345".into(),
+            comment: "本期已更新，感谢观看。".into(),
+            pin_comment: true,
+            recycle_source: true,
+        },
+        steps: vec![
+            PostStep { kind: STEP_SEASON.into(), status: PostStepStatus::Succeeded, attempts: 1, message: "已加入合集小节 12345".into(), result: "12345".into(), updated_at: Some(now) },
+            PostStep { kind: STEP_COMMENT.into(), status: PostStepStatus::Succeeded, attempts: 1, message: "已发布评论（rpid 123456）".into(), result: "123456".into(), updated_at: Some(now) },
+            PostStep { kind: STEP_PIN.into(), status: PostStepStatus::Failed, attempts: 1, message: "biliup 评论置顶失败：需要重新登录".into(), result: String::new(), updated_at: Some(now) },
+        ],
+        recycle: RecycleState { status: RecycleStatus::Pending, message: String::new(), receipts: Vec::new(), updated_at: None },
+        spec: None,
+        created_at: now - chrono::Duration::hours(3),
+        updated_at: now - chrono::Duration::minutes(12),
+        last_checked_at: Some(now - chrono::Duration::minutes(12)),
+        last_check_error: None,
+    };
+    let unknown = UploadRecord {
+        id: "rec-demo-unknown".into(),
+        task_id: Some("t-upload-0007".into()),
+        account_id: "main".into(),
+        kind: "append".into(),
+        target: "BV1demo0000002".into(),
+        bvid: Some("BV1demo0000002".into()),
+        title: "追加分 P · 深夜电台_第二部分".into(),
+        status: UploadRecordStatus::Unknown,
+        status_message: "上传任务被取消；平台可能已收到部分数据，请先核对稿件或确认未提交".into(),
+        reject_reason: String::new(),
+        parts: Vec::new(),
+        files: vec![file("深夜电台_第二部分.mp4", 96 * 1024)],
+        plan: UploadPost::default(),
+        steps: Vec::new(),
+        recycle: RecycleState::default(),
+        spec: None,
+        created_at: now - chrono::Duration::minutes(40),
+        updated_at: now - chrono::Duration::minutes(30),
+        last_checked_at: None,
+        last_check_error: None,
+    };
+    vec![approved, unknown]
 }
 
 fn synthetic_upload_templates() -> Vec<UploadTemplate> {
@@ -666,6 +733,7 @@ fn synthetic_subscriptions(outputs: &Path) -> Vec<Subscription> {
             quality: "1080p".into(), account: "main".into(), account_id: "main".into(), download_dir: dir.clone(),
             enabled: true, baseline_done: true, include_existing: false, seen: (0..6).map(|i| format!("BV1demo{i:07}")).collect(),
             last_checked: Some(now - chrono::Duration::minutes(12)), last_error: None, last_found: 2,
+            last_listed: 0,
             created_at: now - chrono::Duration::days(4),
         },
         Subscription {
@@ -677,6 +745,7 @@ fn synthetic_subscriptions(outputs: &Path) -> Vec<Subscription> {
             enabled: true, baseline_done: true, include_existing: false, seen: (0..128).map(|i| format!("BV1series{i:06}")).collect(),
             last_checked: Some(now - chrono::Duration::minutes(28)), last_error: Some("读取 B 站合集/系列失败：请求超时（下轮会自动重试）".into()),
             last_found: 0, created_at: now - chrono::Duration::days(12),
+            last_listed: 0,
         },
     ]
 }
@@ -855,11 +924,13 @@ fn synthetic_tasks(records: &Path, outputs: &Path) -> Vec<TaskSnapshot> {
         cover: String::new(), account_id: "main".into(), account: String::new(), submit: "app".into(),
         dynamic: String::new(), no_reprint: false, only_self: false, dolby: false, hires: false, up_selection_reply: false, up_close_reply: false, up_close_danmu: false, dtime: 0, append_to: String::new(), append_only: false, line: String::new(), limit: 3,
         no_watermark: false,
-    })));
+            post: Default::default(),
+        })));
     tasks.push(t1);
     let upload = UploadSpec { files: vec![format!("{out}\\周五夜谈_成片.mp4")], title: "【弹幕版】周五夜谈 · 读评论".into(), desc: "由 BiliLiveLoom 自动投稿。".into(), tags: "录播,杂谈".into(), tid: 171, copyright: 1, source: String::new(), cover: String::new(), account_id: "main".into(), account: String::new(), submit: "app".into(), dynamic: String::new(), no_reprint: false, only_self: false, dolby: false, hires: false, up_selection_reply: false, up_close_reply: false, up_close_danmu: false, dtime: 0, append_to: String::new(), append_only: false, line: String::new(), limit: 3,
         no_watermark: false,
-    };
+            post: Default::default(),
+        };
     let mut t2 = add("t-upload-0002", TaskSpec::Upload(upload), TaskStatus::Queued, 0.0, "等待执行", 1, vec!["[排队] 等待可用并发槽位"]);
     t2.automated = true;
     t2.follow_up = None;
@@ -1108,8 +1179,8 @@ fn synthetic_automation() -> AutomationStore {
         },
     ];
     let runs = vec![
-        RuleRun { id: "run-1".into(), rule_id: "rule-transcode".into(), rule_name: "录播完成后转成 MP4".into(), event_id: "evt-0004".into(), status: "success".into(), message: "已创建任务：转码 · 周五夜谈_20261225.flv".into(), task_id: Some("t-transcode-0006".into()), created_at: now - ChronoDuration::minutes(121) },
-        RuleRun { id: "run-2".into(), rule_id: "rule-upload".into(), rule_name: "阿岚的电台 · 压制后自动投稿".into(), event_id: "evt-0002".into(), status: "failed".into(), message: "无法创建任务：未检测到 biliup 登录凭据".into(), task_id: None, created_at: now - ChronoDuration::minutes(42) },
+        RuleRun { id: "run-1".into(), rule_id: "rule-transcode".into(), rule_name: "录播完成后转成 MP4".into(), event_id: "evt-0004".into(), status: "success".into(), message: "已创建任务：转码 · 周五夜谈_20261225.flv".into(), task_id: Some("t-transcode-0006".into()), created_at: now - ChronoDuration::minutes(121), ..Default::default() },
+        RuleRun { id: "run-2".into(), rule_id: "rule-upload".into(), rule_name: "阿岚的电台 · 压制后自动投稿".into(), event_id: "evt-0002".into(), status: "failed".into(), message: "无法创建任务：未检测到 biliup 登录凭据".into(), task_id: None, created_at: now - ChronoDuration::minutes(42), ..Default::default() },
     ];
     AutomationStore { rules, runs, processed: vec!["rule-transcode:evt-0004".into()] }
 }

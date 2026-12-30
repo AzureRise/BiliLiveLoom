@@ -668,15 +668,17 @@ pub enum PublishTab {
     Sync,
     Subscribe,
     Webdav,
+    Records,
 }
 
 impl PublishTab {
-    pub const ALL: [(PublishTab, &'static str); 5] = [
+    pub const ALL: [(PublishTab, &'static str); 6] = [
         (PublishTab::Upload, "B站投稿"),
         (PublishTab::Download, "视频下载"),
         (PublishTab::Sync, "文件同步"),
         (PublishTab::Subscribe, "视频订阅"),
         (PublishTab::Webdav, "WebDAV 同步"),
+        (PublishTab::Records, "投稿记录"),
     ];
     pub fn label(self) -> &'static str {
         Self::ALL.iter().find(|(t, _)| *t == self).map(|(_, l)| *l).unwrap_or("发布中心")
@@ -707,6 +709,9 @@ pub struct PublishForm {
     pub upload_hires: bool,
     /// Ask the platform not to stamp its automatic watermark (extra_fields).
     pub upload_no_watermark: bool,
+    /// Post-upload plan (season/comment/pin/recycle), frozen into the queued
+    /// upload specification and then into the submission record.
+    pub upload_post: UploadPost,
     /// Cover design preset: 0 = 16:9, 1 = 4:3.
     pub cover_ratio: usize,
     /// Cover design preset: 0 = crop to fill, 1 = fit with padding.
@@ -828,6 +833,7 @@ impl PublishForm {
             upload_dolby: false,
             upload_hires: false,
             upload_no_watermark: false,
+            upload_post: UploadPost::default(),
             cover_ratio: 0,
             cover_fit: 0,
             upload_up_selection_reply: false,
@@ -1043,6 +1049,7 @@ impl PublishForm {
             dolby: !append_mode && self.upload_dolby,
             hires: !append_mode && self.upload_hires,
             no_watermark: !append_mode && self.upload_no_watermark,
+            post: if append_mode { UploadPost::default() } else { self.upload_post.clone() },
             up_selection_reply: !append_mode && self.upload_up_selection_reply,
             up_close_reply: !append_mode && self.upload_up_close_reply,
             up_close_danmu: !append_mode && self.upload_up_close_danmu,

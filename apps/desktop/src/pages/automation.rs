@@ -37,6 +37,8 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
     let mut mark_read = false;
     let mut clear_read = false;
     let mut clear_runs = false;
+    let mut retry_run: Option<String> = None;
+    let mut view_inbox = false;
 
     pages::page_scroll(ui, |ui| {
         pages::page_header(ui, "自动化", app.page.subtitle(), |ui| {
@@ -202,14 +204,61 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                                     ui.row().gap(8).items_center().children(|ui| {
                                         ui.text(&run.rule_name).font_medium();
                                         ui.text(widgets::short_time(run.created_at)).text_sm().muted();
+                                        if run.retry_count > 0 {
+                                            widgets::badge(ui, format!("已重试 {} 次", run.retry_count), widgets::Tone::Warning);
+                                        }
                                     });
                                     ui.text(&run.message).text_sm().muted().w_fill();
-                                });
-                                if let Some(task_id) = &run.task_id {
-                                    if ui.button("打开任务").icon(IconName::ArrowRight).outline().small().clicked() {
-                                        open_tasks = Some(task_id.clone());
+                                    let mut detail = format!("事件 {}", run.event_id);
+                                    if !run.event_type.is_empty() {
+                                        detail.push_str(&format!(" · {}", run.event_type));
                                     }
-                                }
+                                    if let Some(room) = run.room_id {
+                                        detail.push_str(&format!(" · 直播间 {room}"));
+                                    }
+                                    if !run.event_title.trim().is_empty() {
+                                        detail.push_str(&format!(" · {}", run.event_title.trim()));
+                                    }
+                                    if let Some(file) = run.relative_path.as_deref().filter(|p| !p.trim().is_empty()) {
+                                        detail.push_str(&format!(" · {file}"));
+                                    }
+                                    ui.row().w_fill().gap(6).items_center().children(|ui| {
+                                        ui.text(detail).text_sm().muted().w_fill().truncate();
+                                        if ui.button("复制事件 ID").ghost().small().clicked() {
+                                            ui.copy_text(&run.event_id);
+                                        }
+                                    });
+                                });
+                                ui.column().gap(4).children(|ui| {
+                                    if let Some(task_id) = &run.task_id {
+                                        if ui.button("打开任务").icon(IconName::ArrowRight).outline().small().clicked() {
+                                            open_tasks = Some(task_id.clone());
+                                        }
+                                    }
+                                    if run.notification_id.is_some() {
+                                        if ui.button("查看通知").icon(IconName::ArrowRight).outline().small().clicked() {
+                                            view_inbox = true;
+                                        }
+                                    }
+                                    if run.status == "failed"
+                                        && run.task_id.is_none()
+                                        && run.notification_id.is_none()
+                                    {
+                                        let retry_key = format!("automation.retry_run.{}", run.id);
+                                        let pending = app.async_rt.is_pending(&retry_key);
+                                        if ui
+                                            .button(if pending { "重试中…" } else { "重试失败步骤" })
+                                            .icon(IconName::Refresh)
+                                            .outline()
+                                            .small()
+                                            .disabled(pending)
+                                            .tooltip("只重试这次失败的动作，不会重复已创建的任务或通知")
+                                            .clicked()
+                                        {
+                                            retry_run = Some(run.id.clone());
+                                        }
+                                    }
+                                });
                             });
                         });
                     }
@@ -324,6 +373,12 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
     if mark_read { app.backend.mark_notifications_read(); }
     if clear_read { app.backend.clear_read_notifications(); }
     if clear_runs { app.backend.clear_automation_runs(); }
+    if let Some(id) = retry_run {
+        app.retry_rule_run(&id);
+    }
+    if view_inbox {
+        app.automation.tab = AutomationTab::Inbox;
+    }
     if let Some(id) = open_tasks {
         app.tasks.group = crate::forms::TaskGroup::All;
         app.tasks.kind_filter = None;

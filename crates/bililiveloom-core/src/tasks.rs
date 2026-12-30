@@ -1607,6 +1607,13 @@ fn run_upload(inner: &Arc<Inner>, id: &str, spec: &UploadSpec, cancel: &CancelTo
     if let Some(link) = &link {
         inner.log_task(id, &format!("[稿件链接] {link}"));
     }
+    inner.set_upload_run_info(
+        id,
+        crate::upload_records::UploadRunInfo {
+            target: biliup::upload_video_id(&data),
+            link: link.clone(),
+        },
+    );
     inner.progress_task(id, 0.97, "上传提交完成，等待平台处理");
     let stage = match (append_mode, link) {
         (true, Some(link)) => format!("分 P 已追加 · {link}"),

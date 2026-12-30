@@ -487,6 +487,8 @@ pub(crate) struct Inner {
     pub(crate) automation: Mutex<AutomationStore>,
     pub(crate) inbox: Mutex<InboxStore>,
     pub(crate) subscriptions: Mutex<SubscriptionStore>,
+    pub(crate) upload_records: Mutex<crate::upload_records::UploadRecordStore>,
+    pub(crate) upload_run_info: Mutex<HashMap<String, crate::upload_records::UploadRunInfo>>,
     pub(crate) event_hub: EventHub,
     recorder: Mutex<RecorderRuntime>,
     recorder_op_lock: Mutex<()>,
@@ -1242,6 +1244,64 @@ fn presets_path(data_dir: &Path) -> PathBuf { data_dir.join("presets.json") }
 fn automation_path(data_dir: &Path) -> PathBuf { data_dir.join("automation.json") }
 fn inbox_path(data_dir: &Path) -> PathBuf { data_dir.join("inbox.json") }
 fn subscriptions_path(data_dir: &Path) -> PathBuf { data_dir.join("subscriptions.json") }
+fn upload_records_path(data_dir: &Path) -> PathBuf { data_dir.join("upload-records.json") }
+/// Whether a task spec reads or writes any of the given (lowercase) paths.
+fn task_references_paths(spec: &TaskSpec, lower_paths: &[String]) -> bool {
+    let mut inputs: Vec<&str> = Vec::new();
+    match spec {
+        TaskSpec::Transcode(s) => {
+            inputs.push(&s.input);
+            inputs.push(&s.output);
+        }
+        TaskSpec::Burn(s) => {
+            inputs.push(&s.input);
+            inputs.push(&s.subtitle);
+            inputs.push(&s.output);
+        }
+        TaskSpec::DanmakuConvert(s) => {
+            inputs.push(&s.input);
+            inputs.push(&s.output);
+        }
+        TaskSpec::AudioExtract(s) => {
+            inputs.push(&s.input);
+            inputs.push(&s.output);
+        }
+        TaskSpec::Merge(s) => {
+            inputs.extend(s.inputs.iter().map(String::as_str));
+            inputs.push(&s.output);
+        }
+        TaskSpec::Repair(s) => {
+            inputs.push(&s.input);
+            inputs.push(&s.output);
+        }
+        TaskSpec::Clip(s) => {
+            inputs.push(&s.input);
+            inputs.push(&s.output);
+        }
+        TaskSpec::HotProgress(s) => {
+            inputs.push(&s.input);
+            inputs.push(&s.output);
+        }
+        TaskSpec::Upload(s) => {
+            inputs.extend(s.files.iter().map(String::as_str));
+            if !s.cover.trim().is_empty() {
+                inputs.push(&s.cover);
+            }
+        }
+        TaskSpec::Download(_) => {}
+        TaskSpec::Sync(s) => {
+            inputs.push(&s.source);
+            inputs.push(&s.destination);
+        }
+        TaskSpec::Webdav(s) => inputs.push(&s.source),
+    }
+    inputs
+        .into_iter()
+        .map(|path| path.trim().to_ascii_lowercase())
+        .filter(|path| !path.is_empty())
+        .any(|path| lower_paths.iter().any(|wanted| *wanted == path))
+}
+
 fn ffmpeg_rooms_path(data_dir: &Path) -> PathBuf { data_dir.join("ffmpeg-rooms.json") }
 /// Legacy room mirror written by the removed built-in BililiveRecorder v2
 /// engine. Read at startup only to migrate its rooms into the managed room
@@ -1572,6 +1632,45 @@ impl Backend {
         automation.runs.truncate(500);
         let inbox: InboxStore = read_json_or_default(&inbox_path(&data_dir));
         let subscriptions: SubscriptionStore = read_json_or_default(&subscriptions_path(&data_dir));
+        let mut upload_records_store: crate::upload_records::UploadRecordStore =
+            read_json_or_default(&upload_records_path(&data_dir));
+        upload_records_store.normalize();
+        let mut upload_records_recovered = false;
+        for record in &mut upload_records_store.records {
+            if record.status != crate::upload_records::UploadRecordStatus::Pending {
+                continue;
+            }
+            let task = task_state.tasks.iter().find(|task| {
+                record.task_id.as_deref() == Some(task.id.as_str())
+            });
+            match task {
+                Some(task) if task.status == TaskStatus::Succeeded => {
+                    record.status = crate::upload_records::UploadRecordStatus::Submitted;
+                    record.status_message = "上传任务已完成，请检查稿件审核状态".into();
+                    record.updated_at = now();
+                    upload_records_recovered = true;
+                }
+                Some(task) if task.status == TaskStatus::Failed || task.status == TaskStatus::Cancelled => {
+                    record.status = crate::upload_records::UploadRecordStatus::Unknown;
+                    record.status_message = format!(
+                        "应用上次退出时上传任务未完成（{}），提交结果未知；请先核对稿件或确认未提交",
+                        task.stage
+                    );
+                    record.updated_at = now();
+                    upload_records_recovered = true;
+                }
+                Some(_) => {}
+                None => {
+                    record.status = crate::upload_records::UploadRecordStatus::Unknown;
+                    record.status_message = "找不到对应的上传任务，结果未知；请先核对稿件或确认未提交".into();
+                    record.updated_at = now();
+                    upload_records_recovered = true;
+                }
+            }
+        }
+        if upload_records_recovered {
+            let _ = write_json(&upload_records_path(&data_dir), &upload_records_store);
+        }
         let mut ffmpeg_rooms: Vec<FfmpegManagedRoom> = read_json_or_default(&ffmpeg_rooms_path(&data_dir));
         // Upgrade path: the removed built-in BililiveRecorder v2 engine kept its
         // rooms in v2-rooms.json. Carry those rows into the shared managed room
@@ -1759,6 +1858,8 @@ impl Backend {
             automation: Mutex::new(automation),
             inbox: Mutex::new(inbox),
             subscriptions: Mutex::new(subscriptions),
+            upload_records: Mutex::new(upload_records_store),
+            upload_run_info: Mutex::new(HashMap::new()),
             event_hub: EventHub::new(),
             recorder: Mutex::new(RecorderRuntime {
                 cached: RecorderCached { engine: initial_default_engine, ..RecorderCached::default() },
@@ -2036,6 +2137,7 @@ impl Backend {
         let automation = lock(&inner.automation).clone();
         let inbox = lock(&inner.inbox).clone();
         let subscriptions = lock(&inner.subscriptions).subscriptions.clone();
+        let upload_records = lock(&inner.upload_records).records.clone();
         let recorder = lock(&inner.recorder).cached.clone();
         let tools = lock(&inner.tools).clone();
         let room_cache = {
@@ -2059,6 +2161,7 @@ impl Backend {
             automation,
             inbox,
             subscriptions,
+            upload_records,
             recorder,
             tools,
             webhook: self.webhook_status(),
@@ -8750,6 +8853,423 @@ impl Backend {
         Ok(plan.len())
     }
 
+    // ----- upload records: audit, post-upload steps and safe recycling -----
+
+    fn upload_record_clone(&self, id: &str) -> Result<crate::upload_records::UploadRecord, String> {
+        lock(&self.inner.upload_records)
+            .records
+            .iter()
+            .find(|record| record.id == id)
+            .cloned()
+            .ok_or_else(|| "投稿记录不存在".to_string())
+    }
+
+    fn upload_record_binary(&self) -> Result<PathBuf, String> {
+        let settings = lock(&self.inner.settings).clone();
+        Ok(tools::resolve(&settings).biliup()?.to_path_buf())
+    }
+
+    fn upload_record_account_key(&self, record: &crate::upload_records::UploadRecord) -> Result<String, String> {
+        if !record.account_id.trim().is_empty() {
+            return self.inner.resolve_account(&record.account_id, "");
+        }
+        if let Some(spec) = &record.spec {
+            if !spec.account_id.trim().is_empty() {
+                return self.inner.resolve_account(&spec.account_id, "");
+            }
+            if !spec.account.trim().is_empty() {
+                return Ok(spec.account.trim().to_string());
+            }
+        }
+        Err("投稿记录缺少账户信息，请重新选择上传账户".into())
+    }
+
+    fn upload_record_vid(record: &crate::upload_records::UploadRecord) -> Result<String, String> {
+        let candidate = record
+            .bvid
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+            .or_else(|| {
+                let target = record.target.trim();
+                let lower = target.to_ascii_lowercase();
+                (lower.starts_with("bv") || lower.starts_with("av")).then_some(target)
+            })
+            .ok_or_else(|| "投稿记录缺少稿件 BV / av 号，请先手动核对".to_string())?;
+        crate::biliup::validate_cli_video_id(candidate)
+    }
+
+    /// Confirm an "outcome unknown" record as not submitted, allowing a safe
+    /// retry. Submitted/approved records can never be reset this way.
+    pub fn confirm_upload_record_not_submitted(&self, id: &str) -> Result<crate::upload_records::UploadRecord, String> {
+        let mut store = lock(&self.inner.upload_records);
+        let record = store
+            .records
+            .iter_mut()
+            .find(|record| record.id == id)
+            .ok_or_else(|| "投稿记录不存在".to_string())?;
+        if record.status != crate::upload_records::UploadRecordStatus::Unknown {
+            return Err("只有「结果未知」的投稿记录可以确认为未提交".into());
+        }
+        record.status = crate::upload_records::UploadRecordStatus::NotSubmitted;
+        record.status_message = "用户已确认未提交，可重新提交".into();
+        record.updated_at = now();
+        let copy = record.clone();
+        let persist = self.inner.persist_upload_records(&store);
+        drop(store);
+        persist?;
+        self.inner.bump();
+        Ok(copy)
+    }
+
+    /// Re-submit a Failed/NotSubmitted/Rejected record using its stored spec.
+    pub fn retry_upload_record(&self, id: &str) -> Result<TaskSnapshot, String> {
+        let record = self.upload_record_clone(id)?;
+        if !record.status.can_retry() {
+            return Err(format!(
+                "记录状态为「{}」，不能直接重新投稿；请先核对审核状态或确认未提交",
+                record.status.label()
+            ));
+        }
+        let spec = record
+            .spec
+            .clone()
+            .ok_or_else(|| "该记录未保存原始投稿参数，无法重新提交".to_string())?;
+        self.inner.add_task_spec(TaskSpec::Upload(spec), false)
+    }
+
+    /// Query `biliup video status` for one record, persist the audit result and
+    /// run due post-upload steps / recycling when the video was approved.
+    pub fn check_upload_record(&self, id: &str) -> Result<crate::upload_records::UploadRecord, String> {
+        let record = self.upload_record_clone(id)?;
+        let vid = Self::upload_record_vid(&record)?;
+        let account_key = self.upload_record_account_key(&record)?;
+        let binary = self.upload_record_binary()?;
+        let args = crate::biliup::video_status_args(&account_key, &vid)?;
+        let mut command = std::process::Command::new(binary);
+        command.args(args);
+        let audit_result = match crate::process::capture(command) {
+            Ok((outcome, stdout, _stderr)) if outcome.success => crate::biliup::parse_video_audit(&stdout),
+            Ok((outcome, stdout, stderr)) => Err(crate::biliup::format_cli_error(&stderr, &stdout, outcome.code)),
+            Err(err) => Err(err),
+        };
+        let mut approved = false;
+        let snapshot = {
+            let mut store = lock(&self.inner.upload_records);
+            let Some(record) = store.records.iter_mut().find(|record| record.id == id) else {
+                return Err("投稿记录已被移除".into());
+            };
+            let checked_at = now();
+            match &audit_result {
+                Ok(audit) => {
+                    crate::upload_records::apply_audit(record, audit, checked_at);
+                    record.last_check_error = None;
+                    approved = record.status == crate::upload_records::UploadRecordStatus::Approved;
+                }
+                Err(err) => {
+                    record.last_checked_at = Some(checked_at);
+                    record.last_check_error = Some(err.clone());
+                    record.updated_at = checked_at;
+                }
+            }
+            let copy = record.clone();
+            self.inner.persist_upload_records(&store)?;
+            copy
+        };
+        if approved {
+            self.execute_due_post_actions(id);
+            return self.upload_record_clone(id);
+        }
+        self.inner.bump();
+        let _ = snapshot;
+        Ok(self.upload_record_clone(id)?)
+    }
+
+    /// Retry one independent post-upload step. Succeeded steps are never
+    /// re-run, preventing duplicate comments or season entries.
+    pub fn run_upload_post_step(&self, id: &str, kind: &str) -> Result<crate::upload_records::UploadRecord, String> {
+        let record = self.upload_record_clone(id)?;
+        if record.status != crate::upload_records::UploadRecordStatus::Approved {
+            return Err("稿件审核通过后才能执行投稿后处理".into());
+        }
+        let Some(step) = record.step(kind).cloned() else {
+            return Err("该投稿记录没有此处理步骤".into());
+        };
+        if step.status == crate::upload_records::PostStepStatus::Succeeded {
+            return Err("该步骤已完成，不会重复执行".into());
+        }
+        if kind == crate::upload_records::STEP_PIN {
+            let rpid = record
+                .step(crate::upload_records::STEP_COMMENT)
+                .map(|comment| comment.result.trim().to_string())
+                .unwrap_or_default();
+            if rpid.is_empty() {
+                return Err("评论步骤尚未成功，无法置顶".into());
+            }
+        }
+        self.execute_post_step(id, kind);
+        self.upload_record_clone(id)
+    }
+
+    fn execute_due_post_actions(&self, id: &str) {
+        loop {
+            let next = {
+                let store = lock(&self.inner.upload_records);
+                let Some(record) = store.records.iter().find(|record| record.id == id) else {
+                    return;
+                };
+                if record.status != crate::upload_records::UploadRecordStatus::Approved {
+                    return;
+                }
+                record
+                    .steps
+                    .iter()
+                    .find(|step| step.status == crate::upload_records::PostStepStatus::Pending)
+                    .map(|step| step.kind.clone())
+            };
+            let Some(kind) = next else { break };
+            self.execute_post_step(id, &kind);
+        }
+        let recycle_pending = {
+            let store = lock(&self.inner.upload_records);
+            store
+                .records
+                .iter()
+                .find(|record| record.id == id)
+                .filter(|record| record.status == crate::upload_records::UploadRecordStatus::Approved)
+                .is_some_and(|record| {
+                    record.recycle.status == crate::upload_records::RecycleStatus::Pending
+                })
+        };
+        if recycle_pending {
+            let _ = self.recycle_upload_sources_inner(id, false);
+        }
+    }
+
+    /// Execute one step against the CLI and record its independent outcome.
+    fn execute_post_step(&self, id: &str, kind: &str) {
+        let record = match self.upload_record_clone(id) {
+            Ok(record) => record,
+            Err(_) => return,
+        };
+        let result: Result<(String, String), String> = (|| {
+            if record.status != crate::upload_records::UploadRecordStatus::Approved {
+                return Err("稿件尚未审核通过".into());
+            }
+            let vid = Self::upload_record_vid(&record)?;
+            let account_key = self.upload_record_account_key(&record)?;
+            let binary = self.upload_record_binary()?;
+            let args = match kind {
+                crate::upload_records::STEP_SEASON => {
+                    let section = record.plan.season_section.trim();
+                    crate::biliup::season_add_args(&account_key, section, &vid)?
+                }
+                crate::upload_records::STEP_COMMENT => {
+                    crate::biliup::comment_add_args(&account_key, &vid, &record.plan.comment)?
+                }
+                crate::upload_records::STEP_PIN => {
+                    let rpid = record
+                        .step(crate::upload_records::STEP_COMMENT)
+                        .map(|step| step.result.trim().to_string())
+                        .unwrap_or_default();
+                    if rpid.is_empty() {
+                        return Err("评论步骤尚未成功，无法置顶".into());
+                    }
+                    crate::biliup::comment_top_args(&account_key, &vid, &rpid)?
+                }
+                other => return Err(format!("未知的投稿后处理步骤：{other}")),
+            };
+            let mut command = std::process::Command::new(binary);
+            command.args(args);
+            let (outcome, stdout, stderr) = crate::process::capture(command)?;
+            if !outcome.success {
+                return Err(crate::biliup::format_cli_error(&stderr, &stdout, outcome.code));
+            }
+            match kind {
+                crate::upload_records::STEP_COMMENT => {
+                    let rpid = crate::biliup::parse_comment_rpid(&stdout)?;
+                    Ok((format!("已发布评论（rpid {rpid}）"), rpid))
+                }
+                crate::upload_records::STEP_PIN => {
+                    let rpid = record
+                        .step(crate::upload_records::STEP_COMMENT)
+                        .map(|step| step.result.clone())
+                        .unwrap_or_default();
+                    Ok((format!("已置顶评论 {rpid}"), rpid))
+                }
+                crate::upload_records::STEP_SEASON => {
+                    let section = record.plan.season_section.trim().to_string();
+                    let summary = crate::biliup::parse_envelope(&stdout)
+                        .map(|envelope| {
+                            envelope
+                                .get("data")
+                                .map(crate::biliup::summarize_data)
+                                .unwrap_or_default()
+                        })
+                        .unwrap_or_default();
+                    let message = if summary.trim().is_empty() {
+                        format!("已加入合集小节 {section}")
+                    } else {
+                        format!("已加入合集小节 {section}：{summary}")
+                    };
+                    Ok((message, section))
+                }
+                _ => Ok(("已完成".into(), String::new())),
+            }
+        })();
+        let mut store = lock(&self.inner.upload_records);
+        let Some(record) = store.records.iter_mut().find(|record| record.id == id) else {
+            return;
+        };
+        let stamp = now();
+        if let Some(step) = record.step_mut(kind) {
+            step.attempts = step.attempts.saturating_add(1);
+            step.updated_at = Some(stamp);
+            match &result {
+                Ok((message, output)) => {
+                    step.status = crate::upload_records::PostStepStatus::Succeeded;
+                    step.message = message.clone();
+                    if !output.is_empty() {
+                        step.result = output.clone();
+                    }
+                    if kind == crate::upload_records::STEP_COMMENT {
+                        if let Some(pin) = record.step_mut(crate::upload_records::STEP_PIN) {
+                            if pin.status == crate::upload_records::PostStepStatus::Blocked {
+                                pin.status = crate::upload_records::PostStepStatus::Pending;
+                                pin.message = "评论已发布，可执行置顶".into();
+                                pin.updated_at = Some(stamp);
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    step.status = crate::upload_records::PostStepStatus::Failed;
+                    step.message = err.clone();
+                }
+            }
+        }
+        record.updated_at = stamp;
+        let persist = self.inner.persist_upload_records(&store);
+        drop(store);
+        if let Err(err) = persist {
+            *lock(&self.inner.state_error) = Some(err);
+        }
+        self.inner.bump();
+    }
+
+    /// Move source files of an approved new submission into the application
+    /// trash after all safety checks. `explicit` allows the manual button even
+    /// when the record's plan did not request automatic recycling.
+    pub fn recycle_upload_sources(&self, id: &str, explicit: bool) -> Result<crate::upload_records::UploadRecord, String> {
+        self.recycle_upload_sources_inner(id, explicit)?;
+        self.upload_record_clone(id)
+    }
+
+    fn recycle_upload_sources_inner(&self, id: &str, explicit: bool) -> Result<(), String> {
+        let record = self.upload_record_clone(id)?;
+        let blockers = self.recycle_reference_blockers(&record);
+        if let Err(reason) = crate::upload_records::recycle_block_reason(&record, explicit, &blockers) {
+            // Persist the blocking reason so the record card explains why the
+            // files were kept (unless recycling already completed).
+            let mut store = lock(&self.inner.upload_records);
+            if let Some(current) = store.records.iter_mut().find(|record| record.id == id) {
+                if current.recycle.status != crate::upload_records::RecycleStatus::Done {
+                    current.recycle.status = crate::upload_records::RecycleStatus::Skipped;
+                    current.recycle.message = reason.clone();
+                    current.recycle.updated_at = Some(now());
+                    current.updated_at = now();
+                    let _ = self.inner.persist_upload_records(&store);
+                }
+            }
+            drop(store);
+            self.inner.bump();
+            return Err(reason);
+        }
+        let mut receipts = record.recycle.receipts.clone();
+        let mut move_error: Option<String> = None;
+        for file in &record.files {
+            if receipts.iter().any(|receipt| receipt.original_path == file.path) {
+                continue;
+            }
+            match self.trash_library_file(&file.path) {
+                Ok(trashed_path) => receipts.push(crate::upload_records::RecycleReceipt {
+                    original_path: file.path.clone(),
+                    trashed_path,
+                }),
+                Err(err) => {
+                    move_error = Some(err);
+                    break;
+                }
+            }
+        }
+        let mut store = lock(&self.inner.upload_records);
+        let Some(current) = store.records.iter_mut().find(|record| record.id == id) else {
+            return Err("投稿记录已被移除".into());
+        };
+        current.recycle.receipts = receipts;
+        current.recycle.updated_at = Some(now());
+        current.updated_at = now();
+        match move_error {
+            None => {
+                current.recycle.status = crate::upload_records::RecycleStatus::Done;
+                current.recycle.message = "源文件已移至应用回收站（可从素材库回收站还原）".into();
+            }
+            Some(err) => {
+                current.recycle.status = crate::upload_records::RecycleStatus::Failed;
+                current.recycle.message = format!("部分源文件未能回收：{err}");
+            }
+        }
+        let persist = self.inner.persist_upload_records(&store);
+        drop(store);
+        persist?;
+        self.inner.bump();
+        Ok(())
+    }
+
+    /// Other records/tasks that still reference the same source files, used as
+    /// a safety gate before recycling.
+    fn recycle_reference_blockers(&self, record: &crate::upload_records::UploadRecord) -> Vec<String> {
+        let paths: Vec<String> = record
+            .files
+            .iter()
+            .map(|file| file.path.to_ascii_lowercase())
+            .collect();
+        let mut blockers = Vec::new();
+        {
+            let store = lock(&self.inner.upload_records);
+            for other in &store.records {
+                if crate::upload_records::record_blocks_file(record, other) {
+                    let label = if other.title.trim().is_empty() {
+                        format!("记录 {}", other.id)
+                    } else {
+                        format!("投稿记录「{}」", other.title)
+                    };
+                    blockers.push(label);
+                }
+            }
+        }
+        {
+            let state = lock(&self.inner.tasks);
+            for task in &state.tasks {
+                if record.task_id.as_deref() == Some(task.id.as_str()) {
+                    continue;
+                }
+                let terminal_safe = task.status == TaskStatus::Failed || task.status == TaskStatus::Cancelled;
+                if terminal_safe && !matches!(task.spec, TaskSpec::Upload(_)) {
+                    continue;
+                }
+                let references = task_references_paths(&task.spec, &paths)
+                    || task
+                        .follow_up
+                        .as_deref()
+                        .is_some_and(|next| task_references_paths(next, &paths));
+                if references {
+                    blockers.push(format!("任务「{}」", task.title));
+                }
+            }
+        }
+        blockers
+    }
+
     /// List the selected account's own submissions (read-only `biliup video
     /// list`). Used before appending parts so the target can be picked from a
     /// real list.
@@ -9119,6 +9639,58 @@ impl Backend {
         let _ = self.inner.persist_automation(&store);
         drop(store);
         self.inner.bump();
+    }
+
+    /// Retry exactly the failed action of one rule run using the rule/event
+    /// snapshot saved with it. Runs that already produced a task or a
+    /// notification are refused so retries can never duplicate either.
+    pub fn retry_rule_run(&self, run_id: &str) -> Result<RuleRun, String> {
+        let existing = {
+            let store = lock(&self.inner.automation);
+            store
+                .runs
+                .iter()
+                .find(|run| run.id == run_id)
+                .cloned()
+                .ok_or_else(|| "运行记录不存在".to_string())?
+        };
+        if existing.status != "failed" {
+            return Err("只能重试失败的运行记录".into());
+        }
+        if existing.task_id.is_some() || existing.notification_id.is_some() {
+            return Err("该运行已创建任务或通知，不能重复执行".into());
+        }
+        let rule = existing
+            .rule
+            .clone()
+            .ok_or_else(|| "该运行记录未保存规则快照，无法重试".to_string())?;
+        let event = existing
+            .event
+            .clone()
+            .ok_or_else(|| "该运行记录未保存事件快照，无法重试".to_string())?;
+        let settings = lock(&self.inner.settings).clone();
+        let records_dir = PathBuf::from(&settings.records_dir);
+        let (status, message, task_id, notification_id) =
+            self.inner.execute_rule_action(&rule, &event, &settings, &records_dir);
+        let updated = {
+            let mut store = lock(&self.inner.automation);
+            let run = store
+                .runs
+                .iter_mut()
+                .find(|run| run.id == run_id)
+                .ok_or_else(|| "运行记录已被清除".to_string())?;
+            run.status = status;
+            run.message = message;
+            run.task_id = task_id;
+            run.notification_id = notification_id;
+            run.retry_count = run.retry_count.saturating_add(1);
+            run.updated_at = Some(now());
+            let copy = run.clone();
+            let _ = self.inner.persist_automation(&store);
+            copy
+        };
+        self.inner.bump();
+        Ok(updated)
     }
 
     // ----- biliup helpers -----
@@ -9537,6 +10109,7 @@ impl Backend {
             last_checked: None,
             last_error: None,
             last_found: 0,
+            last_listed: 0,
             created_at: now(),
         };
         let mut next = store.clone();
@@ -9816,6 +10389,7 @@ impl Backend {
             sub.last_checked = Some(now());
             sub.last_error = error_text.clone();
             sub.last_found = queued_task_ids.len();
+            sub.last_listed = plan.listed;
         }
         self.persist_subscriptions(&next)?;
         *store = next;
@@ -10266,6 +10840,102 @@ impl Inner {
         }
     }
 
+    fn persist_upload_records(&self, store: &crate::upload_records::UploadRecordStore) -> Result<(), String> {
+        write_json(&upload_records_path(&self.data_dir), store)
+            .map_err(|err| format!("保存投稿记录失败：{err}"))
+    }
+
+    pub(crate) fn set_upload_run_info(&self, task_id: &str, info: crate::upload_records::UploadRunInfo) {
+        lock(&self.upload_run_info).insert(task_id.to_string(), info);
+    }
+
+    /// Create a Pending submission record when an upload task is enqueued.
+    fn record_upload_enqueued(&self, snapshot: &TaskSnapshot) {
+        let TaskSpec::Upload(spec) = &snapshot.spec else { return };
+        let account_id = if !spec.account_id.trim().is_empty() {
+            spec.account_id.clone()
+        } else {
+            spec.account.clone()
+        };
+        let record = crate::upload_records::new_record(
+            uuid::Uuid::new_v4().to_string(),
+            snapshot.id.clone(),
+            spec,
+            &account_id,
+            now(),
+        );
+        let mut store = lock(&self.upload_records);
+        store.records.push(record);
+        store.normalize();
+        if let Err(err) = self.persist_upload_records(&store) {
+            *lock(&self.state_error) = Some(err);
+        }
+    }
+
+    /// Update the Pending record belonging to a finished upload task.
+    fn finish_upload_record(&self, task_id: &str, status: TaskStatus, error: Option<&str>, _stage: &str) {
+        let info = lock(&self.upload_run_info).remove(task_id);
+        let mut store = lock(&self.upload_records);
+        let Some(record) = store.records.iter_mut().find(|record| {
+            record.task_id.as_deref() == Some(task_id)
+                && record.status == crate::upload_records::UploadRecordStatus::Pending
+        }) else {
+            return;
+        };
+        let now = now();
+        match status {
+            TaskStatus::Succeeded => {
+                record.status = crate::upload_records::UploadRecordStatus::Submitted;
+                if let Some(info) = info {
+                    if let Some(target) = info.target.filter(|value| !value.trim().is_empty()) {
+                        if record.bvid.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                            record.bvid = Some(target.clone());
+                        }
+                        record.target = target;
+                    }
+                    let _ = info.link;
+                }
+                record.status_message = if record.bvid.is_some() {
+                    "已提交，等待审核".into()
+                } else {
+                    "已提交，但结果未返回稿件号；请到 B 站确认后手动核对".into()
+                };
+            }
+            TaskStatus::Failed => {
+                let message = error.unwrap_or("上传失败").trim().to_string();
+                record.status = crate::upload_records::classify_upload_failure(&message);
+                record.status_message = message;
+            }
+            TaskStatus::Cancelled => {
+                record.status = crate::upload_records::UploadRecordStatus::Unknown;
+                record.status_message = "上传任务被取消；平台可能已收到部分数据，请先核对稿件或确认未提交".into();
+            }
+            _ => {}
+        }
+        record.updated_at = now;
+        let persist_result = self.persist_upload_records(&store);
+        drop(store);
+        if let Err(err) = persist_result {
+            *lock(&self.state_error) = Some(err);
+        }
+    }
+
+    fn record_upload_queued_cancel(&self, task_id: &str) {
+        let mut store = lock(&self.upload_records);
+        let Some(record) = store.records.iter_mut().find(|record| {
+            record.task_id.as_deref() == Some(task_id)
+                && record.status == crate::upload_records::UploadRecordStatus::Pending
+        }) else {
+            return;
+        };
+        record.status = crate::upload_records::UploadRecordStatus::Failed;
+        record.status_message = "排队时取消，未提交".into();
+        record.updated_at = now();
+        if let Err(err) = self.persist_upload_records(&store) {
+            *lock(&self.state_error) = Some(err);
+        }
+    }
+
     // ----- task queue -----
 
     pub(crate) fn add_task_spec(self: &Arc<Self>, spec: TaskSpec, automated: bool) -> Result<TaskSnapshot, String> {
@@ -10334,10 +11004,15 @@ impl Inner {
                 // Reconcile a pre-receipt task only when both the legacy source
                 // label and the intended download match.
                 if state.tasks.iter().any(|task| {
-                    task.origin == snapshot.origin
+                    (task.origin == snapshot.origin
                         && matches!((&task.spec, &snapshot.spec),
                             (TaskSpec::Download(old), TaskSpec::Download(new))
-                                if old.url == new.url && old.output_dir == new.output_dir)
+                                if old.url == new.url && old.output_dir == new.output_dir))
+                        || matches!((&task.spec, &snapshot.spec),
+                            (TaskSpec::Download(old), TaskSpec::Download(new))
+                                if old.url == new.url
+                                    && old.output_dir == new.output_dir
+                                    && !matches!(task.status, TaskStatus::Failed | TaskStatus::Cancelled))
                 }) {
                     return Ok(None);
                 }
@@ -10359,6 +11034,9 @@ impl Inner {
             write_json(&tasks_path(&self.data_dir), &next)
                 .map_err(|err| format!("任务未入队，保存失败：{err}"))?;
             *state = next;
+        }
+        if matches!(snapshot.spec, TaskSpec::Upload(_)) {
+            self.record_upload_enqueued(&snapshot);
         }
         self.bump();
         self.schedule();
@@ -10498,6 +11176,7 @@ impl Inner {
             token.cancel();
         }
         if queued_cancelled {
+            self.record_upload_queued_cancel(id);
             self.bump();
         }
         Ok(())
@@ -10515,6 +11194,19 @@ impl Inner {
                 .cloned();
             (task.spec.clone(), task.automated, follow_up, task.origin.clone())
         };
+        if matches!(spec, TaskSpec::Upload(_)) {
+            let records = lock(&self.upload_records);
+            if let Some(record) = records.records.iter().find(|record| {
+                record.task_id.as_deref() == Some(id)
+            }) {
+                if record.status.blocks_retry() {
+                    return Err(format!(
+                        "该上传任务对应的投稿记录状态为「{}」，重新运行可能重复投稿；请先在投稿记录中核对审核状态，或确认未提交后再重试。",
+                        record.status.label()
+                    ));
+                }
+            }
+        }
         // A generic media retry cannot repeat a previously authorized publication.
         self.add_task_spec_with_follow_up_origin(spec, automated, follow_up, origin)
     }
@@ -10834,6 +11526,70 @@ impl Inner {
         Ok(WebhookIngestOutcome::Accepted)
     }
 
+    /// Execute one rule action once; returns `(status, message, task_id,
+    /// notification_id)`. Shared by live event delivery and manual retry of a
+    /// failed run, so both paths create exactly the same task/notification.
+    fn execute_rule_action(
+        self: &Arc<Self>,
+        rule: &AutomationRule,
+        event: &WebhookEvent,
+        settings: &Settings,
+        records_dir: &Path,
+    ) -> (String, String, Option<String>, Option<String>) {
+        match plan_action(rule, event, settings, records_dir) {
+            Ok(RuleEffect::Task(spec)) => match self.add_task_spec(spec, true) {
+                Ok(task) => (
+                    "success".to_string(),
+                    format!("已创建任务：{}", task.title),
+                    Some(task.id),
+                    None,
+                ),
+                Err(err) => ("failed".to_string(), format!("无法创建任务：{err}"), None, None),
+            },
+            Ok(RuleEffect::Notify { title, body }) => {
+                let notification_id = uuid::Uuid::new_v4().to_string();
+                let notification = Notification {
+                    id: notification_id.clone(),
+                    title: title.clone(),
+                    body: body.clone(),
+                    tone: "info".into(),
+                    created_at: now(),
+                    read: false,
+                };
+                let mut inbox = lock(&self.inbox);
+                inbox.items.push(notification);
+                if inbox.items.len() > 200 {
+                    let cut = inbox.items.len() - 200;
+                    inbox.items.drain(0..cut);
+                }
+                self.persist_inbox(&inbox);
+                drop(inbox);
+                let legacy = settings.notify_webhook_url.trim().to_string();
+                let channels = settings.notification_channels.clone();
+                let has_targets = !legacy.is_empty() || channels.iter().any(|c| c.enabled);
+                let message = if has_targets {
+                    let inner = self.clone();
+                    let title_for_thread = title.clone();
+                    thread::spawn(move || {
+                        if let Err(err) = notifications::send_all(&legacy, &channels, &title_for_thread, &body) {
+                            inner.push_notification(
+                                "自动化通知未送达",
+                                &format!("{title_for_thread}：{err}"),
+                                "warning",
+                            );
+                            inner.bump();
+                        }
+                    });
+                    format!("通知已写入收件箱：{title}（外部渠道后台发送）")
+                } else {
+                    format!("通知已写入收件箱：{title}")
+                };
+                ("success".to_string(), message, None, Some(notification_id))
+            }
+            Err(err) => ("failed".to_string(), err, None, None),
+        }
+    }
+
     fn run_rules_for_event(self: &Arc<Self>, event: &WebhookEvent) {
         let rules = lock(&self.automation).rules.clone();
         if rules.is_empty() {
@@ -10871,54 +11627,8 @@ impl Inner {
                 key: key.clone(),
                 committed: false,
             };
-            let (status, message, task_id) = match plan_action(&rule, event, &settings, &records_dir) {
-                Ok(RuleEffect::Task(spec)) => match self.add_task_spec(spec, true) {
-                    Ok(task) => ("success".to_string(), format!("已创建任务：{}", task.title), Some(task.id)),
-                    Err(err) => ("failed".to_string(), format!("无法创建任务：{err}"), None),
-                },
-                Ok(RuleEffect::Notify { title, body }) => {
-                    let notification = Notification {
-                        id: uuid::Uuid::new_v4().to_string(),
-                        title: title.clone(),
-                        body: body.clone(),
-                        tone: "info".into(),
-                        created_at: now(),
-                        read: false,
-                    };
-                    let mut inbox = lock(&self.inbox);
-                    inbox.items.push(notification);
-                    if inbox.items.len() > 200 {
-                        let cut = inbox.items.len() - 200;
-                        inbox.items.drain(0..cut);
-                    }
-                    self.persist_inbox(&inbox);
-                    drop(inbox);
-                    let legacy = settings.notify_webhook_url.trim().to_string();
-                    let channels = settings.notification_channels.clone();
-                    let has_targets = !legacy.is_empty() || channels.iter().any(|c| c.enabled);
-                    if has_targets {
-                        // External delivery can be slow or time out; keep the
-                        // WebHook ingestion thread responsive. Failure remains
-                        // visible as an inbox warning with the rule title.
-                        let inner = self.clone();
-                        let title_for_thread = title.clone();
-                        thread::spawn(move || {
-                            if let Err(err) = notifications::send_all(&legacy, &channels, &title_for_thread, &body) {
-                                inner.push_notification(
-                                    "自动化通知未送达",
-                                    &format!("{title_for_thread}：{err}"),
-                                    "warning",
-                                );
-                                inner.bump();
-                            }
-                        });
-                        ("success".to_string(), format!("通知已写入收件箱：{title}（外部渠道后台发送）"), None)
-                    } else {
-                        ("success".to_string(), format!("通知已写入收件箱：{title}"), None)
-                    }
-                }
-                Err(err) => ("failed".to_string(), err, None),
-            };
+            let (status, message, task_id, notification_id) =
+                self.execute_rule_action(&rule, event, &settings, &records_dir);
             {
                 let mut store = lock(&self.automation);
                 store.runs.push(RuleRun {
@@ -10930,6 +11640,15 @@ impl Inner {
                     message,
                     task_id,
                     created_at: now(),
+                    notification_id,
+                    event_type: event.event_type.clone(),
+                    room_id: event.room_id,
+                    event_title: event.title.clone(),
+                    relative_path: event.relative_path.clone(),
+                    event: Some(event.clone()),
+                    rule: Some(rule.clone()),
+                    retry_count: 0,
+                    updated_at: None,
                 });
                 if store.runs.len() > 500 {
                     let cut = store.runs.len() - 500;
@@ -11055,6 +11774,12 @@ fn finish_task(inner: &Arc<Inner>, id: &str, result: TaskRunResult, _token: &Can
         info
     };
     lock(&inner.running).remove(id);
+    inner.finish_upload_record(
+        id,
+        result.status,
+        result.error.as_deref(),
+        &result.stage,
+    );
     inner.bump();
 
     if finished.3 {
@@ -11436,7 +12161,8 @@ mod tests {
             line: String::new(),
             limit: 3,
             no_watermark: false,
-})
+            post: Default::default(),
+        })
     }
 
     fn download_for(account_id: &str, account: &str) -> TaskSpec {
@@ -11636,7 +12362,9 @@ mod tests {
                 download_dir: dir.to_string_lossy().into(), enabled: true, baseline_done: true, include_existing: false,
                 seen: vec!["BVold".into()], last_checked: None, last_error: None, last_found: 0,
                 created_at: now(),
-            }],
+            
+            last_listed: 0,
+        }],
         };
         write_json(&subscriptions_path(&dir), &subscriptions).unwrap();
         let automation = AutomationStore {
@@ -11700,7 +12428,9 @@ mod tests {
                 download_dir: dir.to_string_lossy().into(), enabled: true, baseline_done: true, include_existing: false,
                 seen: vec!["BVold".into()], last_checked: None, last_error: None, last_found: 0,
                 created_at: now(),
-            }],
+            
+            last_listed: 0,
+        }],
         }).unwrap();
         write_json(&automation_path(&dir), &AutomationStore {
             rules: vec![AutomationRule {
@@ -11774,7 +12504,9 @@ mod tests {
                 download_dir: dir.to_string_lossy().into(), enabled: true, baseline_done: true, include_existing: false,
                 seen: vec![], last_checked: None, last_error: None, last_found: 0,
                 created_at: now(),
-            }],
+            
+            last_listed: 0,
+        }],
         }).unwrap();
         write_json(&automation_path(&dir), &AutomationStore {
             rules: vec![AutomationRule {
@@ -14286,7 +15018,8 @@ mod tests {
             source: String::new(), cover: String::new(), account_id: String::new(), account: String::new(), submit: "app".into(),
             dynamic: String::new(), no_reprint: false, only_self: false, dolby: false, hires: false, up_selection_reply: false, up_close_reply: false, up_close_danmu: false, dtime: 0, append_to: String::new(), append_only: false, line: String::new(), limit: 3,
             no_watermark: false,
-});
+            post: Default::default(),
+        });
         assert!(b.add_task(bad_upload).is_err());
         let rule = AutomationRule {
             id: String::new(), name: "x".into(), enabled: true, event_type: "FileClosed".into(), room_id: None,
@@ -14833,6 +15566,8 @@ mod tests {
             kind: "series".into(), mid: 1, sub_id: 2, quality: "best".into(), account: "main".into(), account_id: String::new(), download_dir: old_dir.to_string_lossy().into(),
             enabled: true, baseline_done: true, include_existing: false, seen: vec!["BV1".into(), "BV2".into()], last_checked: None,
             last_error: None, last_found: 2, created_at: now(),
+        
+            last_listed: 0,
         };
         {
             let mut store = lock(&b.inner.subscriptions);
@@ -14869,6 +15604,8 @@ mod tests {
             kind: "series".into(), mid: 1, sub_id: 2, quality: "best".into(), account: "main".into(), account_id: String::new(), download_dir: old_dir.to_string_lossy().into(),
             enabled: true, baseline_done: true, include_existing: false, seen: vec!["BV1".into()], last_checked: None,
             last_error: None, last_found: 0, created_at: now(),
+        
+            last_listed: 0,
         };
         {
             let mut store = lock(&b.inner.subscriptions);
@@ -22671,4 +23408,224 @@ mod tests {
         b.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
+    fn upload_spec_for_record(files: Vec<String>) -> UploadSpec {
+        UploadSpec {
+            files,
+            title: "记录测试".into(),
+            desc: String::new(),
+            tags: "录播".into(),
+            tid: 171,
+            copyright: 1,
+            source: String::new(),
+            cover: String::new(),
+            account_id: String::new(),
+            account: String::new(),
+            submit: "app".into(),
+            dynamic: String::new(),
+            no_reprint: false,
+            only_self: false,
+            dolby: false,
+            hires: false,
+            no_watermark: false,
+            up_selection_reply: false,
+            up_close_reply: false,
+            up_close_danmu: false,
+            dtime: 0,
+            append_to: String::new(),
+            append_only: false,
+            line: String::new(),
+            limit: 3,
+            post: Default::default(),
+        }
+    }
+
+    #[test]
+    fn upload_enqueue_creates_record_and_queued_cancel_allows_retry() {
+        let (b, dir) = backend();
+        b.set_queue_paused(true);
+        add_test_account(&b, "main");
+        let mut spec = upload_spec_for_record(vec!["C:/recordings/upload-test.mp4".into()]);
+        spec.account_id = "test-main".into();
+        let task = b.add_task(TaskSpec::Upload(spec.clone())).unwrap();
+        let records = b.snapshot().upload_records;
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].status, crate::upload_records::UploadRecordStatus::Pending);
+        assert_eq!(records[0].task_id.as_deref(), Some(task.id.as_str()));
+        assert_eq!(records[0].kind, "new");
+        // Queued cancel is clearly "not submitted": the record records that and
+        // the retry is not blocked as a duplicate risk.
+        b.cancel_task(&task.id).unwrap();
+        let record = b.snapshot().upload_records.into_iter().next().unwrap();
+        assert_eq!(record.status, crate::upload_records::UploadRecordStatus::Failed);
+        assert!(record.status_message.contains("排队时取消"));
+        // Force an uncertain outcome: retrying the same task must be refused.
+        {
+            let mut store = lock(&b.inner.upload_records);
+            store.records[0].status = crate::upload_records::UploadRecordStatus::Unknown;
+            store.records[0].status_message = "未知".into();
+            b.inner.persist_upload_records(&store).unwrap();
+        }
+        let err = b.retry_task(&task.id).unwrap_err();
+        assert!(err.contains("可能重复投稿"), "{err}");
+        // Confirming not submitted unblocks retry and creates a new attempt record.
+        b.confirm_upload_record_not_submitted(&records[0].id).unwrap();
+        assert!(b.retry_task(&task.id).is_ok());
+        let after = b.snapshot().upload_records;
+        assert_eq!(after.len(), 2, "each attempt gets its own record");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn upload_record_recovers_unknown_after_interrupted_process() {
+        let dir = std::env::temp_dir().join(format!("blt-upload-recover-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (b, _) = {
+            let b = Backend::open(&dir).unwrap();
+            let mut s = lock(&b.inner.settings).clone();
+            s.auto_start_webhook = false;
+            b.save_settings(s).unwrap();
+            b.stop_webhook();
+            b.set_queue_paused(true);
+            add_test_account(&b, "main");
+            let mut spec = upload_spec_for_record(vec!["C:/recordings/x.mp4".into()]);
+            spec.account_id = "test-main".into();
+            b.add_task(TaskSpec::Upload(spec)).unwrap();
+            let task_id = b.snapshot().tasks[0].id.clone();
+            // Simulate a process crash while the upload task was running.
+            let mut tasks: TasksFile = read_json_or_default(&tasks_path(&dir));
+            for task in &mut tasks.tasks {
+                if task.id == task_id {
+                    task.status = TaskStatus::Running;
+                }
+            }
+            write_json(&tasks_path(&dir), &tasks).unwrap();
+            drop(b);
+            ((), ())
+        };
+        let _ = b;
+        let reopened = Backend::open(&dir).unwrap();
+        let records = opened_records(&reopened);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].status, crate::upload_records::UploadRecordStatus::Unknown);
+        assert!(records[0].status_message.contains("结果未知"));
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn opened_records(b: &Backend) -> Vec<crate::upload_records::UploadRecord> {
+        lock(&b.inner.upload_records).records.clone()
+    }
+
+    #[test]
+    fn recycle_moves_approved_sources_to_app_trash_and_records_receipt() {
+        let (b, dir) = backend();
+        let source = dir.join("source-video.mp4");
+        std::fs::write(&source, b"video-bytes").unwrap();
+        let path = source.to_string_lossy().into_owned();
+        let mut spec = upload_spec_for_record(vec![path.clone()]);
+        spec.account_id = "test-main".into();
+        spec.post.recycle_source = true;
+        let mut record = crate::upload_records::new_record(
+            "rec-1".into(),
+            "task-1".into(),
+            &spec,
+            "test-main",
+            now(),
+        );
+        record.status = crate::upload_records::UploadRecordStatus::Submitted;
+        {
+            let mut store = lock(&b.inner.upload_records);
+            store.records.push(record);
+            b.inner.persist_upload_records(&store).unwrap();
+        }
+        // Before approval recycling is refused and the record explains why.
+        let err = b.recycle_upload_sources("rec-1", false).unwrap_err();
+        assert!(err.contains("尚未审核通过"), "{err}");
+        {
+            let mut store = lock(&b.inner.upload_records);
+            store.records[0].status = crate::upload_records::UploadRecordStatus::Approved;
+            store.records[0].bvid = Some("BV1xx411c7mD".into());
+            b.inner.persist_upload_records(&store).unwrap();
+        }
+        let updated = b.recycle_upload_sources("rec-1", false).unwrap();
+        assert_eq!(updated.recycle.status, crate::upload_records::RecycleStatus::Done);
+        assert_eq!(updated.recycle.receipts.len(), 1);
+        assert!(!source.exists(), "source moved out of the recordings folder");
+        assert!(std::path::Path::new(&updated.recycle.receipts[0].trashed_path).is_file());
+        assert_eq!(b.list_library_trash().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rule_run_retry_creates_task_or_notification_exactly_once() {
+        let (b, dir) = backend();
+        let rule = AutomationRule {
+            id: "rule-notify".into(),
+            name: "完成后通知".into(),
+            enabled: true,
+            event_type: "FileClosed".into(),
+            room_id: None,
+            title_contains: String::new(),
+            action: RuleAction::Notify {
+                title_template: "录播完成".into(),
+                body_template: "{title}".into(),
+            },
+            created_at: now(),
+        };
+        let saved = b.save_rule(rule).unwrap();
+        let event = WebhookEvent {
+            id: "evt-retry-1".into(),
+            event_type: "FileClosed".into(),
+            raw_type: "FileClosed".into(),
+            occurred_at: Some(now()),
+            received_at: now(),
+            room_id: Some(42),
+            room_name: "主播".into(),
+            title: "场次".into(),
+            session_id: None,
+            relative_path: Some("rel.flv".into()),
+            records_root: None,
+            absolute_path: None,
+            file_size: None,
+            duration_seconds: None,
+            raw: serde_json::json!({}),
+        };
+        {
+            let mut store = lock(&b.inner.automation);
+            store.runs.push(RuleRun {
+                id: "run-fail".into(),
+                rule_id: saved.id.clone(),
+                rule_name: saved.name.clone(),
+                event_id: event.id.clone(),
+                status: "failed".into(),
+                message: "模拟失败".into(),
+                task_id: None,
+                created_at: now(),
+                notification_id: None,
+                event_type: event.event_type.clone(),
+                room_id: event.room_id,
+                event_title: event.title.clone(),
+                relative_path: event.relative_path.clone(),
+                event: Some(event),
+                rule: Some(saved),
+                retry_count: 0,
+                updated_at: None,
+            });
+            b.inner.persist_automation(&store).unwrap();
+        }
+        let inbox_before = lock(&b.inner.inbox).items.len();
+        let updated = b.retry_rule_run("run-fail").unwrap();
+        assert_eq!(updated.status, "success");
+        assert_eq!(updated.retry_count, 1);
+        let notification_id = updated.notification_id.clone().expect("notification id recorded");
+        assert!(lock(&b.inner.inbox).items.iter().any(|item| item.id == notification_id));
+        assert_eq!(lock(&b.inner.inbox).items.len(), inbox_before + 1);
+        // A second retry is refused: the run is no longer failed and already
+        // produced its notification, so nothing is duplicated.
+        let err = b.retry_rule_run("run-fail").unwrap_err();
+        assert!(err.contains("只能重试失败"), "{err}");
+        assert_eq!(lock(&b.inner.inbox).items.len(), inbox_before + 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }

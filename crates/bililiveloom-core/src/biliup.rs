@@ -3,6 +3,7 @@
 //! never copied into this application's configuration files.
 
 use crate::models::{DownloadSpec, UploadSpec, UPLOAD_LINES, validate_upload_interaction};
+use crate::upload_records::{parse_audit_state, AuditState, UploadPartInfo, VideoAudit};
 use crate::process::capture;
 use chrono::{Local, NaiveDateTime, TimeZone};
 use serde::{Deserialize, Serialize};
@@ -968,7 +969,8 @@ pub fn get_remote_video(biliup: &Path, account: &str, target: &str) -> Result<Re
 
 /// Extract the public video link from an upload result payload. Tolerant to
 /// `bvid`/`bv_id`/`aid` appearing at top level or inside one nested object.
-pub fn upload_link(data: &Value) -> Option<String> {
+/// Discovered video id (BV... or av...) from an upload/status payload.
+pub fn upload_video_id(data: &Value) -> Option<String> {
     fn find(value: &Value, depth: u8) -> Option<String> {
         if depth == 0 {
             return None;
@@ -976,24 +978,28 @@ pub fn upload_link(data: &Value) -> Option<String> {
         if let Some(bvid) = value.get("bvid").or_else(|| value.get("bv_id")).and_then(Value::as_str) {
             let bvid = bvid.trim();
             if !bvid.is_empty() {
-                return Some(format!("https://www.bilibili.com/video/{bvid}"));
+                return Some(bvid.to_string());
             }
         }
         for key in ["aid", "avid"] {
             if let Some(aid) = value.get(key).and_then(Value::as_u64).filter(|id| *id > 0) {
-                return Some(format!("https://www.bilibili.com/video/av{aid}"));
+                return Some(format!("av{aid}"));
             }
         }
         for key in ["data", "video", "archive", "result"] {
             if let Some(inner) = value.get(key) {
-                if let Some(link) = find(inner, depth - 1) {
-                    return Some(link);
+                if let Some(id) = find(inner, depth - 1) {
+                    return Some(id);
                 }
             }
         }
         None
     }
     find(data, 3)
+}
+
+pub fn upload_link(data: &Value) -> Option<String> {
+    upload_video_id(data).map(|id| format!("https://www.bilibili.com/video/{id}"))
 }
 
 // ---------------------------------------------------------------------------
@@ -1165,6 +1171,227 @@ pub fn parse_recommend_tags(stdout: &str) -> Result<Vec<String>, String> {
     Ok(tags)
 }
 
+// ---------------------------------------------------------------------------
+// Audit tracking and post-upload actions (video status / season / comment)
+// ---------------------------------------------------------------------------
+
+/// Validate a strict BV / av id used as a positional CLI argument.
+pub fn validate_cli_video_id(vid: &str) -> Result<String, String> {
+    let vid = vid.trim();
+    let lower = vid.to_ascii_lowercase();
+    let valid = if let Some(rest) = lower.strip_prefix("bv") {
+        (6..=20).contains(&rest.len()) && rest.chars().all(|c| c.is_ascii_alphanumeric())
+    } else if let Some(rest) = lower.strip_prefix("av") {
+        (1..=18).contains(&rest.len()) && rest.chars().all(|c| c.is_ascii_digit())
+    } else {
+        false
+    };
+    if valid {
+        Ok(vid.to_string())
+    } else {
+        Err("稿件号需为 BV 号或 av 号".into())
+    }
+}
+
+pub fn video_status_args(account: &str, vid: &str) -> Result<Vec<String>, String> {
+    let vid = validate_cli_video_id(vid)?;
+    let mut args: Vec<String> = vec!["--json".into(), "--no-interactive".into(), "--yes".into()];
+    if !account.trim().is_empty() {
+        args.push("--account".into());
+        args.push(account.trim().to_string());
+    }
+    args.extend(["video".into(), "status".into(), vid]);
+    Ok(args)
+}
+
+fn audit_part_list(value: &Value) -> Vec<UploadPartInfo> {
+    let array = ["pages", "parts", "videos"]
+        .iter()
+        .find_map(|key| value.get(*key).and_then(Value::as_array));
+    let Some(array) = array else { return Vec::new() };
+    array
+        .iter()
+        .enumerate()
+        .filter_map(|(position, item)| {
+            let index = item
+                .get("page")
+                .or_else(|| item.get("index"))
+                .and_then(|field| field.as_u64().or_else(|| field.as_str().and_then(|t| t.trim().parse().ok())))
+                .unwrap_or(position as u64 + 1) as u32;
+            let title = ["part", "title", "name"]
+                .iter()
+                .find_map(|key| item.get(*key).and_then(Value::as_str))
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let cid = ["cid", "cid_str"]
+                .iter()
+                .find_map(|key| item.get(*key))
+                .and_then(|field| {
+                    field
+                        .as_u64()
+                        .or_else(|| field.as_str().and_then(|text| text.trim().parse().ok()))
+                })
+                .unwrap_or(0);
+            Some(UploadPartInfo { index, title, cid })
+        })
+        .collect()
+}
+
+/// Parse `biliup video status --json` into an audit outcome, tolerating flat
+/// or nested payloads and numeric or textual state fields.
+pub fn parse_video_audit(stdout: &str) -> Result<VideoAudit, String> {
+    let envelope = parse_envelope(stdout)?;
+    if envelope.get("success").and_then(Value::as_bool) != Some(true) {
+        let msg = envelope
+            .get("error")
+            .and_then(|error| error.get("message"))
+            .and_then(Value::as_str)
+            .unwrap_or("biliup 审核状态查询失败");
+        return Err(format!("biliup 审核状态查询失败：{}", msg.trim()));
+    }
+    let raw = envelope.get("data").cloned().unwrap_or(Value::Null);
+    let inner = ["video", "archive", "info", "detail"]
+        .iter()
+        .find_map(|key| raw.get(*key).filter(|value| value.is_object()))
+        .unwrap_or(&raw);
+    let code = ["state", "state_code", "audit_status", "audit"]
+        .iter()
+        .find_map(|key| inner.get(*key))
+        .and_then(|field| {
+            field
+                .as_i64()
+                .or_else(|| field.as_str().and_then(|text| text.trim().parse::<i64>().ok()))
+        });
+    let text_fields = ["state_desc", "status", "audit_text", "audit_status_text", "desc", "message", "reason"];
+    let text = text_fields
+        .iter()
+        .filter_map(|key| inner.get(*key).and_then(Value::as_str))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let reject_reason = ["reject_reason", "reject_reason_url", "reason"]
+        .iter()
+        .filter_map(|key| inner.get(*key).and_then(Value::as_str))
+        .map(str::trim)
+        .find(|text| !text.is_empty())
+        .unwrap_or("")
+        .to_string();
+    let state = parse_audit_state(code, &text);
+    let parts = {
+        let direct = audit_part_list(inner);
+        if !direct.is_empty() {
+            direct
+        } else {
+            raw.get("video").map(audit_part_list).unwrap_or_default()
+        }
+    };
+    let title = ["title"]
+        .iter()
+        .find_map(|key| inner.get(*key).and_then(Value::as_str))
+        .map(|text| text.trim().to_string())
+        .filter(|text| !text.is_empty());
+    if state == AuditState::Unknown && text.trim().is_empty() && code.is_none() {
+        return Err("biliup 审核状态结果中没有可识别的状态字段".into());
+    }
+    Ok(VideoAudit { state, message: text.trim().to_string(), reject_reason, parts, title })
+}
+
+pub fn season_add_args(account: &str, section_id: &str, vid: &str) -> Result<Vec<String>, String> {
+    let section = section_id.trim();
+    if section.is_empty() || section.len() > 24 || !section.chars().all(|c| c.is_ascii_digit()) {
+        return Err("合集小节 ID 只能是数字".into());
+    }
+    let vid = validate_cli_video_id(vid)?;
+    let mut args: Vec<String> = vec!["--json".into(), "--no-interactive".into(), "--yes".into()];
+    if !account.trim().is_empty() {
+        args.push("--account".into());
+        args.push(account.trim().to_string());
+    }
+    args.extend([
+        "season".into(),
+        "add".into(),
+        section.to_string(),
+        "--vid".into(),
+        vid,
+    ]);
+    Ok(args)
+}
+
+pub fn comment_add_args(account: &str, vid: &str, message: &str) -> Result<Vec<String>, String> {
+    let vid = validate_cli_video_id(vid)?;
+    let message = message.trim();
+    if message.is_empty() {
+        return Err("评论内容不能为空".into());
+    }
+    if message.chars().count() > 1000 {
+        return Err("评论内容不能超过 1000 个字符".into());
+    }
+    let mut args: Vec<String> = vec!["--json".into(), "--no-interactive".into(), "--yes".into()];
+    if !account.trim().is_empty() {
+        args.push("--account".into());
+        args.push(account.trim().to_string());
+    }
+    args.extend(["comment".into(), "add".into(), vid, message.to_string()]);
+    Ok(args)
+}
+
+pub fn comment_top_args(account: &str, vid: &str, rpid: &str) -> Result<Vec<String>, String> {
+    let vid = validate_cli_video_id(vid)?;
+    let rpid = rpid.trim();
+    if rpid.is_empty() || !rpid.chars().all(|c| c.is_ascii_digit()) {
+        return Err("评论 rpid 需为数字".into());
+    }
+    let mut args: Vec<String> = vec!["--json".into(), "--no-interactive".into(), "--yes".into()];
+    if !account.trim().is_empty() {
+        args.push("--account".into());
+        args.push(account.trim().to_string());
+    }
+    args.extend(["comment".into(), "top".into(), vid, rpid.to_string()]);
+    Ok(args)
+}
+
+/// Extract the new comment's rpid from `biliup comment add`.
+pub fn parse_comment_rpid(stdout: &str) -> Result<String, String> {
+    let envelope = parse_envelope(stdout)?;
+    if envelope.get("success").and_then(Value::as_bool) != Some(true) {
+        let msg = envelope
+            .get("error")
+            .and_then(|error| error.get("message"))
+            .and_then(Value::as_str)
+            .unwrap_or("biliup 评论提交失败");
+        return Err(format!("biliup 评论提交失败：{}", msg.trim()));
+    }
+    fn find(value: &Value, depth: u8) -> Option<String> {
+        if depth == 0 {
+            return None;
+        }
+        for key in ["rpid_str", "rpid"] {
+            if let Some(field) = value.get(key) {
+                let text = if let Some(number) = field.as_u64() {
+                    Some(number.to_string())
+                } else if let Some(number) = field.as_i64().filter(|n| *n > 0) {
+                    Some(number.to_string())
+                } else {
+                    field.as_str().map(|text| text.trim().to_string())
+                };
+                if let Some(text) = text.filter(|text| !text.is_empty() && text.chars().all(|c| c.is_ascii_digit())) {
+                    return Some(text);
+                }
+            }
+        }
+        for key in ["reply", "data", "result"] {
+            if let Some(inner) = value.get(key) {
+                if let Some(found) = find(inner, depth - 1) {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    }
+    find(envelope.get("data").unwrap_or(&Value::Null), 3)
+        .ok_or_else(|| "biliup 评论结果中没有 rpid".to_string())
+}
+
 pub fn summarize_data(data: &Value) -> String {
     let pick = |keys: &[&str]| -> Option<String> {
         for key in keys {
@@ -1221,6 +1448,7 @@ mod tests {
             line: String::new(),
             limit: 3,
             no_watermark: false,
+            post: Default::default(),
         }
     }
 
@@ -1656,6 +1884,47 @@ mod tests {
         let objects = r#"{"success":true,"data":{"tags":[{"tag":"录播"},{"name":"杂谈"},"录播"]}}"#;
         assert_eq!(parse_recommend_tags(objects).unwrap(), vec!["录播", "杂谈"]);
         assert!(parse_recommend_tags(r#"{"success":true,"data":[]}"#).is_err());
+    }
+
+    #[test]
+    fn video_audit_parses_states_reasons_and_parts() {
+        let approved = r#"{"success":true,"data":{"state":0,"state_desc":"开放浏览","title":"测试","pages":[{"page":1,"part":"P1","cid":11}]}}"#;
+        let audit = parse_video_audit(approved).unwrap();
+        assert_eq!(audit.state, AuditState::Approved);
+        assert_eq!(audit.parts.len(), 1);
+        assert_eq!(audit.parts[0].title, "P1");
+        assert_eq!(audit.title.as_deref(), Some("测试"));
+        let pending = r#"{"success":true,"data":{"audit_status":"审核中","state":-1}}"#;
+        assert_eq!(parse_video_audit(pending).unwrap().state, AuditState::Pending);
+        let rejected = r#"{"success":true,"data":{"video":{"state":-2,"reject_reason":"封面违规","state_desc":"退回"}}}"#;
+        let audit = parse_video_audit(rejected).unwrap();
+        assert_eq!(audit.state, AuditState::Rejected);
+        assert_eq!(audit.reject_reason, "封面违规");
+        let multiline = "{\n \"success\": true,\n \"data\": {\n  \"state\": 0,\n  \"state_desc\": \"开放浏览\"\n }\n}";
+        assert_eq!(parse_video_audit(multiline).unwrap().state, AuditState::Approved);
+        assert!(parse_video_audit(r#"{"success":false,"error":{"message":"未登录"}}"#).unwrap_err().contains("未登录"));
+        assert!(parse_video_audit(r#"{"success":true,"data":{}}"#).is_err());
+    }
+
+    #[test]
+    fn season_and_comment_args_validate_and_parse_rpid() {
+        let args = season_add_args("main", "12345", "BV1GJ411x7h7").unwrap();
+        assert_eq!(args.join(" "), "--json --no-interactive --yes --account main season add 12345 --vid BV1GJ411x7h7");
+        assert!(season_add_args("main", "abc", "BV1GJ411x7h7").is_err());
+        assert!(season_add_args("main", "1 --evil", "BV1GJ411x7h7").is_err());
+        let args = comment_add_args("main", "BV1GJ411x7h7", "固定评论").unwrap();
+        assert_eq!(args.join(" "), "--json --no-interactive --yes --account main comment add BV1GJ411x7h7 固定评论");
+        assert!(comment_add_args("main", "BV1GJ411x7h7", "  ").is_err());
+        assert!(comment_add_args("main", "not-a-vid", "x").is_err());
+        let args = comment_top_args("main", "av170001", "9988").unwrap();
+        assert_eq!(args.join(" "), "--json --no-interactive --yes --account main comment top av170001 9988");
+        assert!(comment_top_args("main", "av170001", "x1").is_err());
+        assert_eq!(parse_comment_rpid(r#"{"success":true,"data":{"rpid":123456}}"#).unwrap(), "123456");
+        assert_eq!(parse_comment_rpid(r#"{"success":true,"data":{"reply":{"rpid_str":"777"}}}"#).unwrap(), "777");
+        assert!(parse_comment_rpid(r#"{"success":true,"data":{}}"#).is_err());
+        assert!(parse_comment_rpid(r#"{"success":false,"error":{"message":"风控"}}"#).unwrap_err().contains("风控"));
+        let id = upload_video_id(&serde_json::json!({"data": {"video": {"bvid": "BV1xx411c7mD"}}}));
+        assert_eq!(id.as_deref(), Some("BV1xx411c7mD"));
     }
 
 }
