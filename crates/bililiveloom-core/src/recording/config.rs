@@ -354,6 +354,31 @@ impl<'de> Deserialize<'de> for RoomOverrides {
     }
 }
 
+impl RoomOverrides {
+    /// Field-wise merge used by batch configuration: every field set in
+    /// `patch` replaces the same field here; fields left unset in `patch` keep
+    /// the room's existing override (or stay inherited). Existing overrides are
+    /// never cleared by a batch apply.
+    pub fn overlay(&mut self, patch: &RoomOverrides) -> Result<(), String> {
+        let target = serde_json::to_value(&*self)
+            .map_err(|_| "无法编码房间覆盖配置。".to_owned())?;
+        let source = serde_json::to_value(patch)
+            .map_err(|_| "无法编码批量配置。".to_owned())?;
+        let (Some(target), Some(source)) = (target.as_object(), source.as_object()) else {
+            return Err("房间覆盖配置格式无效。".into());
+        };
+        let mut merged = target.clone();
+        for (key, value) in source {
+            if !value.is_null() {
+                merged.insert(key.clone(), value.clone());
+            }
+        }
+        *self = serde_json::from_value(serde_json::Value::Object(merged))
+            .map_err(|err| format!("批量配置字段无效：{err}"))?;
+        Ok(())
+    }
+}
+
 /// Fully resolved FFmpeg-relevant recording configuration for one room.
 ///
 /// `max_concurrent` and `wait_ms` are pool-level scheduler knobs; they have no

@@ -1131,6 +1131,21 @@ pub struct LiveForm {
     /// Last cover URL requested for a room, so a failed/empty cover is not
     /// re-downloaded every frame until the room's cover URL changes.
     pub cover_requested: std::collections::HashMap<u32, String>,
+    /// Rooms page: `None` = all groups, `Some("")` = ungrouped, `Some(name)` =
+    /// that group. View mode, pins, groups and manual order live in the
+    /// persisted `room-prefs.json`.
+    pub room_group_filter: Option<String>,
+    pub new_group_open: bool,
+    pub new_group_name: String,
+    /// Batch operation mode on the rooms page.
+    pub batch_mode: bool,
+    pub batch_selection: std::collections::BTreeSet<u32>,
+    /// Batch configuration sheet: only fields whose override switch is on are
+    /// written to the selected rooms.
+    pub batch_config_open: bool,
+    pub batch_overrides: RoomOverrides,
+    /// Room config sheet: hide fields that are not overridden.
+    pub room_config_only_modified: bool,
 }
 
 impl LiveForm {
@@ -1154,6 +1169,14 @@ impl LiveForm {
             room_config_error: None,
             covers: std::collections::HashMap::new(),
             cover_requested: std::collections::HashMap::new(),
+            room_group_filter: None,
+            new_group_open: false,
+            new_group_name: String::new(),
+            batch_mode: false,
+            batch_selection: std::collections::BTreeSet::new(),
+            batch_config_open: false,
+            batch_overrides: RoomOverrides::default(),
+            room_config_only_modified: false,
         }
     }
 

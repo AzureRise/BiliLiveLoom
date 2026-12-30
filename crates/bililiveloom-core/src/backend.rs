@@ -8663,6 +8663,90 @@ impl Backend {
         Ok(())
     }
 
+    /// Set the auto-record switch for several rooms in one call. Every room is
+    /// validated first; an unknown id rejects the whole batch so a partial
+    /// change is never applied silently.
+    pub fn set_rooms_auto_record(&self, room_ids: &[u32], auto_record: bool) -> Result<usize, String> {
+        let mut unique: Vec<u32> = Vec::new();
+        for id in room_ids {
+            if !unique.contains(id) {
+                unique.push(*id);
+            }
+        }
+        if unique.is_empty() {
+            return Err("请先选择直播间".into());
+        }
+        {
+            let rooms = lock(&self.inner.ffmpeg_rooms);
+            if let Some(missing) = unique
+                .iter()
+                .find(|id| !rooms.iter().any(|room| room.room_id == **id))
+            {
+                return Err(format!("录制池中没有直播间 {missing}"));
+            }
+        }
+        for id in &unique {
+            self.set_room_auto_record(*id, auto_record)?;
+        }
+        Ok(unique.len())
+    }
+
+    /// Apply the overridden fields of `patch` to several rooms, keeping every
+    /// other field of each room unchanged (existing overrides are never
+    /// cleared by a batch apply). All merged configurations are validated
+    /// before the first write; an invalid combination rejects the whole batch.
+    pub fn merge_rooms_overrides(
+        &self,
+        room_ids: &[u32],
+        patch: &recording::RoomOverrides,
+    ) -> Result<usize, String> {
+        let mut unique: Vec<u32> = Vec::new();
+        for id in room_ids {
+            if !unique.contains(id) {
+                unique.push(*id);
+            }
+        }
+        if unique.is_empty() {
+            return Err("请先选择直播间".into());
+        }
+        let settings = lock(&self.inner.settings).clone();
+        let base_interval = recording::EffectiveConfig::resolve(
+            &settings,
+            &recording::RoomOverrides::default(),
+        )
+        .map_err(|errors| {
+            format!(
+                "全局录制设置无效：{}",
+                errors.iter().map(ToString::to_string).collect::<Vec<_>>().join("；")
+            )
+        })?
+        .monitor_interval_secs
+        .value;
+        let mut plan: Vec<(u32, recording::RoomOverrides)> = Vec::new();
+        for id in &unique {
+            let mut next = self.room_overrides(*id).unwrap_or_default();
+            next.overlay(patch)?;
+            if let Some(interval) = next.monitor_interval_secs
+                && interval < base_interval
+            {
+                return Err(format!(
+                    "直播间 {id}：房间检查间隔不能短于全局/平台检查间隔 {base_interval} 秒"
+                ));
+            }
+            recording::EffectiveConfig::resolve(&settings, &next).map_err(|errors| {
+                format!(
+                    "直播间 {id}：{}",
+                    errors.iter().map(ToString::to_string).collect::<Vec<_>>().join("；")
+                )
+            })?;
+            plan.push((*id, next));
+        }
+        for (id, next) in &plan {
+            self.set_room_overrides(*id, next.clone())?;
+        }
+        Ok(plan.len())
+    }
+
     pub fn refresh_room(&self, room_id: u32) -> Result<(), String> {
         let generation_before_fetch = self.monitor_generation(room_id);
         let info = self.fetch_room_info_for_add(room_id)?;
@@ -21718,6 +21802,54 @@ mod tests {
         assert_eq!(completed.state, recording::AttemptState::Completed);
         assert_eq!(snap.recording.attempts.iter().filter(|a| a.room_id == 7561).count(), 1);
         assert!(!lock(&b.inner.ffmpeg_active).contains_key(&7561));
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn batch_auto_record_and_override_merge_touch_only_listed_rooms() {
+        let (b, dir) = backend();
+        add_live_room(&b, 7740, Some(RecorderEngine::Ffmpeg), false);
+        add_live_room(&b, 7741, Some(RecorderEngine::Ffmpeg), true);
+        add_live_room(&b, 7742, Some(RecorderEngine::Ffmpeg), false);
+        // Batch switch: duplicates collapse, unlisted rooms keep their switch.
+        assert_eq!(b.set_rooms_auto_record(&[7740, 7742, 7740], true).unwrap(), 2);
+        assert!(b.room_auto_record(7740) && b.room_auto_record(7742));
+        assert!(b.room_auto_record(7741), "unlisted room keeps its switch");
+        assert!(b.set_rooms_auto_record(&[7740, 9999], false).is_err());
+        assert!(b.room_auto_record(7740), "unknown id rejects the whole batch");
+
+        // Seed existing overrides on one room: a batch patch merges instead
+        // of replacing them.
+        let mut seeded = b.room_overrides(7741).unwrap_or_default();
+        seeded.quality_retry = Some(3);
+        seeded.save_cover = Some(true);
+        b.set_room_overrides(7741, seeded).unwrap();
+
+        let mut patch = recording::RoomOverrides::default();
+        patch.engine = Some(RecorderEngine::Mesio);
+        patch.save_cover = Some(false);
+        patch.quality = Some(6000);
+        assert_eq!(b.merge_rooms_overrides(&[7741, 7742], &patch).unwrap(), 2);
+        let merged = b.room_overrides(7741).unwrap();
+        assert_eq!(merged.engine, Some(RecorderEngine::Mesio));
+        assert_eq!(merged.save_cover, Some(false), "patched field replaces the room value");
+        assert_eq!(merged.quality_retry, Some(3), "unpatched existing override survives");
+        assert_eq!(merged.quality, Some(6000));
+        let other = b.room_overrides(7742).unwrap();
+        assert_eq!(other.engine, Some(RecorderEngine::Mesio));
+        assert_eq!(other.quality_retry, None);
+        let unlisted = b.room_overrides(7740).unwrap();
+        assert_eq!(unlisted.engine, Some(RecorderEngine::Ffmpeg), "unlisted room unchanged");
+        assert_eq!(unlisted.quality, None);
+
+        // An invalid merged configuration rejects the whole batch and writes
+        // nothing.
+        let mut bad = recording::RoomOverrides::default();
+        bad.quality = Some(1);
+        assert!(b.merge_rooms_overrides(&[7740, 7741], &bad).is_err());
+        assert_eq!(b.room_overrides(7740).unwrap().quality, None, "failed batch writes nothing");
+        assert_eq!(b.room_overrides(7741).unwrap().engine, Some(RecorderEngine::Mesio));
         b.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }

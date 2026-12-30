@@ -11,6 +11,9 @@ use bililiveloom_core::recording::{
 };
 use chrono::{Datelike, Local, NaiveDate};
 use cpui::{IconName, Style, Ui};
+use bililiveloom_core::room_prefs::{RoomPrefs, RoomView};
+use std::cell::RefCell;
+use std::path::Path;
 
 mod monitor;
 
@@ -37,6 +40,56 @@ enum LiveAct {
     },
     SwitchTab(LiveTab),
     ConfigRoom(u32),
+    BatchAutoRecord(Vec<u32>, bool),
+    BatchStart(Vec<u32>),
+    BatchStop(Vec<u32>),
+    BatchConfig(Vec<u32>, bililiveloom_core::recording::RoomOverrides),
+}
+
+/// Actions chosen from a room's "更多" menu. Presentation-level actions
+/// (pin, order, group) stay in the desktop prefs; the rest map to `LiveAct`.
+enum RoomMenuAction {
+    Cut,
+    Config,
+    AddToMonitor,
+    SetAutoRecord(bool),
+    Refresh,
+    History,
+    Remove,
+    Pin(bool),
+    Move(isize),
+    SetGroup(Option<String>),
+}
+
+thread_local! {
+    /// Cached room organisation preferences keyed by data directory.
+    static ROOM_PREFS: RefCell<Option<(String, RoomPrefs)>> = const { RefCell::new(None) };
+}
+
+fn load_room_prefs(data_dir: &str) -> RoomPrefs {
+    ROOM_PREFS.with(|cell| {
+        let mut cell = cell.borrow_mut();
+        if let Some((cached_dir, prefs)) = cell.as_ref()
+            && cached_dir == data_dir
+        {
+            return prefs.clone();
+        }
+        let prefs = if data_dir.is_empty() {
+            RoomPrefs::default()
+        } else {
+            RoomPrefs::load(Path::new(data_dir))
+        };
+        *cell = Some((data_dir.to_string(), prefs.clone()));
+        prefs
+    })
+}
+
+fn store_room_prefs(data_dir: &str, prefs: &RoomPrefs) -> Result<(), String> {
+    if !data_dir.is_empty() {
+        prefs.save(Path::new(data_dir))?;
+    }
+    ROOM_PREFS.with(|cell| *cell.borrow_mut() = Some((data_dir.to_string(), prefs.clone())));
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,6 +159,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
     }
     monitor::show(app, ui, &recorder.rooms, &infos);
     room_config_sheet(app, ui);
+    room_batch_sheet(app, ui);
     room_add_sheet(app, ui);
 }
 
@@ -199,6 +253,70 @@ fn apply_live_action(app: &mut DesktopApp, ui: &mut Ui<'_>, act: LiveAct) {
             app.live.room_config_id = Some(room_id);
             app.sheet_room_open = true;
         }
+        LiveAct::BatchAutoRecord(ids, auto_record) => {
+            app.async_rt.spawn(
+                app.backend.clone(),
+                "live.rooms.batch.auto",
+                false,
+                Some(if auto_record {
+                    "已为所选直播间开启自动录制"
+                } else {
+                    "已为所选直播间关闭自动录制"
+                }),
+                move |b| b.set_rooms_auto_record(&ids, auto_record).map(|_| Payload::None),
+            );
+        }
+        LiveAct::BatchStart(ids) => {
+            app.async_rt.spawn(
+                app.backend.clone(),
+                "live.rooms.batch.start",
+                false,
+                Some("已请求开始录制所选直播间"),
+                move |b| {
+                    let mut errors = Vec::new();
+                    for id in ids {
+                        if let Err(err) = b.start_room_recording(id) {
+                            errors.push(format!("{id}：{err}"));
+                        }
+                    }
+                    if errors.is_empty() {
+                        Ok(Payload::None)
+                    } else {
+                        Err(errors.join("；"))
+                    }
+                },
+            );
+        }
+        LiveAct::BatchStop(ids) => {
+            app.async_rt.spawn(
+                app.backend.clone(),
+                "live.rooms.batch.stop",
+                false,
+                Some("已停止所选直播间的录制"),
+                move |b| {
+                    let mut errors = Vec::new();
+                    for id in ids {
+                        if let Err(err) = b.stop_room_recording(id) {
+                            errors.push(format!("{id}：{err}"));
+                        }
+                    }
+                    if errors.is_empty() {
+                        Ok(Payload::None)
+                    } else {
+                        Err(errors.join("；"))
+                    }
+                },
+            );
+        }
+        LiveAct::BatchConfig(ids, patch) => {
+            app.async_rt.spawn(
+                app.backend.clone(),
+                "live.rooms.batch.config",
+                false,
+                Some("已把所选字段应用到所选直播间"),
+                move |b| b.merge_rooms_overrides(&ids, &patch).map(|_| Payload::None),
+            );
+        }
     }
 }
 
@@ -266,6 +384,234 @@ pub(super) fn retry_summary_line(
     format!("{} · 已连续失败 {} 次 · {}", kind.label(), retry.attempts, next)
 }
 
+/// The per-room "更多" menu, shared by the card wall and the list view.
+fn room_more_menu(
+    ui: &mut Ui<'_>,
+    room: &RecorderRoom,
+    can_cut: bool,
+    pinned: bool,
+    groups: &[String],
+    group: Option<&str>,
+) -> Option<RoomMenuAction> {
+    let more = ui
+        .button("更多")
+        .icon(IconName::More)
+        .ghost()
+        .small()
+        .icon_only()
+        .tooltip("更多房间操作")
+        .response();
+    ui.dropdown_menu(&more).children(|ui| {
+        if can_cut
+            && ui
+                .menu_item("手动切割分段")
+                .description("在下一个可切分位置开始新分段")
+                .clicked()
+        {
+            return Some(RoomMenuAction::Cut);
+        }
+        if ui
+            .menu_item("房间录制配置")
+            .description("逐字段继承全局设置，可按房间覆盖")
+            .clicked()
+        {
+            return Some(RoomMenuAction::Config);
+        }
+        if ui
+            .menu_item("加入监控室")
+            .description("使用 FLV 预览")
+            .clicked()
+        {
+            return Some(RoomMenuAction::AddToMonitor);
+        }
+        ui.menu_separator();
+        if room.auto_record {
+            if ui
+                .menu_item("关闭自动录制")
+                .description("不自动录制；不会停止正在进行的录制，仍监控开播状态，可手动开始")
+                .clicked()
+            {
+                return Some(RoomMenuAction::SetAutoRecord(false));
+            }
+        } else if ui
+            .menu_item("开启自动录制")
+            .description("开播自动录制；会清除本场跳过并在下一次检查后恢复自动录制")
+            .clicked()
+        {
+            return Some(RoomMenuAction::SetAutoRecord(true));
+        }
+        if ui.menu_item("刷新直播间状态").clicked() {
+            return Some(RoomMenuAction::Refresh);
+        }
+        if ui.menu_item("查看录制历史").clicked() {
+            return Some(RoomMenuAction::History);
+        }
+        ui.menu_separator();
+        if ui
+            .menu_item(if pinned { "取消置顶" } else { "置顶" })
+            .description("置顶的直播间排在列表最前面")
+            .clicked()
+        {
+            return Some(RoomMenuAction::Pin(!pinned));
+        }
+        if ui.menu_item("上移").clicked() {
+            return Some(RoomMenuAction::Move(-1));
+        }
+        if ui.menu_item("下移").clicked() {
+            return Some(RoomMenuAction::Move(1));
+        }
+        if group.is_some() && ui.menu_item("移出分组").clicked() {
+            return Some(RoomMenuAction::SetGroup(None));
+        }
+        for name in groups {
+            if group == Some(name.as_str()) {
+                continue;
+            }
+            if ui.menu_item(format!("移入分组：{name}")).clicked() {
+                return Some(RoomMenuAction::SetGroup(Some(name.clone())));
+            }
+        }
+        ui.menu_separator();
+        if ui.menu_item("从录制池移除").danger().clicked() {
+            return Some(RoomMenuAction::Remove);
+        }
+        None
+    })
+    .flatten()
+}
+
+fn apply_room_menu_action(room_id: u32, action: RoomMenuAction, act: &mut LiveAct) {
+    match action {
+        RoomMenuAction::Cut => *act = LiveAct::CutRoom(room_id),
+        RoomMenuAction::Config => *act = LiveAct::ConfigRoom(room_id),
+        RoomMenuAction::AddToMonitor => *act = LiveAct::AddToMonitor(room_id),
+        RoomMenuAction::SetAutoRecord(value) => *act = LiveAct::SetAutoRecord(room_id, value),
+        RoomMenuAction::Refresh => *act = LiveAct::RefreshRoom(room_id),
+        RoomMenuAction::History => *act = LiveAct::SwitchTab(LiveTab::History),
+        RoomMenuAction::Remove => *act = LiveAct::RemoveRoom(room_id),
+        RoomMenuAction::Pin(_) | RoomMenuAction::Move(_) | RoomMenuAction::SetGroup(_) => {}
+    }
+}
+
+/// Compact list view of the rooms page: one row per room with the same
+/// status badges, recording switch and "更多" menu as the card wall.
+fn room_list_rows(
+    ui: &mut Ui<'_>,
+    app: &mut DesktopApp,
+    rooms: &[RecorderRoom],
+    infos: &[(u32, LiveRoomInfo)],
+    store: &RecordingStore,
+    prefs: &RoomPrefs,
+    act: &mut LiveAct,
+) -> Option<(u32, RoomMenuAction)> {
+    let t = ui.theme();
+    let mut menu_action = None;
+    widgets::card(ui, |ui| {
+        ui.column().w_fill().gap(8).children(|ui| {
+            for room in rooms {
+                let id = room.room_id;
+                let info = room_info(infos, id);
+                let live_now = room_is_live(room, info);
+                let name = if !room.name.trim().is_empty() {
+                    room.name.clone()
+                } else if let Some(info) = info.filter(|info| !info.uname.trim().is_empty()) {
+                    info.uname.clone()
+                } else {
+                    room.display_name()
+                };
+                let title = info
+                    .map(|info| info.title.clone())
+                    .filter(|title| !title.is_empty())
+                    .unwrap_or_else(|| room.title.clone());
+                let latest_session = history::latest_session_for_room(store, id);
+                let summary = if room.is_recording {
+                    let started = latest_session.and_then(|session| recording_started_at(store, session));
+                    match started {
+                        Some(started) => format!(
+                            "当前录制 · {}",
+                            human_duration((chrono::Utc::now() - started).num_seconds().max(0) as f64)
+                        ),
+                        None => "录制中".into(),
+                    }
+                } else {
+                    latest_session
+                        .map(|session| format!("上次录制：{}", widgets::ago(session.updated_at)))
+                        .unwrap_or_else(|| "上次录制：暂无".into())
+                };
+                ui.row().w_fill().items_center().gap(8).children(|ui| {
+                    if app.live.batch_mode {
+                        let mut selected = app.live.batch_selection.contains(&id);
+                        if ui.checkbox(&mut selected, "选择").changed() {
+                            if selected {
+                                app.live.batch_selection.insert(id);
+                            } else {
+                                app.live.batch_selection.remove(&id);
+                            }
+                        }
+                    }
+                    if room.is_recording {
+                        widgets::badge(ui, "录制中", widgets::Tone::Live);
+                    } else if live_now {
+                        widgets::badge(ui, "直播中", widgets::Tone::Accent);
+                    } else {
+                        widgets::badge(ui, "未开播", widgets::Tone::Neutral);
+                    }
+                    if auto_record_badge(room) {
+                        widgets::badge(ui, "自动录制", widgets::Tone::Success);
+                    }
+                    if prefs.is_pinned(id) {
+                        widgets::badge(ui, "置顶", widgets::Tone::Neutral);
+                    }
+                    ui.column().w_fill().gap(2).children(|ui| {
+                        ui.row().w_fill().gap(6).items_center().children(|ui| {
+                            ui.text(&name).font_medium().truncate();
+                            widgets::hint(ui, format!("#{id}"));
+                            if let Some(group) = prefs.group_of(id) {
+                                widgets::badge(ui, group, widgets::Tone::Accent);
+                            }
+                        });
+                        if !title.trim().is_empty() {
+                            ui.text(title).text_sm().muted().truncate();
+                        }
+                        let mut line = summary.clone();
+                        if let Some(retry) = &room.retry
+                            && !room.is_recording
+                        {
+                            line.push_str(" · ");
+                            line.push_str(&retry_summary_line(retry, chrono::Utc::now()));
+                        }
+                        widgets::hint(ui, line);
+                    });
+                    let can_cut = room.is_recording && app.backend.can_cut_recording(id);
+                    let mut recording = recording_switch_on(room);
+                    if ui
+                        .switch(&mut recording, "录制")
+                        .aria_label(format!("录制开关：直播间 {id}"))
+                        .changed()
+                    {
+                        match recording_switch_change(recording) {
+                            RecordingSwitchChange::Start => *act = LiveAct::StartRoom(id),
+                            RecordingSwitchChange::Stop => *act = LiveAct::StopRoom(id),
+                        }
+                    }
+                    if let Some(chosen) = room_more_menu(
+                        ui,
+                        room,
+                        can_cut,
+                        prefs.is_pinned(id),
+                        &prefs.groups,
+                        prefs.group_of(id),
+                    ) {
+                        menu_action = Some((id, chosen));
+                    }
+                });
+                ui.container(Style::row().w_fill().h(1.0).bg(t.border)).children(|_| {});
+            }
+        });
+    });
+    menu_action
+}
+
 fn rooms_tab(
     ui: &mut Ui<'_>,
     app: &mut DesktopApp,
@@ -275,19 +621,34 @@ fn rooms_tab(
     act: &mut LiveAct,
 ) {
     let t = ui.theme();
-    // Filter bar: room/account search, recording state, live state and quick actions.
+    let data_dir = app.snapshot.data_dir.clone();
+    let mut prefs = load_room_prefs(&data_dir);
+    let mut prefs_dirty = false;
+    // Filter bar: room/account search, recording state, live state, view mode,
+    // batch mode and quick actions.
     widgets::card(ui, |ui| {
         ui.row().w_fill().gap(8).items_center().children(|ui| {
-            ui.text_input(&mut app.live.search).placeholder("输入房间号 / 主播").w(190);
+            ui.text_input(&mut app.live.search).placeholder("输入房间号 / 主播").w(170);
             ui.select(
                 &mut app.live.record_filter,
                 &[(0usize, "录制状态"), (1, "录制中"), (2, "未录制")],
-            ).w(132);
+            ).w(120);
             ui.select(
                 &mut app.live.live_filter,
                 &[(0usize, "直播状态"), (1, "直播中"), (2, "未开播")],
-            ).w(132);
+            ).w(120);
             ui.spacer();
+            let list_view = prefs.view == RoomView::List;
+            if ui.button(if list_view { "卡片视图" } else { "列表视图" }).outline().small().clicked() {
+                prefs.set_view(if list_view { RoomView::Cards } else { RoomView::List });
+                prefs_dirty = true;
+            }
+            if ui.button(if app.live.batch_mode { "退出批量" } else { "批量操作" }).outline().small().clicked() {
+                app.live.batch_mode = !app.live.batch_mode;
+                if !app.live.batch_mode {
+                    app.live.batch_selection.clear();
+                }
+            }
             if ui.button("直播记录").icon(IconName::History).ghost().small().clicked() {
                 *act = LiveAct::SwitchTab(LiveTab::History);
             }
@@ -299,11 +660,61 @@ fn rooms_tab(
                 *act = LiveAct::RefreshAll;
             }
         });
+        ui.row().w_fill().gap(8).items_center().children(|ui| {
+            let mut key = match app.live.room_group_filter.as_deref() {
+                None => "__all".to_string(),
+                Some("") => "__none".to_string(),
+                Some(group) => format!("g:{group}"),
+            };
+            let mut options: Vec<(String, String)> = vec![
+                ("__all".into(), "全部分组".into()),
+                ("__none".into(), "未分组".into()),
+            ];
+            for group in &prefs.groups {
+                options.push((format!("g:{group}"), group.clone()));
+            }
+            if ui.select(&mut key, &options).w(150).small().changed() {
+                app.live.room_group_filter = match key.as_str() {
+                    "__all" => None,
+                    "__none" => Some(String::new()),
+                    other => Some(other.strip_prefix("g:").unwrap_or_default().to_string()),
+                };
+            }
+            if let Some(group) = app.live.room_group_filter.clone().filter(|group| !group.is_empty())
+                && ui.button(format!("删除分组「{group}」")).ghost().small().clicked()
+            {
+                if prefs.remove_group(&group) {
+                    prefs_dirty = true;
+                }
+                app.live.room_group_filter = None;
+            }
+            ui.spacer();
+            if ui.button("新建分组").ghost().small().clicked() {
+                app.live.new_group_open = !app.live.new_group_open;
+            }
+            if app.live.new_group_open {
+                ui.text_input(&mut app.live.new_group_name).w(150).placeholder("新分组名称");
+                if ui.button("添加").outline().small().disabled(app.live.new_group_name.trim().is_empty()).clicked() {
+                    let name = app.live.new_group_name.trim().to_string();
+                    if prefs.add_group(&name) {
+                        prefs_dirty = true;
+                        app.live.new_group_name.clear();
+                        app.live.new_group_open = false;
+                    } else {
+                        app.async_rt.toast("无法添加分组", "分组名称为空、重复或超过 24 个字符。", ToastTone::Warning);
+                    }
+                }
+            }
+        });
     });
+
+    let pool_ids: Vec<u32> = recorder.rooms.iter().map(|room| room.room_id).collect();
+    app.live.batch_selection.retain(|id| pool_ids.contains(id));
 
     let query = app.live.search.trim().to_lowercase();
     let record_filter = app.live.record_filter;
     let live_filter = app.live.live_filter;
+    let group_filter = app.live.room_group_filter.clone();
     let mut rooms = recorder.rooms.clone();
     rooms.retain(|room| {
         let info = room_info(infos, room.room_id);
@@ -332,10 +743,14 @@ fn rooms_tab(
         };
         matches_query && matches_record && matches_live
     });
-    // Keep card positions stable while live/recording state changes: CPUI
-    // menus are bound to tree position, so reordering under an open "more"
-    // menu could otherwise retarget the next action to another room.
-    rooms.sort_by_key(|r| r.room_id);
+    rooms.retain(|room| match group_filter.as_deref() {
+        None => true,
+        Some("") => prefs.group_of(room.room_id).is_none(),
+        Some(group) => prefs.group_of(room.room_id) == Some(group),
+    });
+    // Stable order derived from saved preferences (pinned, manual rank, id):
+    // live/recording state changes never reorder an open "更多" menu.
+    prefs.sort_rooms(&mut rooms);
     // Passive session-bound danmaku status: transport health of the room's
     // current LiveSession capture, if one exists. There is no manual start/stop.
     let danmaku_by_room: Vec<DanmakuRoomStatus> = app
@@ -363,6 +778,55 @@ fn rooms_tab(
         })
         .collect();
 
+    let mut prefs_menu: Option<(u32, RoomMenuAction)> = None;
+    if app.live.batch_mode && !rooms.is_empty() {
+        let selected_count = app.live.batch_selection.len();
+        let visible_ids: Vec<u32> = rooms.iter().map(|room| room.room_id).collect();
+        let mut batch_action: Option<LiveAct> = None;
+        widgets::card(ui, |ui| {
+            ui.column().w_fill().gap(6).children(|ui| {
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    widgets::badge(
+                        ui,
+                        format!("已选 {selected_count} / {} 个直播间", pool_ids.len()),
+                        widgets::Tone::Accent,
+                    );
+                    if ui.button("全选当前列表").outline().small().disabled(visible_ids.is_empty()).clicked() {
+                        for id in &visible_ids {
+                            app.live.batch_selection.insert(*id);
+                        }
+                    }
+                    if ui.button("清空选择").outline().small().disabled(selected_count == 0).clicked() {
+                        app.live.batch_selection.clear();
+                    }
+                    ui.spacer();
+                    let ids: Vec<u32> = app.live.batch_selection.iter().copied().collect();
+                    let none = ids.is_empty();
+                    if ui.button("开启自动录制").outline().small().disabled(none).clicked() {
+                        batch_action = Some(LiveAct::BatchAutoRecord(ids.clone(), true));
+                    }
+                    if ui.button("关闭自动录制").outline().small().disabled(none).clicked() {
+                        batch_action = Some(LiveAct::BatchAutoRecord(ids.clone(), false));
+                    }
+                    if ui.button("开始录制").outline().small().disabled(none).clicked() {
+                        batch_action = Some(LiveAct::BatchStart(ids.clone()));
+                    }
+                    if ui.button("停止录制").outline().small().disabled(none).clicked() {
+                        batch_action = Some(LiveAct::BatchStop(ids.clone()));
+                    }
+                    if ui.button("批量配置…").outline().small().disabled(none).clicked() {
+                        app.live.batch_config_open = true;
+                    }
+                });
+                widgets::hint(ui, "批量配置只写入开启“覆盖”的字段，其余字段保留各房间原有设置。");
+            });
+        });
+        if let Some(action) = batch_action {
+            app.live.batch_selection.clear();
+            *act = action;
+        }
+    }
+
     if rooms.is_empty() {
         widgets::inset(ui, |ui| {
             widgets::empty_block(
@@ -373,9 +837,9 @@ fn rooms_tab(
                 None,
             );
         });
-        return;
-    }
-
+    } else if prefs.view == RoomView::List {
+        prefs_menu = room_list_rows(ui, app, &rooms, infos, store, &prefs, act);
+    } else {
     ui.grid(210.0).w_fill().gap(12).children(|ui| {
         for room in &rooms {
             let info = room_info(infos, room.room_id);
@@ -531,6 +995,16 @@ fn rooms_tab(
                         });
                     });
                 });
+                if app.live.batch_mode {
+                    let mut selected = app.live.batch_selection.contains(&room.room_id);
+                    if ui.checkbox(&mut selected, "选择").changed() {
+                        if selected {
+                            app.live.batch_selection.insert(room.room_id);
+                        } else {
+                            app.live.batch_selection.remove(&room.room_id);
+                        }
+                    }
+                }
                 if let Some((
                     _,
                     bililiveloom_core::recording::DanmakuAuthMode::Degraded,
@@ -572,6 +1046,12 @@ fn rooms_tab(
                             if !area.is_empty() {
                                 widgets::badge(ui, area, widgets::Tone::Neutral);
                             }
+                            if let Some(group) = prefs.group_of(room.room_id) {
+                                widgets::badge(ui, group, widgets::Tone::Accent);
+                            }
+                            if prefs.is_pinned(room.room_id) {
+                                widgets::badge(ui, "置顶", widgets::Tone::Neutral);
+                            }
                         });
                     });
                 });
@@ -600,73 +1080,45 @@ fn rooms_tab(
             // FFmpeg, mesio and the embedded engine all use the per-room managed
                     // supervisor, so inherited room configuration applies.
                     let can_cut = room.is_recording && app.backend.can_cut_recording(room.room_id);
-                    let more = ui
-                        .button("更多")
-                        .icon(IconName::More)
-                        .ghost()
-                        .small()
-                        .icon_only()
-                        .tooltip("更多房间操作")
-                        .response();
-                    let menu_action = ui.dropdown_menu(&more).children(|ui| {
-                        if can_cut
-                            && ui
-                                .menu_item("手动切割分段")
-                                .description("在下一个可切分位置开始新分段")
-                                .clicked()
-                        {
-                            return Some(LiveAct::CutRoom(room.room_id));
-                        }
-                        if ui
-                            .menu_item("房间录制配置")
-                            .description("逐字段继承全局设置，可按房间覆盖")
-                            .clicked()
-                        {
-                            return Some(LiveAct::ConfigRoom(room.room_id));
-                        }
-                        if ui
-                            .menu_item("加入监控室")
-                            .description("使用 FLV 预览")
-                            .clicked()
-                        {
-                            return Some(LiveAct::AddToMonitor(room.room_id));
-                        }
-                        ui.menu_separator();
-                        if room.auto_record {
-                            if ui
-                                .menu_item("关闭自动录制")
-                                .description("不自动录制；不会停止正在进行的录制，仍监控开播状态，可手动开始")
-                                .clicked()
-                            {
-                                return Some(LiveAct::SetAutoRecord(room.room_id, false));
-                            }
-                        } else {
-                            if ui
-                                .menu_item("开启自动录制")
-                                .description("开播自动录制；会清除本场跳过并在下一次检查后恢复自动录制")
-                                .clicked()
-                            {
-                                return Some(LiveAct::SetAutoRecord(room.room_id, true));
-                            }
-                        }
-                        if ui.menu_item("刷新直播间状态").clicked() {
-                            return Some(LiveAct::RefreshRoom(room.room_id));
-                        }
-                        if ui.menu_item("查看录制历史").clicked() {
-                            return Some(LiveAct::SwitchTab(LiveTab::History));
-                        }
-                        if ui.menu_item("从录制池移除").danger().clicked() {
-                            return Some(LiveAct::RemoveRoom(room.room_id));
-                        }
-                        None
-                    });
-                    if let Some(Some(chosen)) = menu_action {
-                        *act = chosen;
+                    if let Some(chosen) = room_more_menu(
+                        ui,
+                        room,
+                        can_cut,
+                        prefs.is_pinned(room.room_id),
+                        &prefs.groups,
+                        prefs.group_of(room.room_id),
+                    ) {
+                        prefs_menu = Some((room.room_id, chosen));
                     }
                 });
             });
         }
     });
+    }
+    if let Some((room_id, action)) = prefs_menu {
+        let changed = match action {
+            RoomMenuAction::Pin(value) => prefs.set_pinned(room_id, value),
+            RoomMenuAction::Move(offset) => {
+                let mut ordered = recorder.rooms.clone();
+                prefs.sort_rooms(&mut ordered);
+                let ordered: Vec<u32> = ordered.into_iter().map(|room| room.room_id).collect();
+                prefs.move_room(room_id, offset, &ordered)
+            }
+            RoomMenuAction::SetGroup(group) => prefs.set_group(room_id, group.as_deref()),
+            other => {
+                apply_room_menu_action(room_id, other, act);
+                false
+            }
+        };
+        if changed {
+            prefs_dirty = true;
+        }
+    }
+    if prefs_dirty {
+        if let Err(err) = store_room_prefs(&data_dir, &prefs) {
+            app.async_rt.toast("保存直播间视图设置失败", err, ToastTone::Danger);
+        }
+    }
 }
 
 pub(super) fn completed_video_date(file: &MediaFile) -> Option<NaiveDate> {
@@ -1122,6 +1574,176 @@ fn find_subtitle_for(video: &str) -> Option<String> {
     None
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OverrideField {
+    Engine,
+    Quality,
+    StreamFormat,
+    StreamCodec,
+    OutputFormat,
+    SegmentMode,
+    SegmentMinutes,
+    SegmentSizeMb,
+    SaveCover,
+    QualityRetry,
+    RecordRetryImmediately,
+    OnlyAudio,
+    DanmakuEnabled,
+    DanmakuGift,
+    DanmakuSuperchat,
+    DanmakuGuard,
+    DanmakuRoomChange,
+    DanmakuServerTimestamp,
+    DanmakuRaw,
+    DanmakuAccount,
+    CustomHost,
+    TitleKeywords,
+    HandleTimeStart,
+    HandleTimeEnd,
+    MonitorInterval,
+}
+
+fn option_label<T: Copy + PartialEq>(options: &[(T, &'static str)], value: T) -> &'static str {
+    options
+        .iter()
+        .find(|(candidate, _)| *candidate == value)
+        .map(|(_, label)| *label)
+        .unwrap_or("未知")
+}
+
+fn on_off_label(value: bool) -> &'static str {
+    if value { "启用" } else { "关闭" }
+}
+
+/// Overridden fields for the "仅显示修改项" view: label plus the effective room
+/// value (the inherited value is shown under each control in the full form).
+fn summarize_overrides(
+    draft: &bililiveloom_core::recording::RoomOverrides,
+    accounts: &[Account],
+) -> Vec<(OverrideField, &'static str, String)> {
+    let mut out: Vec<(OverrideField, &'static str, String)> = Vec::new();
+    if let Some(v) = draft.engine {
+        out.push((OverrideField::Engine, "录制引擎", option_label(&RecorderEngine::ALL, v).into()));
+    }
+    if let Some(v) = draft.quality {
+        out.push((OverrideField::Quality, "录制画质 qn", v.to_string()));
+    }
+    if let Some(v) = draft.stream_format {
+        out.push((OverrideField::StreamFormat, "直播流格式", option_label(&RecorderStreamFormat::ALL, v).into()));
+    }
+    if let Some(v) = draft.stream_codec {
+        out.push((OverrideField::StreamCodec, "直播流编码", option_label(&RecorderStreamCodec::ALL, v).into()));
+    }
+    if let Some(v) = draft.output_format {
+        out.push((OverrideField::OutputFormat, "输出容器", option_label(&RecorderOutputFormat::ALL, v).into()));
+    }
+    if let Some(v) = draft.segment_mode {
+        out.push((OverrideField::SegmentMode, "分段方式", option_label(&RecorderSegmentMode::ALL, v).into()));
+    }
+    if let Some(v) = draft.segment_minutes {
+        out.push((OverrideField::SegmentMinutes, "分段时长", format!("{v} 分钟")));
+    }
+    if let Some(v) = draft.segment_size_mb {
+        out.push((OverrideField::SegmentSizeMb, "分段大小", format!("{v} MiB")));
+    }
+    if let Some(v) = draft.save_cover {
+        out.push((OverrideField::SaveCover, "保存直播间封面", on_off_label(v).into()));
+    }
+    if let Some(v) = draft.quality_retry {
+        out.push((OverrideField::QualityRetry, "获取直播流重试次数", v.to_string()));
+    }
+    if let Some(v) = draft.record_retry_immediately {
+        out.push((OverrideField::RecordRetryImmediately, "录制结束后立即重试", on_off_label(v).into()));
+    }
+    if let Some(v) = draft.only_audio {
+        out.push((OverrideField::OnlyAudio, "仅录制音频", on_off_label(v).into()));
+    }
+    if let Some(v) = draft.danmaku_enabled {
+        out.push((OverrideField::DanmakuEnabled, "聊天（保存弹幕）", on_off_label(v).into()));
+    }
+    if let Some(v) = draft.danmaku_gift {
+        out.push((OverrideField::DanmakuGift, "礼物", on_off_label(v).into()));
+    }
+    if let Some(v) = draft.danmaku_superchat {
+        out.push((OverrideField::DanmakuSuperchat, "SuperChat", on_off_label(v).into()));
+    }
+    if let Some(v) = draft.danmaku_guard {
+        out.push((OverrideField::DanmakuGuard, "舰长", on_off_label(v).into()));
+    }
+    if let Some(v) = draft.danmaku_room_change {
+        out.push((OverrideField::DanmakuRoomChange, "房间变化", on_off_label(v).into()));
+    }
+    if let Some(v) = draft.danmaku_server_timestamp {
+        out.push((OverrideField::DanmakuServerTimestamp, "服务器时间戳", on_off_label(v).into()));
+    }
+    if let Some(v) = draft.danmaku_raw {
+        out.push((OverrideField::DanmakuRaw, "raw 原始消息", on_off_label(v).into()));
+    }
+    if let Some(v) = &draft.danmaku_account {
+        let text = match v {
+            DanmakuAccountSelection::Anonymous => "匿名".to_string(),
+            DanmakuAccountSelection::Account(id) => accounts
+                .iter()
+                .find(|account| account.id == *id)
+                .map(danmaku_account_label)
+                .unwrap_or_else(|| format!("账户 {id}（当前不可用）")),
+        };
+        out.push((OverrideField::DanmakuAccount, "直播录制账户", text));
+    }
+    let text_value = |value: &str| {
+        if value.trim().is_empty() { "（空）".to_string() } else { value.to_string() }
+    };
+    if let Some(v) = &draft.custom_host {
+        out.push((OverrideField::CustomHost, "自定义直播流 CDN 主机", text_value(v)));
+    }
+    if let Some(v) = &draft.title_keywords {
+        out.push((OverrideField::TitleKeywords, "标题关键词过滤", text_value(v)));
+    }
+    if let Some(v) = &draft.handle_time_start {
+        out.push((OverrideField::HandleTimeStart, "处理时段开始", text_value(v)));
+    }
+    if let Some(v) = &draft.handle_time_end {
+        out.push((OverrideField::HandleTimeEnd, "处理时段结束", text_value(v)));
+    }
+    if let Some(v) = draft.monitor_interval_secs {
+        out.push((OverrideField::MonitorInterval, "直播间状态检查间隔", format!("{v} 秒")));
+    }
+    out
+}
+
+fn reset_override_field(
+    draft: &mut bililiveloom_core::recording::RoomOverrides,
+    field: OverrideField,
+) {
+    match field {
+        OverrideField::Engine => draft.engine = None,
+        OverrideField::Quality => draft.quality = None,
+        OverrideField::StreamFormat => draft.stream_format = None,
+        OverrideField::StreamCodec => draft.stream_codec = None,
+        OverrideField::OutputFormat => draft.output_format = None,
+        OverrideField::SegmentMode => draft.segment_mode = None,
+        OverrideField::SegmentMinutes => draft.segment_minutes = None,
+        OverrideField::SegmentSizeMb => draft.segment_size_mb = None,
+        OverrideField::SaveCover => draft.save_cover = None,
+        OverrideField::QualityRetry => draft.quality_retry = None,
+        OverrideField::RecordRetryImmediately => draft.record_retry_immediately = None,
+        OverrideField::OnlyAudio => draft.only_audio = None,
+        OverrideField::DanmakuEnabled => draft.danmaku_enabled = None,
+        OverrideField::DanmakuGift => draft.danmaku_gift = None,
+        OverrideField::DanmakuSuperchat => draft.danmaku_superchat = None,
+        OverrideField::DanmakuGuard => draft.danmaku_guard = None,
+        OverrideField::DanmakuRoomChange => draft.danmaku_room_change = None,
+        OverrideField::DanmakuServerTimestamp => draft.danmaku_server_timestamp = None,
+        OverrideField::DanmakuRaw => draft.danmaku_raw = None,
+        OverrideField::DanmakuAccount => draft.danmaku_account = None,
+        OverrideField::CustomHost => draft.custom_host = None,
+        OverrideField::TitleKeywords => draft.title_keywords = None,
+        OverrideField::HandleTimeStart => draft.handle_time_start = None,
+        OverrideField::HandleTimeEnd => draft.handle_time_end = None,
+        OverrideField::MonitorInterval => draft.monitor_interval_secs = None,
+    }
+}
+
 fn room_config_sheet(app: &mut DesktopApp, ui: &mut Ui<'_>) {
     let Some(room_id) = app.live.room_config_id else {
         return;
@@ -1154,6 +1776,7 @@ fn room_config_sheet(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                     // Bind directly to the persistent form draft: CPUI is
                     // immediate-mode, so a per-frame local clone would discard
                     // every edit before Save can be pressed.
+                    let mut only_modified = app.live.room_config_only_modified;
                     let draft = &mut app.live.room_overrides;
                     let selected_engine = draft.engine.unwrap_or(settings.recorder_engine);
                     let is_flv_only = selected_engine.is_flv_only();
@@ -1165,10 +1788,32 @@ fn room_config_sheet(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                     ui.row().w_fill().items_center().children(|ui| {
                         widgets::hint(ui, "开关“覆盖”后该字段才使用房间值；关闭后恢复继承。");
                         ui.spacer();
+                        if ui.checkbox(&mut only_modified, "仅显示修改项").changed() {
+                            app.live.room_config_only_modified = only_modified;
+                        }
                         if ui.button("全部恢复继承").ghost().small().clicked() {
                             *draft = bililiveloom_core::recording::RoomOverrides::default();
                         }
                     });
+                    if only_modified {
+                        let items = summarize_overrides(draft, &accounts);
+                        if items.is_empty() {
+                            widgets::hint(ui, "当前没有覆盖项，所有字段都继承全局设置。取消“仅显示修改项”可编辑全部字段。");
+                        } else {
+                            widgets::hint(ui, format!("已覆盖 {} 项；点击“还原继承”只清除该字段：", items.len()));
+                            for (field, label, value) in items {
+                                ui.row().w_fill().items_center().gap(8).children(|ui| {
+                                    ui.text(format!("{label}：{value}")).text_sm();
+                                    ui.spacer();
+                                    if ui.button("还原继承").outline().small().clicked() {
+                                        reset_override_field(draft, field);
+                                    }
+                                });
+                            }
+                        }
+                    }
+                    if !only_modified {
+                    widgets::section_header(ui, "录制与封装", "");
                     override_select(
                         ui,
                         "录制引擎",
@@ -1339,7 +1984,7 @@ fn room_config_sheet(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                         widgets::hint(ui, "仅录制音频只支持“自动（跟随源容器）”输出；当前组合会在保存或开始前被校验拒绝。");
                     }
                     ui.separator();
-                    ui.text("弹幕录制").font_medium();
+                    widgets::section_header(ui, "弹幕录制", "");
                     widgets::hint(
                         ui,
                         "“聊天”是随录像保存弹幕的总开关；下面的内容开关决定哪些消息写入同名 XML。未覆盖时逐项继承全局“直播录制”设置。",
@@ -1485,6 +2130,7 @@ fn room_config_sheet(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                     } else if !is_ffmpeg {
                         widgets::hint(ui, "内嵌录播姬仅录制 FLV，支持仅音频。");
                     }
+                    widgets::section_header(ui, "直播源", "");
                     override_text(
                         ui,
                         "自定义直播流 CDN 主机",
@@ -1492,6 +2138,7 @@ fn room_config_sheet(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                         base.as_ref().map(|c| c.custom_host.value.as_str()).unwrap_or(settings.recorder_custom_host.as_str()),
                         "留空 = 使用 B 站返回的主机",
                     );
+                    widgets::section_header(ui, "监控与调度", "");
                     override_text(
                         ui,
                         "标题关键词过滤",
@@ -1522,6 +2169,7 @@ fn room_config_sheet(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                         base.as_ref().map(|c| c.monitor_interval_secs.value).unwrap_or(settings.monitor_interval_secs),
                         base.as_ref().map(|c| c.monitor_interval_secs.value).unwrap_or(settings.monitor_interval_secs)..=3600,
                     );
+                    }
                     let validation = bililiveloom_core::recording::resolve_effective_config(&settings, draft);
                     match &validation {
                         Ok(_) => widgets::hint(ui, "配置有效。未覆盖字段的来源由运行时逐项解析。"),
@@ -1582,6 +2230,118 @@ fn room_config_sheet(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                 app.async_rt.toast("房间配置已保存", detail, ToastTone::Success);
                 ui.close_dialog("room.config");
             }
+        }
+    }
+}
+
+fn room_batch_sheet(app: &mut DesktopApp, ui: &mut Ui<'_>) {
+    // Escape/scrim closes the CPUI dialog without a callback; drop the draft
+    // flag so the next frame does not reopen it.
+    if ui.dialog_dismissed("room.batch") {
+        app.live.batch_config_open = false;
+        app.live.batch_overrides = bililiveloom_core::recording::RoomOverrides::default();
+    }
+    if !app.live.batch_config_open {
+        return;
+    }
+    if !ui.is_dialog_open("room.batch") {
+        ui.open_dialog("room.batch");
+    }
+    let settings = app.snapshot.settings.clone();
+    let base = bililiveloom_core::recording::resolve_effective_config(
+        &settings,
+        &bililiveloom_core::recording::RoomOverrides::default(),
+    )
+    .ok();
+    let selected: Vec<u32> = app.live.batch_selection.iter().copied().collect();
+    let mut apply = false;
+    let mut cancel = false;
+    ui.sheet("room.batch")
+        .title(format!("批量配置 · 已选 {} 个直播间", selected.len()))
+        .description("只把开启“覆盖”的字段写入所选直播间；未开启的字段保留各房间原有设置，也不会清除已有覆盖。")
+        .size(620.0)
+        .children(|ui| {
+            ui.scroll().fill().children(|ui| {
+                ui.column().w_fill().gap(10).children(|ui| {
+                    let draft = &mut app.live.batch_overrides;
+                    if selected.is_empty() {
+                        widgets::inline_error(ui, "没有选中的直播间，请关闭本窗口后在列表中勾选。");
+                    }
+                    widgets::hint(ui, "未覆盖时继承值为全局设置；打开“覆盖”后该字段才会写入所选直播间。");
+                    widgets::section_header(ui, "录制与封装", "");
+                    override_select(ui, "录制引擎", &mut draft.engine, settings.recorder_engine, &RecorderEngine::ALL);
+                    override_u32(
+                        ui,
+                        "录制画质 qn（80–30000）",
+                        &mut draft.quality,
+                        base.as_ref().map(|c| c.quality.value).unwrap_or(settings.recorder_quality),
+                        80..=30000,
+                    );
+                    override_select(ui, "直播流格式", &mut draft.stream_format, settings.recorder_stream_format, &RecorderStreamFormat::ALL);
+                    override_select(ui, "直播流编码", &mut draft.stream_codec, settings.recorder_stream_codec, &RecorderStreamCodec::ALL);
+                    override_select(ui, "输出容器", &mut draft.output_format, settings.recorder_output_format, &RecorderOutputFormat::ALL);
+                    override_select(ui, "分段方式", &mut draft.segment_mode, settings.recorder_segment_mode, &RecorderSegmentMode::ALL);
+                    override_u32(ui, "分段时长（1–1440 分钟）", &mut draft.segment_minutes, settings.recorder_segment_minutes, 1..=1440);
+                    override_u64(ui, "分段大小（16–1048576 MiB）", &mut draft.segment_size_mb, settings.recorder_segment_size_mb, 16..=1_048_576);
+                    override_bool(ui, "保存直播间封面", &mut draft.save_cover, settings.recorder_save_cover);
+                    override_u32(ui, "获取直播流重试次数（0–10）", &mut draft.quality_retry, settings.recorder_quality_retry, 0..=10);
+                    override_bool(ui, "录制结束后立即重试", &mut draft.record_retry_immediately, settings.recorder_record_retry_immediately);
+                    override_bool(ui, "仅录制音频", &mut draft.only_audio, settings.recorder_only_audio);
+                    override_bool(ui, "聊天（随录像保存弹幕）", &mut draft.danmaku_enabled, settings.recorder_danmaku);
+                    widgets::section_header(ui, "直播源", "");
+                    override_text(ui, "自定义直播流 CDN 主机", &mut draft.custom_host, &settings.recorder_custom_host, "留空 = 使用 B 站返回的主机");
+                    let has_patch = *draft != bililiveloom_core::recording::RoomOverrides::default();
+                    match bililiveloom_core::recording::resolve_effective_config(&settings, draft) {
+                        Ok(_) => widgets::hint(
+                            ui,
+                            if has_patch {
+                                "将写入所选直播间开启“覆盖”的字段。若与某房间已有配置组合无效，整批都不会写入。"
+                            } else {
+                                "尚未开启任何字段的“覆盖”，没有什么可应用。"
+                            },
+                        ),
+                        Err(errors) => {
+                            for err in errors.iter().take(4) {
+                                widgets::inline_error(ui, &err.to_string());
+                            }
+                        }
+                    }
+                });
+            });
+            ui.separator();
+            ui.row().w_fill().gap(8).justify_end().children(|ui| {
+                if ui.button("取消").outline().clicked() {
+                    cancel = true;
+                }
+                let has_patch = app.live.batch_overrides != bililiveloom_core::recording::RoomOverrides::default();
+                let valid = !selected.is_empty()
+                    && has_patch
+                    && bililiveloom_core::recording::resolve_effective_config(&settings, &app.live.batch_overrides).is_ok();
+                if ui.button("应用到所选直播间").icon(IconName::Save).primary().disabled(!valid).clicked() {
+                    apply = true;
+                }
+            });
+        });
+    if cancel {
+        app.live.batch_config_open = false;
+        app.live.batch_overrides = bililiveloom_core::recording::RoomOverrides::default();
+        ui.close_dialog("room.batch");
+    }
+    if apply {
+        let patch = app.live.batch_overrides.clone();
+        let mut ids = selected;
+        if !ids.is_empty() && patch != bililiveloom_core::recording::RoomOverrides::default() {
+            ids.sort_unstable();
+            app.async_rt.spawn(
+                app.backend.clone(),
+                "live.rooms.batch.config",
+                false,
+                Some("已把所选字段应用到所选直播间"),
+                move |b| b.merge_rooms_overrides(&ids, &patch).map(|_| Payload::None),
+            );
+            app.live.batch_config_open = false;
+            app.live.batch_overrides = bililiveloom_core::recording::RoomOverrides::default();
+            ui.close_dialog("room.batch");
         }
     }
 }
@@ -1738,6 +2498,7 @@ fn override_text(ui: &mut Ui<'_>, label: &str, value: &mut Option<String>, inher
     });
     if let Some(value) = value.as_mut() {
         ui.text_input(value).w_fill().placeholder(placeholder);
+        widgets::hint(ui, format!("未覆盖时继承：{}", if inherited.trim().is_empty() { "空" } else { inherited }));
     } else {
         widgets::hint(ui, format!("继承：{}", if inherited.trim().is_empty() { "空" } else { inherited }));
     }
@@ -1754,6 +2515,7 @@ fn override_bool(ui: &mut Ui<'_>, label: &str, value: &mut Option<bool>, inherit
     });
     if let Some(value) = value.as_mut() {
         ui.switch(value, "为此直播间启用");
+        widgets::hint(ui, format!("未覆盖时继承：{}", if inherited { "启用" } else { "关闭" }));
     } else {
         widgets::hint(ui, format!("继承：{}", if inherited { "启用" } else { "关闭" }));
     }
@@ -1776,6 +2538,7 @@ fn override_u32(
     });
     if let Some(value) = value.as_mut() {
         ui.number_input(value, range).w_fill();
+        widgets::hint(ui, format!("未覆盖时继承：{inherited}"));
     } else {
         widgets::hint(ui, format!("继承：{inherited}"));
     }
@@ -1798,6 +2561,7 @@ fn override_u64(
     });
     if let Some(value) = value.as_mut() {
         ui.number_input(value, range).w_fill();
+        widgets::hint(ui, format!("未覆盖时继承：{inherited}"));
     } else {
         widgets::hint(ui, format!("继承：{inherited}"));
     }
@@ -1818,14 +2582,15 @@ fn override_select<T: Copy + PartialEq>(
             *value = enabled.then_some(inherited);
         }
     });
+    let inherited_label = options
+        .iter()
+        .find(|(candidate, _)| *candidate == inherited)
+        .map(|(_, label)| *label)
+        .unwrap_or("全局设置");
     if let Some(value) = value.as_mut() {
         ui.select(value, options).w_fill();
+        widgets::hint(ui, format!("未覆盖时继承：{inherited_label}"));
     } else {
-        let inherited_label = options
-            .iter()
-            .find(|(candidate, _)| *candidate == inherited)
-            .map(|(_, label)| *label)
-            .unwrap_or("全局设置");
         widgets::hint(ui, format!("继承：{inherited_label}"));
     }
 }
@@ -1865,6 +2630,32 @@ mod recording_switch_tests {
         assert!(recording_switch_on(&manual));
         assert!(!auto_record_badge(&manual));
         assert_eq!(recording_switch_change(false), RecordingSwitchChange::Stop);
+    }
+
+    #[test]
+    fn override_summary_lists_only_modified_fields_and_reset_clears_one_field() {
+        let mut draft = bililiveloom_core::recording::RoomOverrides::default();
+        assert!(summarize_overrides(&draft, &[]).is_empty(), "no overrides, no summary rows");
+        draft.engine = Some(RecorderEngine::Mesio);
+        draft.quality = Some(6000);
+        draft.save_cover = Some(true);
+        draft.custom_host = Some(String::new());
+        draft.monitor_interval_secs = Some(45);
+        let items = summarize_overrides(&draft, &[]);
+        let labels: Vec<&str> = items.iter().map(|(_, label, _)| *label).collect();
+        assert_eq!(
+            labels,
+            vec!["录制引擎", "录制画质 qn", "保存直播间封面", "自定义直播流 CDN 主机", "直播间状态检查间隔"]
+        );
+        assert!(items[0].2.contains("mesio"), "{:?}", items[0]);
+        assert_eq!(items[3].2, "（空）");
+        let field = items[1].0;
+        reset_override_field(&mut draft, field);
+        assert_eq!(draft.quality, None);
+        assert_eq!(draft.engine, Some(RecorderEngine::Mesio), "only the reset field clears");
+        assert_eq!(draft.save_cover, Some(true));
+        assert_eq!(draft.monitor_interval_secs, Some(45));
+        assert_eq!(summarize_overrides(&draft, &[]).len(), 4);
     }
 
     #[test]

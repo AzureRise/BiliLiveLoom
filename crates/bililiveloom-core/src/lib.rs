@@ -27,6 +27,7 @@ pub mod notifications;
 pub mod process;
 pub mod preview;
 pub mod recording;
+pub mod room_prefs;
 mod recording_credentials;
 pub use recording_credentials::danmaku_capture_account_eligible;
 pub mod split_recording;
