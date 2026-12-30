@@ -1,14 +1,21 @@
-use crate::app::{DesktopApp, Page};
+use crate::app::DesktopApp;
 use crate::async_rt::{Payload, ToastTone};
 use crate::forms::{PublishTab, DOWNLOAD_QUALITY_LABELS, SUB_QUALITIES};
 use crate::pages;
 use crate::widgets;
 use bililiveloom_core::models::*;
-use cpui::{FileDialog, IconName, Style, Ui};
+use cpui::{FileDialog, IconName, Ui};
+
+#[path = "publish_upload.rs"]
+pub(super) mod upload;
+#[path = "publish_cover.rs"]
+pub(crate) mod cover;
 
 pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
-    let mut do_preflight = false;
-    let mut do_upload = false;
+    if app.publish.tab == PublishTab::Upload {
+        upload::show(app, ui);
+        return;
+    }
     let mut do_download = false;
     let mut do_preview_sync = false;
     let mut do_sync = false;
@@ -18,24 +25,16 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
     let mut do_toggle_sub: Option<(String, bool)> = None;
     let mut do_remove_sub: Option<String> = None;
     let mut do_webdav = false;
-    let mut go_tasks = false;
     let biliup_ready = app.snapshot.tools.available("biliup");
 
     pages::page_scroll(ui, |ui| {
-        pages::page_header(ui, app.publish.tab.label(), app.page.subtitle(), |ui| {
-            if ui.button("任务队列").icon(IconName::Layers).outline().clicked() {
-                app.tasks.selected_id = None;
-                go_tasks = true;
-            }
-        });
+        pages::page_header(ui, app.publish.tab.label(), app.page.subtitle(), |_| {});
         if !biliup_ready && !matches!(app.publish.tab, PublishTab::Sync | PublishTab::Webdav) {
             ui.alert("biliup CLI 不可用。上传与视频下载会明确失败，直到在设置中配置 biliup.exe 或把它放到程序旁的 tools 目录。B 站登录与账户管理在左侧“账户”页。").title("缺少 biliup 引擎").warning();
         }
 
         match app.publish.tab {
-            PublishTab::Upload => upload_tab(
-                app, ui, &mut do_preflight, &mut do_upload,
-            ),
+            PublishTab::Upload => unreachable!(),
             PublishTab::Download => download_tab(app, ui, &mut do_download),
             PublishTab::Sync => sync_tab(app, ui, &mut do_preview_sync, &mut do_sync),
             PublishTab::Subscribe => subscribe_tab(
@@ -51,8 +50,6 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
         }
     });
 
-    if do_preflight { app.preflight_upload(); }
-    if do_upload { app.submit_upload(); }
     if do_download { app.submit_download(); }
     if do_preview_sync { app.preview_sync(); }
     if do_sync { app.submit_sync(); }
@@ -66,339 +63,6 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
     }
     if let Some(id) = do_remove_sub { app.confirm_subscription_remove = Some(id); }
     if do_webdav { app.submit_webdav(); }
-    if go_tasks { app.navigate(Page::Tasks); }
-}
-
-fn upload_tab(
-    app: &mut DesktopApp,
-    ui: &mut Ui<'_>,
-    do_preflight: &mut bool,
-    do_upload: &mut bool,
-) {
-    let preflight_pending = app.async_rt.is_pending("publish.preflight");
-    let upload_paused = app.snapshot.settings.execution.upload_paused;
-    let mut info_changed = false;
-    let accounts = app.snapshot.accounts.accounts.clone();
-    app.publish.upload_account =
-        widgets::account_choice_id(&accounts, &app.publish.upload_account);
-    if app.publish.upload_account.trim().is_empty() {
-        app.publish.upload_account = accounts
-            .iter()
-            .find(|account| account.is_usable())
-            .or_else(|| accounts.first())
-            .map(|account| account.id.clone())
-            .unwrap_or_default();
-    }
-    let selected_account = accounts
-        .iter()
-        .find(|account| account.id == app.publish.upload_account)
-        .cloned();
-    let account_ok = selected_account.as_ref().is_some_and(|account| account.is_usable());
-
-    if upload_paused {
-        ui.alert("B 站投稿上传在当前重构阶段暂停执行。已保存的模板、设置与队列保留，恢复功能后可继续使用。")
-            .title("上传暂不可用")
-            .warning();
-    }
-
-    ui.row().w_fill().gap(16).items_start().children(|ui| {
-        ui.column().w_fill().gap(16).children(|ui| {
-            widgets::card(ui, |ui| {
-                widgets::section_header(ui, "投稿视频", "");
-                let chips: Vec<String> = app.publish.upload_files.iter().map(|f| crate::forms::path_file_name(f)).collect();
-                widgets::file_drop_zone(
-                    ui,
-                    "点击或拖拽视频到该区域",
-                    "选择本地视频文件，或把视频拖进窗口；也可以从任务完成后点击“送去上传”",
-                    &chips,
-                    "publish.upload.add",
-                    FileDialog::open_files().filter("视频文件", &["mp4", "flv", "mkv", "ts", "mov", "m4v", "webm"]),
-                );
-                if !app.publish.upload_files.is_empty() {
-                    let mut remove: Option<usize> = None;
-                    for (i, file) in app.publish.upload_files.iter().enumerate() {
-                        let file_issue = match std::fs::metadata(file) {
-                            Ok(meta) if meta.is_file() && meta.len() > 0 => None,
-                            Ok(meta) if meta.is_file() => Some("空文件"),
-                            _ => Some("文件不存在"),
-                        };
-                        ui.container(Style::row().w_fill().gap(10).items_center().px(10).py(6).bg(ui.theme().muted).rounded(ui.theme().radius)).children(|ui| {
-                            ui.text(format!("{:02}", i + 1)).text_sm().muted().w(26);
-                            ui.column().w_fill().gap(1).children(|ui| {
-                                ui.text(crate::forms::path_file_name(file)).truncate();
-                                ui.text(file).text_sm().muted().truncate();
-                                if let Some(issue) = file_issue {
-                                    widgets::inline_error(ui, issue);
-                                }
-                            });
-                            if ui.button("移除视频").icon(IconName::Close).ghost().small().icon_only().tooltip("移除").clicked() {
-                                remove = Some(i);
-                            }
-                        });
-                    }
-                    if let Some(i) = remove {
-                        app.publish.upload_files.remove(i);
-                        app.publish.preflight = None;
-                    }
-                }
-            });
-
-            widgets::card(ui, |ui| {
-                let append_mode = app.publish.upload_append_mode;
-                if append_mode {
-                    widgets::section_header(ui, "追加设置", "");
-                } else {
-                    widgets::section_header(ui, "投稿信息", "");
-                }
-                if ui.switch(&mut app.publish.upload_append_mode, "追加分 P 到已有稿件（不新建投稿）").changed() {
-                    info_changed = true;
-                }
-                if !app.publish.upload_append_mode {
-                let upload_templates = app.snapshot.presets.uploads.clone();
-                ui.field("投稿模板（保存文案与发布选项，不含文件、账号、封面）").children(|ui| {
-                    // A wrapping flow keeps every control reachable at the
-                    // 1180px minimum window as well as on the wide desktop.
-                    ui.flow().w_fill().gap(8).items_center().children(|ui| {
-                        let mut template_options: Vec<(String, &str)> = vec![(String::new(), "选择已保存的模板…")];
-                        for preset in &upload_templates {
-                            template_options.push((preset.id.clone(), preset.name.as_str()));
-                        }
-                        ui.select(&mut app.publish.upload_template_id, &template_options).w(230.0);
-                        let selected = upload_templates.iter().find(|t| t.id == app.publish.upload_template_id).cloned();
-                        if ui.button("套用模板").small().outline().disabled(selected.is_none()).clicked() {
-                            if let Some(template) = selected.clone() {
-                                let files = app.publish.upload_files.clone();
-                                app.publish.apply_upload_template(&template, &files);
-                                info_changed = true;
-                                let visibility = if template.only_self { "仅自己可见" } else { "公开可见" };
-                                let type_label = if template.copyright == 2 { "转载" } else if template.no_reprint { "自制 · 禁止转载" } else { "自制" };
-                                app.async_rt.toast(
-                                    "已套用投稿模板",
-                                    format!("{} · 已套用标题、简介、标签、分区与发布选项（{visibility}，{type_label}）；文件/日期变量已按第一个已选文件与当前时间渲染，未选文件或直播变量保留原样；文件、账号、封面保持不变", template.name),
-                                    ToastTone::Info,
-                                );
-                            }
-                        }
-                        ui.text("模板名称").text_sm().muted();
-                        ui.text_input(&mut app.publish.upload_template_name).w(160.0).max_length(40).placeholder("例如：读评论模板");
-                        let typed_name = app.publish.upload_template_name.trim().to_string();
-                        let name_exists = !typed_name.is_empty() && upload_templates.iter().any(|t| t.name == typed_name);
-                        if ui.button(if name_exists { "更新模板…" } else { "保存模板" }).small().outline().disabled(typed_name.is_empty()).clicked() {
-                            if name_exists {
-                                // Never overwrite an existing template silently.
-                                app.confirm_upload_template_overwrite = Some(typed_name);
-                            } else {
-                                app.save_upload_template_named(&typed_name, false);
-                            }
-                        }
-                        if let Some(template) = selected {
-                            if ui.button("删除模板").small().ghost().clicked() {
-                                app.confirm_upload_template_delete = Some(template.id.clone());
-                            }
-                        }
-                    });
-                    if upload_templates.is_empty() {
-                    }
-                });
-                ui.field("标题（必填，最多 80 字）").children(|ui| {
-                    info_changed |= ui.text_input(&mut app.publish.upload_title).w_fill().max_length(80).placeholder("给成片起一个标题").changed();
-                });
-                ui.field("简介").children(|ui| {
-                    info_changed |= ui.textarea(&mut app.publish.upload_desc).multiline(4).max_rows(8).w_fill().placeholder("简介会原样提交").changed();
-                });
-                ui.field("标签（逗号分隔）").children(|ui| {
-                    info_changed |= ui.text_input(&mut app.publish.upload_tags).w_fill().placeholder("录播,切片").changed();
-                });
-                ui.grid(230.0).w_fill().gap(12).children(|ui| {
-                    ui.field("投稿分区 tid").children(|ui| {
-                        info_changed |= ui.number_input(&mut app.publish.upload_tid, 1_u32..=99999).w_fill().changed();
-                    });
-                    ui.field("投稿类型").children(|ui| {
-                        info_changed |= ui.select(&mut app.publish.upload_copyright, &[(1_u8, "自制"), (2_u8, "转载")]).w_fill().changed();
-                    });
-                    ui.field("提交接口").children(|ui| {
-                        let mut labels = ["app · 客户端", "web · 网页端"];
-                        let before = app.publish.upload_submit_pref;
-                        if ui.select(&mut app.publish.upload_submit_pref, &[(0_usize, labels[0]), (1_usize, labels[1])]).w_fill().changed() {
-                            app.publish.upload_submit = if app.publish.upload_submit_pref == 1 { "web" } else { "app" }.into();
-                            info_changed = true;
-                        }
-                        let _ = (&mut labels, before);
-                    });
-                    ui.field("封面图片（可选）").children(|ui| {
-                        let cover_before = app.publish.upload_cover.clone();
-                        widgets::path_picker(
-                            ui,
-                            &mut app.publish.upload_cover,
-                            "可选；留空则不设置封面",
-                            "publish.upload.cover",
-                            FileDialog::open_file().filter("图片", &["png", "jpg", "jpeg", "webp"]),
-                            "选择封面",
-                        );
-                        if app.publish.upload_cover != cover_before {
-                            info_changed = true;
-                        }
-                    });
-                });
-                if app.publish.upload_copyright == 2 {
-                    ui.field("转载来源（必填）").children(|ui| {
-                        info_changed |= ui.text_input(&mut app.publish.upload_source).w_fill().placeholder("原始链接或作者授权说明").changed();
-                    });
-                }
-                ui.field("空间动态（可选，发布时同步发送）").children(|ui| {
-                    info_changed |= ui.textarea(&mut app.publish.upload_dynamic).multiline(2).max_rows(6).max_length(2000).w_fill().placeholder("发布时一并发送到空间动态，可留空").changed();
-                    ui.text(format!("{} / 2000 字", app.publish.upload_dynamic.chars().count())).text_sm().muted();
-                });
-                ui.field("定时发布（可选，本地时间 YYYY-MM-DD HH:MM）").children(|ui| {
-                    info_changed |= ui.text_input(&mut app.publish.upload_dtime).w_fill().placeholder("留空立即发布；例如 2026-12-27 20:00，须至少提前 4 小时").changed();
-                    match app.publish.upload_schedule_preview() {
-                        Ok(0) => {}
-                        Ok(ts) => { widgets::hint(ui, format!("将于本地时间 {} 定时发布；若不足 4 小时会在预检前拦截。", bililiveloom_core::biliup::format_upload_dtime(ts))); }
-                        Err(err) => { widgets::inline_error(ui, &err); }
-                    }
-                });
-                ui.grid(230.0).w_fill().gap(12).children(|ui| {
-                    ui.field("上传线路（可选）").children(|ui| {
-                        let mut line_options: Vec<(String, &str)> = vec![(String::new(), "自动（不传 --line）")];
-                        for line in bililiveloom_core::models::UPLOAD_LINES {
-                            line_options.push(((*line).to_string(), *line));
-                        }
-                        info_changed |= ui.select(&mut app.publish.upload_line, &line_options).w_fill().changed();
-                    });
-                    ui.field("单文件并发上传数（1–16，默认 3）").children(|ui| {
-                        info_changed |= ui.number_input(&mut app.publish.upload_limit, 1_u32..=16).w_fill().changed();
-                    });
-                });
-                ui.column().gap(6).children(|ui| {
-                    if app.publish.upload_copyright == 1 {
-                        let mut no_reprint = app.publish.upload_no_reprint;
-                        if ui.switch(&mut no_reprint, "自制稿件禁止转载").changed() {
-                            app.publish.upload_no_reprint = no_reprint;
-                            info_changed = true;
-                        }
-                    } else {
-                        if app.publish.upload_no_reprint {
-                            app.publish.upload_no_reprint = false;
-                            info_changed = true;
-                        }
-                    }
-                    let mut only_self = app.publish.upload_only_self;
-                    if ui.switch(&mut only_self, "仅自己可见（不公开投稿）").changed() {
-                        app.publish.upload_only_self = only_self;
-                        info_changed = true;
-                    }
-                });
-                ui.field("上传账户").children(|ui| {
-                    info_changed |= widgets::account_select(
-                        ui,
-                        &mut app.publish.upload_account,
-                        &accounts,
-                        None,
-                    );
-                });
-                } else {
-                    ui.field("目标稿件 BV / av 号（必填）").children(|ui| {
-                        info_changed |= ui.text_input(&mut app.publish.upload_append_to).w_fill().placeholder("例如 BV1GJ411x7h7 或 av170001；仅可追加到当前登录账号自己的稿件").changed();
-                    });
-                    ui.field("提交接口").children(|ui| {
-                        let mut labels = ["app · 客户端", "web · 网页端"];
-                        if ui.select(&mut app.publish.upload_submit_pref, &[(0_usize, labels[0]), (1_usize, labels[1])]).w_fill().changed() {
-                            app.publish.upload_submit = if app.publish.upload_submit_pref == 1 { "web" } else { "app" }.into();
-                            info_changed = true;
-                        }
-                        let _ = &mut labels;
-                    });
-                    ui.field("上传账户").children(|ui| {
-                        info_changed |= widgets::account_select(
-                            ui,
-                            &mut app.publish.upload_account,
-                            &accounts,
-                            None,
-                        );
-                    });
-                    ui.grid(230.0).w_fill().gap(12).children(|ui| {
-                        ui.field("上传线路（可选）").children(|ui| {
-                            let mut line_options: Vec<(String, &str)> = vec![(String::new(), "自动（不传 --line）")];
-                            for line in bililiveloom_core::models::UPLOAD_LINES {
-                                line_options.push(((*line).to_string(), *line));
-                            }
-                            info_changed |= ui.select(&mut app.publish.upload_line, &line_options).w_fill().changed();
-                        });
-                        ui.field("单文件并发上传数（1–16，默认 3）").children(|ui| {
-                            info_changed |= ui.number_input(&mut app.publish.upload_limit, 1_u32..=16).w_fill().changed();
-                        });
-                    });
-                }
-            });
-        });
-
-        ui.column().w(340.0).gap(16).children(|ui| {
-            widgets::card(ui, |ui| {
-                widgets::section_header(ui, "投稿前检查", "");
-                let title_len = app.publish.upload_title.trim().chars().count();
-                let total_bytes: u64 = app.publish.upload_files.iter().filter_map(|p| std::fs::metadata(p).ok()).map(|m| m.len()).sum();
-                let spec = app.publish.upload_spec();
-                let validation = validate_spec(&TaskSpec::Upload(spec.clone()));
-                let issues = crate::forms::upload_source_issues(&spec);
-                let append_mode = app.publish.upload_append_mode;
-                let account_label = selected_account
-                    .as_ref()
-                    .map(|account| {
-                        format!(
-                            "{}（{}）",
-                            account.display_name(),
-                            if account.is_usable() { "可用" } else { "不可用" }
-                        )
-                    })
-                    .unwrap_or_else(|| "未选择".into());
-                if !append_mode {
-                    widgets::summary_row(ui, "标题长度", format!("{title_len} / 80"));
-                    widgets::summary_row(ui, "文件数量", app.publish.upload_files.len());
-                    widgets::summary_row(ui, "本地体积", if issues.is_empty() { human_size(total_bytes) } else { "—（有文件不可读取）".into() });
-                    widgets::summary_row(ui, "上传账户", account_label);
-                    widgets::summary_row(ui, "发布时间", if spec.dtime > 0 { bililiveloom_core::biliup::format_upload_dtime(spec.dtime) } else if spec.dtime < 0 { "定时格式有误".into() } else { "立即发布".into() });
-                } else {
-                    let target_label = if spec.append_to.trim().is_empty() { "待填写目标稿件".to_string() } else { format!("追加分 P → {}", spec.append_to) };
-                    widgets::summary_row(ui, "投稿方式", target_label);
-                    widgets::summary_row(ui, "文件数量", app.publish.upload_files.len());
-                    widgets::summary_row(ui, "本地体积", if issues.is_empty() { human_size(total_bytes) } else { "—（有文件不可读取）".into() });
-                    widgets::summary_row(ui, "上传账户", account_label);
-                }
-                if !issues.is_empty() {
-                    ui.alert(issues.iter().take(3).cloned().collect::<Vec<_>>().join("\n")).title("投稿文件不可用").danger();
-                } else if let Err(err) = &validation {
-                    ui.alert(err.clone()).title(if append_mode { "追加信息不完整" } else { "投稿信息不完整" }).warning();
-                }
-                if let Some(result) = &app.publish.preflight {
-                    ui.alert(result).title("预检通过").success();
-                }
-                if !account_ok {
-                    ui.alert(if app.publish.upload_account.trim().is_empty() {
-                        "请先在左侧“账户”页登录可用的 B 站账号，并在此选择上传账户。"
-                    } else {
-                        "当前保存的上传账户无法解析或不可用；请重新选择，系统不会自动改用其他账号。"
-                    }).title("需要可用账户").warning();
-                }
-                let spec_ok = validation.is_ok() && issues.is_empty();
-                ui.row().w_fill().gap(8).children(|ui| {
-                    if ui.button(if preflight_pending { "预检中…" } else { "只读预检" }).icon(IconName::ShieldCheck).outline().w_fill().disabled(preflight_pending || !spec_ok || !account_ok || upload_paused).clicked() {
-                        *do_preflight = true;
-                    }
-                    if ui.button(if append_mode { "追加分 P" } else { "开始上传" }).icon(IconName::Upload).primary().w_fill().disabled(!spec_ok || preflight_pending || !account_ok || upload_paused).clicked() {
-                        if append_mode {
-                            // Appending modifies an existing online submission; get explicit confirmation with target/files/submit first.
-                            app.confirm_append_upload = Some(spec.append_to.clone());
-                        } else {
-                            *do_upload = true;
-                        }
-                    }
-                });
-            });
-        });
-    });
-    if info_changed {
-        app.publish.preflight = None;
-    }
 }
 
 fn download_tab(app: &mut DesktopApp, ui: &mut Ui<'_>, do_download: &mut bool) {
@@ -602,8 +266,6 @@ fn subscribe_tab(
     let any_checking = all_pending
         || app.async_rt.is_pending("publish.sub.auto")
         || app.async_rt.is_pending_prefix("publish.sub.check.");
-    let checks_paused = app.snapshot.settings.execution.automation_paused
-        || app.snapshot.settings.execution.subscription_auto_paused;
     let mut save_interval = false;
     let subs = app.snapshot.subscriptions.clone();
     let accounts = app.snapshot.accounts.accounts.clone();
@@ -617,11 +279,6 @@ fn subscribe_tab(
         || accounts.iter().any(|account| {
             account.id == app.publish.sub_account && account.is_usable()
         });
-    if checks_paused {
-        ui.alert("订阅的检查、基线建立、新投稿下载与自动处理在当前重构阶段均暂停执行；订阅设置与已有基线保留，WebHook、录制与手动稿件下载不受影响。")
-            .title("订阅处理已暂停")
-            .warning();
-    }
     widgets::card(ui, |ui| {
         widgets::section_header(ui, "B 站合集与系列订阅", "");
         ui.field("合集或系列链接").children(|ui| {
@@ -632,6 +289,8 @@ fn subscribe_tab(
                 }
             });
         });
+        ui.switch(&mut app.publish.sub_include_existing, "首次检查也下载扫描到的已有投稿")
+            .disabled(add_pending);
         ui.grid(260.0).w_fill().gap(12).children(|ui| {
             ui.field("保存目录（每个订阅在其中建同名子目录）").children(|ui| {
                 widgets::path_picker(
@@ -687,11 +346,7 @@ fn subscribe_tab(
                 ui,
                 IconName::Inbox,
                 "还没有订阅",
-                if checks_paused {
-                    "粘贴一个 B 站合集或系列链接即可保存订阅。当前阶段订阅检查与自动处理暂停，恢复功能后才会建立基线与下载新投稿。"
-                } else {
-                    "粘贴一个 B 站合集或系列链接。添加后会自动建立基线；之后有新投稿时，下载任务会出现在任务队列。"
-                },
+                "默认用已有投稿建立基线。勾选首次检查下载选项后，扫描到的已有投稿也会进入队列。",
                 None,
             );
         });
@@ -700,13 +355,9 @@ fn subscribe_tab(
 
     ui.row().w_fill().gap(8).items_center().children(|ui| {
         let enabled = subs.iter().filter(|s| s.enabled).count();
-        ui.text(format!(
-            "{} 个订阅 · {enabled} 个启用{}",
-            subs.len(),
-            if checks_paused { " · 检查与自动处理已暂停" } else { "" }
-        )).text_sm().muted();
+        ui.text(format!("{} 个订阅 · {enabled} 个启用", subs.len())).text_sm().muted();
         ui.spacer();
-        if ui.button(if any_checking { "检查中…" } else { "立即检查全部启用订阅" }).icon(IconName::Refresh).outline().small().disabled(any_checking || checks_paused).clicked() {
+        if ui.button(if any_checking { "检查中…" } else { "立即检查全部启用订阅" }).icon(IconName::Refresh).outline().small().disabled(any_checking).clicked() {
             *do_check_all = true;
         }
     });
@@ -741,7 +392,7 @@ fn subscribe_tab(
                     widgets::badge(ui, format!("上次新增 {}", sub.last_found), widgets::Tone::Accent);
                 }
                 if !sub.baseline_done {
-                    widgets::badge(ui, "待建立基线", widgets::Tone::Warning);
+                    widgets::badge(ui, if sub.include_existing { "待检查历史稿件" } else { "待建立基线" }, widgets::Tone::Warning);
                 }
                 if !sub.enabled {
                     widgets::badge(ui, "已暂停", widgets::Tone::Neutral);
@@ -765,7 +416,7 @@ fn subscribe_tab(
                         }
                     }
                 }
-                if ui.button(if checking { "检查中…" } else { "立即检查" }).icon(IconName::Refresh).outline().small().disabled(checking || checks_paused).aria_label(format!("立即检查订阅：{}", sub.name)).clicked() {
+                if ui.button(if checking { "检查中…" } else { "立即检查" }).icon(IconName::Refresh).outline().small().disabled(checking).aria_label(format!("立即检查订阅：{}", sub.name)).clicked() {
                     *do_check_one = Some(sub.id.clone());
                 }
                 if ui.button("移除订阅").icon(IconName::Trash).ghost().small().aria_label(format!("移除订阅：{}", sub.name)).clicked() {

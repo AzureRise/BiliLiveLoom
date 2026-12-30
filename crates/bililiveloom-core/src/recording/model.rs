@@ -518,6 +518,28 @@ impl AttemptError {
             kind: Some("interrupted".into()),
         }
     }
+
+    /// An error classified with a stable failure kind (`offline`,
+    /// `stream_expired`, `auth`, `network`, `engine`, `start_failed`,
+    /// `unknown`). Older records and the interrupted kind carry no recognised
+    /// code and report `None`.
+    pub fn classified(
+        kind: crate::recording::failure::FailureKind,
+        message: impl Into<String>,
+        retryable: bool,
+    ) -> Self {
+        Self {
+            message: message.into(),
+            retryable,
+            kind: Some(kind.as_str().into()),
+        }
+    }
+
+    pub fn failure_kind(&self) -> Option<crate::recording::failure::FailureKind> {
+        self.kind
+            .as_deref()
+            .and_then(crate::recording::failure::FailureKind::from_code)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -823,11 +845,24 @@ impl MediaFileState {
     }
 }
 
+/// A verified manual remux. Older recordings have no cleanup authorization.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RecoveryReceipt {
+    pub source: String,
+    pub source_size: u64,
+    pub source_modified: std::time::SystemTime,
+    pub output_modified: std::time::SystemTime,
+    pub source_created: Option<std::time::SystemTime>,
+    pub output_created: Option<std::time::SystemTime>,
+}
+
 /// One physical output file owned by an attempt: a video segment, its
 /// same-base danmaku XML sidecar, or a cover.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MediaFile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<RecoveryReceipt>,
     pub id: String,
     pub session_id: String,
     pub owner: MediaFileOwner,
@@ -856,6 +891,7 @@ pub struct MediaFile {
 impl Default for MediaFile {
     fn default() -> Self {
         Self {
+            recovery: None,
             id: String::new(),
             session_id: String::new(),
             owner: MediaFileOwner::default(),
@@ -1182,6 +1218,8 @@ impl DanmakuKindCounts {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct DanmakuSessionCounters {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_received_unix_ms: Option<i64>,
     pub events_received: u64,
     pub accepted: u64,
     pub duplicates_suppressed: u64,

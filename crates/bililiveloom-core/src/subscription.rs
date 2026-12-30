@@ -160,7 +160,7 @@ pub fn parse_archive_list(data: &Value) -> Result<Vec<ArchiveItem>, String> {
             // scan would repeatedly treat them as unseen.
             continue;
         }
-        if !bvid.starts_with("BV") {
+        if !bvid.starts_with("BV") || !bvid.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
             continue;
         }
         items.push(ArchiveItem {
@@ -207,35 +207,20 @@ pub fn fetch_subscription_archives(
 
 /// Pure scan planning used by the backend and tests.
 pub fn plan_archives(seen: &[String], baseline_done: bool, archives: &[ArchiveItem]) -> ArchivePlan {
-    let seen_set: HashSet<&str> = seen.iter().map(String::as_str).collect();
     let mut seen_next = seen.to_vec();
-    let mut seen_next_set: HashSet<String> = seen.to_vec().into_iter().collect();
-    if !baseline_done {
-        for archive in archives {
-            if seen_next_set.insert(archive.bvid.clone()) {
-                seen_next.push(archive.bvid.clone());
+    let mut seen_set: HashSet<&str> = seen.iter().map(String::as_str).collect();
+    let mut fresh = Vec::new();
+    for archive in archives {
+        if seen_set.insert(&archive.bvid) {
+            seen_next.push(archive.bvid.clone());
+            if baseline_done {
+                fresh.push(archive.clone());
             }
         }
-        return ArchivePlan {
-            baseline: true,
-            listed: archives.len(),
-            new_items: Vec::new(),
-            seen_next,
-        };
     }
-    let mut fresh: Vec<ArchiveItem> = archives
-        .iter()
-        .filter(|a| !seen_set.contains(a.bvid.as_str()))
-        .cloned()
-        .collect();
     fresh.reverse(); // newest→oldest listing becomes oldest→newest queue order
-    for archive in archives {
-        if seen_next_set.insert(archive.bvid.clone()) {
-            seen_next.push(archive.bvid.clone());
-        }
-    }
     ArchivePlan {
-        baseline: false,
+        baseline: !baseline_done,
         listed: archives.len(),
         new_items: fresh,
         seen_next,

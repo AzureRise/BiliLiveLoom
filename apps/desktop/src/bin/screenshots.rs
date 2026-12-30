@@ -130,11 +130,14 @@ fn run() -> Result<(), String> {
         app.create.output_edited = true;
         app.create.encode = EncodeOptions { encoder: Encoder::H264, quality: QualityMode::Crf { value: 23 }, audio: AudioCodec::Aac, preset: "medium".into(), resolution: None, hardware_decode: false, fps: 0, audio_bitrate_kbps: 0 };
         app.create.auto_upload = true;
-        app.create.upload_title = "【弹幕版】深夜电台：把这一年聊完".into();
-        app.create.upload_tags = "录播,电台,弹幕版".into();
-        app.create.upload_tid = 171;
+        app.create.upload_output = true;
+        app.publish.upload_title = "【弹幕版】深夜电台：把这一年聊完".into();
+        app.publish.upload_tags = "录播,电台,弹幕版".into();
+        app.publish.upload_tid = 171;
         app.create.tab = CreateTab::Basic;
         capture(&mut app, light, &out_dir.join("03-create-light.png"))?;
+        app.create.tab = CreateTab::Upload;
+        capture_sized(&mut app, light, &out_dir.join("35-create-publish-light.png"), 1440.0, 1300.0)?;
         // 26 Burn advanced options: hot-progress overlay enabled.
         app.create.tab = CreateTab::Basic;
         app.create.burn_hot_progress = true;
@@ -457,6 +460,7 @@ fn run() -> Result<(), String> {
     {
         let mut snap = display_snapshot(&base, AppearancePref::Light, &records, &outputs, &recorder_base, &webhook_base, &tools_base);
         snap.settings.recorder_engine = RecorderEngine::Ffmpeg;
+        snap.settings.recorder_segment_mode = RecorderSegmentMode::TimeOrSize;
         snap.settings.recorder_quality = 25000;
         snap.settings.recorder_stream_format = RecorderStreamFormat::Fmp4;
         snap.settings.recorder_stream_codec = RecorderStreamCodec::Av1;
@@ -633,13 +637,13 @@ fn synthetic_upload_templates() -> Vec<UploadTemplate> {
             title: "【弹幕版】周五夜谈 · 读评论".into(),
             desc: "由 BiliLiveLoom 自动投稿。\n评论区精选合辑".into(),
             tags: "录播,读评论,杂谈".into(), tid: 171, copyright: 1, source: String::new(), submit: "app".into(),
-            dynamic: "今晚八点，读评论见。".into(), no_reprint: true, only_self: false, line: String::new(), limit: 3, created_at: Utc::now(),
+            dynamic: "今晚八点，读评论见。".into(), no_reprint: true, only_self: false, dolby: false, hires: false, up_selection_reply: false, up_close_reply: false, up_close_danmu: false, line: String::new(), limit: 3, created_at: Utc::now(),
         },
         UploadTemplate {
             id: "tpl-daily-demo".into(), name: "日常录播 · 自制".into(),
             title: "【录播】日常直播回放".into(), desc: "录播原片弹幕版".into(), tags: "录播,弹幕版".into(),
             tid: 171, copyright: 1, source: String::new(), submit: "app".into(),
-            dynamic: String::new(), no_reprint: false, only_self: false, line: String::new(), limit: 3, created_at: Utc::now(),
+            dynamic: String::new(), no_reprint: false, only_self: false, dolby: false, hires: false, up_selection_reply: false, up_close_reply: false, up_close_danmu: false, line: String::new(), limit: 3, created_at: Utc::now(),
         },
     ]
 }
@@ -654,7 +658,7 @@ fn synthetic_subscriptions(outputs: &Path) -> Vec<Subscription> {
             url: "https://space.bilibili.com/2132180406/lists/576913?type=season".into(),
             kind: "season".into(), mid: 2132180406, sub_id: 576913,
             quality: "1080p".into(), account: "main".into(), account_id: "main".into(), download_dir: dir.clone(),
-            enabled: true, baseline_done: true, seen: (0..6).map(|i| format!("BV1demo{i:07}")).collect(),
+            enabled: true, baseline_done: true, include_existing: false, seen: (0..6).map(|i| format!("BV1demo{i:07}")).collect(),
             last_checked: Some(now - chrono::Duration::minutes(12)), last_error: None, last_found: 2,
             created_at: now - chrono::Duration::days(4),
         },
@@ -664,7 +668,7 @@ fn synthetic_subscriptions(outputs: &Path) -> Vec<Subscription> {
             url: "https://space.bilibili.com/1891335475/lists/5157111?type=series".into(),
             kind: "series".into(), mid: 1891335475, sub_id: 5157111,
             quality: "best".into(), account: "main".into(), account_id: "main".into(), download_dir: dir,
-            enabled: true, baseline_done: true, seen: (0..128).map(|i| format!("BV1series{i:06}")).collect(),
+            enabled: true, baseline_done: true, include_existing: false, seen: (0..128).map(|i| format!("BV1series{i:06}")).collect(),
             last_checked: Some(now - chrono::Duration::minutes(28)), last_error: Some("读取 B 站合集/系列失败：请求超时（下轮会自动重试）".into()),
             last_found: 0, created_at: now - chrono::Duration::days(12),
         },
@@ -702,14 +706,14 @@ fn synthetic_recorder(base: &RecorderCached) -> RecorderCached {
             name: "阿岚的测试频道".into(), title: "晚安，明天见".into(),
             cover: fixture_cover_url(5440),
             parent_area_name: Some("生活".into()), area_name: Some("电台".into()),
-            is_streaming: false, is_recording: false, auto_record: true,
+            is_streaming: false, is_recording: false, auto_record: true, retry: None,
         },
         RecorderRoom {
             id: "01KFR7A3".into(), room_id: 223344, short_id: 0, uid: 778899, group_id: None,
             name: "星野记录员".into(), title: "周五夜谈 · 读评论".into(),
             cover: fixture_cover_url(223344),
             parent_area_name: Some("虚拟主播".into()), area_name: Some("杂谈".into()),
-            is_streaming: true, is_recording: true, auto_record: true,
+            is_streaming: true, is_recording: true, auto_record: true, retry: None,
         },
         // Auto-record off: the room is still polled and can be started manually.
         RecorderRoom {
@@ -717,7 +721,7 @@ fn synthetic_recorder(base: &RecorderCached) -> RecorderCached {
             name: "手动录制的频道".into(), title: "想录的时候再手动开始".into(),
             cover: fixture_cover_url(334455),
             parent_area_name: Some("游戏".into()), area_name: Some("单机".into()),
-            is_streaming: true, is_recording: false, auto_record: false,
+            is_streaming: true, is_recording: false, auto_record: false, retry: None,
         },
         // Recording started manually with auto-record off: shows 录制中 but no
         // 自动录制 badge.
@@ -726,7 +730,7 @@ fn synthetic_recorder(base: &RecorderCached) -> RecorderCached {
             name: "手动开始的频道".into(), title: "手动开始后正在录制".into(),
             cover: fixture_cover_url(445566),
             parent_area_name: Some("生活".into()), area_name: Some("户外".into()),
-            is_streaming: true, is_recording: true, auto_record: false,
+            is_streaming: true, is_recording: true, auto_record: false, retry: None,
         },
     ];
     if base.rooms.iter().any(|r| r.room_id == 5440) {
@@ -843,10 +847,10 @@ fn synthetic_tasks(records: &Path, outputs: &Path) -> Vec<TaskSnapshot> {
         title: "【弹幕版】深夜电台：把这一年聊完".into(), desc: String::new(),
         tags: "录播,电台,弹幕版".into(), tid: 171, copyright: 1, source: String::new(),
         cover: String::new(), account_id: "main".into(), account: String::new(), submit: "app".into(),
-        dynamic: String::new(), no_reprint: false, only_self: false, dtime: 0, append_to: String::new(), append_only: false, line: String::new(), limit: 3,
+        dynamic: String::new(), no_reprint: false, only_self: false, dolby: false, hires: false, up_selection_reply: false, up_close_reply: false, up_close_danmu: false, dtime: 0, append_to: String::new(), append_only: false, line: String::new(), limit: 3,
     })));
     tasks.push(t1);
-    let upload = UploadSpec { files: vec![format!("{out}\\周五夜谈_成片.mp4")], title: "【弹幕版】周五夜谈 · 读评论".into(), desc: "由 BiliLiveLoom 自动投稿。".into(), tags: "录播,杂谈".into(), tid: 171, copyright: 1, source: String::new(), cover: String::new(), account_id: "main".into(), account: String::new(), submit: "app".into(), dynamic: String::new(), no_reprint: false, only_self: false, dtime: 0, append_to: String::new(), append_only: false, line: String::new(), limit: 3 };
+    let upload = UploadSpec { files: vec![format!("{out}\\周五夜谈_成片.mp4")], title: "【弹幕版】周五夜谈 · 读评论".into(), desc: "由 BiliLiveLoom 自动投稿。".into(), tags: "录播,杂谈".into(), tid: 171, copyright: 1, source: String::new(), cover: String::new(), account_id: "main".into(), account: String::new(), submit: "app".into(), dynamic: String::new(), no_reprint: false, only_self: false, dolby: false, hires: false, up_selection_reply: false, up_close_reply: false, up_close_danmu: false, dtime: 0, append_to: String::new(), append_only: false, line: String::new(), limit: 3 };
     let mut t2 = add("t-upload-0002", TaskSpec::Upload(upload), TaskStatus::Queued, 0.0, "等待执行", 1, vec!["[排队] 等待可用并发槽位"]);
     t2.automated = true;
     t2.follow_up = None;

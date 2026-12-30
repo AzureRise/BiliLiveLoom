@@ -30,6 +30,7 @@ pub struct ToastEvent {
 pub enum Payload {
     None,
     Text(String),
+    RecordingSpace { directory: String, available: Option<u64> },
     Library {
         root: String,
         recursive: bool,
@@ -38,12 +39,18 @@ pub enum Payload {
     },
     LibraryTrash { source: String, trashed: String },
     LibraryRestore { original: String, trashed: String },
-    Room(u64),
+    Rooms {
+        token: u64,
+        auto_record: bool,
+        retry_indices: Vec<usize>,
+        results: Vec<bililiveloom_core::backend::RoomAddResult>,
+    },
     SyncPreview { spec: SyncSpec, plan: SyncPlan },
     Subscription(bililiveloom_core::models::Subscription),
     SubscriptionCheck(bililiveloom_core::models::SubscriptionCheck),
     SubscriptionsChecked(Vec<bililiveloom_core::models::SubscriptionCheck>),
     Preview { spec: bililiveloom_core::models::PreviewSpec, path: String },
+    UploadCoverThumb { source: String, bitmap: Result<Bitmap, String> },
     Preflight { spec: bililiveloom_core::models::UploadSpec, text: String },
     /// A finished room-cover fetch; `bitmap=None` means failed/undecodable.
     Cover { room_id: u32, url: String, bitmap: Option<Bitmap> },

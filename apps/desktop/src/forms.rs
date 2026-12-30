@@ -7,42 +7,131 @@ use bililiveloom_core::sync::SyncPlan;
 use bililiveloom_core::Backend;
 use bililiveloom_core::MediaInfo;
 use cpui::Bitmap;
+use std::collections::HashMap;
 use std::path::Path;
 
-/// Render the subset of upstream upload-title variables that is knowable at
-/// manual-upload time (first selected file + local clock). Unknown room/live
-/// variables stay literal; replacement is single-pass and non-recursive.
-pub fn render_upload_template_vars(template: &str, file: Option<&Path>, now: chrono::DateTime<chrono::Local>) -> String {
-    // Without a selected file keep the token visible instead of applying an
-    // empty filename that would produce titles such as 【】.
-    let file_name = file.and_then(|p| p.file_name()).map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "{{filename}}".into());
-    let stem = file.and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "{{stem}}".into());
-    let replacements: Vec<(&str, String)> = vec![
-        ("{{filename}}", file_name),
-        ("{{stem}}", stem),
-        ("{{now}}", now.format("%Y.%m.%d").to_string()),
-        ("{{yyyy}}", now.format("%Y").to_string()),
-        ("{{MM}}", now.format("%m").to_string()),
-        ("{{dd}}", now.format("%d").to_string()),
-        ("{{HH}}", now.format("%H").to_string()),
-        ("{{mm}}", now.format("%M").to_string()),
-        ("{{ss}}", now.format("%S").to_string()),
+pub struct UploadRecordingContext {
+    pub title: String,
+    pub user: String,
+    pub room_id: u32,
+    pub started_at: chrono::DateTime<chrono::Utc>,
+    pub cover: Option<String>,
+    pub use_cover: bool,
+    /// Paths imported from this session, with their recorded paired XML status.
+    pub files_with_danmaku: HashMap<String, bool>,
+}
+
+pub struct UploadTextPreview {
+    pub text: String,
+    pub missing: Vec<&'static str>,
+}
+
+#[derive(Default)]
+pub struct UploadLocalMetadata {
+    pub title: String,
+    pub user: String,
+    pub room: String,
+    pub date: String,
+}
+
+impl UploadLocalMetadata {
+    pub fn room_id(&self) -> Result<Option<u32>, &'static str> {
+        let room = self.room.trim();
+        if room.is_empty() {
+            return Ok(None);
+        }
+        room.parse::<u32>()
+            .ok()
+            .filter(|id| *id > 0)
+            .map(Some)
+            .ok_or("房间号应为大于 0 的整数。")
+    }
+
+    pub fn date_time(&self) -> Result<Option<chrono::DateTime<chrono::Local>>, &'static str> {
+        use chrono::{Local, NaiveDate, NaiveDateTime, TimeZone};
+        let text = self.date.trim();
+        if text.is_empty() {
+            return Ok(None);
+        }
+        let local = NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M")
+            .or_else(|_| NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S"))
+            .or_else(|_| {
+                NaiveDate::parse_from_str(text, "%Y-%m-%d")
+                    .map(|date| date.and_hms_opt(0, 0, 0).expect("midnight is a valid time"))
+            })
+            .map_err(|_| "日期格式应为 YYYY-MM-DD 或 YYYY-MM-DD HH:MM。")?;
+        Local
+            .from_local_datetime(&local)
+            .single()
+            .map(Some)
+            .ok_or("该本地时间不存在或有歧义，请填写其他时间。")
+    }
+}
+
+struct UploadTemplateVariables<'a> {
+    file: Option<(&'a Path, usize)>,
+    time: Option<chrono::DateTime<chrono::Local>>,
+    title: &'a str,
+    user: &'a str,
+    room_id: Option<u32>,
+    has_danmaku: Option<bool>,
+}
+
+/// Single-pass rendering keeps variable-looking text in the source metadata literal.
+fn render_upload_template_vars(template: &str, vars: UploadTemplateVariables<'_>) -> UploadTextPreview {
+    let file = vars.file.map(|(path, _)| path);
+    let time = |format| vars.time.map(|time| time.format(format).to_string());
+    let non_empty = |text: &str| {
+        let text = text.trim();
+        (!text.is_empty()).then(|| text.to_owned())
+    };
+    let replacements = [
+        ("{{filename}}", file.and_then(Path::file_name).map(|name| name.to_string_lossy().into_owned())),
+        ("{{stem}}", file.and_then(Path::file_stem).map(|name| name.to_string_lossy().into_owned())),
+        ("{{index}}", vars.file.map(|(_, index)| index.to_string())),
+        ("{{now}}", time("%Y.%m.%d")),
+        ("{{yyyy}}", time("%Y")),
+        ("{{MM}}", time("%m")),
+        ("{{dd}}", time("%d")),
+        ("{{HH}}", time("%H")),
+        ("{{mm}}", time("%M")),
+        ("{{ss}}", time("%S")),
+        ("{{title}}", non_empty(vars.title)),
+        ("{{user}}", non_empty(vars.user)),
+        ("{{roomId}}", vars.room_id.map(|room_id| room_id.to_string())),
+        ("{{hasDanmaStr}}", vars.has_danmaku.map(|has_danmaku| if has_danmaku { "有弹幕".into() } else { String::new() })),
     ];
-    let mut out = String::with_capacity(template.len());
+    let mut preview = UploadTextPreview {
+        text: String::with_capacity(template.len()),
+        missing: Vec::new(),
+    };
     let mut rest = template;
     'scan: while !rest.is_empty() {
         for (token, value) in &replacements {
             if rest.starts_with(token) {
-                out.push_str(value);
+                if let Some(value) = value {
+                    preview.text.push_str(value);
+                } else {
+                    preview.text.push_str(token);
+                    if !preview.missing.contains(token) {
+                        preview.missing.push(*token);
+                    }
+                }
                 rest = &rest[token.len()..];
                 continue 'scan;
             }
         }
         let ch = rest.chars().next().expect("non-empty template tail");
-        out.push(ch);
+        preview.text.push(ch);
         rest = &rest[ch.len_utf8()..];
     }
-    out
+    preview
+}
+
+pub fn upload_tag_values(tags: &str) -> impl Iterator<Item = &str> {
+    tags.split([',', '，', '\r', '\n'])
+        .map(str::trim)
+        .filter(|tag| !tag.is_empty())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -77,10 +166,7 @@ pub struct CreateForm {
     pub encode_preset_name: String,
     pub danmaku_preset_name: String,
     pub auto_upload: bool,
-    pub upload_title: String,
-    pub upload_tags: String,
-    pub upload_tid: u32,
-    pub upload_account: String,
+    pub upload_output: bool,
     pub preview_time: f64,
     pub preview_path: Option<String>,
     pub preview_bitmap: Option<Bitmap>,
@@ -120,10 +206,7 @@ impl CreateForm {
             encode_preset_name: String::new(),
             danmaku_preset_name: String::new(),
             auto_upload: false,
-            upload_title: String::new(),
-            upload_tags: settings.default_upload.tags.clone(),
-            upload_tid: settings.default_upload.tid,
-            upload_account: settings.biliup_account.clone(),
+            upload_output: false,
             preview_time: 5.0,
             preview_path: None,
             preview_bitmap: None,
@@ -167,6 +250,8 @@ impl CreateForm {
         self.output.clear();
         self.output_edited = false;
         self.trim_enabled = false;
+        self.auto_upload = false;
+        self.upload_output = false;
         // Hot-progress overlay state belongs to the current burn materials; the
         // reusable interval/size/colour settings stay in the form.
         self.burn_hot_progress = false;
@@ -199,40 +284,6 @@ impl CreateForm {
             } else {
                 None
             },
-        }
-    }
-
-    pub fn upload_draft(&self) -> UploadSpec {
-        let stem = Path::new(self.video.trim())
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "录播成片".into());
-        let title = if self.upload_title.trim().is_empty() {
-            truncate_chars(&format!("{stem} · 弹幕版"), 80)
-        } else {
-            truncate_chars(self.upload_title.trim(), 80)
-        };
-        UploadSpec {
-            files: vec![self.output.trim().to_string()],
-            title,
-            desc: format!("由 BiliLiveLoom 压制并投稿。\n源素材：{}", stem),
-            tags: self.upload_tags.trim().to_string(),
-            tid: self.upload_tid,
-            copyright: 1,
-            source: String::new(),
-            cover: String::new(),
-            account_id: self.upload_account.trim().to_string(),
-            account: String::new(),
-            submit: "app".into(),
-            dynamic: String::new(),
-            no_reprint: false,
-            only_self: false,
-            dtime: 0,
-            append_to: String::new(),
-            append_only: false,
-            line: String::new(),
-            limit: 3,
         }
     }
 
@@ -278,38 +329,15 @@ impl CreateForm {
         }
     }
 
-    /// Validate the task selected by the current materials and, for the
-    /// video flows, the optional durable upload follow-up. XML-only conversion
-    /// never uploads, so `auto_upload` is ignored there.
     pub fn validate_for_submit(&self) -> Result<CreateSubmission, String> {
         let flow = self.planned_flow()?;
-        let upload = |auto: bool| -> Result<Option<UploadSpec>, String> {
-            if auto {
-                let draft = self.upload_draft();
-                validate_spec(&TaskSpec::Upload(draft.clone()))?;
-                Ok(Some(draft))
-            } else {
-                Ok(None)
-            }
+        let spec = match flow {
+            CreateFlow::Burn => TaskSpec::Burn(self.burn_spec()),
+            CreateFlow::Transcode => TaskSpec::Transcode(self.transcode_spec()),
+            CreateFlow::DanmakuConvert => TaskSpec::DanmakuConvert(self.danmaku_convert_spec()),
         };
-        let (spec, upload) = match flow {
-            CreateFlow::Burn => {
-                let spec = self.burn_spec();
-                validate_spec(&TaskSpec::Burn(spec.clone()))?;
-                (TaskSpec::Burn(spec), upload(self.auto_upload)?)
-            }
-            CreateFlow::Transcode => {
-                let spec = self.transcode_spec();
-                validate_spec(&TaskSpec::Transcode(spec.clone()))?;
-                (TaskSpec::Transcode(spec), upload(self.auto_upload)?)
-            }
-            CreateFlow::DanmakuConvert => {
-                let spec = self.danmaku_convert_spec();
-                validate_spec(&TaskSpec::DanmakuConvert(spec.clone()))?;
-                (TaskSpec::DanmakuConvert(spec), None)
-            }
-        };
-        Ok(CreateSubmission { flow, spec, upload })
+        validate_spec(&spec)?;
+        Ok(CreateSubmission { flow, spec })
     }
 }
 
@@ -335,7 +363,6 @@ impl CreateFlow {
 pub struct CreateSubmission {
     pub flow: CreateFlow,
     pub spec: TaskSpec,
-    pub upload: Option<UploadSpec>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -588,7 +615,7 @@ pub enum PublishTab {
 
 impl PublishTab {
     pub const ALL: [(PublishTab, &'static str); 5] = [
-        (PublishTab::Upload, "B 站上传"),
+        (PublishTab::Upload, "B站投稿"),
         (PublishTab::Download, "视频下载"),
         (PublishTab::Sync, "文件同步"),
         (PublishTab::Subscribe, "视频订阅"),
@@ -619,8 +646,17 @@ pub struct PublishForm {
     pub upload_dtime: String,
     pub upload_no_reprint: bool,
     pub upload_only_self: bool,
+    pub upload_dolby: bool,
+    pub upload_hires: bool,
+    pub upload_up_selection_reply: bool,
+    pub upload_up_close_reply: bool,
+    pub upload_up_close_danmu: bool,
     pub upload_template_id: String,
     pub upload_template_name: String,
+    /// Keep rendered dates stable while the user previews, preflights or confirms a draft.
+    upload_template_time: chrono::DateTime<chrono::Local>,
+    pub upload_recording: Option<UploadRecordingContext>,
+    pub upload_local_metadata: UploadLocalMetadata,
     /// Append current files as new parts to an existing video instead of
     /// creating a new submission.
     pub upload_append_mode: bool,
@@ -639,6 +675,7 @@ pub struct PublishForm {
     pub download_pages: String,
     pub download_subtitle_lang: String,
     pub sub_url: String,
+    pub sub_include_existing: bool,
     pub sub_quality: usize,
     pub sub_dir: String,
     pub sub_account: String,
@@ -705,8 +742,16 @@ impl PublishForm {
             upload_dtime: String::new(),
             upload_no_reprint: false,
             upload_only_self: false,
+            upload_dolby: false,
+            upload_hires: false,
+            upload_up_selection_reply: false,
+            upload_up_close_reply: false,
+            upload_up_close_danmu: false,
             upload_template_id: String::new(),
             upload_template_name: String::new(),
+            upload_template_time: chrono::Local::now(),
+            upload_recording: None,
+            upload_local_metadata: UploadLocalMetadata::default(),
             upload_append_mode: false,
             upload_append_to: String::new(),
             preflight: None,
@@ -720,6 +765,7 @@ impl PublishForm {
             download_pages: String::new(),
             download_subtitle_lang: String::new(),
             sub_url: String::new(),
+            sub_include_existing: false,
             sub_quality: 0,
             sub_dir: settings.downloads_dir.clone(),
             sub_account: settings.biliup_account.clone(),
@@ -744,29 +790,118 @@ impl PublishForm {
         }
     }
 
+    fn first_upload_file(&self) -> Option<&str> {
+        self.upload_files.iter().map(|file| file.trim()).find(|file| !file.is_empty())
+    }
+
+    fn upload_recording_for_file(&self, file: &str) -> Option<(&UploadRecordingContext, bool)> {
+        let context = self.upload_recording.as_ref()?;
+        let has_danmaku = *context.files_with_danmaku.get(file)?;
+        Some((context, has_danmaku))
+    }
+
+    fn first_upload_recording(&self) -> Option<(&UploadRecordingContext, bool)> {
+        self.upload_recording_for_file(self.first_upload_file()?)
+    }
+
+    pub fn has_local_upload_files(&self) -> bool {
+        self.upload_files.iter().map(|file| file.trim())
+            .any(|file| !file.is_empty() && self.upload_recording_for_file(file).is_none())
+    }
+
+    pub fn validate_upload_local_metadata(&self) -> Result<(), &'static str> {
+        if !self.upload_append_mode && self.first_upload_file().is_some()
+            && self.first_upload_recording().is_none()
+        {
+            self.upload_local_metadata.room_id()?;
+            self.upload_local_metadata.date_time()?;
+        }
+        Ok(())
+    }
+
+    pub fn recording_cover(&self) -> Option<&str> {
+        self.first_upload_recording()?.0.cover.as_deref()
+    }
+
+    pub fn effective_upload_cover(&self) -> &str {
+        let manual = self.upload_cover.trim();
+        if !manual.is_empty() {
+            return manual;
+        }
+        self.first_upload_recording()
+            .filter(|(context, _)| context.use_cover)
+            .and_then(|(context, _)| context.cover.as_deref())
+            .unwrap_or_default()
+    }
+
+    pub fn preview_upload_text(&self, template: &str) -> UploadTextPreview {
+        self.preview_upload_file_text(template, self.first_upload_file(), 1)
+    }
+
+    fn preview_upload_file_text(&self, template: &str, file: Option<&str>, index: usize) -> UploadTextPreview {
+        let path = file.map(|file| (Path::new(file), index));
+        let vars = if let Some((context, has_danmaku)) = file.and_then(|file| self.upload_recording_for_file(file)) {
+            UploadTemplateVariables {
+                file: path,
+                time: Some(context.started_at.with_timezone(&chrono::Local)),
+                title: &context.title,
+                user: &context.user,
+                room_id: (context.room_id > 0).then_some(context.room_id),
+                has_danmaku: Some(has_danmaku),
+            }
+        } else {
+            let metadata = &self.upload_local_metadata;
+            UploadTemplateVariables {
+                file: path,
+                time: metadata.date_time().ok().map(|time| time.unwrap_or(self.upload_template_time)),
+                title: &metadata.title,
+                user: &metadata.user,
+                room_id: metadata.room_id().ok().flatten(),
+                has_danmaku: None,
+            }
+        };
+        render_upload_template_vars(template, vars)
+    }
+
     pub fn upload_spec(&self) -> UploadSpec {
         let append_mode = self.upload_append_mode;
         UploadSpec {
             files: self.upload_files.iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
-            title: self.upload_title.trim().to_string(),
-            desc: self.upload_desc.clone(),
-            tags: self.upload_tags.trim().to_string(),
+            title: self.preview_upload_text(&self.upload_title).text.trim().to_string(),
+            desc: self.preview_upload_text(&self.upload_desc).text,
+            tags: upload_tag_values(&self.preview_upload_text(&self.upload_tags).text)
+                .collect::<Vec<_>>().join(","),
             tid: self.upload_tid,
             copyright: self.upload_copyright,
             source: self.upload_source.trim().to_string(),
-            cover: if append_mode { String::new() } else { self.upload_cover.trim().to_string() },
+            cover: if append_mode { String::new() } else { self.effective_upload_cover().to_string() },
             account_id: self.upload_account.trim().to_string(),
             account: String::new(),
             submit: submit_pref_label(self.upload_submit_pref).into(),
             dynamic: if append_mode { String::new() } else { self.upload_dynamic.trim().to_string() },
             no_reprint: !append_mode && self.upload_no_reprint && self.upload_copyright == 1,
             only_self: !append_mode && self.upload_only_self,
+            dolby: !append_mode && self.upload_dolby,
+            hires: !append_mode && self.upload_hires,
+            up_selection_reply: !append_mode && self.upload_up_selection_reply,
+            up_close_reply: !append_mode && self.upload_up_close_reply,
+            up_close_danmu: !append_mode && self.upload_up_close_danmu,
             dtime: if append_mode { 0 } else { self.parse_upload_dtime_or_sentinel() },
             append_to: if append_mode { self.upload_append_to.trim().to_string() } else { String::new() },
             append_only: append_mode,
             line: self.upload_line.trim().to_string(),
             limit: self.upload_limit,
         }
+    }
+
+    pub fn validated_upload(&self, require_video_files: bool) -> Result<UploadSpec, String> {
+        self.validate_upload_local_metadata()?;
+        let spec = self.upload_spec();
+        validate_spec(&TaskSpec::Upload(spec.clone()))?;
+        if let Some(issue) = upload_source_issues(&spec, require_video_files).into_iter().next() {
+            return Err(issue);
+        }
+        Ok(spec)
     }
 
     pub fn upload_template(&self) -> UploadTemplate {
@@ -782,6 +917,11 @@ impl PublishForm {
             dynamic: self.upload_dynamic.trim().to_string(),
             no_reprint: self.upload_no_reprint && self.upload_copyright == 1,
             only_self: self.upload_only_self,
+            dolby: self.upload_dolby,
+            hires: self.upload_hires,
+            up_selection_reply: self.upload_up_selection_reply,
+            up_close_reply: self.upload_up_close_reply,
+            up_close_danmu: self.upload_up_close_danmu,
             line: self.upload_line.trim().to_string(),
             limit: self.upload_limit,
             ..UploadTemplate::default()
@@ -799,12 +939,11 @@ impl PublishForm {
         self.upload_schedule_preview().unwrap_or(-1)
     }
 
-    pub fn apply_upload_template(&mut self, template: &UploadTemplate, files: &[String]) {
-        let first = files.iter().map(|s| s.trim()).find(|s| !s.is_empty()).map(Path::new);
-        let now = chrono::Local::now();
-        self.upload_title = render_upload_template_vars(&template.title, first, now);
-        self.upload_desc = render_upload_template_vars(&template.desc, first, now);
-        self.upload_tags = render_upload_template_vars(&template.tags, first, now);
+    pub fn apply_upload_template(&mut self, template: &UploadTemplate) {
+        self.upload_template_time = chrono::Local::now();
+        self.upload_title = template.title.clone();
+        self.upload_desc = template.desc.clone();
+        self.upload_tags = template.tags.clone();
         self.upload_tid = template.tid;
         self.upload_copyright = template.copyright;
         self.upload_source = template.source.clone();
@@ -813,6 +952,11 @@ impl PublishForm {
         self.upload_dynamic = template.dynamic.clone();
         self.upload_no_reprint = template.no_reprint && template.copyright == 1;
         self.upload_only_self = template.only_self;
+        self.upload_dolby = template.dolby;
+        self.upload_hires = template.hires;
+        self.upload_up_selection_reply = template.up_selection_reply;
+        self.upload_up_close_reply = template.up_close_reply;
+        self.upload_up_close_danmu = template.up_close_danmu;
         self.upload_line = template.line.clone();
         self.upload_limit = if (1..=16).contains(&template.limit) { template.limit } else { 3 };
         self.preflight = None;
@@ -930,9 +1074,9 @@ fn submit_pref_label(pref: usize) -> &'static str {
 
 /// Human-readable problems that make an upload draft un-submittable before any
 /// network work: missing/empty videos or an unreadable cover image.
-pub fn upload_source_issues(spec: &UploadSpec) -> Vec<String> {
+pub fn upload_source_issues(spec: &UploadSpec, require_video_files: bool) -> Vec<String> {
     let mut issues = Vec::new();
-    for file in &spec.files {
+    for file in spec.files.iter().filter(|_| require_video_files) {
         if file.trim().is_empty() {
             continue;
         }
@@ -964,6 +1108,7 @@ pub struct LiveForm {
     pub add_room_input: String,
     pub auto_record: bool,
     pub selected_session: Option<String>,
+    pub history_date: Option<chrono::NaiveDate>,
     /// Room card wall filters (房间号/账号、录制状态、直播状态).
     pub search: String,
     pub record_filter: usize,
@@ -971,6 +1116,8 @@ pub struct LiveForm {
     pub add_open: bool,
     pub add_request_seq: u64,
     pub add_pending_request: Option<u64>,
+    pub add_results: Vec<bililiveloom_core::backend::RoomAddResult>,
+    pub add_results_auto_record: bool,
     /// Room whose per-field overrides are being edited in the config sheet.
     pub room_config_id: Option<u32>,
     pub room_overrides: RoomOverrides,
@@ -993,12 +1140,15 @@ impl LiveForm {
             add_room_input: String::new(),
             auto_record: true,
             selected_session: None,
+            history_date: None,
             search: String::new(),
             record_filter: 0,
             live_filter: 0,
             add_open: false,
             add_request_seq: 0,
             add_pending_request: None,
+            add_results: Vec::new(),
+            add_results_auto_record: true,
             room_config_id: None,
             room_overrides: RoomOverrides::default(),
             room_config_error: None,
@@ -1213,6 +1363,15 @@ pub struct AutomationForm {
     pub tab: AutomationTab,
     pub draft: RuleDraft,
     pub editing_id: Option<String>,
+    pub simulation: RuleSimulationForm,
+}
+
+#[derive(Default)]
+pub struct RuleSimulationForm {
+    pub stream_ended: bool,
+    pub room: String,
+    pub title: String,
+    pub relative_path: String,
 }
 
 impl AutomationForm {
@@ -1221,6 +1380,7 @@ impl AutomationForm {
             tab: AutomationTab::Rules,
             draft: RuleDraft::new(settings),
             editing_id: None,
+            simulation: RuleSimulationForm::default(),
         }
     }
 }
@@ -1279,7 +1439,24 @@ pub enum TaskGroup {
     All,
     Active,
     Finished,
+    Queued,
+    Running,
+    Succeeded,
     Failed,
+}
+
+impl TaskGroup {
+    pub fn matches(self, status: TaskStatus) -> bool {
+        match self {
+            Self::All => true,
+            Self::Active => !status.is_terminal(),
+            Self::Finished => status.is_terminal(),
+            Self::Queued => status == TaskStatus::Queued,
+            Self::Running => status == TaskStatus::Running,
+            Self::Succeeded => status == TaskStatus::Succeeded,
+            Self::Failed => status == TaskStatus::Failed,
+        }
+    }
 }
 
 pub struct TasksForm {
@@ -1402,15 +1579,161 @@ mod upload_template_tests {
     fn upload_template_vars_render_first_file_and_local_dates_once() {
         let now = chrono::Local.with_ymd_and_hms(2024, 1, 24, 8, 5, 6).single().expect("unambiguous local time");
         let file = Path::new("C:/rec/录播 {{now}}.mp4");
-        let out = render_upload_template_vars("【{{stem}}】{{filename}}-{{now}} | {{yyyy}}-{{MM}}-{{dd}} {{HH}}:{{mm}}:{{ss}} | {{user}} {{unknown}}", Some(file), now);
+        let local_vars = |file| UploadTemplateVariables {
+            file,
+            time: Some(now),
+            title: "",
+            user: "",
+            room_id: None,
+            has_danmaku: None,
+        };
+        let out = render_upload_template_vars("【{{stem}}】{{filename}}-{{now}} | {{yyyy}}-{{MM}}-{{dd}} {{HH}}:{{mm}}:{{ss}} | {{user}} {{unknown}}", local_vars(Some((file, 1))));
         let expected = format!(
             "【录播 {{{{now}}}}】录播 {{{{now}}}}.mp4-{} | {}-{}-{} {}:{}:{} | {{{{user}}}} {{{{unknown}}}}",
             now.format("%Y.%m.%d"), now.format("%Y"), now.format("%m"), now.format("%d"), now.format("%H"), now.format("%M"), now.format("%S")
         );
-        assert_eq!(out, expected, "unknown room/live tokens stay literal and replacement values are not re-expanded");
+        assert_eq!(out.text, expected, "unknown room/live tokens stay literal and replacement values are not re-expanded");
+        assert_eq!(out.missing, vec!["{{user}}"]);
         // No selected files: file tokens stay visible, date tokens still work.
-        let no_file = render_upload_template_vars("{{filename}}|{{stem}}|{{yyyy}}", None, now);
-        assert_eq!(no_file, format!("{{{{filename}}}}|{{{{stem}}}}|{}", now.format("%Y")));
+        let no_file = render_upload_template_vars("{{filename}}|{{stem}}|{{yyyy}}", local_vars(None));
+        assert_eq!(no_file.text, format!("{{{{filename}}}}|{{{{stem}}}}|{}", now.format("%Y")));
+        assert_eq!(no_file.missing, vec!["{{filename}}", "{{stem}}"]);
+    }
+
+    #[test]
+    fn local_metadata_renders_submission_preview_without_entering_the_preset() {
+        let mut form = PublishForm::new(&Settings::default());
+        form.upload_files = vec!["local.mp4".into()];
+        form.upload_title = "{{user}} · {{title}} · {{now}} · {{stem}}".into();
+        form.upload_desc = "房间 {{roomId}} · {{HH}}:{{mm}}:{{ss}} · {{hasDanmaStr}}".into();
+        form.upload_tags = "直播，{{user}}, ,录播".into();
+        form.upload_local_metadata = UploadLocalMetadata {
+            title: "回放 {{filename}}".into(),
+            user: " 主播 ".into(),
+            room: "12345".into(),
+            date: "2024-01-24 08:05:06".into(),
+        };
+        assert_eq!(form.validate_upload_local_metadata(), Ok(()));
+        let spec = form.upload_spec();
+        assert_eq!(spec.title, "主播 · 回放 {{filename}} · 2024.01.24 · local");
+        assert_eq!(spec.title, form.preview_upload_text(&form.upload_title).text);
+        assert_eq!(spec.desc, "房间 12345 · 08:05:06 · {{hasDanmaStr}}");
+        assert_eq!(spec.desc, form.preview_upload_text(&form.upload_desc).text);
+        assert_eq!(spec.tags, "直播,主播,录播");
+        assert_eq!(form.upload_template().title, form.upload_title);
+        assert_eq!(form.upload_template().tags, form.upload_tags);
+
+        form.upload_local_metadata.date = "2024-01-25".into();
+        let time = form.upload_local_metadata.date_time().unwrap().unwrap();
+        assert_eq!(time.format("%Y-%m-%d %H:%M").to_string(), "2024-01-25 00:00");
+        form.upload_local_metadata.date = "2024-02-31".into();
+        assert!(form.validate_upload_local_metadata().is_err());
+        assert!(form.preview_upload_text(&form.upload_title).missing.contains(&"{{now}}"));
+        form.upload_local_metadata.date.clear();
+        form.upload_local_metadata.room = "0".into();
+        assert!(form.validate_upload_local_metadata().is_err());
+        form.upload_append_mode = true;
+        assert_eq!(form.validate_upload_local_metadata(), Ok(()));
+    }
+
+    #[test]
+    fn workbench_defers_only_the_generated_video_file_check() {
+        let mut form = PublishForm::new(&Settings::default());
+        form.upload_files = vec!["not-yet-generated/finished.mp4".into()];
+        form.upload_title = "{{stem}}".into();
+        form.upload_tid = 171;
+        form.upload_tags = "录播".into();
+        let spec = form.validated_upload(false).unwrap();
+        assert_eq!(spec, form.upload_spec());
+        assert_eq!(spec.title, "finished");
+        assert!(form.validated_upload(true).is_err());
+
+        form.upload_cover = "not-yet-generated/cover.png".into();
+        assert!(form.validated_upload(false).is_err());
+    }
+
+    #[test]
+    fn upload_template_keeps_raw_text_and_previews_reordered_files() {
+        let mut form = PublishForm::new(&Settings::default());
+        let template = UploadTemplate {
+            title: "{{index}} {{stem}} {{yyyy}}".into(),
+            desc: "{{filename}} · {{user}}".into(),
+            ..UploadTemplate::default()
+        };
+        form.upload_files = vec!["first.mp4".into(), "second.mp4".into()];
+        form.apply_upload_template(&template);
+        let before = form.upload_spec();
+        assert!(before.title.starts_with("1 first "));
+
+        form.upload_files.swap(0, 1);
+        let after = form.upload_spec();
+        assert_eq!(after.files[0], "second.mp4");
+        assert_eq!(after.title, before.title.replace("first", "second"));
+        assert_eq!(after.title, form.preview_upload_text(&form.upload_title).text);
+        assert_eq!(after.desc, "second.mp4 · {{user}}");
+        assert_eq!(form.upload_template().title, template.title);
+        assert_eq!(form.upload_template().desc, template.desc);
+    }
+
+    #[test]
+    fn recording_variables_follow_the_first_file_after_reordering() {
+        let start = chrono::Utc.with_ymd_and_hms(2024, 6, 24, 8, 5, 6).unwrap();
+        let mut form = PublishForm::new(&Settings::default());
+        form.upload_recording = Some(UploadRecordingContext {
+            title: "直播 {{filename}}".into(),
+            user: "主播".into(),
+            room_id: 42,
+            started_at: start,
+            cover: Some("session.cover.jpg".into()),
+            use_cover: true,
+            files_with_danmaku: HashMap::from([
+                ("first.mp4".into(), true),
+                ("second.mp4".into(), false),
+            ]),
+        });
+        form.upload_files = vec!["first.mp4".into(), "second.mp4".into(), "local.mp4".into()];
+        form.upload_title = "{{title}} - {{stem}}".into();
+        form.upload_desc = "{{user}}|{{roomId}}|{{now}}|{{hasDanmaStr}}".into();
+
+        let date = start.with_timezone(&chrono::Local).format("%Y.%m.%d");
+        let first = form.upload_spec();
+        assert_eq!(first.title, "直播 {{filename}} - first");
+        assert_eq!(first.desc, format!("主播|42|{date}|有弹幕"));
+        assert_eq!(first.cover, "session.cover.jpg");
+        assert!(form.preview_upload_text(&form.upload_title).missing.is_empty());
+
+        form.upload_files.swap(0, 1);
+        let second = form.upload_spec();
+        assert_eq!(second.title, "直播 {{filename}} - second");
+        assert_eq!(second.desc, format!("主播|42|{date}|"));
+        assert_eq!(second.cover, "session.cover.jpg");
+
+        form.upload_cover = "manual.png".into();
+        assert_eq!(form.upload_spec().cover, "manual.png");
+        form.upload_append_mode = true;
+        assert!(form.upload_spec().cover.is_empty());
+        form.upload_append_mode = false;
+        form.upload_cover.clear();
+        form.upload_recording.as_mut().unwrap().use_cover = false;
+        assert!(form.upload_spec().cover.is_empty());
+        form.upload_recording.as_mut().unwrap().use_cover = true;
+
+        form.upload_files.swap(0, 2);
+        assert_eq!(form.upload_spec().title, "{{title}} - local");
+        assert!(form.upload_spec().cover.is_empty());
+        let preview = form.preview_upload_text(&form.upload_desc);
+        assert_eq!(preview.missing, ["{{user}}", "{{roomId}}", "{{hasDanmaStr}}"]);
+        assert_eq!(form.upload_spec().desc, preview.text);
+
+        form.upload_local_metadata.title = "本地录播".into();
+        form.upload_local_metadata.user = "本地主播".into();
+        form.upload_local_metadata.room = "12345".into();
+        form.upload_local_metadata.date = "2024-01-24".into();
+        assert_eq!(form.upload_spec().title, "本地录播 - local");
+        assert_eq!(form.upload_spec().desc, "本地主播|12345|2024.01.24|{{hasDanmaStr}}");
+        form.upload_files.swap(0, 1);
+        assert_eq!(form.upload_spec().title, "直播 {{filename}} - first");
+        assert_eq!(form.upload_spec().desc, format!("主播|42|{date}|有弹幕"));
     }
 }
 
@@ -1568,43 +1891,35 @@ mod create_flow_tests {
     }
 
     #[test]
-    fn validate_for_submit_builds_the_right_task_and_follow_up() {
-        // Video only → Transcode, auto upload applies to the suggested output.
-        let mut video_only = form("C:/rec/a.mp4", "", "C:/out/a-转码.mp4");
-        video_only.auto_upload = true;
+    fn validate_for_submit_builds_the_right_task() {
+        // Video only → Transcode.
+        let video_only = form("C:/rec/a.mp4", "", "C:/out/a-转码.mp4");
         let submission = video_only.validate_for_submit().unwrap();
         assert_eq!(submission.flow, CreateFlow::Transcode);
         assert!(matches!(submission.spec, TaskSpec::Transcode(_)));
-        assert!(submission.upload.is_some());
         let TaskSpec::Transcode(spec) = submission.spec else { unreachable!() };
         assert_eq!(spec.input, "C:/rec/a.mp4");
         assert_eq!(spec.output, "C:/out/a-转码.mp4");
         assert_eq!(spec.encode, video_only.encode);
 
-        // XML only → DanmakuConvert with the XML input and .ass output; the
-        // auto-upload preference is ignored (not applicable).
-        let mut xml_only = form("", "C:/rec/a.xml", "C:/out/a.ass");
-        xml_only.auto_upload = true;
+        // XML only → DanmakuConvert with the XML input and .ass output.
+        let xml_only = form("", "C:/rec/a.xml", "C:/out/a.ass");
         let submission = xml_only.validate_for_submit().unwrap();
         assert_eq!(submission.flow, CreateFlow::DanmakuConvert);
-        assert!(submission.upload.is_none());
         let TaskSpec::DanmakuConvert(spec) = submission.spec else { unreachable!() };
         assert_eq!(spec.input, "C:/rec/a.xml");
         assert_eq!(spec.output, "C:/out/a.ass");
         assert_eq!(spec.options, xml_only.danmaku);
 
         // XML-only output must be a .ass file.
-        let mut wrong_ext = form("", "C:/rec/a.xml", "C:/out/a.mp4");
-        wrong_ext.auto_upload = true;
+        let wrong_ext = form("", "C:/rec/a.xml", "C:/out/a.mp4");
         assert!(wrong_ext.validate_for_submit().unwrap_err().contains(".ass"));
 
-        // Video + subtitle → Burn; auto upload still applies.
-        let mut burn = form("C:/rec/a.mp4", "C:/rec/a.xml", "C:/out/a-成片.mp4");
-        burn.auto_upload = true;
+        // Video + subtitle → Burn.
+        let burn = form("C:/rec/a.mp4", "C:/rec/a.xml", "C:/out/a-成片.mp4");
         let submission = burn.validate_for_submit().unwrap();
         assert_eq!(submission.flow, CreateFlow::Burn);
         assert!(matches!(submission.spec, TaskSpec::Burn(_)));
-        assert!(submission.upload.is_some());
         let TaskSpec::Burn(spec) = submission.spec else { unreachable!() };
         assert_eq!(spec.subtitle, "C:/rec/a.xml");
     }
@@ -1624,7 +1939,7 @@ mod create_flow_tests {
         assert!(!form.output_edited);
         assert!(!form.trim_enabled);
         assert!(!form.burn_hot_progress);
-        assert!(form.auto_upload);
+        assert!(!form.auto_upload);
         assert_eq!(form.encode.encoder, Encoder::Hevc);
         assert_eq!(form.danmaku.font_name, "保留字体");
     }

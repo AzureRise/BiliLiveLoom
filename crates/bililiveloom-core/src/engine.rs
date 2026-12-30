@@ -47,11 +47,8 @@ pub struct EngineCapabilities {
 
 impl EngineCapabilities {
     pub fn supports_segment_mode(self, mode: RecorderSegmentMode) -> bool {
-        match mode {
-            RecorderSegmentMode::Off => true,
-            RecorderSegmentMode::Time => self.time_segmentation,
-            RecorderSegmentMode::Size => self.size_segmentation,
-        }
+        (!mode.uses_time_limit() || self.time_segmentation)
+            && (!mode.uses_size_limit() || self.size_segmentation)
     }
 }
 

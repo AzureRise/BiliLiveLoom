@@ -744,6 +744,8 @@ pub struct EventReport {
 /// dropped_session_end_rows`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SessionStats {
+    /// Local transport timestamp, independent of server send time.
+    pub last_received_unix_ms: Option<i64>,
     /// `on_event` calls before session end.
     pub events_received: u64,
     /// Enabled, recordable, non-duplicate events that got an `event_seq`.
@@ -2030,6 +2032,7 @@ impl DanmakuSegmentCoordinator {
         }
         let records_before = state.pending_records.len();
         state.stats.events_received = state.stats.events_received.saturating_add(1);
+        state.stats.last_received_unix_ms = Some(event.recv_unix_ms);
         state.update_last_tick(event.recv_tick_ms);
         state.dedup.note_epoch(&event);
         state.service_open_segments(event.recv_tick_ms);

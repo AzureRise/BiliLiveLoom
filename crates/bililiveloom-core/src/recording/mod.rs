@@ -9,6 +9,7 @@
 
 pub mod bililive;
 pub mod config;
+pub mod failure;
 pub mod history;
 pub mod legacy_live;
 pub mod model;
@@ -24,6 +25,10 @@ pub use config::{
     AttemptConfigSnapshot, ConfigError, ConfigSource, DanmakuAccountSelection, EffectiveConfig,
     MAX_DANMAKU_ACCOUNT_ID_CHARS, Resolved, RoomOverrides, danmaku_account_id_is_valid,
     resolve_effective_config,
+};
+pub use failure::{
+    FailureKind, RoomRetryState, classify_engine_exit, classify_start_error,
+    is_shared_or_cancelled_start_error, retry_delay,
 };
 pub use model::{
     AttemptEndCause, AttemptError, AttemptState, AttemptTrigger, DANMAKU_AUTH_DEGRADED_AUTH_FAILED,

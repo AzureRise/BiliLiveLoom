@@ -1,5 +1,5 @@
 use crate::app::{DesktopApp, Page};
-use crate::async_rt::ToastTone;
+use crate::async_rt::{Payload, ToastTone};
 use crate::forms::{AutomationTab, RuleActionKind, RuleDraft};
 use crate::pages;
 use crate::widgets;
@@ -32,6 +32,8 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
     let mut edit_rule: Option<AutomationRule> = None;
     let mut delete_rule: Option<String> = None;
     let mut toggle_rule: Option<(String, bool)> = None;
+    let mut move_rule: Option<(String, bool)> = None;
+    let mut duplicate_rule: Option<AutomationRule> = None;
     let mut mark_read = false;
     let mut clear_read = false;
     let mut clear_runs = false;
@@ -43,17 +45,8 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
             {
                 new_rule = true;
             }
-            if ui.button("任务队列").icon(IconName::Layers).outline().clicked() {
-                app.tasks.selected_id = None;
-                open_tasks = Some(String::new());
-            }
         });
         ui.tabs(&mut app.automation.tab, &AutomationTab::ALL);
-        if app.snapshot.settings.execution.automation_paused {
-            ui.alert("自动化动作与规则通知在当前重构阶段暂停执行；已保存的规则、模板与历史记录保留，WebHook 接收、幂等账本记录与事件分发仍正常（账本只保存事件元数据）。")
-                .title("自动化执行暂不可用")
-                .warning();
-        }
 
         match app.automation.tab {
             AutomationTab::Rules => {
@@ -81,7 +74,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                         }
                     });
                 } else {
-                    for rule in &rules {
+                    for (index, rule) in rules.iter().enumerate() {
                         widgets::card(ui, |ui| {
                             ui.row().w_fill().gap(10).items_start().children(|ui| {
                                 let mut enabled = rule.enabled;
@@ -107,6 +100,15 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                                     ui.text(format!("触发：{event} · 范围：{room} · {title}")).text_sm().muted();
                                 });
                                 ui.row().gap(4).children(|ui| {
+                                    if ui.button("上移").ghost().small().disabled(index == 0).clicked() {
+                                        move_rule = Some((rule.id.clone(), true));
+                                    }
+                                    if ui.button("下移").ghost().small().disabled(index + 1 == rules.len()).clicked() {
+                                        move_rule = Some((rule.id.clone(), false));
+                                    }
+                                    if ui.button("复制").outline().small().clicked() {
+                                        duplicate_rule = Some(rule.clone());
+                                    }
                                     if ui.button("编辑").icon(IconName::Edit).outline().small().clicked() {
                                         edit_rule = Some(rule.clone());
                                     }
@@ -256,6 +258,21 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
         }
     });
 
+    if let Some((id, up)) = move_rule {
+        if let Err(err) = app.backend.move_rule(&id, up) {
+            app.async_rt.toast("无法调整规则顺序", err, ToastTone::Warning);
+        }
+    }
+    if let Some(rule) = duplicate_rule {
+        let mut draft = RuleDraft::from_rule(&rule);
+        let name: String = draft.name.chars().take(55).collect();
+        draft.name = format!("{name} 副本");
+        draft.enabled = false;
+        app.automation.draft = draft;
+        app.automation.editing_id = None;
+        app.automation.simulation = Default::default();
+        ui.open_dialog("rule.edit");
+    }
     if let Some((id, enabled)) = toggle_rule {
         if let Err(err) = app.backend.set_rule_enabled(&id, enabled) {
             app.async_rt.toast("更新规则状态失败", err, ToastTone::Danger);
@@ -267,6 +284,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
     if let Some(rule) = edit_rule {
         app.automation.draft = RuleDraft::from_rule(&rule);
         app.automation.editing_id = Some(rule.id.clone());
+        app.automation.simulation = Default::default();
         ui.open_dialog("rule.edit");
     }
     if new_rule {
@@ -279,6 +297,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                 .unwrap_or_default();
         }
         app.automation.editing_id = None;
+        app.automation.simulation = Default::default();
         ui.open_dialog("rule.edit");
     }
     if hook_start {
@@ -306,9 +325,10 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
     if clear_read { app.backend.clear_read_notifications(); }
     if clear_runs { app.backend.clear_automation_runs(); }
     if let Some(id) = open_tasks {
-        if !id.is_empty() {
-            app.tasks.selected_id = Some(id);
-        }
+        app.tasks.group = crate::forms::TaskGroup::All;
+        app.tasks.kind_filter = None;
+        app.tasks.search.clear();
+        app.tasks.selected_id = Some(id);
         app.navigate(Page::Tasks);
     }
 
@@ -331,6 +351,7 @@ fn rule_sheet(app: &mut DesktopApp, ui: &mut Ui<'_>) {
         widgets::account_choice_id(&accounts, &app.automation.draft.upload_account);
     let mut save = false;
     let mut cancel = false;
+    let mut test_rule = None;
     ui.sheet("rule.edit")
         .title(title)
         .description("规则响应外部录播姬、blrec、DDTV、oneLiveRec 与 FFmpeg 内部 WebHook 事件；不会扫描已存在的文件。")
@@ -453,6 +474,19 @@ fn rule_sheet(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                         }
                         Err(err) => widgets::inline_error(ui, err),
                     }
+                    ui.separator();
+                    let simulation = &mut app.automation.simulation;
+                    widgets::section_header(ui, "模拟触发", "使用一条示例事件，预览规则的匹配和计划动作。");
+                    ui.select(&mut simulation.stream_ended, &[(false, "录制文件完成"), (true, "直播结束")]).w_fill();
+                    ui.text_input(&mut simulation.room).placeholder("直播间号（可选）").w_fill();
+                    ui.text_input(&mut simulation.title).placeholder("示例直播标题").w_fill();
+                    ui.text_input(&mut simulation.relative_path).placeholder("录制目录内的文件相对路径").w_fill();
+                    if ui.button("模拟规则").outline().small()
+                        .disabled(preview.is_err() || app.async_rt.is_pending("automation.simulate"))
+                        .clicked()
+                    {
+                        test_rule = preview.ok();
+                    }
                 });
             });
             ui.separator();
@@ -469,6 +503,9 @@ fn rule_sheet(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                 }
             });
         });
+    if let Some(rule) = test_rule {
+        run_rule_simulation(app, rule);
+    }
     if cancel {
         ui.close_dialog("rule.edit");
     }
@@ -486,4 +523,57 @@ fn rule_sheet(app: &mut DesktopApp, ui: &mut Ui<'_>) {
             Err(err) => app.async_rt.toast("规则还不完整", err, ToastTone::Warning),
         }
     }
+}
+
+fn run_rule_simulation(app: &mut DesktopApp, rule: AutomationRule) {
+    use bililiveloom_core::automation::{RuleEffect, plan_action, rule_matches};
+    let simulation = &app.automation.simulation;
+    let room = simulation.room.trim();
+    let room_id = if room.is_empty() {
+        None
+    } else if let Ok(id) = room.parse::<u32>() && id > 0 {
+        Some(id)
+    } else {
+        app.async_rt.toast("模拟输入有误", "请填写大于 0 的直播间号。", ToastTone::Warning);
+        return;
+    };
+    let event_type = if simulation.stream_ended { "StreamEnded" } else { "FileClosed" };
+    let path = simulation.relative_path.trim();
+    let event = WebhookEvent {
+        id: "simulation".into(),
+        event_type: event_type.into(),
+        raw_type: event_type.into(),
+        occurred_at: None,
+        received_at: chrono::Utc::now(),
+        room_id,
+        room_name: String::new(),
+        title: simulation.title.trim().into(),
+        session_id: None,
+        relative_path: (!path.is_empty()).then(|| path.to_owned()),
+        records_root: None,
+        absolute_path: None,
+        file_size: None,
+        duration_seconds: None,
+        raw: serde_json::Value::Null,
+    };
+    let settings = app.snapshot.settings.clone();
+    app.async_rt.spawn(app.backend.clone(), "automation.simulate", false, None, move |_| {
+        bililiveloom_core::backend::validate_rule(&rule)?;
+        if !rule_matches(&rule, &event) {
+            return Ok(Payload::Text("规则未匹配。请检查启用状态、触发事件、房间号和标题条件。".into()));
+        }
+        let effect = plan_action(&rule, &event, &settings, std::path::Path::new(&settings.records_dir))?;
+        let result = match effect {
+            RuleEffect::Task(spec) => {
+                validate_spec(&spec)?;
+                let output = spec.output_path().filter(|path| !path.is_empty());
+                match output {
+                    Some(path) => format!("已匹配 · {} · 输出至 {path}", spec.kind().label()),
+                    None => format!("已匹配 · {}", spec.kind().label()),
+                }
+            }
+            RuleEffect::Notify { title, body } => format!("已匹配 · 通知预览\n{title}\n{body}"),
+        };
+        Ok(Payload::Text(result))
+    });
 }

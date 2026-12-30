@@ -2,7 +2,7 @@
 //! The CLI is an external Rust engine; credentials stay in its own store and are
 //! never copied into this application's configuration files.
 
-use crate::models::{DownloadSpec, UploadSpec, UPLOAD_LINES};
+use crate::models::{DownloadSpec, UploadSpec, UPLOAD_LINES, validate_upload_interaction};
 use crate::process::capture;
 use chrono::{Local, NaiveDateTime, TimeZone};
 use serde::{Deserialize, Serialize};
@@ -347,8 +347,28 @@ pub fn upload_args(spec: &UploadSpec, dry_run: bool) -> Result<Vec<String>, Stri
         args.push("--dtime".into());
         args.push(spec.dtime.to_string());
     }
+    push_upload_audio_and_interaction_args(&mut args, spec)?;
     push_upload_transport_args(&mut args, spec)?;
     Ok(args)
+}
+
+fn push_upload_audio_and_interaction_args(args: &mut Vec<String>, spec: &UploadSpec) -> Result<(), String> {
+    validate_upload_interaction(&spec.submit, spec.up_selection_reply, spec.up_close_reply, spec.up_close_danmu)?;
+    for (enabled, flag) in [(spec.dolby, "--dolby"), (spec.hires, "--hires")] {
+        if enabled {
+            args.extend([flag.into(), "1".into()]);
+        }
+    }
+    for (enabled, flag) in [
+        (spec.up_selection_reply, "--up-selection-reply"),
+        (spec.up_close_reply, "--up-close-reply"),
+        (spec.up_close_danmu, "--up-close-danmu"),
+    ] {
+        if enabled {
+            args.push(flag.into());
+        }
+    }
+    Ok(())
 }
 
 fn push_upload_transport_args(args: &mut Vec<String>, spec: &UploadSpec) -> Result<(), String> {
@@ -423,6 +443,7 @@ pub fn precheck_args(spec: &UploadSpec, online: bool) -> Result<Vec<String>, Str
         args.push("--is-only-self".into());
         args.push("1".into());
     }
+    push_upload_audio_and_interaction_args(&mut args, spec)?;
     if online {
         args.push("--online".into());
     }
@@ -566,6 +587,11 @@ mod tests {
             dynamic: String::new(),
             no_reprint: false,
             only_self: false,
+            dolby: false,
+            hires: false,
+            up_selection_reply: false,
+            up_close_reply: false,
+            up_close_danmu: false,
             dtime: 0,
             append_to: String::new(),
             append_only: false,
@@ -578,6 +604,31 @@ mod tests {
     fn upload_args_quote_paths_as_separate_argv_and_include_metadata() {
         let args = upload_args(&upload(), false).unwrap().join(" ");
         assert!(args.starts_with("--json --no-interactive --yes --account main upload C:/rec/测试.mp4 C:/rec/part2.mp4 --title 测试投稿 --desc 简介 --tag 录播,测试 --tid 171 --copyright 1 --cover C:/cover.jpg --submit app"));
+    }
+
+    #[test]
+    fn upload_audio_and_interaction_are_checked_in_preview_and_submission() {
+        let mut spec = upload();
+        spec.dolby = true;
+        spec.hires = true;
+        spec.up_close_danmu = true;
+        spec.up_selection_reply = true;
+        for args in [precheck_args(&spec, false).unwrap(), upload_args(&spec, true).unwrap(), upload_args(&spec, false).unwrap()] {
+            let text = args.join(" ");
+            assert!(text.contains("--dolby 1 --hires 1"));
+            assert!(text.contains("--up-selection-reply") && text.contains("--up-close-danmu"));
+        }
+        spec.up_close_reply = true;
+        assert!(upload_args(&spec, false).is_err());
+        assert!(precheck_args(&spec, false).is_err());
+        spec.up_selection_reply = false;
+        assert!(upload_args(&spec, false).unwrap().iter().any(|s| s == "--up-close-reply"));
+        spec.submit = "web".into();
+        assert!(upload_args(&spec, false).is_err());
+        spec.append_only = true;
+        spec.append_to = "BV1GJ411x7h7".into();
+        let append = upload_args(&spec, true).unwrap().join(" ");
+        assert!(!append.contains("--up-") && !append.contains("--dolby") && !append.contains("--hires"));
     }
 
     #[test]

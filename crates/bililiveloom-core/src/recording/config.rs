@@ -824,6 +824,7 @@ impl AttemptConfigSnapshot {
             RecorderSegmentMode::Off => "不分段".to_string(),
             RecorderSegmentMode::Time => format!("按时间 {} 分钟", self.segment_minutes),
             RecorderSegmentMode::Size => format!("按大小 {} MiB", self.segment_size_mb),
+            RecorderSegmentMode::TimeOrSize => format!("按时间 {} 分钟或大小 {} MiB", self.segment_minutes, self.segment_size_mb),
         };
         let yes_no = |value: bool| if value { "是" } else { "否" };
         let mut text = format!(
@@ -1315,14 +1316,14 @@ mod tests {
         settings.recorder_segment_size_mb = 4096;
         let overrides = RoomOverrides {
             output_format: Some(RecorderOutputFormat::Mp4),
-            segment_mode: Some(RecorderSegmentMode::Size),
+            segment_mode: Some(RecorderSegmentMode::TimeOrSize),
             segment_minutes: None,
             segment_size_mb: Some(1024),
             ..RoomOverrides::default()
         };
         let effective = EffectiveConfig::resolve(&settings, &overrides).unwrap();
         assert_eq!(effective.output_format, Resolved::new(RecorderOutputFormat::Mp4, ConfigSource::Room));
-        assert_eq!(effective.segment_mode, Resolved::new(RecorderSegmentMode::Size, ConfigSource::Room));
+        assert_eq!(effective.segment_mode, Resolved::new(RecorderSegmentMode::TimeOrSize, ConfigSource::Room));
         assert_eq!(effective.segment_minutes, Resolved::new(120, ConfigSource::Global));
         assert_eq!(effective.segment_size_mb, Resolved::new(1024, ConfigSource::Room));
 

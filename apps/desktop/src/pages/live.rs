@@ -1,15 +1,18 @@
 use crate::app::DesktopApp;
-use crate::async_rt::{Payload, ToastTone};
-use crate::forms::{LiveTab, ToolsTab};
+use crate::async_rt::{AsyncRuntime, Payload, ToastTone};
+use crate::forms::{LiveForm, LiveTab, ToolsTab, UploadRecordingContext};
 use crate::pages;
 use crate::theme;
 use crate::widgets;
 use bililiveloom_core::models::*;
 use bililiveloom_core::recording::{
-    history, AttemptState, DanmakuAccountSelection, EngineKind, LiveSession, MediaFileKind,
+    history, AttemptState, DanmakuAccountSelection, EngineKind, LiveSession, MediaFile, MediaFileKind,
     MediaFileState, RecordingStore,
 };
+use chrono::{Datelike, Local, NaiveDate};
 use cpui::{IconName, Style, Ui};
+
+mod monitor;
 
 enum LiveAct {
     None,
@@ -19,12 +22,19 @@ enum LiveAct {
     StopRoom(u32),
     CutRoom(u32),
     RefreshRoom(u32),
+    AddToMonitor(u32),
     RemoveRoom(u32),
     OpenSession(String),
     OpenPath(String),
+    OpenRecoverySource(String),
+    RecoverMedia(String),
+    RecycleSource(String, String),
     CreateFrom { video: String, subtitle: Option<String> },
     ToolFrom(ToolsTab, String),
-    UploadFrom(String),
+    UploadFrom {
+        files: Vec<String>,
+        context: UploadRecordingContext,
+    },
     SwitchTab(LiveTab),
     ConfigRoom(u32),
 }
@@ -64,24 +74,16 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
     }
     let recorder = app.snapshot.recorder.clone();
     let infos = app.snapshot.room_cache.clone();
-    // History is projected from the recording domain store only; the removed
-    // legacy live.json aggregation is not consulted.
     let recording_store = app.snapshot.recording.clone();
-    let sessions = history::history_sessions(&recording_store);
-    if app.live.selected_session.is_none()
-        || !sessions.iter().any(|s| Some(&s.id) == app.live.selected_session.as_ref())
-    {
-        app.live.selected_session = sessions.first().map(|s| s.id.clone());
-    }
-    let selected_session = sessions
-        .iter()
-        .find(|s| Some(&s.id) == app.live.selected_session.as_ref())
-        .copied();
     let mut act = LiveAct::None;
+    let mut open_monitor = false;
 
     pages::page_scroll(ui, |ui| {
         let on_rooms = app.live.tab == LiveTab::Rooms;
         pages::page_header(ui, "直播录制", app.page.subtitle(), |ui| {
+            if on_rooms && ui.button("监控室").icon(IconName::Monitor).outline().clicked() {
+                open_monitor = true;
+            }
             if !on_rooms && ui.button("返回直播间").icon(IconName::ArrowLeft).ghost().clicked() {
                 act = LiveAct::SwitchTab(LiveTab::Rooms);
             }
@@ -93,17 +95,21 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
 
         match app.live.tab {
             LiveTab::Rooms => rooms_tab(ui, app, &recorder, &infos, &recording_store, &mut act),
-            LiveTab::History => history_tab(ui, &recording_store, &sessions, selected_session, &mut act),
+            LiveTab::History => history_tab(ui, &recording_store, &mut app.live, &app.async_rt, &mut act),
             LiveTab::Attempts => attempts_tab(ui, app),
         }
     });
 
-    apply_live_action(app, act);
+    apply_live_action(app, ui, act);
+    if open_monitor {
+        ui.open_dialog(monitor::DIALOG);
+    }
+    monitor::show(app, ui, &recorder.rooms, &infos);
     room_config_sheet(app, ui);
     room_add_sheet(app, ui);
 }
 
-fn apply_live_action(app: &mut DesktopApp, act: LiveAct) {
+fn apply_live_action(app: &mut DesktopApp, ui: &mut Ui<'_>, act: LiveAct) {
     match act {
         LiveAct::None => {}
         LiveAct::RefreshAll => app.refresh_live(),
@@ -137,6 +143,7 @@ fn apply_live_action(app: &mut DesktopApp, act: LiveAct) {
                 b.refresh_room(room_id).map(|_| Payload::None)
             });
         }
+        LiveAct::AddToMonitor(room_id) => monitor::add_room(app, ui, room_id),
         LiveAct::RemoveRoom(room_id) => {
             app.confirm_room_remove = Some(room_id);
         }
@@ -148,14 +155,39 @@ fn apply_live_action(app: &mut DesktopApp, act: LiveAct) {
                 app.async_rt.toast("无法打开位置", err, crate::async_rt::ToastTone::Warning);
             }
         }
+        LiveAct::RecycleSource(id, path) => app.confirm_recovery_trash = Some((id, path)),
+        LiveAct::RecoverMedia(id) => {
+            app.async_rt.spawn(
+                app.backend.clone(),
+                format!("live.recover.{id}"),
+                false,
+                Some("已恢复录制分段，源 FLV 已保留"),
+                move |b| b.recover_split_media(&id).map(|_| Payload::None),
+            );
+        }
+        LiveAct::OpenRecoverySource(id) => {
+            app.async_rt.spawn(
+                app.backend.clone(),
+                format!("live.recover.source.{id}"),
+                false,
+                None,
+                move |b| {
+                    let source = b.split_media_recovery_source(&id)?;
+                    bililiveloom_core::fsutil::reveal_path(std::path::Path::new(&source))?;
+                    Ok(Payload::None)
+                },
+            );
+        }
         LiveAct::CreateFrom { video, subtitle } => app.use_in_create(&video, subtitle.as_deref()),
         LiveAct::ToolFrom(tab, input) => app.use_in_tools(tab, &input),
-        LiveAct::UploadFrom(file) => {
-            let title = std::path::Path::new(&file).file_stem().map(|s| s.to_string_lossy().into_owned());
-            app.use_in_upload(vec![file], title);
+        LiveAct::UploadFrom { files, context } => {
+            app.use_recording_in_upload(files, context);
         }
         LiveAct::SwitchTab(tab) => {
             app.live.tab = tab;
+            if tab == LiveTab::History {
+                app.live.history_date = None;
+            }
         }
         LiveAct::ConfigRoom(room_id) => {
             app.live.room_overrides = app.backend.room_overrides(room_id).unwrap_or_default();
@@ -170,8 +202,25 @@ fn apply_live_action(app: &mut DesktopApp, act: LiveAct) {
     }
 }
 
-fn room_info<'a>(infos: &'a [(u32, LiveRoomInfo)], room_id: u32) -> Option<&'a LiveRoomInfo> {
+pub(super) fn room_info(infos: &[(u32, LiveRoomInfo)], room_id: u32) -> Option<&LiveRoomInfo> {
     infos.iter().find(|(id, _)| *id == room_id).map(|(_, info)| info)
+}
+
+pub(super) fn room_is_live(room: &RecorderRoom, info: Option<&LiveRoomInfo>) -> bool {
+    room.is_streaming || info.is_some_and(|info| info.live_status == 1)
+}
+
+pub(super) fn recording_started_at(
+    store: &RecordingStore,
+    session: &LiveSession,
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    if session.state.is_terminal() {
+        return None;
+    }
+    store.attempts.iter()
+        .filter(|attempt| attempt.session_id == session.id && attempt.state == AttemptState::Running)
+        .filter_map(|attempt| attempt.started_at)
+        .max()
 }
 
 /// Passive danmaku state for one room card: transport health plus the
@@ -197,6 +246,24 @@ fn danmaku_degraded_reason_label(reason: Option<&str>) -> &'static str {
     } else {
         "已回退到匿名采集"
     }
+}
+
+/// One-line retry summary for a room card: failure kind, consecutive failure
+/// count and when the next automatic attempt is due.
+pub(super) fn retry_summary_line(
+    retry: &bililiveloom_core::models::RecorderRoomRetry,
+    now: chrono::DateTime<chrono::Utc>,
+) -> String {
+    let kind = bililiveloom_core::recording::FailureKind::from_code(&retry.failure_kind)
+        .unwrap_or(bililiveloom_core::recording::FailureKind::Unknown);
+    let next = match retry.next_retry_at {
+        Some(at) if at > now => {
+            format!("下次重试 {}", at.with_timezone(&chrono::Local).format("%H:%M:%S"))
+        }
+        Some(_) => "即将重试".to_string(),
+        None => "重试中".to_string(),
+    };
+    format!("{} · 已连续失败 {} 次 · {}", kind.label(), retry.attempts, next)
 }
 
 fn rooms_tab(
@@ -240,7 +307,7 @@ fn rooms_tab(
     let mut rooms = recorder.rooms.clone();
     rooms.retain(|room| {
         let info = room_info(infos, room.room_id);
-        let live_now = room.is_streaming || info.is_some_and(|i| i.live_status == 1);
+        let live_now = room_is_live(room, info);
         let name = if !room.name.trim().is_empty() {
             room.name.clone()
         } else if let Some(i) = info {
@@ -248,9 +315,11 @@ fn rooms_tab(
         } else {
             room.display_name()
         };
-        let matches_query = query.is_empty()
-            || room.room_id.to_string().contains(&query)
-            || name.to_lowercase().contains(&query);
+        let matches_query = match query.strip_prefix('#').and_then(|id| id.parse::<u32>().ok()) {
+            Some(id) => room.room_id == id,
+            None => query.is_empty() || room.room_id.to_string().contains(&query)
+                || name.to_lowercase().contains(&query),
+        };
         let matches_record = match record_filter {
             1 => room.is_recording,
             2 => !room.is_recording,
@@ -310,7 +379,7 @@ fn rooms_tab(
     ui.grid(210.0).w_fill().gap(12).children(|ui| {
         for room in &rooms {
             let info = room_info(infos, room.room_id);
-            let live_now = room.is_streaming || info.is_some_and(|i| i.live_status == 1);
+            let live_now = room_is_live(room, info);
             let name = if !room.name.trim().is_empty() {
                 room.name.clone()
             } else if let Some(i) = info {
@@ -327,9 +396,22 @@ fn rooms_tab(
                 .filter(|s| !s.is_empty())
                 .or_else(|| room.parent_area_name.clone().filter(|s| !s.is_empty()))
                 .unwrap_or_default();
-            let last_record = history::latest_session_for_room(store, room.room_id)
-                .map(|s| format!("上次录制：{}", widgets::ago(s.updated_at)))
-                .unwrap_or_else(|| "上次录制：暂无".into());
+            let latest_session = history::latest_session_for_room(store, room.room_id);
+            let recording_started = if room.is_recording {
+                latest_session.and_then(|session| recording_started_at(store, session))
+            } else {
+                None
+            };
+            let recording_summary = if let Some(started) = recording_started {
+                let elapsed = (chrono::Utc::now() - started).num_seconds().max(0);
+                format!("当前录制 · {}", human_duration(elapsed as f64))
+            } else if room.is_recording {
+                "录制中".into()
+            } else {
+                latest_session
+                    .map(|session| format!("上次录制：{}", widgets::ago(session.updated_at)))
+                    .unwrap_or_else(|| "上次录制：暂无".into())
+            };
             let danmaku_status = danmaku_by_room
                 .iter()
                 .find(|(id, ..)| *id == room.room_id)
@@ -464,11 +546,27 @@ fn rooms_tab(
                         ),
                     );
                 }
-                widgets::hint(ui, last_record);
+                widgets::hint(ui, recording_summary);
+                if !room.is_recording {
+                    if let Some(retry) = &room.retry {
+                        widgets::hint(ui, retry_summary_line(retry, chrono::Utc::now()));
+                    }
+                }
+                if let Some(capture) = latest_session.filter(|s| !s.state.is_terminal())
+                    .and_then(|s| s.danmaku_session.as_ref())
+                    .and_then(|id| store.danmaku_sessions.iter().find(|d| &d.id == id))
+                {
+                    let stats = &capture.stats;
+                    let last = stats.last_received_unix_ms
+                        .and_then(chrono::DateTime::from_timestamp_millis)
+                        .map(|t| format!(" · 最近 {}", t.with_timezone(&chrono::Local).format("%H:%M:%S")))
+                        .unwrap_or_default();
+                    widgets::hint(ui, format!("弹幕事件 {}{last}", stats.events_received));
+                }
                 ui.row().w_fill().gap(7).items_center().children(|ui| {
                     ui.avatar(&name).size(24.0).bg(theme::accent_soft(&t)).text_color(t.accent);
                     ui.column().w_fill().gap(3).children(|ui| {
-                        ui.text(&name).text_sm().font_medium().truncate();
+                        ui.text(format!("{name} · {}", room.room_id)).text_sm().font_medium().truncate();
                         ui.row().w_fill().gap(4).items_center().children(|ui| {
                             widgets::badge(ui, "Bilibili", widgets::Tone::Neutral);
                             if !area.is_empty() {
@@ -501,17 +599,7 @@ fn rooms_tab(
                     }
             // FFmpeg, mesio and the embedded engine all use the per-room managed
                     // supervisor, so inherited room configuration applies.
-                    let can_cut = room.is_recording
-                        && app
-                            .snapshot
-                            .recording
-                            .attempts
-                            .iter()
-                            .rev()
-                            .find(|attempt| {
-                                attempt.room_id == room.room_id && !attempt.state.is_terminal()
-                            })
-                            .is_some_and(|attempt| attempt.engine == EngineKind::BililiveFlv);
+                    let can_cut = room.is_recording && app.backend.can_cut_recording(room.room_id);
                     let more = ui
                         .button("更多")
                         .icon(IconName::More)
@@ -524,7 +612,7 @@ fn rooms_tab(
                         if can_cut
                             && ui
                                 .menu_item("手动切割分段")
-                                .description("仅内嵌录播姬引擎：立即关闭当前分段并开始下一个")
+                                .description("在下一个可切分位置开始新分段")
                                 .clicked()
                         {
                             return Some(LiveAct::CutRoom(room.room_id));
@@ -535,6 +623,13 @@ fn rooms_tab(
                             .clicked()
                         {
                             return Some(LiveAct::ConfigRoom(room.room_id));
+                        }
+                        if ui
+                            .menu_item("加入监控室")
+                            .description("使用 FLV 预览")
+                            .clicked()
+                        {
+                            return Some(LiveAct::AddToMonitor(room.room_id));
                         }
                         ui.menu_separator();
                         if room.auto_record {
@@ -574,14 +669,58 @@ fn rooms_tab(
     });
 }
 
+pub(super) fn completed_video_date(file: &MediaFile) -> Option<NaiveDate> {
+    if file.kind != MediaFileKind::Video
+        || file.state != MediaFileState::Closed
+        || file.size_bytes == 0
+    {
+        return None;
+    }
+    file.closed_at.map(|time| time.with_timezone(&Local).date_naive())
+}
+
 fn history_tab(
     ui: &mut Ui<'_>,
     store: &RecordingStore,
-    sessions: &[&LiveSession],
-    selected: Option<&LiveSession>,
+    live: &mut LiveForm,
+    runtime: &AsyncRuntime,
     act: &mut LiveAct,
 ) {
+    widgets::card(ui, |ui| {
+        ui.row().w_fill().gap(8).items_center().children(|ui| {
+            let mut date = live.history_date.and_then(|date| {
+                cpui::Date::new(date.year(), date.month() as u8, date.day() as u8)
+            });
+            ui.text("视频关闭日期").text_sm().muted();
+            ui.date_picker(&mut date).placeholder("全部日期").w(150);
+            live.history_date = date.and_then(|date| {
+                NaiveDate::from_ymd_opt(date.year(), date.month().into(), date.day().into())
+            });
+            if live.history_date.is_some() && ui.button("清除日期").ghost().small().clicked() {
+                live.history_date = None;
+            }
+        });
+    });
+
+    let date = live.history_date;
+    let mut sessions = history::history_sessions(store);
+    if let Some(date) = date {
+        let matching_ids: std::collections::HashSet<_> = store.media_files.iter()
+            .filter(|file| completed_video_date(file) == Some(date))
+            .map(|file| file.session_id.as_str())
+            .collect();
+        sessions.retain(|session| matching_ids.contains(session.id.as_str()));
+    }
+    let selected = sessions.iter().copied()
+        .find(|session| Some(&session.id) == live.selected_session.as_ref())
+        .or_else(|| sessions.first().copied());
+    live.selected_session = selected.map(|session| session.id.clone());
+
     if sessions.is_empty() {
+        if date.is_some() {
+            widgets::inset(ui, |ui| widgets::hint(ui, "所选日期没有已关闭的视频记录。"));
+            return;
+        }
         widgets::inset(ui, |ui| {
             widgets::empty_block(
                 ui,
@@ -596,7 +735,7 @@ fn history_tab(
     ui.row().w_fill().gap(16).items_start().children(|ui| {
         ui.column().w(310.0).gap(8).children(|ui| {
             widgets::section_header(ui, "场次", &format!("共 {} 场直播", sessions.len()));
-            for session in sessions.iter().take(80) {
+            for session in sessions.iter().take(if date.is_some() { sessions.len() } else { 80 }) {
                 let is_selected = selected.is_some_and(|s| s.id == session.id);
                 let title = if session.title.trim().is_empty() { "（无标题）" } else { session.title.as_str() };
                 let totals = history::session_totals(store, session);
@@ -611,7 +750,7 @@ fn history_tab(
                         }
                     });
                     ui.text(title).text_sm().muted().truncate();
-                    ui.text(format!("{} 个文件 · {} · {}", totals.videos, human_size(totals.bytes), widgets::ago(session.updated_at))).text_sm().muted();
+                    ui.text(format!("全场 {} 个文件 · {} · {}", totals.videos, human_size(totals.bytes), widgets::ago(session.updated_at))).text_sm().muted();
                 });
             }
         });
@@ -623,6 +762,15 @@ fn history_tab(
             };
             let totals = history::session_totals(store, session);
             let attempts = history::session_attempt_count(store, session);
+            let mut videos = history::session_video_media(store, session);
+            if let Some(date) = date {
+                videos.retain(|file| completed_video_date(file) == Some(date));
+            }
+            let eligible: Vec<_> = videos.iter().copied().filter(|file| {
+                file.state == MediaFileState::Closed
+                    && bililiveloom_core::media::VIDEO_EXTENSIONS.contains(&extension_lower(&file.path).as_str())
+                    && is_non_empty_file(&file.path)
+            }).collect();
             widgets::card(ui, |ui| {
                 ui.row().w_fill().items_start().gap(10).children(|ui| {
                     ui.column().w_fill().gap(4).children(|ui| {
@@ -631,20 +779,33 @@ fn history_tab(
                     });
                     widgets::badge(ui, history::session_state_label(session.state), session_state_tone(session.state));
                 });
-                ui.row().w_fill().gap(20).children(|ui| {
-                    widgets::stat_cell(ui, "文件", totals.videos, "", None);
-                    widgets::stat_divider(ui);
-                    widgets::stat_cell(ui, "体积", human_size(totals.bytes), "", None);
-                    widgets::stat_divider(ui);
-                    widgets::stat_cell(ui, "媒体时长", human_duration(totals.duration_seconds), "", None);
-                    widgets::stat_divider(ui);
-                    widgets::stat_cell(ui, "开始", widgets::short_time(session.started_at), "", None);
-                });
+                if date.is_some() {
+                    let bytes = videos.iter().fold(0u64, |bytes, file| bytes.saturating_add(file.size_bytes));
+                    ui.text(format!("所选日期 · {} 个文件 · {}", videos.len(), human_size(bytes))).text_sm().muted();
+                } else {
+                    ui.row().w_fill().gap(20).children(|ui| {
+                        widgets::stat_cell(ui, "文件", totals.videos, "", None);
+                        widgets::stat_divider(ui);
+                        widgets::stat_cell(ui, "体积", human_size(totals.bytes), "", None);
+                        widgets::stat_divider(ui);
+                        widgets::stat_cell(ui, "媒体时长", human_duration(totals.duration_seconds), "", None);
+                        widgets::stat_divider(ui);
+                        widgets::stat_cell(ui, "开始", widgets::short_time(session.started_at), "", None);
+                    });
+                }
                 if attempts > 1 {
                     widgets::hint(ui, format!("这个场次包含 {attempts} 次录制尝试，下面按时间列出所有尝试产生的视频文件。"));
                 }
+                let upload_scope = if date.is_some() { "所选日期" } else { "本场" };
+                if ui.button(format!("{upload_scope}可用视频送去投稿（{}）", eligible.len()))
+                    .icon(IconName::Upload)
+                    .outline()
+                    .disabled(eligible.is_empty())
+                    .clicked()
+                {
+                    *act = upload_from_recording(store, session, eligible.iter().copied());
+                }
             });
-            let videos = history::session_video_media(store, session);
             if videos.is_empty() {
                 widgets::hint(ui, "这个场次没有视频文件记录。");
             }
@@ -673,6 +834,32 @@ fn history_tab(
                             ui.text(format!("{} · {}", human_size(file.size_bytes), file.duration_seconds.map(human_duration).unwrap_or_else(|| "时长未知".into()))).text_sm().muted();
                         });
                         ui.flow().gap(6).children(|ui| {
+                            if session.state.is_terminal()
+                                && file.segment_index.is_some()
+                                && matches!(file.state, MediaFileState::Failed | MediaFileState::Missing)
+                                && matches!(ext.as_str(), "mp4" | "mkv" | "ts")
+                                && !exists
+                            {
+                                let pending = runtime.is_pending(&format!("live.recover.{}", file.id));
+                                if ui.button(if pending { "恢复中…" } else { "尝试恢复" })
+                                    .icon(IconName::RotateCcw).outline().small().disabled(pending)
+                                    .tooltip("寻找保留的 FLV 并重新封装，保留源文件")
+                                    .clicked()
+                                {
+                                    *act = LiveAct::RecoverMedia(file.id.clone());
+                                }
+                                if ui.button("查看源 FLV").outline().small().clicked() {
+                                    *act = LiveAct::OpenRecoverySource(file.id.clone());
+                                }
+                            }
+                            if let Some(receipt) = &file.recovery {
+                                let pending = runtime.is_pending(&format!("live.recycle.{}", file.id));
+                                if ui.button("清理源 FLV…").outline().small().disabled(!exists || pending)
+                                    .tooltip("核对已恢复的视频和原始分段后，将源文件移到应用回收站")
+                                    .clicked() {
+                                    *act = LiveAct::RecycleSource(file.id.clone(), receipt.source.clone());
+                                }
+                            }
                             if ui.button("打开位置").icon(IconName::FolderOpen).outline().small().disabled(!exists).clicked() {
                                 *act = LiveAct::OpenPath(file.path.clone());
                             }
@@ -684,8 +871,10 @@ fn history_tab(
                                 if ui.button("转码").icon(IconName::Refresh).outline().small().clicked() {
                                     *act = LiveAct::ToolFrom(ToolsTab::Transcode, file.path.clone());
                                 }
-                                if ui.button("上传").icon(IconName::Upload).outline().small().clicked() {
-                                    *act = LiveAct::UploadFrom(file.path.clone());
+                                if eligible.iter().any(|eligible| eligible.id == file.id)
+                                    && ui.button("送去投稿").icon(IconName::Upload).outline().small().clicked()
+                                {
+                                    *act = upload_from_recording(store, session, [file]);
                                 }
                             }
                         });
@@ -694,6 +883,66 @@ fn history_tab(
             }
         });
     });
+}
+
+fn is_non_empty_file(path: &str) -> bool {
+    std::fs::metadata(path).is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
+}
+
+fn upload_from_recording<'a>(
+    store: &RecordingStore,
+    session: &LiveSession,
+    videos: impl IntoIterator<Item = &'a bililiveloom_core::recording::MediaFile>,
+) -> LiveAct {
+    use std::collections::{HashMap, HashSet};
+    use std::path::Path;
+
+    let danmaku_stems: HashSet<_> = store.media_files.iter()
+        .filter(|file| file.session_id == session.id && file.kind == MediaFileKind::Danmaku)
+        .filter(|file| file.state == MediaFileState::Closed && is_non_empty_file(&file.path))
+        .map(|file| Path::new(&file.path).with_extension(""))
+        .collect();
+    let mut files = Vec::new();
+    let mut files_with_danmaku = HashMap::new();
+    let mut sidecar_cover = None;
+    for file in videos {
+        let path = file.path.trim();
+        if sidecar_cover.is_none() {
+            let video = Path::new(path);
+            let direct = video.with_extension("cover.jpg");
+            let segment_base = file.segment_index.and_then(|index| {
+                let (base, suffix) = video.file_stem()?.to_str()?.rsplit_once('_')?;
+                let number = suffix.strip_prefix("part").or_else(|| suffix.strip_prefix("PART"))?;
+                (number.parse::<u32>().ok()? == index)
+                    .then(|| video.with_file_name(format!("{base}.cover.jpg")))
+            });
+            sidecar_cover = std::iter::once(direct)
+                .chain(segment_base)
+                .find_map(|path| path.to_str().filter(|path| is_non_empty_file(path)).map(str::to_owned));
+        }
+        let has_danmaku = danmaku_stems.contains(&Path::new(path).with_extension(""));
+        if files_with_danmaku.insert(path.to_string(), has_danmaku).is_none() {
+            files.push(path.to_string());
+        }
+    }
+    let cover = store.media_files.iter()
+        .filter(|file| file.session_id == session.id && file.kind == MediaFileKind::Cover)
+        .filter(|file| file.state == MediaFileState::Closed && is_non_empty_file(&file.path))
+        .min_by(|left, right| left.opened_at.cmp(&right.opened_at).then_with(|| left.id.cmp(&right.id)))
+        .map(|file| file.path.clone())
+        .or(sidecar_cover);
+    LiveAct::UploadFrom {
+        files,
+        context: UploadRecordingContext {
+            title: session.title.clone(),
+            user: session.room_name.clone(),
+            room_id: session.room_id,
+            started_at: session.started_at,
+            cover,
+            use_cover: true,
+            files_with_danmaku,
+        },
+    }
 }
 
 fn session_state_tone(state: bililiveloom_core::recording::LiveSessionState) -> widgets::Tone {
@@ -794,6 +1043,9 @@ fn attempts_tab(ui: &mut Ui<'_>, app: &mut DesktopApp) {
                 widgets::hint(ui, format!("录制提示：{warning}"));
             }
             if let Some(error) = &attempt.error {
+                if let Some(kind) = error.failure_kind() {
+                    widgets::hint(ui, format!("失败类型：{}", kind.label()));
+                }
                 widgets::inline_error(ui, &error.message);
             }
             let media: Vec<_> = store
@@ -1016,13 +1268,16 @@ fn room_config_sheet(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                             } else if selected_engine == RecorderEngine::BililiveFlv {
                                 widgets::hint(ui, "内嵌录播姬按大小轮转，分段文件保持最终 _PARTnnn.flv 名称；阈值按关键帧对齐，不是硬上限。");
                             } else if selected_engine == RecorderEngine::Mesio {
-                                widgets::hint(ui, "mesio 通过 -O stdout 输出 FLV 流，由宿主按关键帧轮转并输出 <base>_partNNN.flv；阈值按中间 FLV 字节衡量，不是硬上限。HLS 源、仅音频等 mesio 能力外的请求会回退 FFmpeg 并保留 Size；不支持手动切割。");
+                                widgets::hint(ui, "mesio 通过 -O stdout 输出 FLV，由宿主按关键帧轮转，支持录制中手动切割。HLS 源、仅音频等超出 mesio 能力时，回退 FFmpeg 并保留按大小分段。");
                             } else {
-                                widgets::hint(ui, "FFmpeg 由宿主 FLV 管道按关键帧轮转：阈值按中间 FLV 字节衡量（不是硬上限；TS 通常更大，MP4/MKV 略小），输出 <base>_partNNN.<ext>；不支持手动切割。");
+                                widgets::hint(ui, "FFmpeg 由宿主 FLV 管道按关键帧轮转，支持录制中手动切割。大小阈值按中间 FLV 的字节计算，实际分段可能更大。");
                             }
                         }
+                        RecorderSegmentMode::TimeOrSize => {
+                            widgets::hint(ui, "时长或大小先达到阈值时，在下一个可切分位置轮转。同一会话的重试和引擎回退保留两项阈值。");
+                        }
                     }
-                    if selected_segment_mode == RecorderSegmentMode::Time {
+                    if selected_segment_mode.uses_time_limit() {
                         override_u32(
                             ui,
                             "分段时长（1–1440 分钟）",
@@ -1032,7 +1287,8 @@ fn room_config_sheet(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                                 .unwrap_or(settings.recorder_segment_minutes),
                             1..=1440,
                         );
-                    } else if selected_segment_mode == RecorderSegmentMode::Size {
+                    }
+                    if selected_segment_mode.uses_size_limit() {
                         override_u64(
                             ui,
                             "分段大小（16–1048576 MiB）",
@@ -1340,6 +1596,8 @@ fn engine_kind_label(engine: EngineKind) -> &'static str {
 }
 
 fn room_add_sheet(app: &mut DesktopApp, ui: &mut Ui<'_>) {
+    use bililiveloom_core::backend::RoomAddStatus;
+
     let mut dialog_open = ui.is_dialog_open("room.add");
     if app.sheet_room_add_open {
         app.sheet_room_add_open = false;
@@ -1362,44 +1620,60 @@ fn room_add_sheet(app: &mut DesktopApp, ui: &mut Ui<'_>) {
     }
     let busy = app.async_rt.is_pending("live.add_room");
     let can_add = !app.live.add_room_input.trim().is_empty();
+    let can_retry = app.live.add_results.iter().any(|result| result.status.can_retry());
     let mut add = false;
+    let mut retry = false;
     let mut cancel = false;
     ui.sheet("room.add")
         .title("添加 B 站直播间")
-        .description("添加后会在当前引擎的常驻录制池中登记；弹幕随录制会话自动采集（默认匿名，可在全局直播录制设置或房间录制配置中选择直播录制账户），没有录制会话就不采集。逐房间的引擎、画质、“随录像保存弹幕”与直播录制账户等配置在房间卡片的“更多 → 房间录制配置”中；“自动录制”也可在“更多”菜单中开关。")
+        .description("粘贴房间号或 B 站直播链接，可用换行、空格、逗号或分号分隔。")
         .size(520.0)
         .children(|ui| {
             ui.scroll().fill().children(|ui| {
                 ui.column().w_fill().gap(12).children(|ui| {
-                    if busy {
-                        ui.field("直播间号或链接").children(|ui| {
+                    ui.field("直播间号或链接").children(|ui| {
+                        if busy {
                             ui.text(app.live.add_room_input.trim()).w_fill();
-                        });
-                        widgets::hint(ui, format!("自动录制：{}", if app.live.auto_record { "开启" } else { "关闭" }));
+                        } else {
+                            ui.textarea(&mut app.live.add_room_input)
+                                .w_fill()
+                                .multiline(4)
+                                .max_rows(8)
+                                .autofocus()
+                                .placeholder("例如 5440, https://live.bilibili.com/2233");
+                        }
+                    });
+                    if busy {
                         widgets::hint(ui, "正在读取直播间信息，请稍候…");
                     } else {
-                        let mut submitted = false;
-                        ui.field("直播间号或链接").children(|ui| {
-                            submitted = ui
-                                .text_input(&mut app.live.add_room_input)
-                                .w_fill()
-                                .autofocus()
-                                .placeholder("输入 B 站直播间号或 https://live.bilibili.com/5440")
-                                .icon(IconName::Link)
-                                .submitted();
-                        });
-                        if submitted && can_add {
-                            add = true;
-                        }
-                        ui.switch(&mut app.live.auto_record, "开播后自动录制");
+                        ui.switch(&mut app.live.auto_record, "新房间开播后自动录制");
                     }
-                    widgets::hint(ui, "只支持 B 站直播间。添加会请求一次公开直播间信息，用于显示主播与标题。");
+                    if !app.live.add_results.is_empty() {
+                        ui.separator();
+                        for result in &app.live.add_results {
+                            let detail = match &result.status {
+                                RoomAddStatus::Added(id) => format!("新增 · 房间 {id}"),
+                                RoomAddStatus::AlreadyPresent(id) => format!("已存在 · 房间 {id}"),
+                                RoomAddStatus::MetadataUnavailable { room_id, error } => {
+                                    format!("待核验 · 房间 {room_id} 已登记 · {error}")
+                                }
+                                RoomAddStatus::Failed(error) => format!("失败 · {error}"),
+                            };
+                            ui.column().w_fill().gap(3).children(|ui| {
+                                ui.text(&result.reference).w_fill();
+                                widgets::hint(ui, detail);
+                            });
+                        }
+                    }
                 });
             });
             ui.separator();
             ui.row().w_fill().gap(8).justify_end().children(|ui| {
-                if ui.button("取消").outline().disabled(busy).clicked() {
+                if ui.button("关闭").outline().disabled(busy).clicked() {
                     cancel = true;
+                }
+                if can_retry && ui.button("重试待核验和失败项").outline().disabled(busy).clicked() {
+                    retry = true;
                 }
                 if ui
                     .button(if busy { "添加中…" } else { "确认添加" })
@@ -1417,8 +1691,8 @@ fn room_add_sheet(app: &mut DesktopApp, ui: &mut Ui<'_>) {
         app.live.add_pending_request = None;
         ui.close_dialog("room.add");
     }
-    if add {
-        app.add_live_room();
+    if add || retry {
+        app.add_live_room(retry);
     }
     if ui.dialog_dismissed("room.add") {
         app.live.add_open = false;
@@ -1591,5 +1865,43 @@ mod recording_switch_tests {
         assert!(recording_switch_on(&manual));
         assert!(!auto_record_badge(&manual));
         assert_eq!(recording_switch_change(false), RecordingSwitchChange::Stop);
+    }
+
+    #[test]
+    fn retry_summary_shows_kind_count_and_next_time() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-30T10:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let retry = bililiveloom_core::models::RecorderRoomRetry {
+            attempts: 3,
+            next_retry_at: Some(now + chrono::Duration::seconds(45)),
+            failure_kind: "network".into(),
+            message: "connection reset".into(),
+            failed_at: Some(now),
+        };
+        let line = retry_summary_line(&retry, now);
+        assert!(line.contains("网络异常"), "{line}");
+        assert!(line.contains("连续失败 3 次"), "{line}");
+        assert!(line.contains("下次重试"), "{line}");
+
+        // A due or already-started retry has no future timestamp to show.
+        let due = bililiveloom_core::models::RecorderRoomRetry {
+            next_retry_at: Some(now),
+            ..retry.clone()
+        };
+        assert!(retry_summary_line(&due, now).contains("即将重试"));
+        let running = bililiveloom_core::models::RecorderRoomRetry {
+            next_retry_at: None,
+            ..retry.clone()
+        };
+        assert!(retry_summary_line(&running, now).contains("重试中"));
+
+        // Unknown or legacy codes fall back to a neutral label instead of panicking.
+        let unknown = bililiveloom_core::models::RecorderRoomRetry {
+            failure_kind: "interrupted".into(),
+            next_retry_at: None,
+            ..retry
+        };
+        assert!(retry_summary_line(&unknown, now).contains("未知原因"));
     }
 }

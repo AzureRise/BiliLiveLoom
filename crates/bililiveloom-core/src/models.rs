@@ -182,14 +182,24 @@ pub enum RecorderSegmentMode {
     Off,
     Time,
     Size,
+    TimeOrSize,
 }
 
 impl RecorderSegmentMode {
-    pub const ALL: [(RecorderSegmentMode, &'static str); 3] = [
+    pub const ALL: [(RecorderSegmentMode, &'static str); 4] = [
         (RecorderSegmentMode::Off, "关闭分段"),
         (RecorderSegmentMode::Time, "按时间分段"),
         (RecorderSegmentMode::Size, "按文件大小分段"),
+        (RecorderSegmentMode::TimeOrSize, "按时间或大小分段"),
     ];
+    pub const fn uses_time_limit(self) -> bool {
+        matches!(self, Self::Time | Self::TimeOrSize)
+    }
+
+    pub const fn uses_size_limit(self) -> bool {
+        matches!(self, Self::Size | Self::TimeOrSize)
+    }
+
     pub fn label(self) -> &'static str {
         Self::ALL.iter().find(|(value, _)| *value == self).map(|(_, label)| *label).unwrap_or("关闭分段")
     }
@@ -398,11 +408,6 @@ pub struct Settings {
     /// DingTalk, Bark, generic webhook). Empty means only the legacy
     /// `notify_webhook_url` (if any) is used.
     pub notification_channels: Vec<NotificationChannel>,
-    /// Temporary execution switches for the reconstruction stage. Missing
-    /// fields default to paused so upgraded installations never start old
-    /// uploads or automation actions by surprise.
-    #[serde(default)]
-    pub execution: ExecutionGates,
     pub default_danmaku: DanmakuOptions,
     pub default_encode: EncodeOptions,
     pub default_upload: UploadDefaults,
@@ -418,25 +423,6 @@ pub struct UploadDefaults {
     pub submit: String,
 }
 
-/// Feature-level execution gates. Saved templates, rules and queued tasks are
-/// preserved while paused; only execution is blocked.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default)]
-pub struct ExecutionGates {
-    pub upload_paused: bool,
-    pub automation_paused: bool,
-    pub subscription_auto_paused: bool,
-}
-
-impl Default for ExecutionGates {
-    fn default() -> Self {
-        Self {
-            upload_paused: true,
-            automation_paused: true,
-            subscription_auto_paused: true,
-        }
-    }
-}
 
 impl Default for UploadDefaults {
     fn default() -> Self {
@@ -594,7 +580,6 @@ impl Default for Settings {
             notify_subscription_new: false,
             notify_task_kinds: TaskKind::ALL.to_vec(),
             notification_channels: Vec::new(),
-            execution: ExecutionGates::default(),
             default_danmaku: DanmakuOptions::default(),
             default_encode: EncodeOptions::default(),
             default_upload: UploadDefaults::default(),
@@ -1614,6 +1599,16 @@ pub struct UploadSpec {
     /// Make the submission visible only to the uploader (`--is-only-self`).
     #[serde(default)]
     pub only_self: bool,
+    #[serde(default)]
+    pub dolby: bool,
+    #[serde(default)]
+    pub hires: bool,
+    #[serde(default)]
+    pub up_selection_reply: bool,
+    #[serde(default)]
+    pub up_close_reply: bool,
+    #[serde(default)]
+    pub up_close_danmu: bool,
     /// Scheduled publish time as a 10-digit Unix timestamp. 0 = publish now.
     /// biliup requires the scheduled time to be at least four hours ahead.
     #[serde(default)]
@@ -1757,6 +1752,8 @@ pub struct Subscription {
     pub enabled: bool,
     /// The first successful scan records the existing videos as seen without downloading.
     pub baseline_done: bool,
+    /// Queue existing archives on the first scan instead of only recording them.
+    pub include_existing: bool,
     /// BVIDs already recorded. The first check fills this with the current listing.
     pub seen: Vec<String>,
     pub last_checked: Option<DateTime<Utc>>,
@@ -1781,6 +1778,7 @@ impl Default for Subscription {
             download_dir: String::new(),
             enabled: true,
             baseline_done: false,
+            include_existing: false,
             seen: Vec::new(),
             last_checked: None,
             last_error: None,
@@ -2015,31 +2013,6 @@ mod account_reference_compat_tests {
 }
 
 #[cfg(test)]
-mod execution_gate_tests {
-    use super::*;
-
-    #[test]
-    fn settings_without_execution_block_default_to_paused() {
-        let mut value = serde_json::to_value(Settings::default()).unwrap();
-        value.as_object_mut().unwrap().remove("execution");
-        let parsed: Settings = serde_json::from_value(value).unwrap();
-        assert!(parsed.execution.upload_paused);
-        assert!(parsed.execution.automation_paused);
-        assert!(parsed.execution.subscription_auto_paused);
-    }
-
-    #[test]
-    fn partial_execution_block_keeps_missing_flags_paused() {
-        let mut value = serde_json::to_value(Settings::default()).unwrap();
-        value["execution"] = serde_json::json!({ "upload_paused": false });
-        let parsed: Settings = serde_json::from_value(value).unwrap();
-        assert!(!parsed.execution.upload_paused);
-        assert!(parsed.execution.automation_paused);
-        assert!(parsed.execution.subscription_auto_paused);
-    }
-}
-
-#[cfg(test)]
 mod redaction_tests {
     use super::*;
 
@@ -2111,7 +2084,7 @@ mod redaction_tests {
             desc: String::new(), tags: "录播".into(), tid: 171, copyright: 1,
             source: String::new(), cover: String::new(), account_id: String::new(), account: String::new(),
             submit: "app".into(), dynamic: String::new(), no_reprint: false,
-            only_self: false, dtime: 0, append_to: String::new(), append_only: false, line: String::new(), limit: 3,
+            only_self: false, dolby: false, hires: false, up_selection_reply: false, up_close_reply: false, up_close_danmu: false, dtime: 0, append_to: String::new(), append_only: false, line: String::new(), limit: 3,
         };
         assert!(validate_spec(&TaskSpec::Upload(spec.clone())).is_ok());
         spec.dtime = Utc::now().timestamp() + 5 * 3600;
@@ -2131,7 +2104,7 @@ mod redaction_tests {
             title: String::new(), desc: String::new(), tags: String::new(), tid: 0,
             copyright: 99, source: String::new(), cover: "missing-cover.jpg".into(),
             account_id: String::new(), account: String::new(), submit: "app".into(), dynamic: "ignored".into(),
-            no_reprint: true, only_self: true, dtime: -1, append_to: "BV1GJ411x7h7".into(), append_only: true, line: String::new(), limit: 3,
+            no_reprint: true, only_self: true, dolby: false, hires: false, up_selection_reply: false, up_close_reply: false, up_close_danmu: false, dtime: -1, append_to: "BV1GJ411x7h7".into(), append_only: true, line: String::new(), limit: 3,
         };
         // Metadata that would be invalid for a new post is deliberately ignored in append mode.
         validate_spec(&TaskSpec::Upload(spec.clone())).unwrap();
@@ -2176,7 +2149,7 @@ mod redaction_tests {
             files: vec!["recording.mp4".into()],
             title: "投稿校验".into(), desc: String::new(), tags: (1..=12).map(|i| format!("标签{i}")).collect::<Vec<_>>().join(","),
             tid: 171, copyright: 1, source: String::new(), cover: String::new(), account_id: String::new(), account: String::new(),
-            submit: "app".into(), dynamic: String::new(), no_reprint: false, only_self: false,
+            submit: "app".into(), dynamic: String::new(), no_reprint: false, only_self: false, dolby: false, hires: false, up_selection_reply: false, up_close_reply: false, up_close_danmu: false,
             dtime: 0, append_to: String::new(), append_only: false, line: String::new(), limit: 3,
         };
         validate_spec(&TaskSpec::Upload(spec.clone())).unwrap();
@@ -2209,9 +2182,6 @@ mod redaction_tests {
     }
 }
 
-/// Validate a task before it enters the persistent queue. Filesystem existence is
-/// checked by the worker (and by preflight where appropriate) so queued jobs can
-/// point at recordings that arrive later through automation.
 fn validate_append_target(value: &str) -> Result<(), String> {
     let target = value.trim();
     let lower = target.to_ascii_lowercase();
@@ -2229,6 +2199,24 @@ fn validate_append_target(value: &str) -> Result<(), String> {
     }
 }
 
+pub(crate) fn validate_upload_interaction(
+    submit: &str,
+    up_selection_reply: bool,
+    up_close_reply: bool,
+    up_close_danmu: bool,
+) -> Result<(), String> {
+    if up_selection_reply && up_close_reply {
+        return Err("精选评论与关闭评论不能同时开启".into());
+    }
+    if submit != "app" && (up_selection_reply || up_close_reply || up_close_danmu) {
+        return Err("精选评论、关闭评论和关闭弹幕仅支持 app 提交接口".into());
+    }
+    Ok(())
+}
+
+/// Validate a task before it enters the persistent queue. Filesystem existence is
+/// checked by the worker (and by preflight where appropriate) so queued jobs can
+/// point at recordings that arrive later through automation.
 pub fn validate_spec(spec: &TaskSpec) -> Result<(), String> {
     let non_empty = |name: &str, value: &str| -> Result<(), String> {
         if value.trim().is_empty() {
@@ -2399,6 +2387,7 @@ pub fn validate_spec(spec: &TaskSpec) -> Result<(), String> {
             if !matches!(s.submit.as_str(), "app" | "web") {
                 return Err("提交接口只支持 app 或 web".into());
             }
+            validate_upload_interaction(&s.submit, s.up_selection_reply, s.up_close_reply, s.up_close_danmu)?;
             if s.dynamic.chars().count() > 2000 {
                 return Err("空间动态不能超过 2000 个字符".into());
             }
@@ -2618,6 +2607,13 @@ pub struct TaskSnapshot {
     /// staying open.
     #[serde(default)]
     pub follow_up: Option<Box<TaskSpec>>,
+    /// This task was stopped by a feature switch in an older release.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub needs_confirmation: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
 }
 
 impl TaskSnapshot {
@@ -2638,6 +2634,7 @@ impl TaskSnapshot {
             automated,
             origin: None,
             follow_up: None,
+            needs_confirmation: false,
         }
     }
 
@@ -2665,6 +2662,11 @@ fn redact_spec_for_export(spec: &mut TaskSpec) {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct TasksFile {
     pub tasks: Vec<TaskSnapshot>,
+    #[serde(default)]
+    pub execution_gates_migrated: bool,
+    /// Downloads persisted before their subscription's seen list was saved.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub pending_subscription_downloads: std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2709,6 +2711,11 @@ pub struct UploadTemplate {
     pub dynamic: String,
     pub no_reprint: bool,
     pub only_self: bool,
+    pub dolby: bool,
+    pub hires: bool,
+    pub up_selection_reply: bool,
+    pub up_close_reply: bool,
+    pub up_close_danmu: bool,
     #[serde(default)]
     pub line: String,
     #[serde(default = "default_upload_limit")]
@@ -2731,6 +2738,11 @@ impl Default for UploadTemplate {
             dynamic: String::new(),
             no_reprint: false,
             only_self: false,
+            dolby: false,
+            hires: false,
+            up_selection_reply: false,
+            up_close_reply: false,
+            up_close_danmu: false,
             line: String::new(),
             limit: default_upload_limit(),
             created_at: DateTime::<Utc>::default(),
@@ -2758,6 +2770,7 @@ impl UploadTemplate {
         if !matches!(self.submit.as_str(), "app" | "web") {
             return Err("模板提交接口只支持 app 或 web".into());
         }
+        validate_upload_interaction(&self.submit, self.up_selection_reply, self.up_close_reply, self.up_close_danmu)?;
         if self.dynamic.chars().count() > 2000 {
             return Err("模板空间动态不能超过 2000 个字符".into());
         }
@@ -2796,6 +2809,25 @@ pub struct RecorderRoom {
     /// Authoritative per-room auto-record switch from the recording store.
     /// Every room is polled; `true` auto-starts recording while live.
     pub auto_record: bool,
+    /// Latest automatic-retry state after a failed attempt while the room was
+    /// still live. Absent when there is no failure to report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry: Option<RecorderRoomRetry>,
+}
+
+/// Failure/retry summary for a room card: how many consecutive automatic
+/// attempts failed, why, and when the next attempt is scheduled.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RecorderRoomRetry {
+    pub attempts: u32,
+    /// Scheduled time of the next automatic attempt. `None` while the retry
+    /// attempt is already running or no retry has been scheduled.
+    pub next_retry_at: Option<DateTime<Utc>>,
+    /// Stable failure kind code; see `recording::FailureKind`.
+    pub failure_kind: String,
+    pub message: String,
+    pub failed_at: Option<DateTime<Utc>>,
 }
 
 impl RecorderRoom {

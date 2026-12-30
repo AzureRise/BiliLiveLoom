@@ -306,6 +306,7 @@ fn map_kind_counts(counts: &KindCounts) -> DanmakuKindCounts {
 
 fn map_stats(stats: &SessionStats) -> DanmakuSessionCounters {
     DanmakuSessionCounters {
+        last_received_unix_ms: stats.last_received_unix_ms,
         events_received: stats.events_received,
         accepted: stats.accepted,
         duplicates_suppressed: stats.duplicates_suppressed,

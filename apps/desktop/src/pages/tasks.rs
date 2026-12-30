@@ -21,12 +21,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
     let kind_filter = app.tasks.kind_filter;
     let mut filtered: Vec<TaskSnapshot> = tasks
         .iter()
-        .filter(|t| match group {
-            TaskGroup::All => true,
-            TaskGroup::Active => !t.status.is_terminal(),
-            TaskGroup::Finished => t.status.is_terminal(),
-            TaskGroup::Failed => t.status == TaskStatus::Failed,
-        })
+        .filter(|t| group.matches(t.status))
         .filter(|t| kind_filter.is_none_or(|k| t.spec.kind() == k))
         .filter(|t| {
             query.is_empty()
@@ -80,12 +75,16 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
         });
         widgets::card(ui, |ui| {
             ui.row().w_fill().gap(10).items_center().children(|ui| {
-                ui.segmented(&mut app.tasks.group).small().children(|group| {
-                    group.item(TaskGroup::All, "全部");
-                    group.item(TaskGroup::Active, "进行中");
-                    group.item(TaskGroup::Finished, "已结束");
-                    group.item(TaskGroup::Failed, "失败");
-                });
+                let groups = [
+                    (TaskGroup::All, "全部状态"),
+                    (TaskGroup::Active, "进行中"),
+                    (TaskGroup::Finished, "已结束"),
+                    (TaskGroup::Queued, "排队中"),
+                    (TaskGroup::Running, "处理中"),
+                    (TaskGroup::Succeeded, "已完成"),
+                    (TaskGroup::Failed, "失败"),
+                ];
+                ui.select(&mut app.tasks.group, &groups).w(124);
                 let kind_options: Vec<(Option<TaskKind>, &str)> = std::iter::once((None, "全部类型"))
                     .chain(TaskKind::ALL.iter().map(|k| (Some(*k), k.label())))
                     .collect();
@@ -131,9 +130,16 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                     let table = ui.table(&columns, filtered.len()).h_fill().selected(&mut sel_idx).row_height(42.0);
                     table.show(|row, i| {
                         let task = &filtered[i];
-                        let prefix = if task.origin.is_some() { "订阅 · " } else if task.automated { "自动 · " } else { "" };
+                        let prefix = if task.origin.as_deref().is_some_and(|source| source.starts_with("订阅 · ")) {
+                            "订阅 · "
+                        } else if task.automated {
+                            "自动 · "
+                        } else {
+                            ""
+                        };
                         row.text(format!("{prefix}{}", task.title));
                         let (label, color) = match task.status {
+                            TaskStatus::Queued if task.needs_confirmation => ("待确认", t.warning),
                             TaskStatus::Queued => ("排队中", t.muted_foreground),
                             TaskStatus::Running => ("处理中", t.accent),
                             TaskStatus::Succeeded => ("已完成", t.success),
@@ -151,7 +157,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                 }
             });
 
-            // ---- Task detail rail ----
+            let Some(task) = &selected else { return };
             let t = ui.theme();
             ui.container(
                 Style::column()
@@ -166,18 +172,13 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                     .overflow_hidden(),
             )
             .children(|ui| {
-                let Some(task) = &selected else {
-                    ui.heading("任务详情");
-                    return;
-                };
                 ui.row().w_fill().items_start().gap(8).children(|ui| {
                     ui.column().w_fill().gap(3).children(|ui| {
                         ui.heading(&task.title);
                         let origin = task.origin.as_deref().map(|o| format!(" · 来源：{o}")).unwrap_or_default();
                         ui.text(format!("{} · {}{}", task.spec.kind().label(), widgets::full_time(task.created_at), origin)).text_sm().muted();
                     });
-                    let (tone, _) = status_tone(task.status);
-                    widgets::badge(ui, task.status.label(), tone);
+                    widgets::badge(ui, task.status.label(), status_tone(task.status));
                 });
                 ui.progress(task.progress).w_fill();
                 ui.row().w_fill().gap(8).items_center().children(|ui| {
@@ -193,8 +194,14 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                 ui.flow().gap(6).items_center().children(|ui| {
                     match task.status {
                         TaskStatus::Queued => {
-                            if ui.button("提前").icon(IconName::ArrowUp).outline().small().clicked() { op = Some(TaskOp::Move(task.id.clone(), true)); }
-                            if ui.button("延后").icon(IconName::ArrowDown).outline().small().clicked() { op = Some(TaskOp::Move(task.id.clone(), false)); }
+                            if task.needs_confirmation {
+                                if ui.button("确认执行…").icon(IconName::Play).outline().small().clicked() {
+                                    app.confirm_held_task = Some(task.id.clone());
+                                }
+                            } else {
+                                if ui.button("提前").icon(IconName::ArrowUp).outline().small().clicked() { op = Some(TaskOp::Move(task.id.clone(), true)); }
+                                if ui.button("延后").icon(IconName::ArrowDown).outline().small().clicked() { op = Some(TaskOp::Move(task.id.clone(), false)); }
+                            }
                             if ui.button("取消").icon(IconName::Stop).danger().small().clicked() { op = Some(TaskOp::Cancel(task.id.clone())); }
                         }
                         TaskStatus::Running => {
@@ -432,13 +439,12 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
     }
 }
 
-fn status_tone(status: TaskStatus) -> (widgets::Tone, ()) {
+pub(super) fn status_tone(status: TaskStatus) -> widgets::Tone {
     match status {
-        TaskStatus::Queued => (widgets::Tone::Neutral, ()),
-        TaskStatus::Running => (widgets::Tone::Accent, ()),
-        TaskStatus::Succeeded => (widgets::Tone::Success, ()),
-        TaskStatus::Failed => (widgets::Tone::Danger, ()),
-        TaskStatus::Cancelled => (widgets::Tone::Neutral, ()),
+        TaskStatus::Queued | TaskStatus::Cancelled => widgets::Tone::Neutral,
+        TaskStatus::Running => widgets::Tone::Accent,
+        TaskStatus::Succeeded => widgets::Tone::Success,
+        TaskStatus::Failed => widgets::Tone::Danger,
     }
 }
 

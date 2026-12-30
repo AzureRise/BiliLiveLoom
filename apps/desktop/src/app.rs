@@ -5,7 +5,6 @@ use crate::forms::*;
 use crate::pages;
 use crate::theme;
 use crate::tray::{Tray, TrayEvent};
-use crate::widgets;
 use bililiveloom_core::models::*;
 use bililiveloom_core::sync::plan_sync;
 use bililiveloom_core::{fsutil, Backend};
@@ -16,6 +15,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
+
+pub(crate) const LOW_RECORDING_SPACE_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Page {
@@ -66,7 +67,57 @@ impl Page {
 
 }
 
+#[derive(Default, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct SidebarState {
+    collapsed: bool,
+    media: bool,
+    tools: bool,
+    sync: bool,
+}
+
+impl SidebarState {
+    fn current(app: &DesktopApp) -> Self {
+        Self {
+            collapsed: app.sidebar_collapsed,
+            media: app.sidebar_media_open,
+            tools: app.sidebar_tools_open,
+            sync: app.sidebar_sync_open,
+        }
+    }
+}
+
+fn backup_preview(saved: &Settings, draft: &Settings) -> String {
+    let before = serde_json::to_value(saved).unwrap_or_default();
+    let after = serde_json::to_value(draft).unwrap_or_default();
+    let mut groups = Vec::new();
+    let mut count = 0;
+    for (key, value) in after.as_object().into_iter().flatten() {
+        if before.get(key) == Some(value) { continue; }
+        count += 1;
+        // Never include a channel secret, URL, or filesystem path in a toast.
+        let group = match key.as_str() {
+            "notification_channels" | "notify_webhook_url" => "通知渠道及密钥",
+            "records_dir" | "output_dir" | "downloads_dir" => "文件目录",
+            "biliup_account" | "recorder_danmaku_account_id" => "账户选择",
+            k if k.ends_with("_path") => "工具路径",
+            k if k.starts_with("recorder_") || k.starts_with("bili_") => "直播录制",
+            k if k.starts_with("notify_") => "通知偏好",
+            k if k.contains("webhook") => "WebHook",
+            k if k.starts_with("default_") => "处理与投稿默认值",
+            _ => "常规与性能",
+        };
+        if !groups.contains(&group) { groups.push(group); }
+    }
+    if count == 0 {
+        "备份与已保存设置一致。".into()
+    } else {
+        format!("与已保存设置相比有 {count} 项变更，涉及{}。已载入草稿，核对后再保存。", groups.join("、"))
+    }
+}
+
 pub struct DesktopApp {
+    pub started_at: Instant,
     pub backend: Backend,
     pub snapshot: AppSnapshot,
     pub last_rev: u64,
@@ -77,10 +128,16 @@ pub struct DesktopApp {
     pub previous_page: Page,
     pub sidebar_media_open: bool,
     pub sidebar_tools_open: bool,
+    sidebar_sync_open: bool,
+    sidebar_collapsed: bool,
+    pub settings_search: String,
+    recording_space_checked: Option<(String, Instant)>,
+    pub recording_space: Option<u64>,
     pub async_rt: AsyncRuntime,
     pub create: CreateForm,
     pub tools: ToolsForm,
     pub publish: PublishForm,
+    pub(crate) upload_cover_design: pages::publish::cover::Design,
     pub live: LiveForm,
     pub accounts: AccountsForm,
     pub automation: AutomationForm,
@@ -90,6 +147,7 @@ pub struct DesktopApp {
     pub applied_appearance: AppearancePref,
     pub confirm_rule_delete: Option<String>,
     pub confirm_task_remove: Option<String>,
+    pub confirm_held_task: Option<String>,
     pub confirm_room_remove: Option<u32>,
     pub confirm_stop_room: Option<u32>,
     pub confirm_subscription_remove: Option<String>,
@@ -100,6 +158,7 @@ pub struct DesktopApp {
     pub confirm_sub_edit_switch: Option<String>,
     pub confirm_sub_edit_cancel: bool,
     pub confirm_library_trash: Option<String>,
+    pub confirm_recovery_trash: Option<(String, String)>,
     pub confirm_clear_tasks: bool,
     pub sheet_rule_open: bool,
     pub sheet_room_open: bool,
@@ -128,10 +187,13 @@ impl DesktopApp {
             library.root = snapshot.settings.records_dir.clone();
         }
         let applied = snapshot.settings.appearance;
+        let sidebar: SidebarState = fsutil::read_json_or_default(&data_dir.join("sidebar.json"));
         let mut app = Self {
+            started_at: Instant::now(),
             create: CreateForm::new(&snapshot.settings),
             tools: ToolsForm::new(&snapshot.settings),
             publish: PublishForm::new(&snapshot.settings),
+            upload_cover_design: Default::default(),
             live: LiveForm::new(),
             accounts: AccountsForm::new(&snapshot.accounts.accounts),
             automation: AutomationForm::new(&snapshot.settings),
@@ -144,12 +206,18 @@ impl DesktopApp {
             last_state_error: None,
             page: Page::Dashboard,
             previous_page: Page::Dashboard,
-            sidebar_media_open: false,
-            sidebar_tools_open: false,
+            sidebar_media_open: sidebar.media,
+            sidebar_tools_open: sidebar.tools,
+            sidebar_sync_open: sidebar.sync,
+            sidebar_collapsed: sidebar.collapsed,
+            settings_search: String::new(),
+            recording_space_checked: None,
+            recording_space: None,
             async_rt: AsyncRuntime::new(),
             applied_appearance: applied,
             confirm_rule_delete: None,
             confirm_task_remove: None,
+            confirm_held_task: None,
             confirm_room_remove: None,
             confirm_stop_room: None,
             confirm_subscription_remove: None,
@@ -160,6 +228,7 @@ impl DesktopApp {
             confirm_sub_edit_switch: None,
             confirm_sub_edit_cancel: false,
             confirm_library_trash: None,
+            confirm_recovery_trash: None,
             confirm_clear_tasks: false,
             sheet_rule_open: false,
             sheet_room_open: false,
@@ -277,6 +346,9 @@ impl DesktopApp {
                 }
             }
             Err(err) => {
+                if key == "live.add_room" && self.live.add_pending_request.take().is_none() {
+                    return;
+                }
                 if key == "library.trash" {
                     self.library.trash_pending = false;
                 }
@@ -411,6 +483,14 @@ impl DesktopApp {
                     self.publish.preflight_spec = None;
                 }
             }
+            ("automation.simulate", Payload::Text(result)) => {
+                self.toast("规则模拟结果", result, ToastTone::Info);
+            }
+            ("recording.space", Payload::RecordingSpace { directory, available })
+                if directory == self.snapshot.settings.records_dir =>
+            {
+                self.recording_space = available;
+            }
             ("settings.notify_test", Payload::Text(count)) => {
                 self.async_rt.toast(
                     "测试通知发送成功",
@@ -440,6 +520,14 @@ impl DesktopApp {
                     }
                 }
             }
+            ("publish.cover_design", Payload::Text(path)) => {
+                if let Err(error) = self.upload_cover_design.complete(path) {
+                    self.toast("封面预览失败", error, ToastTone::Danger);
+                }
+            }
+            ("publish.cover_thumb", Payload::UploadCoverThumb { source, bitmap }) => {
+                self.upload_cover_design.complete_thumbnail(source, bitmap);
+            }
             ("publish.sync_preview", Payload::SyncPreview { spec, plan }) => {
                 // Ignore a preview computed for an older source/destination/
                 // policy if the draft changed while the worker was busy.
@@ -448,11 +536,23 @@ impl DesktopApp {
                     self.publish.sync_preview_note.clear();
                 }
             }
-            ("live.add_room", Payload::Room(token)) => {
+            (
+                "live.add_room",
+                Payload::Rooms { token, auto_record, retry_indices, results },
+            ) => {
                 if self.live.add_pending_request == Some(token) {
-                    self.live.add_room_input.clear();
-                    self.live.add_open = false;
                     self.live.add_pending_request = None;
+                    if results.is_empty() {
+                        self.toast("请输入直播间号或直播链接", "", ToastTone::Warning);
+                    } else if retry_indices.is_empty() {
+                        self.live.add_room_input.clear();
+                        self.live.add_results = results;
+                        self.live.add_results_auto_record = auto_record;
+                    } else {
+                        for (index, result) in retry_indices.into_iter().zip(results) {
+                            self.live.add_results[index] = result;
+                        }
+                    }
                 }
             }
             (key, Payload::Cover { room_id, url, bitmap }) if key.starts_with("live.cover.") => {
@@ -469,18 +569,14 @@ impl DesktopApp {
             }
             (key, Payload::Subscription(sub)) if key == "publish.sub.add" => {
                 self.publish.sub_url.clear();
-                let paused = self.snapshot.settings.execution.automation_paused
-                    || self.snapshot.settings.execution.subscription_auto_paused;
-                if paused {
-                    self.toast(
-                        "订阅已添加",
-                        "订阅检查与自动处理当前已暂停；订阅设置已保存，恢复功能后可建立基线。",
-                        ToastTone::Success,
-                    );
+                self.publish.sub_include_existing = false;
+                let info = if sub.include_existing {
+                    "正在检查并加入已有投稿…"
                 } else {
-                    self.toast("订阅已添加", "正在读取合集，建立已有视频的基线…", ToastTone::Success);
-                    self.check_subscription(&sub.id);
-                }
+                    "正在读取合集，建立已有视频的基线…"
+                };
+                self.toast("订阅已添加", info, ToastTone::Success);
+                self.check_subscription(&sub.id);
             }
             (key, Payload::SubscriptionCheck(check)) => {
                 let manual = key != "publish.sub.auto";
@@ -498,6 +594,24 @@ impl DesktopApp {
         let active = self.snapshot.tasks.iter().any(|t| !t.status.is_terminal());
         let live_page = matches!(self.page, Page::Dashboard | Page::Live);
         let recorder_running = self.snapshot.recorder.running;
+        #[cfg(windows)]
+        {
+            let directory = &self.snapshot.settings.records_dir;
+            let same_path = self.recording_space_checked.as_ref().is_some_and(|(path, _)| path == directory);
+            if !same_path {
+                self.recording_space = None;
+            }
+            let due = !same_path || self.recording_space_checked.as_ref().is_none_or(|(_, last)| last.elapsed() >= Duration::from_secs(30));
+            if due && !self.async_rt.is_pending("recording.space") {
+                let directory = directory.clone();
+                self.recording_space_checked = Some((directory.clone(), Instant::now()));
+                self.async_rt.spawn(self.backend.clone(), "recording.space", true, None, move |_| {
+                    let available = recording_space_available(Path::new(&directory));
+                    Ok(Payload::RecordingSpace { directory, available })
+                });
+            }
+            ui.request_repaint_after(Duration::from_secs(30));
+        }
         let interval = Duration::from_secs(self.snapshot.settings.monitor_interval_secs.max(5));
         if live_page
             && recorder_running
@@ -520,7 +634,9 @@ impl DesktopApp {
         }
         // Subscriptions are checked even while another page is open. The scan
         // runs in a worker thread; only due subscriptions are requested.
-        let enabled_subs: Vec<_> = self.snapshot.subscriptions.iter().filter(|s| s.enabled).cloned().collect();
+        let enabled_subs: Vec<_> = self.snapshot.subscriptions.iter()
+            .filter(|s| s.enabled)
+            .collect();
         if !enabled_subs.is_empty()
             && self.async_rt.last_subscription_tick.elapsed() >= Duration::from_secs(30)
             && !self.async_rt.is_pending("publish.sub.auto")
@@ -570,6 +686,7 @@ impl DesktopApp {
 
         if let Some(p) = one("create.video") {
             self.create.video = p.to_string_lossy().into_owned();
+            self.create.auto_upload = false;
             self.create.sync_output(&self.backend);
         }
         let create_files = many("create.files");
@@ -583,6 +700,7 @@ impl DesktopApp {
         if let Some(p) = one("create.output") {
             self.create.output = p.to_string_lossy().into_owned();
             self.create.output_edited = true;
+            self.create.auto_upload = false;
         }
         if let Some(p) = one("create.fonts_dir") {
             self.create.fonts_dir = p.to_string_lossy().into_owned();
@@ -685,9 +803,9 @@ impl DesktopApp {
             match self.backend.export_settings() {
                 Ok(text) => match fsutil::write_atomic(&p, text.as_bytes()) {
                     Ok(()) => {
-                        let text = format!("设置备份已保存到 {}。备份包含通知渠道地址与 Token（用于恢复），请妥善保管。", p.display());
+                        let text = format!("设置备份已保存到 {}。不含通知渠道和登录凭据。", p.display());
                         self.settings.backup_message = text.clone();
-                        self.toast("设置备份已导出", "包含通知渠道密钥（用于恢复）；不含 B 站 Cookie、biliup 登录态或任务记录", ToastTone::Success);
+                        self.toast("设置备份已导出", "不含通知渠道、登录凭据和任务记录", ToastTone::Success);
                     }
                     Err(err) => self.toast("写入设置备份失败", &err.to_string(), ToastTone::Danger),
                 },
@@ -697,8 +815,8 @@ impl DesktopApp {
         if let Some(p) = one("settings.backup_import") {
             match fs::read_to_string(&p).map_err(|e| format!("无法读取备份：{e}")).and_then(|text| self.backend.import_settings(&text)) {
                 Ok(settings) => {
+                    self.settings.backup_message = backup_preview(&self.snapshot.settings, &settings);
                     self.settings.draft = settings;
-                    self.settings.backup_message = "备份已载入草稿。核对后点击右上角“保存并应用”。".into();
                     self.toast("已载入设置备份", "尚未应用，请确认后保存", ToastTone::Info);
                 }
                 Err(err) => self.toast("导入设置备份失败", &err, ToastTone::Danger),
@@ -754,6 +872,7 @@ impl DesktopApp {
                     let ext = extension_lower(&path.to_string_lossy());
                     if is_video_ext(&ext) && self.create.video.trim().is_empty() {
                         self.create.video = path.to_string_lossy().into_owned();
+                        self.create.auto_upload = false;
                         picked += 1;
                     } else if is_subtitle_ext(&ext) && self.create.subtitle.trim().is_empty() {
                         self.create.subtitle = path.to_string_lossy().into_owned();
@@ -904,24 +1023,41 @@ impl DesktopApp {
         });
     }
 
-    pub fn add_live_room(&mut self) {
-        let reference = self.live.add_room_input.trim().to_string();
-        let auto = self.live.auto_record;
-        if reference.is_empty() {
-            self.toast("请输入直播间号或直播链接", "", ToastTone::Warning);
+    pub fn add_live_room(&mut self, retry: bool) {
+        if self.async_rt.is_pending("live.add_room") {
             return;
         }
-        // The busy sheet disables confirm, but a stale key or programmatic
-        // call must not arm a token for a spawn that AsyncRuntime will refuse.
-        if self.async_rt.is_pending("live.add_room") {
+        let (input, auto_record, retry_indices) = if retry {
+            let (indices, references): (Vec<_>, Vec<_>) = self
+                .live
+                .add_results
+                .iter()
+                .enumerate()
+                .filter(|(_, result)| result.status.can_retry())
+                .map(|(index, result)| (index, result.reference.as_str()))
+                .unzip();
+            (references.join("\n"), self.live.add_results_auto_record, indices)
+        } else {
+            (self.live.add_room_input.trim().to_string(), self.live.auto_record, Vec::new())
+        };
+        if input.is_empty() {
+            self.toast("请输入直播间号或直播链接", "", ToastTone::Warning);
             return;
         }
         self.live.add_request_seq = self.live.add_request_seq.wrapping_add(1);
         let token = self.live.add_request_seq;
         self.live.add_pending_request = Some(token);
-        self.async_rt.spawn(self.backend.clone(), "live.add_room", false, Some("直播间已添加"), move |b| {
-            b.add_room(&reference, auto).map(|_| Payload::Room(token))
+        self.async_rt.spawn(self.backend.clone(), "live.add_room", false, None, move |b| {
+            Ok(Payload::Rooms {
+                token,
+                auto_record,
+                retry_indices,
+                results: b.add_rooms(&input, auto_record),
+            })
         });
+        if !self.async_rt.is_pending("live.add_room") {
+            self.live.add_pending_request = None;
+        }
     }
 
     pub fn refresh_accounts(&mut self, silent: bool) {
@@ -959,14 +1095,20 @@ impl DesktopApp {
         }
     }
 
+    pub fn upload_account_ready(&self, account_id: &str) -> bool {
+        self.snapshot.accounts.accounts.iter().any(|account| {
+            account.id == account_id.trim() && account.is_usable()
+        })
+    }
+
     pub fn preflight_upload(&mut self) {
-        let spec = self.publish.upload_spec();
-        if let Err(err) = validate_spec(&TaskSpec::Upload(spec.clone())).and_then(|_| {
-            upload_source_issues(&spec).first().cloned().map(Err).unwrap_or(Ok(()))
-        }) {
-            self.toast("上传预检未通过", err, ToastTone::Warning);
-            return;
-        }
+        let spec = match self.publish.validated_upload(true) {
+            Ok(spec) => spec,
+            Err(err) => {
+                self.toast("上传预检未通过", err, ToastTone::Warning);
+                return;
+            }
+        };
         self.publish.preflight = None;
         self.publish.preflight_spec = Some(spec.clone());
         let preflight_spec = spec.clone();
@@ -991,24 +1133,15 @@ impl DesktopApp {
     }
 
     pub fn submit_upload(&mut self) {
-        if self.snapshot.settings.execution.upload_paused {
-            self.toast("上传暂不可用", "B 站投稿上传在当前重构阶段暂停执行；模板与队列数据保留。", ToastTone::Warning);
-            return;
-        }
-        let spec = self.publish.upload_spec();
+        let spec = match self.publish.validated_upload(true) {
+            Ok(spec) => spec,
+            Err(err) => {
+                self.toast("请检查投稿资料", err, ToastTone::Warning);
+                return;
+            }
+        };
         let append_mode = spec.append_only || !spec.append_to.trim().is_empty();
-        if let Err(err) = validate_spec(&TaskSpec::Upload(spec.clone())) {
-            self.toast(if append_mode { "追加信息不完整" } else { "上传信息不完整" }, &err, ToastTone::Warning);
-            return;
-        }
-        if let Some(err) = upload_source_issues(&spec).first() {
-            self.toast("投稿文件不可用", err.clone(), ToastTone::Warning);
-            return;
-        }
-        let account_ready = self.snapshot.accounts.accounts.iter().any(|account| {
-            account.id == spec.account_id.trim() && account.is_usable()
-        });
-        if !account_ready {
+        if !self.upload_account_ready(&spec.account_id) {
             self.toast(
                 "上传账户不可用",
                 "请先在账户页登录可用的 B 站账号，并在上传页选择该账户",
@@ -1017,7 +1150,7 @@ impl DesktopApp {
             return;
         }
         self.async_rt.spawn(self.backend.clone(), "publish.upload", false, Some(if append_mode { "已加入追加分 P 队列" } else { "已加入上传队列" }), move |b| {
-            b.add_task(TaskSpec::Upload(spec)).map(|_| Payload::None)
+            b.add_manual_upload(spec).map(|_| Payload::None)
         });
         self.publish.preflight = None;
     }
@@ -1101,6 +1234,7 @@ impl DesktopApp {
 
     pub fn add_subscription(&mut self) {
         let url = self.publish.sub_url.trim().to_string();
+        let include_existing = self.publish.sub_include_existing;
         let quality = self.publish.sub_quality().to_string();
         let dir = self.publish.sub_dir.trim().to_string();
         let account = self.publish.sub_account.trim().to_string();
@@ -1114,7 +1248,7 @@ impl DesktopApp {
             return;
         }
         self.async_rt.spawn(self.backend.clone(), "publish.sub.add", false, None, move |b| {
-            b.add_subscription(&url, &quality, &dir, &account)
+            b.add_subscription_with_history(&url, &quality, &dir, &account, include_existing)
                 .map(Payload::Subscription)
         });
     }
@@ -1160,7 +1294,7 @@ impl DesktopApp {
         if queued > 0 {
             let names: Vec<&str> = checks.iter().filter(|c| !c.queued_task_ids.is_empty()).map(|c| c.name.as_str()).collect();
             self.toast(
-                format!("发现 {queued} 条新投稿"),
+                format!("已加入 {queued} 条订阅下载"),
                 if self.backend.queue_paused() {
                     format!("{}：已加入下载队列 · 队列当前已暂停，请到任务队列点击“继续队列”后才会启动", names.join("、"))
                 } else {
@@ -1202,6 +1336,7 @@ impl DesktopApp {
 
     /// Seed the task detail / Create / Tools forms with an existing file.
     pub fn use_in_create(&mut self, video: &str, subtitle: Option<&str>) {
+        self.create.auto_upload = false;
         self.create.video = video.to_string();
         self.create.subtitle = subtitle.unwrap_or("").to_string();
         self.create.output_edited = false;
@@ -1221,13 +1356,23 @@ impl DesktopApp {
     }
 
     pub fn use_in_upload(&mut self, files: Vec<String>, title: Option<String>) {
+        self.publish.upload_local_metadata = Default::default();
         self.publish.upload_files = files;
+        self.publish.upload_recording = None;
         if let Some(title) = title {
             self.publish.upload_title = title;
         }
         self.publish.preflight = None;
         self.publish.tab = PublishTab::Upload;
         self.navigate(Page::Publish);
+    }
+
+    pub fn use_recording_in_upload(&mut self, files: Vec<String>, context: UploadRecordingContext) {
+        let title = self.publish.upload_title.trim().is_empty().then(|| {
+            if context.title.trim().is_empty() { "{{stem}}" } else { "{{title}}" }.into()
+        });
+        self.use_in_upload(files, title);
+        self.publish.upload_recording = Some(context);
     }
 }
 
@@ -1349,13 +1494,15 @@ impl App for DesktopApp {
             self.applied_appearance = appearance;
         }
         let t = ui.theme();
-        let (window_w, _) = ui.window_size();
-        let side_w = sidebar_width(window_w);
+        let (window_w, window_h) = ui.window_size();
+        let side_w = if self.sidebar_collapsed { 62.0 } else { sidebar_width(window_w) };
         ui.row().fill().bg(t.background).children(|ui| {
-            sidebar(self, ui);
+            sidebar(self, ui, side_w);
             ui.column().w(window_w - side_w).h_fill().bg(t.background).children(|ui| {
                 topbar(self, ui);
-                page_frame(self, ui);
+                ui.container(Style::column().w_fill().h((window_h - 70.0).max(0.0)).overflow_hidden())
+                    .children(|ui| page_frame(self, ui));
+                status_bar(self, ui);
             });
         });
         self.draw_confirmations(ui);
@@ -1383,6 +1530,14 @@ fn nav_row(
     let selected = app.page == page;
     ui.container(Style::row().w_fill().items_center().gap(4)).children(|ui| {
         sidebar_indicator(ui, selected);
+        if app.sidebar_collapsed {
+            let button = ui.button(label).icon(icon).icon_only().small().tooltip(label);
+            let button = if selected { button.outline() } else { button.ghost() };
+            if button.clicked() {
+                app.navigate(page);
+            }
+            return;
+        }
         let item = ui.sidebar_item(&mut app.page, page, label).icon(icon);
         if let Some(n) = badge {
             if n > 0 {
@@ -1392,10 +1547,8 @@ fn nav_row(
     });
 }
 
-fn sidebar(app: &mut DesktopApp, ui: &mut Ui<'_>) {
+fn sidebar(app: &mut DesktopApp, ui: &mut Ui<'_>, width: f32) {
     let t = ui.theme();
-    let (window_w, _) = ui.window_size();
-    let width = sidebar_width(window_w);
     let data = &app.snapshot;
     let active = data.stats.running + data.stats.queued;
     let recording = data.stats.active_recordings;
@@ -1404,75 +1557,111 @@ fn sidebar(app: &mut DesktopApp, ui: &mut Ui<'_>) {
         Style::column()
             .w(width)
             .h_fill()
-            .p(12)
+            .p(if app.sidebar_collapsed { 6 } else { 12 })
             .gap(2)
             .bg(theme::sidebar_bg(&t)),
     )
     .children(|ui| {
-        ui.container(Style::row().w_fill().gap(10).items_center().px(6).pt(6).pb(14)).children(|ui| {
-            widgets::brand_mark(ui, 36.0);
-            ui.column().gap(1).children(|ui| {
-                ui.text("BiliLiveLoom").font_semibold().text_size(15.5);
-                widgets::kicker(ui, "SIGNAL DECK");
-            });
+        ui.container(Style::row().w_fill().gap(6).items_center().pt(6).pb(12)).children(|ui| {
+            let label = if app.sidebar_collapsed { "展开导航" } else { "折叠导航" };
+            if ui.button(label).icon(IconName::Menu).icon_only().ghost().small().tooltip(label).clicked() {
+                menu_action = SidebarAction::ToggleCollapsed;
+            }
+            if !app.sidebar_collapsed {
+                ui.text("BiliLiveLoom").font_semibold().text_size(15.0);
+            }
         });
         ui.container(Style::row().w_fill().h(1.0).bg(t.border).mb(4)).children(|_| {});
-        nav_row(app, ui, Page::Dashboard, "概览", IconName::Home, None);
-        nav_row(app, ui, Page::Live, "直播录制", IconName::Video, Some(recording));
-        nav_row(app, ui, Page::Create, "工作台", IconName::Film, None);
+        ui.scroll().fill().children(|ui| {
+            ui.column().w_fill().gap(2).children(|ui| {
+                nav_row(app, ui, Page::Dashboard, "概览", IconName::Home, None);
+                nav_row(app, ui, Page::Live, "直播录制", IconName::Video, Some(recording));
+                nav_row(app, ui, Page::Create, "工作台", IconName::Film, None);
 
-        // 媒体处理 / 工具 two expandable dropdown menus in the navigation rail.
-        if sidebar_dropdown(ui, "媒体处理", IconName::Film, app.sidebar_media_open) {
-            menu_action = SidebarAction::ToggleMedia;
-        }
-        if app.sidebar_media_open {
-            ui.container(Style::column().w_fill().gap(1)).children(|ui| {
-                for (tab, label) in [
-                    (ToolsTab::Clip, "切片"),
-                    (ToolsTab::Transcode, "转码"),
-                    (ToolsTab::Merge, "视频合并"),
-                    (ToolsTab::Repair, "FLV修复"),
-                    (ToolsTab::Danmaku, "弹幕转换"),
-                    (ToolsTab::Audio, "音频提取"),
-                    (ToolsTab::HotProgress, "高能进度"),
-                ] {
-                    if sidebar_subitem(ui, label, app.page == Page::Tools && app.tools.tab == tab) {
-                        menu_action = SidebarAction::ToolTab(tab);
+                if app.sidebar_collapsed {
+                    for (label, icon, action) in [
+                        ("媒体处理", IconName::Film, SidebarAction::ToggleMedia),
+                        ("下载与投稿", IconName::Upload, SidebarAction::ToggleTools),
+                        ("文件同步", IconName::Folder, SidebarAction::ToggleSync),
+                    ] {
+                        if ui.button(label).icon(icon).icon_only().ghost().small().tooltip(label).clicked() {
+                            menu_action = action;
+                        }
+                    }
+                } else {
+                    if sidebar_dropdown(ui, "媒体处理", IconName::Film, app.sidebar_media_open) {
+                        menu_action = SidebarAction::ToggleMedia;
+                    }
+                    if app.sidebar_media_open {
+                        ui.container(Style::column().w_fill().gap(1)).children(|ui| {
+                            for (tab, label) in [
+                                (ToolsTab::Clip, "切片"),
+                                (ToolsTab::Transcode, "转码"),
+                                (ToolsTab::Merge, "视频合并"),
+                                (ToolsTab::Repair, "FLV修复"),
+                                (ToolsTab::Danmaku, "弹幕转换"),
+                                (ToolsTab::Audio, "音频提取"),
+                                (ToolsTab::HotProgress, "高能进度"),
+                            ] {
+                                if sidebar_subitem(ui, label, app.page == Page::Tools && app.tools.tab == tab) {
+                                    menu_action = SidebarAction::ToolTab(tab);
+                                }
+                            }
+                        });
+                    }
+                    if sidebar_dropdown(ui, "下载与投稿", IconName::Upload, app.sidebar_tools_open) {
+                        menu_action = SidebarAction::ToggleTools;
+                    }
+                    if app.sidebar_tools_open {
+                        ui.container(Style::column().w_fill().gap(1)).children(|ui| {
+                            for (tab, label) in [
+                                (PublishTab::Upload, "B站投稿"),
+                                (PublishTab::Download, "视频下载"),
+                                (PublishTab::Subscribe, "视频订阅"),
+                            ] {
+                                if sidebar_subitem(ui, label, app.page == Page::Publish && app.publish.tab == tab) {
+                                    menu_action = SidebarAction::PublishTab(tab);
+                                }
+                            }
+                        });
+                    }
+                    if sidebar_dropdown(ui, "文件同步", IconName::Folder, app.sidebar_sync_open) {
+                        menu_action = SidebarAction::ToggleSync;
+                    }
+                    if app.sidebar_sync_open {
+                        for (tab, label) in [(PublishTab::Sync, "本地同步"), (PublishTab::Webdav, "WebDAV 同步")] {
+                            if sidebar_subitem(ui, label, app.page == Page::Publish && app.publish.tab == tab) {
+                                menu_action = SidebarAction::PublishTab(tab);
+                            }
+                        }
                     }
                 }
-            });
-        }
-        if sidebar_dropdown(ui, "工具", IconName::Wrench, app.sidebar_tools_open) {
-            menu_action = SidebarAction::ToggleTools;
-        }
-        if app.sidebar_tools_open {
-            ui.container(Style::column().w_fill().gap(1)).children(|ui| {
-                for (tab, label) in [
-                    (PublishTab::Upload, "B站上传"),
-                    (PublishTab::Download, "视频下载"),
-                    (PublishTab::Subscribe, "视频订阅"),
-                    (PublishTab::Sync, "文件同步"),
-                    (PublishTab::Webdav, "WebDAV 同步"),
-                ] {
-                    if sidebar_subitem(ui, label, app.page == Page::Publish && app.publish.tab == tab) {
-                        menu_action = SidebarAction::PublishTab(tab);
-                    }
-                }
-            });
-        }
 
-        nav_row(app, ui, Page::Automation, "自动化", IconName::Zap, None);
-        nav_row(app, ui, Page::Tasks, "任务队列", IconName::Layers, Some(active));
-        nav_row(app, ui, Page::Accounts, "账户", IconName::User, None);
-        ui.spacer();
+                nav_row(app, ui, Page::Automation, "自动化", IconName::Zap, None);
+                nav_row(app, ui, Page::Accounts, "账户", IconName::User, None);
+            });
+        });
         ui.container(Style::row().w_fill().h(1.0).bg(t.border).my(8)).children(|_| {});
+        nav_row(app, ui, Page::Tasks, "任务队列", IconName::Layers, Some(active));
         nav_row(app, ui, Page::Settings, "设置", IconName::Settings, None);
         nav_row(app, ui, Page::About, "关于", IconName::Info, None);
     });
+    let previous = SidebarState::current(app);
     match menu_action {
         SidebarAction::None => {}
-        SidebarAction::ToggleMedia => app.sidebar_media_open = !app.sidebar_media_open,
-        SidebarAction::ToggleTools => app.sidebar_tools_open = !app.sidebar_tools_open,
+        SidebarAction::ToggleCollapsed => app.sidebar_collapsed = !app.sidebar_collapsed,
+        SidebarAction::ToggleMedia => {
+            app.sidebar_media_open = app.sidebar_collapsed || !app.sidebar_media_open;
+            app.sidebar_collapsed = false;
+        }
+        SidebarAction::ToggleTools => {
+            app.sidebar_tools_open = app.sidebar_collapsed || !app.sidebar_tools_open;
+            app.sidebar_collapsed = false;
+        }
+        SidebarAction::ToggleSync => {
+            app.sidebar_sync_open = app.sidebar_collapsed || !app.sidebar_sync_open;
+            app.sidebar_collapsed = false;
+        }
         SidebarAction::ToolTab(tab) => {
             app.tools.tab = tab;
             app.tools.last_tab = tab;
@@ -1483,6 +1672,13 @@ fn sidebar(app: &mut DesktopApp, ui: &mut Ui<'_>) {
             app.navigate(Page::Publish);
         }
     }
+    let sidebar = SidebarState::current(app);
+    if sidebar != previous {
+        let file = Path::new(&app.snapshot.data_dir).join("sidebar.json");
+        if let Err(error) = fsutil::write_json(&file, &sidebar) {
+            app.toast("未能保存导航状态", &error.to_string(), ToastTone::Warning);
+        }
+    }
     if app.page != app.previous_page {
         app.previous_page = app.page;
     }
@@ -1490,8 +1686,10 @@ fn sidebar(app: &mut DesktopApp, ui: &mut Ui<'_>) {
 
 enum SidebarAction {
     None,
+    ToggleCollapsed,
     ToggleMedia,
     ToggleTools,
+    ToggleSync,
     ToolTab(ToolsTab),
     PublishTab(PublishTab),
 }
@@ -1520,7 +1718,7 @@ fn sidebar_dropdown(ui: &mut Ui<'_>, label: &str, icon: IconName, open: bool) ->
     let (_, response) = ui
         .container(Style::row().w_fill().items_center().gap(4))
         .children(|ui| {
-            sidebar_indicator(ui, open);
+            sidebar_indicator(ui, false);
             ui.container(style)
                 .hover(|s| s.bg(t.muted))
                 .children_with_response(|ui| {
@@ -1598,6 +1796,51 @@ fn topbar(app: &mut DesktopApp, ui: &mut Ui<'_>) {
             app.automation.tab = AutomationTab::Inbox;
         }
     });
+}
+
+fn status_bar(app: &mut DesktopApp, ui: &mut Ui<'_>) {
+    let t = ui.theme();
+    let stats = &app.snapshot.stats;
+    let recording = stats.active_recordings;
+    let tasks = stats.running + stats.queued;
+    let failed = stats.failed;
+    ui.container(Style::row().w_fill().h(30).px(14).gap(10).items_center().bg(t.surface))
+        .children(|ui| {
+            ui.text(concat!("v", env!("CARGO_PKG_VERSION"))).text_sm().muted();
+            if ui.button(format!("录制中 {recording}")).ghost().small().clicked() {
+                app.navigate(Page::Live);
+            }
+            ui.text(format!("任务 {tasks}")).text_sm().muted();
+            if failed > 0 {
+                ui.text(format!("失败 {failed}")).text_sm().text_color(t.danger);
+            }
+            ui.spacer();
+            if let Some(bytes) = app.recording_space {
+                let low = bytes < LOW_RECORDING_SPACE_BYTES;
+                let label = if low { "录制磁盘空间不足" } else { "录制磁盘可用" };
+                ui.text(format!("{label} · {}", human_size(bytes)))
+                    .text_sm().text_color(if low { t.warning } else { t.muted_foreground });
+            }
+        });
+}
+
+#[cfg(windows)]
+fn recording_space_available(path: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+
+    let absolute = std::path::absolute(path).ok()?;
+    let directory = absolute.ancestors().find(|path| path.is_dir())?;
+    let wide: Vec<_> = directory.as_os_str().encode_wide().chain(Some(0)).collect();
+    if wide[..wide.len() - 1].contains(&0) {
+        return None;
+    }
+    let mut available = 0;
+    // The path is NUL-terminated, and the writable output is a live u64.
+    let result = unsafe {
+        GetDiskFreeSpaceExW(wide.as_ptr(), &mut available, std::ptr::null_mut(), std::ptr::null_mut())
+    };
+    (result != 0).then_some(available)
 }
 
 fn page_frame(app: &mut DesktopApp, ui: &mut Ui<'_>) {
@@ -1682,6 +1925,28 @@ impl DesktopApp {
                 }
             } else if !ui.is_dialog_open("confirm.rule_delete") {
                 self.confirm_rule_delete = None;
+            }
+        }
+        if let Some(id) = self.confirm_held_task.clone() {
+            let key = "confirm.held_task";
+            if !ui.is_dialog_open(key) {
+                ui.open_dialog(key);
+            }
+            let title = self.snapshot.tasks.iter().find(|task| task.id == id)
+                .map(|task| task.title.as_str()).unwrap_or("旧版暂停任务");
+            if ui.alert_dialog(key, format!("执行「{title}」？"))
+                .description("此任务由旧版本保留。确认后会按队列顺序执行，包括已配置的后续任务。")
+                .cancel("暂不执行")
+                .confirm("确认执行")
+                .confirmed()
+            {
+                self.confirm_held_task = None;
+                match self.backend.confirm_held_task(&id) {
+                    Ok(()) => self.toast("已恢复该任务", "", ToastTone::Success),
+                    Err(err) => self.toast("无法恢复任务", err, ToastTone::Warning),
+                }
+            } else if !ui.is_dialog_open(key) {
+                self.confirm_held_task = None;
             }
         }
         if let Some(id) = self.confirm_task_remove.clone() {
@@ -1910,6 +2175,25 @@ impl DesktopApp {
                 self.confirm_sub_edit_cancel = false;
             }
         }
+        if let Some((id, path)) = self.confirm_recovery_trash.clone() {
+            let key = "confirm.recovery_trash";
+            if !ui.is_dialog_open(key) {
+                ui.open_dialog(key);
+            }
+            if ui.alert_dialog(key, "将恢复用的源 FLV 移到应用回收站？")
+                .description(format!("请先检查恢复的视频。仅移动 {path}，保留成片与历史。可从素材库回收站还原。"))
+                .cancel("保留源文件").confirm("移到回收站").danger().confirmed()
+            {
+                self.confirm_recovery_trash = None;
+                self.async_rt.spawn(self.backend.clone(), format!("live.recycle.{id}"), false,
+                    Some("源 FLV 已移到应用回收站".into()), move |b| {
+                        b.recycle_recovered_source(&id, &path)?;
+                        Ok(Payload::None)
+                    });
+            } else if !ui.is_dialog_open(key) {
+                self.confirm_recovery_trash = None;
+            }
+        }
         if let Some(path) = self.confirm_library_trash.clone() {
             if !ui.is_dialog_open("confirm.library_trash") {
                 ui.open_dialog("confirm.library_trash");
@@ -2021,6 +2305,25 @@ pub fn options(visible: bool) -> cpui::Options {
 #[cfg(test)]
 mod lifecycle_tests {
     use super::*;
+
+    #[test]
+    fn sidebar_preferences_round_trip_and_default_missing_groups() {
+        let pref: SidebarState = serde_json::from_str(r#"{"collapsed":true,"media":true}"#).unwrap();
+        assert!(pref.collapsed && pref.media && !pref.tools && !pref.sync);
+        let data = serde_json::to_string(&pref).unwrap();
+        assert_eq!(serde_json::from_str::<SidebarState>(&data).unwrap(), pref);
+    }
+
+    #[test]
+    fn backup_summary_only_shows_changed_categories() {
+        let local = Settings::default();
+        let mut draft = local.clone();
+        draft.notify_webhook_url = "https://example.org/secret".into();
+        draft.max_concurrent = local.max_concurrent + 1;
+        let preview = backup_preview(&local, &draft);
+        assert!(preview.contains("2 项") && preview.contains("通知渠道") && preview.contains("常规与性能"));
+        assert!(!preview.contains("secret"));
+    }
 
     #[test]
     fn close_and_minimize_plans_cover_all_modes_and_tray_fallback() {

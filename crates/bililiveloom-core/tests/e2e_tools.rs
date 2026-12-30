@@ -33,13 +33,6 @@ fn test_backend(name: &str) -> (Backend, PathBuf) {
     let root = temp_root(name);
     let mut settings = Settings::for_dir(&root);
     settings.auto_start_webhook = false;
-    // These E2E probes exercise upload-subscription/automation plumbing that
-    // is intentionally paused in the product; opt in explicitly for the test.
-    settings.execution = bililiveloom_core::models::ExecutionGates {
-        upload_paused: false,
-        automation_paused: false,
-        subscription_auto_paused: false,
-    };
     settings.max_concurrent = 1;
     settings.webhook_port = free_port();
     fsutil::write_json(&root.join("settings.json"), &settings).unwrap();
@@ -555,16 +548,16 @@ fn real_managed_recorder_webhook_and_automation_loop() {
     backend.set_room_auto_record(5440, false).unwrap();
     assert!(backend.recorder_cached().rooms.iter().find(|r| r.room_id == 5440).is_some_and(|r| !r.auto_record));
     backend.set_room_auto_record(5440, true).unwrap();
-    backend.refresh_room(5440).ok(); // network refresh may fail offline; the call must not crash
-
-    // Public Bilibili metadata fetch (uses rustls; verified live in this environment).
-    let info = bililiveloom_core::bili_api::fetch_room_info(5440).expect("Bilibili public room API");
-    assert_eq!(info.room_id, 5440);
-    assert!(!info.title.is_empty());
-    assert!(!info.uname.is_empty());
-    println!("room 5440 metadata: {} / {} / {}", info.uname, info.title, info.live_label());
-    // sync_live must not fail fatally even if one upstream endpoint is unavailable.
-    let _ = backend.sync_live();
+    // Keep local WebHook coverage independent of the public metadata endpoint.
+    if std::env::var("BLT_E2E_NETWORK").ok().as_deref() == Some("1") {
+        backend.refresh_room(5440).ok();
+        let info = bililiveloom_core::bili_api::fetch_room_info(5440).expect("Bilibili public room API");
+        assert_eq!(info.room_id, 5440);
+        assert!(!info.title.is_empty());
+        assert!(!info.uname.is_empty());
+        println!("room 5440 metadata: {} / {} / {}", info.uname, info.title, info.live_label());
+        let _ = backend.sync_live();
+    }
 
     // Inject a v3 recording.output.closed event at our actual receiver.
     let port: u16 = hook.address.rsplit(':').next().unwrap().split('/').next().unwrap().parse().unwrap();
@@ -672,7 +665,7 @@ fn biliup_offline_auth_and_upload_validation_are_real() {
         files: vec![root.join("missing.mp4").to_string_lossy().into()],
         title: "测试".into(), desc: String::new(), tags: "测试".into(), tid: 171, copyright: 1,
         source: String::new(), cover: String::new(), account_id: String::new(), account: String::new(), submit: "app".into(),
-        dynamic: String::new(), no_reprint: false, only_self: false, dtime: 0, append_to: String::new(), append_only: false, line: String::new(), limit: 3,
+        dynamic: String::new(), no_reprint: false, only_self: false, dolby: false, hires: false, up_selection_reply: false, up_close_reply: false, up_close_danmu: false, dtime: 0, append_to: String::new(), append_only: false, line: String::new(), limit: 3,
     };
     assert!(tasks::preflight_upload(&binary, &spec).unwrap_err().contains("不存在"));
 
@@ -688,7 +681,7 @@ fn biliup_offline_auth_and_upload_validation_are_real() {
         files: vec![video.to_string_lossy().into()],
         title: "干跑测试".into(), desc: "本地干跑".into(), tags: "录播".into(), tid: 171, copyright: 1,
         source: String::new(), cover: String::new(), account_id: String::new(), account: String::new(), submit: "app".into(),
-        dynamic: "今晚八点直播".into(), no_reprint: true, only_self: true,
+        dynamic: "今晚八点直播".into(), no_reprint: true, only_self: true, dolby: false, hires: false, up_selection_reply: false, up_close_reply: false, up_close_danmu: false,
         dtime: chrono::Utc::now().timestamp() + 24 * 3600,
         append_to: String::new(),
         append_only: false,
@@ -729,7 +722,7 @@ fn biliup_offline_auth_and_upload_validation_are_real() {
         files: dry_spec.files.clone(), title: "干跑测试".into(), desc: "本地预检".into(),
         tags: "录播,测试".into(), tid: 171, copyright: 1, source: String::new(),
         cover: String::new(), account_id: String::new(), account: String::new(), submit: "app".into(),
-        dynamic: String::new(), no_reprint: false, only_self: false, dtime: 0,
+        dynamic: String::new(), no_reprint: false, only_self: false, dolby: false, hires: false, up_selection_reply: false, up_close_reply: false, up_close_danmu: false, dtime: 0,
         append_to: String::new(), append_only: false, line: String::new(), limit: 3,
     };
     let precheck_cli = |spec: &UploadSpec| -> (String, String, Option<i32>) {

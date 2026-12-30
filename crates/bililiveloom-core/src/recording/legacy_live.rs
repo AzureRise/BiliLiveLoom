@@ -356,6 +356,7 @@ pub fn import_legacy_live(
             };
             let media_id = format!("{attempt_id}:media:{}", media_rows.len() + 1);
             media_rows.push(MediaFile {
+                recovery: None,
                 id: media_id,
                 session_id: session_id.clone(),
                 owner: MediaFileOwner::attempt(attempt_id.clone()),

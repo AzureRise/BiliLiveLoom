@@ -1,6 +1,7 @@
 use crate::app::DesktopApp;
 use crate::async_rt::ToastTone;
-use crate::forms::{CreateFlow, CreateTab};
+use crate::forms::{CreateFlow, CreateSubmission, CreateTab};
+use crate::pages::publish::upload;
 use crate::pages;
 use crate::widgets;
 use bililiveloom_core::models::*;
@@ -8,31 +9,18 @@ use cpui::{FileDialog, IconName, Ui};
 
 pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
     let presets = app.snapshot.presets.clone();
-    let accounts = app.snapshot.accounts.accounts.clone();
-    let has_biliup = app.snapshot.tools.available("biliup");
-    let upload_paused = app.snapshot.settings.execution.upload_paused;
     let flow = app.create.planned_flow().ok();
-    // XML-only materials run DanmakuConvert and never upload; the auto-upload
-    // switch is ignored for that flow.
     let xml_only = flow == Some(CreateFlow::DanmakuConvert);
-    app.create.upload_account =
-        widgets::account_choice_id(&accounts, &app.create.upload_account);
-    if app.create.auto_upload && app.create.upload_account.trim().is_empty() {
-        app.create.upload_account = accounts
-            .iter()
-            .find(|account| account.is_usable())
-            .map(|account| account.id.clone())
-            .unwrap_or_default();
-    }
-    let upload_account_ok = upload_paused || xml_only || !app.create.auto_upload
-        || accounts.iter().any(|account| {
-            account.id == app.create.upload_account && account.is_usable()
-        });
     let mut do_preview = false;
-    let mut do_submit = false;
+    let mut submission = None;
+    let mut draft_source = None;
 
     pages::page_scroll(ui, |ui| {
-        pages::page_header(ui, "工作台", app.page.subtitle(), |_ui| {});
+        pages::page_header(ui, "工作台", app.page.subtitle(), |ui| {
+            if ui.button("素材库").icon(IconName::FolderOpen).outline().clicked() {
+                app.navigate(crate::app::Page::Library);
+            }
+        });
 
         if app.create.encode.encoder.is_copy() && flow == Some(CreateFlow::Burn) {
             ui.alert("当前编码是“仅封装”，弹幕压制需要重新编码视频。请在“ffmpeg设置”里换成 H.264 / H.265 / AV1。").title("弹幕压制前需要重编码").warning();
@@ -61,7 +49,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                     widgets::file_drop_zone(
                         ui,
                         "点击或拖拽文件到该区域",
-                        "视频 + 弹幕/字幕 = 压制并可选上传；仅视频 = 转码；仅 XML = 弹幕转换（不上传）。只添加你选中的文件，不会自动带出同名字幕。",
+                        "视频 + 弹幕/字幕 = 压制；仅视频 = 转码；仅 XML = 弹幕转换。只添加你选中的文件，不会自动带出同名字幕。",
                         &chips,
                         "create.files",
                         FileDialog::open_files().filter("视频与弹幕/字幕", &["mp4", "flv", "mkv", "ts", "mov", "m4v", "webm", "xml", "ass", "ssa", "srt"]),
@@ -73,6 +61,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                             ui.text_input(&mut app.create.output).w_fill().placeholder(if xml_only { "选择输出 ASS 路径" } else { "选择输出 MP4 路径" });
                             if app.create.output != edited_before {
                                 app.create.output_edited = true;
+                                app.create.auto_upload = false;
                             }
                             if ui.button("选择保存位置").icon(IconName::Save).outline().icon_only().tooltip("选择保存位置").clicked() {
                                 let name = std::path::Path::new(app.create.output.trim())
@@ -94,17 +83,17 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                     if !app.create.video.trim().is_empty() && app.create.subtitle.trim().is_empty() {
                         widgets::hint(ui, "仅选择视频时将按当前编码参数直接转码为 MP4；如需压制弹幕，请再添加弹幕/字幕文件。");
                     } else if xml_only {
-                        widgets::hint(ui, "仅选择 XML 时将转换为 ASS 字幕；自动上传不适用，本次提交会忽略“完成后自动上传”。");
+                        widgets::hint(ui, "仅选择 XML 时将转换为 ASS 字幕。");
                     }
                 });
 
-                // ---- Settings tabs (基础设置 / 上传设置 / 弹幕设置 / ffmpeg设置) ----
+                // ---- Settings tabs ----
                 widgets::card(ui, |ui| {
                     ui.tabs(
                         &mut app.create.tab,
                         &[
                             (CreateTab::Basic, "基础设置"),
-                            (CreateTab::Upload, "上传设置"),
+                            (CreateTab::Upload, "B站投稿"),
                             (CreateTab::Danmaku, "弹幕设置"),
                             (CreateTab::Ffmpeg, "ffmpeg设置"),
                         ],
@@ -115,18 +104,6 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                                 let mut hot = app.create.burn_hot_progress;
                                 if ui.switch(&mut hot, "高能进度条").changed() {
                                     app.create.burn_hot_progress = hot;
-                                }
-                                if upload_paused {
-                                    widgets::hint(ui, "完成后自动上传：当前阶段已暂停执行");
-                                } else if xml_only {
-                                    let mut auto = app.create.auto_upload;
-                                    let _ = ui.switch(&mut auto, "完成后自动上传").disabled(true);
-                                    widgets::hint(ui, "仅 XML → 弹幕转换：自动上传不适用，本次提交会忽略“完成后自动上传”。");
-                                } else {
-                                    let mut auto = app.create.auto_upload;
-                                    if ui.switch(&mut auto, "完成后自动上传").changed() {
-                                        app.create.auto_upload = auto;
-                                    }
                                 }
                             });
                             if app.create.burn_hot_progress {
@@ -176,29 +153,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                             }
                         }
                         CreateTab::Upload => {
-                            widgets::section_header(ui, "投稿信息", "");
-                            if !has_biliup {
-                                ui.alert("biliup CLI 不可用。后续上传任务会被创建，但执行时会明确失败，直到配置 biliup 路径。").warning();
-                            }
-                            ui.field("视频标题（留空则用“视频名 · 弹幕版”）").children(|ui| {
-                                ui.text_input(&mut app.create.upload_title).placeholder("【直播回放】标题").w_fill().max_length(80);
-                            });
-                            ui.row().w_fill().gap(12).children(|ui| {
-                                ui.field("分区 tid").children(|ui| {
-                                    ui.number_input(&mut app.create.upload_tid, 1_u32..=99999).w(140);
-                                });
-                                ui.field("biliup 账号").children(|ui| {
-                                    widgets::account_select(
-                                        ui,
-                                        &mut app.create.upload_account,
-                                        &accounts,
-                                        None,
-                                    );
-                                });
-                            });
-                            ui.field("标签（逗号分隔）").children(|ui| {
-                                ui.text_input(&mut app.create.upload_tags).w_fill();
-                            });
+                            draft_source = upload_settings(app, ui, xml_only);
                         }
                         CreateTab::Danmaku => {
                             let template_options: Vec<(String, &str)> = std::iter::once((String::new(), "选择弹幕预设…"))
@@ -335,28 +290,20 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                     if app.create.trim_enabled {
                         widgets::summary_row(ui, "范围", format!("{:.2}s 起 · {:.2}s 长", app.create.trim_start, app.create.trim_duration));
                     }
-                    if app.create.auto_upload && !upload_paused && !xml_only {
-                        widgets::summary_row(ui, "自动上传", format!("tid {} · {}", app.create.upload_tid, if app.create.upload_account.trim().is_empty() { "默认账号" } else { app.create.upload_account.trim() }));
-                        if !upload_account_ok {
-                            ui.alert("请先在账户页登录可用的 B 站账号，并在“上传设置”中选择自动上传账户。").title("需要可用账户").warning();
-                        }
-                    } else if app.create.auto_upload && xml_only {
-                        widgets::summary_row(ui, "自动上传", "不适用（仅弹幕转换）");
+                    let validation = validate_submission(app);
+                    let uploads = app.create.auto_upload && !xml_only;
+                    if uploads {
+                        widgets::summary_row(ui, "B站投稿", "成片验收成功后提交");
                     }
-                    let validation = if upload_paused {
-                        let previous_auto_upload = app.create.auto_upload;
-                        app.create.auto_upload = false;
-                        let result = app.create.validate_for_submit();
-                        app.create.auto_upload = previous_auto_upload;
-                        result
-                    } else {
-                        app.create.validate_for_submit()
-                    };
-                    widgets::validation_message(ui, &validation.as_ref().map(|_| ()).map_err(|e| e.clone()));
-                    if ui.button("启动！").icon(IconName::Play).primary().w_fill().disabled(validation.is_err() || !upload_account_ok).clicked() {
-                        do_submit = true;
-                    }
-                    if validation.is_err() {
+                    widgets::validation_message(ui, &validation.as_ref().map(|_| ()).map_err(Clone::clone));
+                    if ui.button(if uploads { "开始处理并在完成后投稿" } else { "开始处理" })
+                        .icon(IconName::Play)
+                        .primary()
+                        .w_fill()
+                        .disabled(validation.is_err())
+                        .clicked()
+                    {
+                        submission = validation.ok();
                     }
                 });
                 widgets::card(ui, |ui| {
@@ -397,63 +344,126 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
     if do_preview {
         app.render_create_preview();
     }
-    if do_submit {
-        if !upload_paused
-            && !xml_only
-            && app.create.auto_upload
-            && !app.create.upload_account.trim().is_empty()
-            && !app.snapshot.accounts.accounts.iter().any(|account| {
-                account.id == app.create.upload_account.trim() && account.is_usable()
-            })
-        {
-            app.async_rt.toast(
-                "自动上传账户不可用",
-                "请到账户页登录可用的 B 站账号，并在工作台重新选择上传账户",
-                ToastTone::Warning,
-            );
-        } else {
-            // While uploads are paused, validate and submit only the media step;
-            // keep the form's saved auto-upload preference untouched.
-            let previous_auto_upload = app.create.auto_upload;
-            if upload_paused {
-                app.create.auto_upload = false;
+    if let Some(source) = draft_source {
+        app.publish.upload_files = vec![source];
+        app.publish.upload_recording = None;
+        app.publish.upload_append_mode = false;
+        app.publish.preflight = None;
+        app.publish.tab = crate::forms::PublishTab::Upload;
+        app.navigate(crate::app::Page::Publish);
+    }
+    if let Some((submission, follow)) = submission {
+        let upload_attached = follow.is_some();
+        match app.backend.add_task_with_follow_up(submission.spec, follow) {
+            Ok(task) => {
+                let short_id = &task.id[..8.min(task.id.len())];
+                let detail = if app.backend.queue_paused() {
+                    format!("任务 {short_id} · 队列已暂停，请到任务队列继续")
+                } else if upload_attached {
+                    format!("任务 {short_id}，成片校验成功后将提交投稿")
+                } else {
+                    format!("任务 {short_id}，可在任务队列查看进度与日志")
+                };
+                let title = match submission.flow {
+                    CreateFlow::Burn => "已加入压制队列",
+                    CreateFlow::Transcode => "已加入转码队列",
+                    CreateFlow::DanmakuConvert => "已加入弹幕转换队列",
+                };
+                app.async_rt.toast(title, detail, ToastTone::Success);
+                app.create.clear_media();
+                app.create.sync_output(&app.backend);
             }
-            let validation = app.create.validate_for_submit();
-            app.create.auto_upload = previous_auto_upload;
-            match validation {
-                Ok(submission) => {
-                    let flow = submission.flow;
-                    let upload_attached = !upload_paused && submission.upload.is_some();
-                    let follow = if upload_paused {
-                        None
-                    } else {
-                        submission.upload.map(TaskSpec::Upload)
-                    };
-                    match app.backend.add_task_with_follow_up(submission.spec, follow) {
-                        Ok(task) => {
-                            let detail = if app.backend.queue_paused() {
-                                format!("任务 {} · 队列当前已暂停，请到任务队列点击“继续队列”后才会启动", &task.id[..8.min(task.id.len())])
-                            } else if upload_attached {
-                                format!("任务 {}，完成后会自动上传；可在任务队列查看进度与日志", &task.id[..8.min(task.id.len())])
-                            } else {
-                                format!("任务 {}，可在任务队列查看进度与日志", &task.id[..8.min(task.id.len())])
-                            };
-                            let title = match flow {
-                                CreateFlow::Burn => "已加入压制队列",
-                                CreateFlow::Transcode => "已加入转码队列",
-                                CreateFlow::DanmakuConvert => "已加入弹幕转换队列",
-                            };
-                            app.async_rt.toast(title, detail, ToastTone::Success);
-                            // Accepted: clear materials and reset the output path
-                            // but keep encoding/danmaku/upload settings.
-                            app.create.clear_media();
-                            app.create.sync_output(&app.backend);
-                        }
-                        Err(err) => app.async_rt.toast("无法加入任务队列", err, ToastTone::Danger),
-                    }
-                }
-                Err(err) => app.async_rt.toast("工作台参数尚不完整", err, ToastTone::Warning),
-            }
+            Err(err) => app.async_rt.toast("无法加入任务队列", err, ToastTone::Danger),
         }
     }
+}
+
+fn upload_settings(app: &mut DesktopApp, ui: &mut Ui<'_>, xml_only: bool) -> Option<String> {
+    if xml_only {
+        widgets::hint(ui, "当前素材将转换为 ASS 字幕。选择视频后可填写投稿资料。");
+        return None;
+    }
+    upload::missing_tool_alert(app, ui);
+    let has_video = !app.create.video.trim().is_empty();
+    widgets::section_header(ui, "投稿视频", "");
+    ui.field("视频来源").children(|ui| {
+        ui.select(
+            &mut app.create.upload_output,
+            &[(false, "当前视频"), (true, "待生成成片")],
+        ).w_fill();
+        if !app.create.upload_output {
+            app.create.auto_upload = false;
+        }
+    });
+    let output = app.create.upload_output;
+    let source = if !has_video {
+        String::new()
+    } else if output {
+        app.create.output.trim().to_string()
+    } else {
+        app.create.video.trim().to_string()
+    };
+    if source.is_empty() {
+        widgets::hint(ui, "请先添加视频并确认所选来源的文件路径。");
+    } else {
+        ui.text(&source).text_sm();
+    }
+    let open_draft = ui.button("带入 B站投稿草稿")
+        .outline()
+        .disabled(source.is_empty())
+        .clicked();
+    if output && !source.is_empty() {
+        ui.switch(&mut app.create.auto_upload, "成片验收成功后提交");
+        widgets::hint(ui, "启动压制或转码时，将本次投稿参数随处理任务一起保存。");
+    }
+    ui.separator();
+    let cover_video = (output && has_video).then(|| app.create.video.trim().to_owned());
+    with_workbench_source(app, &source, |app| {
+        if !source.is_empty() && app.publish.upload_title.trim().is_empty() {
+            app.publish.upload_title = "{{stem}}".into();
+        }
+        upload::fields(app, ui, cover_video.as_deref());
+        ui.separator();
+        upload::review(app, ui, &app.publish.upload_spec(), !output);
+        ui.separator();
+        upload::preset_actions(app, ui);
+    });
+    open_draft.then_some(source)
+}
+
+// Workbench uses the same metadata draft while rendering and validating the
+// selected file, with the publish page's part list restored afterwards.
+fn with_workbench_source<T>(
+    app: &mut DesktopApp,
+    source: &str,
+    use_draft: impl FnOnce(&mut DesktopApp) -> T,
+) -> T {
+    upload::normalize_account(app);
+    let files = std::mem::replace(
+        &mut app.publish.upload_files,
+        if source.is_empty() { Vec::new() } else { vec![source.to_owned()] },
+    );
+    let recording = app.publish.upload_recording.take();
+    let append_mode = std::mem::replace(&mut app.publish.upload_append_mode, false);
+    let result = use_draft(app);
+    app.publish.upload_files = files;
+    app.publish.upload_recording = recording;
+    app.publish.upload_append_mode = append_mode;
+    result
+}
+
+fn validate_submission(app: &mut DesktopApp) -> Result<(CreateSubmission, Option<TaskSpec>), String> {
+    let submission = app.create.validate_for_submit()?;
+    if !app.create.auto_upload || submission.flow == CreateFlow::DanmakuConvert {
+        return Ok((submission, None));
+    }
+    if !app.snapshot.tools.available("biliup") {
+        return Err("请先配置 biliup 引擎，或在「B站投稿」中关闭成片验收后提交。".into());
+    }
+    let source = app.create.output.trim().to_owned();
+    let spec = with_workbench_source(app, &source, |app| app.publish.validated_upload(false))?;
+    if !app.upload_account_ready(&spec.account_id) {
+        return Err("请在「B站投稿」选择可用的 B 站账户。".into());
+    }
+    Ok((submission, Some(TaskSpec::Upload(spec))))
 }

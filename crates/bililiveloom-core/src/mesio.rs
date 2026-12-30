@@ -337,12 +337,12 @@ fn base_stream_args() -> Vec<String> {
 }
 
 /// Whether a direct mesio argument is exposed for the rotation mode. `Off` and
-/// `Time` (`-d`) use files; `Size` streams repaired FLV to stdout for the host
+/// `Time` (`-d`) use files; `Size` and `TimeOrSize` stream FLV to stdout for the host
 /// splitter ([`record_args_streaming`]).
 pub fn supports_segment_mode(mode: RecorderSegmentMode) -> bool {
     matches!(
         mode,
-        RecorderSegmentMode::Off | RecorderSegmentMode::Time | RecorderSegmentMode::Size
+        RecorderSegmentMode::Off | RecorderSegmentMode::Time | RecorderSegmentMode::Size | RecorderSegmentMode::TimeOrSize
     )
 }
 
@@ -438,7 +438,7 @@ pub fn record_args_with_options(
                 Some(u64::from(segment_minutes) * 60),
             ))
         }
-        RecorderSegmentMode::Size => record_args_streaming(choice),
+        RecorderSegmentMode::Size | RecorderSegmentMode::TimeOrSize => record_args_streaming(choice),
     }
 }
 

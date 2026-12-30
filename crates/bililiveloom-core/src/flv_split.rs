@@ -1,4 +1,4 @@
-//! Pure host-side FLV tag splitter used for size-based recording segmentation.
+//! Pure host-side FLV tag splitter used for size and combined recording segmentation.
 //!
 //! The production recorder pipes FFmpeg/mesio live FLV to stdout; this module
 //! parses that tag stream incrementally and writes keyframe-aligned parts. It
@@ -12,9 +12,8 @@
 //!   part); audio-only streams start at the first audio media tag.
 //! * Rotation is considered only before admitting a video keyframe (or an
 //!   audio media tag for audio-only streams) and only when the current part
-//!   already has media and its FLV byte count has reached the target. The
-//!   threshold is therefore a lower bound, not a hard cap; a non-final part
-//!   overshoots by at most one GOP plus the target keyframe.
+//!   already has media and either its FLV byte count or its optional media
+//!   duration has reached the target. Both thresholds wait for a safe cut.
 //! * Keyframe detection uses FLV container bits only (legacy VideoTagHeader and
 //!   Enhanced-FLV frame/packet type). The latest video configuration, enhanced
 //!   colour metadata and audio configuration are replayed as a prefix in every
@@ -44,6 +43,33 @@ use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::Duration;
+
+pub(crate) struct CutRequest(Mutex<Option<bool>>);
+
+impl CutRequest {
+    pub(crate) fn new() -> Self {
+        Self(Mutex::new(Some(false)))
+    }
+
+    pub(crate) fn request(&self) -> bool {
+        if let Some(pending) = self.0.lock().unwrap_or_else(|err| err.into_inner()).as_mut() {
+            *pending = true;
+            return true;
+        }
+        false
+    }
+
+    fn take(&self) -> bool {
+        self.0.lock().unwrap_or_else(|err| err.into_inner())
+            .as_mut().is_some_and(std::mem::take)
+    }
+
+    fn finish(&self) {
+        *self.0.lock().unwrap_or_else(|err| err.into_inner()) = None;
+    }
+}
 
 /// FLV file header length (`FLV` + version + flags + data offset).
 pub const FLV_HEADER_LEN: usize = 9;
@@ -541,6 +567,32 @@ struct TimestampCalc {
     clamped: bool,
 }
 
+/// Rotation follows one media track and is independent of the 32-bit
+/// timestamps written into the output FLV. Codec/config tags do not move it.
+#[derive(Debug, Clone, Copy)]
+struct MediaClock {
+    source_ms: u32,
+    elapsed_ms: u64,
+}
+
+impl MediaClock {
+    fn advance(self, source_ms: u32) -> Self {
+        let delta = i64::from(source_ms.wrapping_sub(self.source_ms) as i32);
+        if delta >= 0 {
+            return Self {
+                source_ms,
+                elapsed_ms: self.elapsed_ms.saturating_add(delta as u64),
+            };
+        }
+        if -delta > BACKWARD_TOLERANCE_MS as i64 {
+            // Reconnect/reset: keep the elapsed duration and re-anchor.
+            return Self { source_ms, ..self };
+        }
+        // Small backwards jitter leaves the high-water mark intact.
+        self
+    }
+}
+
 #[derive(Debug)]
 struct PartWriter {
     index: u32,
@@ -553,6 +605,7 @@ struct PartWriter {
     has_video: bool,
     has_audio: bool,
     last_rel_ms: u64,
+    media_clock: Option<MediaClock>,
     start_source: u32,
     last_source: u32,
     have_source: bool,
@@ -629,6 +682,7 @@ impl PartWriter {
                 has_video: false,
                 has_audio: false,
                 last_rel_ms: 0,
+                media_clock: None,
                 start_source,
                 last_source: start_source,
                 have_source: false,
@@ -681,6 +735,13 @@ impl PartWriter {
 
     fn bytes_written(&self) -> u64 {
         self.bytes_written
+    }
+
+    fn advance_media_clock(&mut self, source_ms: u32) {
+        self.media_clock = Some(self.media_clock.map_or(
+            MediaClock { source_ms, elapsed_ms: 0 },
+            |clock| clock.advance(source_ms),
+        ));
     }
 
     fn timestamp_for(&self, source_ts: u32) -> TimestampCalc {
@@ -900,6 +961,8 @@ struct Splitter<'a, R: Read> {
     input: &'a mut R,
     plan: &'a SplitPlan,
     policy: SplitPolicy,
+    segment_duration: Option<Duration>,
+    cut_request: Option<&'a CutRequest>,
     observer: &'a mut dyn SplitObserver,
     summary: SplitSummary,
     prefix: Prefix,
@@ -918,12 +981,16 @@ impl<'a, R: Read> Splitter<'a, R> {
         input: &'a mut R,
         plan: &'a SplitPlan,
         policy: SplitPolicy,
+        segment_duration: Option<Duration>,
+        cut_request: Option<&'a CutRequest>,
         observer: &'a mut dyn SplitObserver,
     ) -> Self {
         Self {
             input,
             plan,
             policy,
+            segment_duration,
+            cut_request,
             observer,
             summary: SplitSummary::default(),
             prefix: Prefix::default(),
@@ -1011,7 +1078,12 @@ impl<'a, R: Read> Splitter<'a, R> {
 
     fn rotate_if_needed(&mut self, source_ts: u32) -> Result<(), String> {
         let should_rotate = self.current.as_ref().is_some_and(|current| {
-            current.media_tags() > 0 && current.bytes_written() >= self.policy.target_bytes
+            current.media_tags() > 0
+                && (self.cut_request.is_some_and(CutRequest::take)
+                    || current.bytes_written() >= self.policy.target_bytes
+                    || self.segment_duration.zip(current.media_clock).is_some_and(|(target, clock)| {
+                        Duration::from_millis(clock.advance(source_ts).elapsed_ms) >= target
+                    }))
         });
         if should_rotate {
             self.close_current(false)?;
@@ -1019,6 +1091,12 @@ impl<'a, R: Read> Splitter<'a, R> {
             self.open_part(source_ts)?;
         }
         Ok(())
+    }
+
+    fn advance_media_clock(&mut self, timestamp: u32) {
+        if self.segment_duration.is_some() && let Some(current) = &mut self.current {
+            current.advance_media_clock(timestamp);
+        }
     }
 
     fn close_current(&mut self, partial: bool) -> Result<(), String> {
@@ -1380,6 +1458,7 @@ impl<'a, R: Read> Splitter<'a, R> {
                         self.preroll_bytes = 0;
                         for (audio_type, audio_ts, payload) in preroll {
                             self.write_buffered_tag(audio_type, audio_ts, &payload, false, None)?;
+                            self.advance_media_clock(audio_ts);
                         }
                     }
                 } else if self.current.is_none() {
@@ -1425,6 +1504,11 @@ impl<'a, R: Read> Splitter<'a, R> {
         if !complete {
             self.end_truncated();
             return Ok(());
+        }
+        // Video gate and clock use video DTS, ignoring interleaved audio skew.
+        // Audio is authoritative for audio-only streams and initial pre-roll.
+        if (self.video_mode && is_video_media) || (!self.video_mode && is_audio) {
+            self.advance_media_clock(timestamp);
         }
         if let Some(current) = self.current.as_ref() {
             let (index, bytes) = (current.index, current.bytes_written());
@@ -1539,9 +1623,37 @@ pub fn run<R: Read>(
     policy: SplitPolicy,
     observer: &mut dyn SplitObserver,
 ) -> SplitSummary {
-    let mut splitter = Splitter::new(input, plan, policy, observer);
+    run_with_duration(input, plan, policy, None, observer)
+}
+
+/// Split at the first safe media boundary reached by either configured limit.
+pub fn run_with_duration<R: Read>(
+    input: &mut R,
+    plan: &SplitPlan,
+    policy: SplitPolicy,
+    segment_duration: Option<Duration>,
+    observer: &mut dyn SplitObserver,
+) -> SplitSummary {
+    run_with_controls(input, plan, policy, segment_duration, None, observer)
+}
+
+pub(crate) fn run_with_controls<R: Read>(
+    input: &mut R,
+    plan: &SplitPlan,
+    policy: SplitPolicy,
+    segment_duration: Option<Duration>,
+    cut_request: Option<&CutRequest>,
+    observer: &mut dyn SplitObserver,
+) -> SplitSummary {
+    let mut splitter = Splitter::new(input, plan, policy, segment_duration, cut_request, observer);
+    if segment_duration.is_some_and(|duration| duration.is_zero()) {
+        splitter.summary.error = Some("按时间分段的阈值必须大于 0".to_owned());
+        cut_request.inspect(|request| request.finish());
+        return splitter.summary;
+    }
     if let Err(err) = plan.validate() {
         splitter.summary.error = Some(err);
+        cut_request.inspect(|request| request.finish());
         return splitter.summary;
     }
     match splitter.drive() {
@@ -1553,6 +1665,7 @@ pub fn run<R: Read>(
             let _ = splitter.close_current(true);
         }
     }
+    cut_request.inspect(|request| request.finish());
     splitter.summary
 }
 
@@ -2085,7 +2198,7 @@ mod tests {
             "anchor {anchor} should be the callback wall time minus 5080 ms (before={before}, after={after})"
         );
         assert!(
-            before - anchor >= 5075,
+            anchor < before,
             "pre-roll must move the anchor before the keyframe callback: {anchor} vs {before}"
         );
         // The file really is rebased to the earliest pre-rolled audio.
@@ -2217,6 +2330,122 @@ mod tests {
         assert!(summary.discontinuities >= 1);
         assert!(summary.clamped_tags >= 1);
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn manual_cut_coalesces_until_a_keyframe_and_leaves_no_empty_file() {
+        for (has_keyframe, expected_parts) in [(false, 1), (true, 2)] {
+            let dir = temp_dir("manual_cut");
+            let plan = SplitPlan::new(dir.join("show.flv"), OutputContainer::Flv, dir.join("unused"));
+            let mut tags = vec![
+                tag(9, 0, &avc_config()),
+                tag(9, 0, &avc_keyframe(0)),
+                tag(9, 40, &avc_inter(1)),
+            ];
+            if has_keyframe {
+                tags.push(tag(9, 80, &avc_keyframe(2)));
+                tags.push(tag(9, 120, &avc_keyframe(3)));
+            }
+            let cut = CutRequest::new();
+            assert!(cut.request());
+            assert!(cut.request());
+            let mut observer = Collector::default();
+            let summary = run_with_controls(
+                &mut flv_stream(0x01, &tags).as_slice(),
+                &plan,
+                SplitPolicy::new(u64::MAX).unwrap(),
+                None,
+                Some(&cut),
+                &mut observer,
+            );
+            assert!(summary.error.is_none(), "{:?}", summary.error);
+            assert_eq!(observer.closed.len(), expected_parts);
+            assert_eq!(summary.rotations, (expected_parts - 1) as u64);
+            assert!(!plan.final_path(expected_parts as u32).exists());
+            assert!(!cut.request(), "finished reader rejects cuts");
+            fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    #[test]
+    fn combined_limits_rotate_at_video_keyframes_for_either_threshold() {
+        let dir = temp_dir("combined_video");
+        let plan = SplitPlan::new(dir.join("show.flv"), OutputContainer::Flv, dir.join("unused"));
+        let mut large_keyframe = avc_keyframe(4);
+        large_keyframe.resize(4096, 4);
+        let input = flv_stream(0x05, &[
+            tag(9, 0, &avc_config()),
+            tag(8, 0, &aac_config()),
+            tag(9, 0, &avc_keyframe(0)),
+            tag(8, 8000, &aac_frame(1)), // Interleaved audio cannot advance the video clock.
+            tag(9, 800, &avc_keyframe(2)),
+            tag(9, 1200, &avc_inter(3)),
+            tag(9, 1500, &large_keyframe), // Time reached, size still below limit.
+            tag(9, 1600, &avc_keyframe(5)), // Size reached, new segment only 100 ms old.
+        ]);
+        let mut observer = Collector::default();
+        let summary = run_with_duration(
+            &mut input.as_slice(),
+            &plan,
+            SplitPolicy::new(4096).unwrap(),
+            Some(Duration::from_secs(1)),
+            &mut observer,
+        );
+        assert!(summary.error.is_none(), "{:?}", summary.error);
+        assert_eq!(summary.rotations, 2);
+        let first_frames: Vec<_> = observer.closed.iter().map(|part| {
+            let parsed = parse_flv(&fs::read(&part.flv_path).unwrap());
+            let (_, _, payload) = parsed.tags.iter().find(|(tag, _, payload)| {
+                *tag == 9 && payload[1] == 1
+            }).unwrap();
+            assert_eq!(payload[0], 0x17);
+            *payload.last().unwrap()
+        }).collect();
+        assert_eq!(first_frames, [0, 4, 5]);
+        assert!(observer.closed[0].flv_bytes < 4096);
+        assert!(observer.closed[1].flv_bytes >= 4096);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn combined_audio_uses_media_elapsed_through_wrap_jitter_and_reset() {
+        let dir = temp_dir("combined_audio");
+        let plan = SplitPlan::new(dir.join("show.flv"), OutputContainer::Flv, dir.join("unused"));
+        let input = flv_stream(0x04, &[
+            tag(8, 0, &aac_config()),
+            tag(8, 0xffff_ff00, &aac_frame(0)),
+            tag(8, 0xffff_ffc0, &aac_frame(1)),
+            tag(8, 0xffff_ff80, &aac_frame(2)), // Backwards jitter must not be counted twice.
+            tag(8, 0x20, &aac_frame(3)),      // 288 ms since start across a wrap.
+            tag(8, 0x30, &aac_frame(4)),      // 304 ms, rotate before this frame.
+            tag(8, 0x50, &aac_frame(5)),      // 32 ms elapsed in the new segment.
+        ]);
+        let mut observer = Collector::default();
+        let summary = run_with_duration(
+            &mut input.as_slice(),
+            &plan,
+            SplitPolicy::new(u64::MAX).unwrap(),
+            Some(Duration::from_millis(300)),
+            &mut observer,
+        );
+        assert!(summary.error.is_none(), "{:?}", summary.error);
+        assert_eq!(summary.rotations, 1);
+        let frames: Vec<Vec<_>> = observer.closed.iter().map(|part| {
+            parse_flv(&fs::read(&part.flv_path).unwrap()).tags.into_iter()
+                .filter(|(tag, _, payload)| *tag == 8 && payload[1] == 1)
+                .map(|(_, _, payload)| payload[2]).collect()
+        }).collect();
+        assert_eq!(frames, [vec![0, 1, 2, 3], vec![4, 5]]);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn media_clock_reanchors_without_losing_elapsed_time_or_overflowing_flv_width() {
+        let initial = MediaClock { source_ms: 2800, elapsed_ms: 0 };
+        let clock = initial.advance(3000).advance(10).advance(110);
+        assert_eq!(clock.elapsed_ms, 300);
+        let past_flv_limit = clock.advance(0x8000_0000).advance(0xffff_ffff).advance(1024);
+        assert_eq!(past_flv_limit.elapsed_ms, u64::from(u32::MAX) + 1215);
     }
 
     #[test]

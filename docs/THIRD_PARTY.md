@@ -8,10 +8,11 @@
 | BiliLive-Tools 4.4.0 | `renmu123/biliLive-tools`（行为参照快照） | 功能范围、默认值与交互语义参考；不包含其 Vue/Electron 运行时代码 | GPL-3.0 |
 | FFmpeg / FFprobe | n7.1.1 系列 Windows 构建（`renmu123/FFmpeg-Builds` 来源） | 转码、压制、音频、切片、合并、重封装、FFprobe | GPL-3.0-or-later（所用构建启用了 GPL/version3 组件） |
 | DanmakuFactory | 2.1.2 CLI（`renmu123/DanmakuFactory` fork） | XML 弹幕 → ASS、样式/黑名单排版 | MIT |
-| mesio CLI | 0.9.x（`hua0512/rust-srec` 的 `mesio-cli`；开发时参照 0.9.3 源码） | 可选直播 FLV 录制引擎；用户自行提供可执行文件，默认不随包 | 以可执行文件附带的上游许可为准（rust-srec 为 MIT OR Apache-2.0） |
+| mesio CLI | 0.9.3（[hua0512/rust-srec 发布页](https://github.com/hua0512/rust-srec/releases/tag/mesio-v0.9.3)） | 可选直播 FLV 录制引擎和 FLV 修复，完整便携包随附 | 以可执行文件附带的上游许可为准（rust-srec 为 MIT OR Apache-2.0） |
 | 录播姬 FLV 内嵌库 | `kira1928/BililiveRecorder` `mod` 分支固定提交 `952a7da9c1004482696062672c7f9c745cf7ebf4` 的 downloader 文件与完整 FLV 工程 | 进程内直播 FLV 录制、分段、手动切割与 FLV 修复；由 `native/` 构建并随 Loom 进程加载（NativeAOT 为发布目标，hostfxr 为开发/回退布局） | GPL-3.0（上游 BililiveRecorder；本项目亦为 GPL-3.0-or-later） |
 | 内嵌库的 .NET 依赖 | 见 `native/upstream/DEPENDENCIES.md`；Microsoft.Extensions.DependencyInjection 10.0.16、Serilog 4.4.2、Newtonsoft.Json 13.0.3、JsonSubTypes 2.0.1、Polly 7.2.3、FastHashes 2.5.0、StructLinq 0.28.1、Microsoft.Bcl.HashCode 1.1.1、System.IO.Pipelines 7.0.0、System.Memory 4.5.5 | 内嵌引擎运行时/构建依赖；hostfxr 布局还含 .NET 10 共享框架 | MIT / Apache-2.0 / BSD-3-Clause；StructLinq NuGet 未声明许可，按上游仓库 MIT 记录并附许可文本 |
 | biliup CLI | 1.5.1（`biliup/biliup-rs` 系列） | B 站登录凭据、上传、下载 | 以该构建附带的许可证/第三方声明为准（通常为 MIT） |
+| mpv | [mpv 官方 Windows 构建](https://github.com/mpv-player/mpv/releases/tag/git-release)，本包构建详情见 `docs/mpv-build-details.md` | 直播录制页监控室的 FLV/HLS 播放 | [mpv 上游许可](https://github.com/mpv-player/mpv/blob/79b60256433fa170eef34523b9eab89fa81b2802/Copyright)，随附依赖及源码地址见构建详情 |
 | biliup `crates/danmaku` | `biliup/biliup` 参考源码（2025 快照） | 独立 B 站直播弹幕协议、WBI/Token 与 XML 写入的概念参考；`bililiveloom-danmaku` 为重新实现，未直接复制源码 | MIT OR Apache-2.0 |
 
 ## 未作为运行依赖/未捆绑

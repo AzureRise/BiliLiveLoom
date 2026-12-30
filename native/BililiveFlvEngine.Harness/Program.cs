@@ -173,6 +173,37 @@ Console.WriteLine("\n=== 3. size segmentation (0.2 MiB parts, 20 s fixture) ==="
 }
 
 // ---------------------------------------------------------------------------
+// Both settings reach the same recorder, and either can cause a rotation.
+foreach (var (name, minutes, mebibytes) in new[]
+{
+    ("combined-time-first", 0.05, 100.0),
+    ("combined-size-first", 10.0, 0.2),
+})
+{
+    Console.WriteLine($"\n=== {name} ===");
+    var outDir = Path.Combine(workDir, name);
+    Directory.CreateDirectory(outDir);
+    var probe = new Probe();
+    await using var server = new FlvTestServer();
+    var recording = FlvRecording.Start(new RecordingOptions
+    {
+        Url = server.Url,
+        OutputBasePath = Path.Combine(outDir, "stream.flv"),
+        MaxDurationMinutes = minutes,
+        MaxSizeMegabytes = mebibytes,
+    }, probe.OnEvent);
+    await PushAllAsync(server, sampleBytes);
+    server.Complete();
+    Check(await recording.WaitAsync(TimeSpan.FromSeconds(30)), $"{name}: session completed");
+    var events = probe.Snapshot();
+    var opened = events.Where(e => e.Type == EngineEventType.PartOpened).ToList();
+    var closed = events.Where(e => e.Type == EngineEventType.PartClosed).ToList();
+    Check(closed.Count(part => part.HasMedia == true) >= 2, $"{name}: threshold produced multiple media parts");
+    CheckPartsMatchDisk(opened, closed, Check, name);
+    await recording.DisposeAsync();
+}
+
+// ---------------------------------------------------------------------------
 // 4. Manual cut while the HTTP stream is still open.
 // ---------------------------------------------------------------------------
 Console.WriteLine("\n=== 4. manual cut ===");

@@ -382,7 +382,13 @@ fn copy_record_prefix(choice: &StreamChoice, only_audio: bool) -> Vec<String> {
         "-headers".into(), format!("Referer: {RECORD_REFERER}\r\nOrigin: https://live.bilibili.com\r\n"),
     ];
     if choice.protocol == "http_hls" {
-        args.extend(["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "3"].iter().map(|s| s.to_string()));
+        args.extend([
+            "-reconnect", "1",
+            "-reconnect_streamed", "1",
+            "-reconnect_on_network_error", "1",
+            "-reconnect_delay_max", "3",
+            "-seg_max_retry", "3",
+        ].into_iter().map(str::to_string));
     }
     args.push("-i".into());
     args.push(choice.url.clone());
@@ -523,7 +529,7 @@ pub fn build_record_args_for_request(
                 Some(u64::from(segment_minutes) * 60),
             )
         }
-        RecorderSegmentMode::Size => {
+        RecorderSegmentMode::Size | RecorderSegmentMode::TimeOrSize => {
             build_size_split_args(choice, only_audio, target).map(|split| split.args)
         }
     }

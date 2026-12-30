@@ -19,9 +19,8 @@
 //! * Remux worker: one FFmpeg copy remux per closed intermediate
 //!   (`-map 0:v? -map 0:a? -c copy`), bounded stderr tail, timeout, write to a
 //!   hidden temp file inside the private session directory, then no-clobber
-//!   publish. The intermediate is removed after success or failure; the hidden
-//!   session directory (including any temp left by a killed remux) is removed
-//!   when the worker drains, or by startup cleanup after a process crash.
+//!   publish. The intermediate is removed after publishing the final part.
+//!   Failed and interrupted remux inputs are retained for recovery.
 //! * Errors: a parser/disk error emits `Fatal` and ends the reader (dropping
 //!   the pipe read end makes the encoder see EPIPE and exit). A remux failure is
 //!   per-part: `Failed` is emitted, the recording continues.
@@ -192,6 +191,8 @@ impl SplitSnapshotHandle {
 pub struct SplitConfig {
     pub plan: SplitPlan,
     pub policy: SplitPolicy,
+    /// Optional media-time limit in addition to the byte limit.
+    pub segment_duration: Option<Duration>,
 }
 
 /// Running splitter pipeline (reader + pump + optional remux worker).
@@ -200,6 +201,7 @@ pub struct SplitConfig {
 /// reader reaches EOF).
 pub struct SplitRecording {
     shared: Arc<SplitShared>,
+    cut_request: Arc<flv_split::CutRequest>,
     threads: Mutex<Vec<JoinHandle<()>>>,
 }
 
@@ -215,10 +217,13 @@ impl SplitRecording {
         ffmpeg: PathBuf,
         make_sink: impl FnOnce(SplitSnapshotHandle) -> Box<dyn FnMut(SplitUpdate) + Send>,
     ) -> Result<Self, String> {
-        let SplitConfig { plan, policy } = config;
+        let SplitConfig { plan, policy, segment_duration } = config;
         plan.validate()?;
         if policy.target_bytes == 0 {
             return Err("按大小分段的阈值必须大于 0 字节".into());
+        }
+        if segment_duration.is_some_and(|duration| duration.is_zero()) {
+            return Err("按时间分段的阈值必须大于 0".into());
         }
         let non_flv = plan.container != OutputContainer::Flv;
         if non_flv {
@@ -272,6 +277,7 @@ impl SplitRecording {
             drop(remux_rx);
         }
 
+        let cut_request = Arc::new(flv_split::CutRequest::new());
         // Reader thread: parses the FLV pipe and forwards events. It is the
         // only thread that reads the pipe; it never touches the store.
         {
@@ -279,6 +285,7 @@ impl SplitRecording {
             let reader_update = update_tx.clone();
             let reader_remux = if non_flv { Some(remux_tx) } else { None };
             let reader_plan = plan.clone();
+            let reader_cut = cut_request.clone();
             let reader = thread::Builder::new()
                 .name("blt-split-reader".into())
                 .spawn(move || {
@@ -289,7 +296,14 @@ impl SplitRecording {
                         shared: shared.clone(),
                         failed: None,
                     };
-                    let summary = flv_split::run(&mut input, &reader_plan, policy, &mut forwarder);
+                    let summary = flv_split::run_with_controls(
+                        &mut input,
+                        &reader_plan,
+                        policy,
+                        segment_duration,
+                        Some(&reader_cut),
+                        &mut forwarder,
+                    );
                     forwarder.finish(summary);
                     shared.current_part_bytes.store(0, Ordering::Relaxed);
                 })
@@ -302,6 +316,7 @@ impl SplitRecording {
 
         Ok(Self {
             shared,
+            cut_request,
             threads: Mutex::new(threads),
         })
     }
@@ -310,6 +325,11 @@ impl SplitRecording {
         SplitSnapshotHandle {
             shared: self.shared.clone(),
         }
+    }
+
+    /// Queue a cut at the next safe media boundary. Pending requests coalesce.
+    pub fn request_cut(&self) -> bool {
+        self.cut_request.request()
     }
 
     pub fn snapshot(&self) -> SplitSnapshot {
@@ -472,22 +492,22 @@ impl RemuxWorker {
                 &self.intermediate_dir,
                 self.container,
             );
-            // The intermediate is never kept after its job finishes (success
-            // or failure): the hidden directory is private to this runtime.
-            let _ = std::fs::remove_file(&job.intermediate_path);
             let update = match result {
-                Ok(size) => SplitUpdate::Closed {
-                    index: job.index,
-                    final_path: job.final_path,
-                    size_bytes: size,
-                    flv_bytes: job.flv_bytes,
-                    duration_ms: job.duration_ms,
-                    partial: job.partial,
-                },
+                Ok(size) => {
+                    let _ = std::fs::remove_file(&job.intermediate_path);
+                    SplitUpdate::Closed {
+                        index: job.index,
+                        final_path: job.final_path,
+                        size_bytes: size,
+                        flv_bytes: job.flv_bytes,
+                        duration_ms: job.duration_ms,
+                        partial: job.partial,
+                    }
+                }
                 Err(reason) => SplitUpdate::Failed {
                     index: job.index,
                     final_path: job.final_path,
-                    reason,
+                    reason: format!("{reason}；原始分段保留在 {}", job.intermediate_path.display()),
                 },
             };
             if self.update_tx.send(update).is_err() {
@@ -497,8 +517,9 @@ impl RemuxWorker {
             }
         }
         self.shared.current_part_bytes.store(0, Ordering::Relaxed);
-        let _ = std::fs::remove_dir_all(&self.intermediate_dir);
-        if let Some(parent) = self.intermediate_dir.parent() {
+        if std::fs::remove_dir(&self.intermediate_dir).is_ok()
+            && let Some(parent) = self.intermediate_dir.parent()
+        {
             let _ = std::fs::remove_dir(parent);
         }
     }
@@ -615,7 +636,7 @@ fn pump_loop(
 
 /// Remux one intermediate FLV part into the final container. Returns the final
 /// file size. The final file is published only when it does not already exist.
-fn remux_part(
+pub(crate) fn remux_part(
     ffmpeg: &Path,
     source: &Path,
     final_path: &Path,
@@ -626,10 +647,8 @@ fn remux_part(
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "part".into());
-    // The temp lives inside the private session directory, not beside the
-    // final: a killed remux then leaves its temp where startup cleanup (and
-    // the worker's own drain) already remove intermediates, and the visible
-    // records directory never gains an orphaned hidden partial container.
+    // Keep an interrupted remux's temporary output beside its input in the
+    // private session directory, away from the visible recording files.
     let temp_path = temp_dir.join(format!(
         ".{file_name}.{}.tmp",
         uuid::Uuid::new_v4()
@@ -820,6 +839,7 @@ mod tests {
             SplitConfig {
                 plan: plan.clone(),
                 policy: SplitPolicy::new(64 * 1024).unwrap(),
+                segment_duration: None,
             },
             PathBuf::from("ffmpeg-not-used"),
             move |_handle| {
@@ -855,6 +875,7 @@ mod tests {
             SplitConfig {
                 plan,
                 policy: SplitPolicy::new(1024).unwrap(),
+                segment_duration: None,
             },
             PathBuf::from("ffmpeg-not-used"),
             move |_handle| {
@@ -882,6 +903,7 @@ mod tests {
             SplitConfig {
                 plan: plan.clone(),
                 policy: SplitPolicy::new(64 * 1024).unwrap(),
+                segment_duration: None,
             },
             PathBuf::from("ffmpeg-not-used"),
             move |_handle| Box::new(|_update: SplitUpdate| panic!("sink exploded")),
@@ -899,7 +921,7 @@ mod tests {
     }
 
     #[test]
-    fn remux_failure_is_reported_per_part_and_intermediate_is_removed() {
+    fn remux_failure_is_reported_per_part_and_intermediate_is_preserved() {
         let dir = temp_dir("remuxfail");
         let hidden = dir.join(".loom-split").join("session");
         let plan = SplitPlan::new(dir.join("show.mp4"), OutputContainer::Mp4, hidden.clone());
@@ -910,6 +932,7 @@ mod tests {
             SplitConfig {
                 plan: plan.clone(),
                 policy: SplitPolicy::new(64 * 1024).unwrap(),
+                segment_duration: None,
             },
             PathBuf::from("definitely-missing-ffmpeg-binary"),
             move |_handle| {
@@ -927,8 +950,8 @@ mod tests {
         let snapshot = recording.snapshot();
         assert!(matches!(snapshot.parts[0].outcome, SplitPartOutcome::Failed { .. }));
         assert!(!plan.final_path(0).exists());
-        assert!(!hidden.exists(), "hidden intermediate dir removed after drain");
-        assert!(!dir.join(".loom-split").exists(), "empty parent removed");
+        let intermediate = std::fs::read(plan.work_path(0)).unwrap();
+        assert!(intermediate.starts_with(b"FLV") && intermediate.len() > 13);
         drop(recording);
         std::fs::remove_dir_all(&dir).ok();
     }

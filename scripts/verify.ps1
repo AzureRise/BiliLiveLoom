@@ -22,6 +22,8 @@ if ($E2E -or $env:BLT_E2E -eq "1") {
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     cargo test -p bililiveloom-core --test size_segmentation_e2e -- --test-threads=1 --nocapture
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    cargo test -p bililiveloom-core --test hls_reconnect -- --test-threads=1 --nocapture
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 
 Write-Host "== desktop compile check ==" -ForegroundColor Cyan

@@ -39,12 +39,6 @@ pub fn badge(ui: &mut Ui<'_>, text: impl std::fmt::Display, tone: Tone) {
     });
 }
 
-/// Small cobalt kicker for section numbering, page index and labels.
-pub fn kicker(ui: &mut Ui<'_>, text: impl std::fmt::Display) {
-    let t = ui.theme();
-    ui.text(text).text_size(11.0).font_semibold().text_color(t.accent);
-}
-
 /// 20px preview chip for a `#RRGGBB` hex color; invalid values show the border color.
 pub fn color_swatch(ui: &mut Ui<'_>, text: &str) {
     let color = parse_hex_color(text)

@@ -1,0 +1,737 @@
+use crate::app::DesktopApp;
+use crate::async_rt::{Payload, ToastTone};
+use crate::widgets;
+#[cfg(windows)]
+use bililiveloom_core::ffmpeg_recorder::{fetch_play_info, parse_stream_choice};
+use bililiveloom_core::models::{LiveRoomInfo, RecorderRoom};
+#[cfg(windows)]
+use bililiveloom_core::models::{RecorderStreamCodec, RecorderStreamFormat};
+use cpui::{IconName, Ui, Waker};
+use layout::{Grid, Layout, Span};
+use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+mod layout;
+#[cfg(windows)]
+mod window;
+
+pub(super) const DIALOG: &str = "live.monitor";
+#[cfg(windows)]
+const PREVIEW_QUALITY: u32 = 150;
+const MAX_PREVIEWS: usize = 9;
+static MPV: OnceLock<Option<PathBuf>> = OnceLock::new();
+thread_local! {
+    static ROOM_SEARCH: RefCell<String> = const { RefCell::new(String::new()) };
+    static SELECTED_ROOMS: RefCell<BTreeSet<u32>> = const { RefCell::new(BTreeSet::new()) };
+}
+
+const SAVE_LAYOUT: &str = "live.monitor.save-layout";
+const RESTORE_LAYOUT: &str = "live.monitor.restore-layout";
+const BATCH_PLAY: &str = "live.monitor.batch-play";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum PreviewFormat {
+    Flv,
+    Hls,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Preview {
+    room_id: u32,
+    format: PreviewFormat,
+    #[serde(default)]
+    span: Span,
+}
+
+impl Preview {
+    fn new(room_id: u32, format: PreviewFormat) -> Self {
+        Self {
+            room_id,
+            format,
+            span: Span::default(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ActivePreview {
+    id: u64,
+    preview: Preview,
+    playing: bool,
+}
+
+pub(super) fn add_room(app: &mut DesktopApp, ui: &mut Ui<'_>, room_id: u32) {
+    ui.open_dialog(DIALOG);
+    let Some(executable) = MPV.get_or_init(find_player) else {
+        return;
+    };
+    let (grid, active) = active_players();
+    if active.iter().any(|tile| tile.preview.room_id == room_id) {
+        #[cfg(windows)]
+        window::show_window();
+        return;
+    }
+    if app.async_rt.is_pending(RESTORE_LAYOUT) || app.async_rt.is_pending(BATCH_PLAY) {
+        return;
+    }
+    let specs: Vec<_> = active.iter().map(|tile| tile.preview).collect();
+    let preview = Preview::new(room_id, PreviewFormat::Flv);
+    if !fits_additions(grid, &specs, [preview]) {
+        app.async_rt
+            .toast("无法加入监控室", "当前布局没有空位。", ToastTone::Warning);
+        return;
+    }
+    queue_player(app, executable, preview, ui.waker());
+}
+
+fn fits_additions(
+    grid: Grid,
+    current: &[Preview],
+    additions: impl IntoIterator<Item = Preview>,
+) -> bool {
+    let mut specs = current.to_vec();
+    for preview in additions {
+        if specs
+            .iter()
+            .any(|existing| existing.room_id == preview.room_id)
+        {
+            return false;
+        }
+        specs.push(preview);
+    }
+    grid.fits(&specs)
+}
+
+fn queue_player(app: &mut DesktopApp, path: &Path, preview: Preview, waker: Waker) {
+    let key = request_key(preview.room_id);
+    if !app.async_rt.is_pending(&key) {
+        let path = path.to_path_buf();
+        app.async_rt
+            .spawn(app.backend.clone(), key, false, None, move |_| {
+                open_player(&path, preview, waker).map(|_| Payload::None)
+            });
+    }
+}
+
+pub(super) fn show(
+    app: &mut DesktopApp,
+    ui: &mut Ui<'_>,
+    rooms: &[RecorderRoom],
+    infos: &[(u32, LiveRoomInfo)],
+) {
+    if !ui.is_dialog_open(DIALOG) {
+        return;
+    }
+    let player = MPV.get_or_init(find_player).as_deref();
+    let (grid, active) = active_players();
+    let specs: Vec<_> = active.iter().map(|tile| tile.preview).collect();
+    let room_for_more = fits_additions(grid, &specs, [Preview::new(0, PreviewFormat::Flv)]);
+    let layout_path = (!app.snapshot.data_dir.is_empty())
+        .then(|| Path::new(&app.snapshot.data_dir).join("monitor-layout.json"));
+    let restoring = app.async_rt.is_pending(RESTORE_LAYOUT);
+    let batching = app.async_rt.is_pending(BATCH_PLAY);
+    let pending_play = batching
+        || rooms
+            .iter()
+            .any(|room| app.async_rt.is_pending(&request_key(room.room_id)));
+    let mut selected = SELECTED_ROOMS.with(|rooms| rooms.borrow().clone());
+    selected.retain(|id| {
+        rooms.iter().any(|room| room.room_id == *id)
+            && !active.iter().any(|tile| tile.preview.room_id == *id)
+            && !app.async_rt.is_pending(&request_key(*id))
+    });
+    let mut rooms: Vec<_> = rooms.iter().collect();
+    rooms.sort_by_key(|room| {
+        (
+            active
+                .iter()
+                .position(|tile| tile.preview.room_id == room.room_id)
+                .unwrap_or(MAX_PREVIEWS),
+            room.room_id,
+        )
+    });
+    let mut play = None;
+    let mut stop = None;
+    let mut close = false;
+    let mut show_window = false;
+    let mut close_window = false;
+    let mut save = false;
+    let mut restore = false;
+    let mut move_preview = None;
+    let mut change_grid = None;
+    let mut change_span = None;
+    let mut refresh = None;
+    let mut batch = false;
+    let mut search = ROOM_SEARCH.with(|query| query.borrow().clone());
+    let diagnostic = match player {
+        Some(path) => format!("已找到 mpv · {}", path.display()),
+        None if cfg!(windows) => concat!(
+            "找不到 mpv.exe。请检查应用程序旁的 tools 文件夹，",
+            "或把 mpv 所在的目录加入 PATH，然后重新启动应用。"
+        )
+        .to_owned(),
+        None => "当前平台没有启用独立预览播放器。".to_owned(),
+    };
+    ui.sheet(DIALOG)
+        .title("监控室")
+        .description("选择房间和格式，将预览加入同一监控室窗口。关闭预览窗口会停止全部预览。")
+        .size(650.0)
+        .children(|ui| {
+            ui.scroll().fill().children(|ui| {
+                ui.column().w_fill().gap(12).children(|ui| {
+                    widgets::hint(ui, &diagnostic);
+                    ui.row().w_fill().gap(8).children(|ui| {
+                        save = ui
+                            .button("保存布局")
+                            .outline()
+                            .small()
+                            .disabled(
+                                active.is_empty()
+                                    || restoring
+                                    || layout_path.is_none()
+                                    || app.async_rt.is_pending(SAVE_LAYOUT),
+                            )
+                            .clicked();
+                        if !selected.is_empty() || batching {
+                            let label = if batching {
+                                "正在批量加入…".into()
+                            } else {
+                                format!("批量加入 {} 路（FLV）", selected.len())
+                            };
+                            batch = ui
+                                .button(label)
+                                .outline()
+                                .small()
+                                .disabled(
+                                    restoring
+                                        || pending_play
+                                        || player.is_none()
+                                        || !fits_additions(
+                                            grid,
+                                            &specs,
+                                            selected
+                                                .iter()
+                                                .map(|&id| Preview::new(id, PreviewFormat::Flv)),
+                                        ),
+                                )
+                                .clicked();
+                        }
+                        restore = ui
+                            .button(if restoring {
+                                "正在恢复…"
+                            } else {
+                                "恢复布局"
+                            })
+                            .outline()
+                            .small()
+                            .disabled(
+                                restoring
+                                    || pending_play
+                                    || !active.is_empty()
+                                    || player.is_none()
+                                    || !layout_path.as_ref().is_some_and(|path| path.is_file()),
+                            )
+                            .clicked();
+                    });
+                    if !active.is_empty() {
+                        ui.row().w_fill().gap(6).children(|ui| {
+                            for (option, label) in Grid::OPTIONS {
+                                let button = ui.button(label).small().disabled(
+                                    restoring || (option != grid && !option.fits(&specs)),
+                                );
+                                let button = if option == grid {
+                                    button.primary()
+                                } else {
+                                    button.outline()
+                                };
+                                if button.clicked() && option != grid {
+                                    change_grid = Some(option);
+                                }
+                            }
+                        });
+                        widgets::hint(ui, "预览默认静音。点击画面后按 M 切换该路静音。");
+                    }
+                    ui.text_input(&mut search)
+                        .w_fill()
+                        .placeholder("搜索房间号、主播或标题");
+                    if !room_for_more {
+                        widgets::hint(ui, "当前布局没有空位。可切换布局、缩小占格或停止一路预览。");
+                    }
+                    if rooms.is_empty() {
+                        widgets::hint(ui, "录制池中还没有直播间。");
+                    }
+                    let query = search.trim().trim_start_matches('#').to_lowercase();
+                    let mut visible = false;
+                    for room in &rooms {
+                        let id = room.room_id;
+                        let info = super::room_info(infos, id);
+                        if !matches_room(room, info, &query) {
+                            continue;
+                        }
+                        visible = true;
+                        let name = info
+                            .filter(|info| {
+                                room.name.trim().is_empty() && !info.uname.trim().is_empty()
+                            })
+                            .map_or_else(|| room.display_name(), |info| info.uname.clone());
+                        let status = if room.is_streaming {
+                            "直播中"
+                        } else {
+                            info.map_or("状态未知", LiveRoomInfo::live_label)
+                        };
+                        let position = active.iter().position(|tile| tile.preview.room_id == id);
+                        let pending = app.async_rt.is_pending(&request_key(id));
+                        widgets::card(ui, |ui| {
+                            ui.column().w_fill().gap(6).children(|ui| {
+                                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                                    ui.column().w_fill().gap(4).children(|ui| {
+                                        ui.text(name).truncate();
+                                        widgets::hint(ui, format!("#{id} · {status}"));
+                                    });
+                                    if let Some(position) = position {
+                                        let tile = active[position];
+                                        let playback = if pending {
+                                            "正在打开…"
+                                        } else if tile.playing {
+                                            "播放中"
+                                        } else {
+                                            "等待画面"
+                                        };
+                                        widgets::hint(
+                                            ui,
+                                            format!("第 {} 路 · {playback}", position + 1),
+                                        );
+                                    } else if pending {
+                                        widgets::hint(ui, "正在打开…");
+                                    } else {
+                                        let disabled = restoring
+                                            || batching
+                                            || player.is_none()
+                                            || !room_for_more;
+                                        let mut marked = selected.contains(&id);
+                                        let can_select =
+                                            !disabled
+                                                && fits_additions(
+                                                    grid,
+                                                    &specs,
+                                                    selected.iter().copied().chain([id]).map(
+                                                        |id| Preview::new(id, PreviewFormat::Flv),
+                                                    ),
+                                                );
+                                        if (marked || can_select)
+                                            && ui.checkbox(&mut marked, "批量").changed()
+                                        {
+                                            if marked {
+                                                selected.insert(id);
+                                            } else {
+                                                selected.remove(&id);
+                                            }
+                                        }
+                                        for (label, format) in [
+                                            ("FLV", PreviewFormat::Flv),
+                                            ("HLS", PreviewFormat::Hls),
+                                        ] {
+                                            if ui
+                                                .button(label)
+                                                .icon(IconName::Play)
+                                                .outline()
+                                                .small()
+                                                .disabled(disabled)
+                                                .clicked()
+                                            {
+                                                play = Some((id, format));
+                                            }
+                                        }
+                                    }
+                                });
+                                if let Some(position) = position {
+                                    let tile = active[position];
+                                    ui.row().w_fill().gap(8).items_center().children(|ui| {
+                                        if grid == Grid::Custom {
+                                            let mut span = tile.preview.span;
+                                            let mut candidate = specs.clone();
+                                            let disabled: Vec<_> = Span::OPTIONS
+                                                .into_iter()
+                                                .filter_map(|(option, _)| {
+                                                    candidate[position].span = option;
+                                                    (!grid.fits(&candidate)).then_some(option)
+                                                })
+                                                .collect();
+                                            if ui
+                                                .select(&mut span, &Span::OPTIONS)
+                                                .disabled_options(&disabled)
+                                                .small()
+                                                .w(84)
+                                                .changed()
+                                                && !restoring
+                                            {
+                                                change_span = Some((id, span));
+                                            }
+                                        }
+                                        if ui
+                                            .button("前移")
+                                            .outline()
+                                            .small()
+                                            .disabled(restoring || position == 0)
+                                            .clicked()
+                                        {
+                                            move_preview = Some((id, -1));
+                                        }
+                                        if ui
+                                            .button("后移")
+                                            .outline()
+                                            .small()
+                                            .disabled(restoring || position + 1 == active.len())
+                                            .clicked()
+                                        {
+                                            move_preview = Some((id, 1));
+                                        }
+                                        if ui
+                                            .button("刷新单路")
+                                            .outline()
+                                            .small()
+                                            .disabled(restoring || pending)
+                                            .clicked()
+                                        {
+                                            refresh = Some(tile);
+                                        }
+                                        if ui
+                                            .button("停止预览")
+                                            .outline()
+                                            .small()
+                                            .disabled(restoring)
+                                            .clicked()
+                                        {
+                                            stop = Some(id);
+                                        }
+                                    });
+                                }
+                            });
+                        });
+                    }
+                    if !visible && !rooms.is_empty() {
+                        widgets::hint(ui, "没有匹配的直播间。");
+                    }
+                });
+            });
+            ui.separator();
+            ui.row().w_fill().gap(8).justify_end().children(|ui| {
+                show_window = ui
+                    .button("显示预览窗口")
+                    .outline()
+                    .disabled(active.is_empty() && !pending_play && !restoring)
+                    .clicked();
+                close_window = ui
+                    .button("关闭全部预览")
+                    .outline()
+                    .disabled(active.is_empty() && !pending_play && !restoring)
+                    .clicked();
+                close = ui.button("关闭选房").outline().clicked();
+            });
+        });
+    ROOM_SEARCH.with(|query| *query.borrow_mut() = search);
+    if close {
+        ui.close_dialog(DIALOG);
+    }
+    #[cfg(windows)]
+    if let Some(id) = stop {
+        window::stop(id);
+    }
+    #[cfg(windows)]
+    if show_window {
+        window::show_window();
+    }
+    #[cfg(windows)]
+    if close_window {
+        window::close_window();
+    }
+    #[cfg(windows)]
+    if let Some((id, offset)) = move_preview {
+        window::move_preview(id, offset);
+    }
+    #[cfg(windows)]
+    if let Some(grid) = change_grid {
+        window::set_grid(grid);
+    }
+    #[cfg(windows)]
+    if let Some((id, span)) = change_span {
+        window::set_span(id, span);
+    }
+    if let Some(path) = layout_path {
+        if save {
+            app.async_rt.spawn(
+                app.backend.clone(),
+                SAVE_LAYOUT,
+                false,
+                Some("已保存监控室布局"),
+                move |_| {
+                    layout::save(
+                        &path,
+                        Layout {
+                            grid,
+                            previews: specs,
+                        },
+                    )
+                    .map(|_| Payload::None)
+                },
+            );
+        } else if restore && let Some(executable) = player {
+            let executable = executable.to_path_buf();
+            let room_ids: Vec<_> = rooms.iter().map(|room| room.room_id).collect();
+            let waker = ui.waker();
+            app.async_rt.spawn(
+                app.backend.clone(),
+                RESTORE_LAYOUT,
+                false,
+                None,
+                move |_| {
+                    let layout = layout::load(&path)?;
+                    restore_players(&executable, layout, &room_ids, waker).map(|_| Payload::None)
+                },
+            );
+        }
+    }
+    if let (Some((id, format)), Some(path)) = (play, player) {
+        queue_player(app, path, Preview::new(id, format), ui.waker());
+    }
+    if batch && let Some(path) = player {
+        let previews: Vec<_> = selected
+            .iter()
+            .map(|&id| Preview::new(id, PreviewFormat::Flv))
+            .collect();
+        let path = path.to_path_buf();
+        let waker = ui.waker();
+        app.async_rt
+            .spawn(app.backend.clone(), BATCH_PLAY, false, None, move |_| {
+                open_batch(&path, previews, waker).map(|_| Payload::None)
+            });
+        selected.clear();
+    }
+    SELECTED_ROOMS.with(|rooms| *rooms.borrow_mut() = selected);
+    #[cfg(windows)]
+    if let Some(tile) = refresh {
+        app.async_rt.spawn(
+            app.backend.clone(),
+            request_key(tile.preview.room_id),
+            false,
+            None,
+            move |_| restart_player(tile).map(|_| Payload::None),
+        );
+    }
+}
+
+fn matches_room(room: &RecorderRoom, info: Option<&LiveRoomInfo>, query: &str) -> bool {
+    query.is_empty()
+        || room.room_id.to_string().contains(query)
+        || (room.short_id != 0 && room.short_id.to_string().contains(query))
+        || room.name.to_lowercase().contains(query)
+        || room.title.to_lowercase().contains(query)
+        || info.is_some_and(|info| {
+            (info.short_id != 0 && info.short_id.to_string().contains(query))
+                || info.uname.to_lowercase().contains(query)
+                || info.title.to_lowercase().contains(query)
+        })
+}
+
+fn request_key(room_id: u32) -> String {
+    format!("live.monitor.play.{room_id}")
+}
+
+fn find_player() -> Option<PathBuf> {
+    if !cfg!(windows) {
+        return None;
+    }
+    let adjacent = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf));
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    adjacent
+        .into_iter()
+        .flat_map(|dir| [dir.join("tools"), dir])
+        .chain(std::env::split_paths(&path))
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join("mpv.exe"))
+        .find(|exe| exe.is_file())
+}
+
+fn active_players() -> (Grid, Vec<ActivePreview>) {
+    #[cfg(windows)]
+    return window::active();
+    #[cfg(not(windows))]
+    (Grid::Auto, Vec::new())
+}
+
+#[cfg(not(windows))]
+fn open_player(_executable: &Path, _preview: Preview, _waker: Waker) -> Result<(), String> {
+    Err("当前平台没有启用独立预览播放器。".to_owned())
+}
+
+#[cfg(windows)]
+fn open_player(executable: &Path, preview: Preview, waker: Waker) -> Result<(), String> {
+    let generation = window::prepare(waker)?;
+    let tiles = window::reserve(executable.to_path_buf(), vec![preview], generation)?;
+    restart_player(tiles[0])
+}
+
+#[cfg(windows)]
+fn open_batch(executable: &Path, previews: Vec<Preview>, waker: Waker) -> Result<(), String> {
+    let generation = window::prepare(waker)?;
+    let tiles = window::reserve(executable.to_path_buf(), previews, generation)?;
+    let waiting = play_reserved(tiles, generation)?;
+    if waiting.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "已保留占格、等待画面的房间：{}",
+            waiting.join("、")
+        ))
+    }
+}
+
+#[cfg(not(windows))]
+fn open_batch(_executable: &Path, _previews: Vec<Preview>, _waker: Waker) -> Result<(), String> {
+    Err("当前平台没有启用独立预览播放器。".to_owned())
+}
+
+#[cfg(windows)]
+fn restart_player(tile: ActivePreview) -> Result<(), String> {
+    let url = fetch_preview_url(tile.preview)?;
+    window::play(tile.id, url)
+}
+
+#[cfg(windows)]
+fn fetch_preview_url(preview: Preview) -> Result<String, String> {
+    let Preview {
+        room_id, format, ..
+    } = preview;
+    let data = fetch_play_info(room_id, PREVIEW_QUALITY)
+        .map_err(|_| format!("无法读取直播间 {room_id} 的公开播放信息，请稍后重试。"))?;
+    let choose =
+        |format| parse_stream_choice(&data, PREVIEW_QUALITY, format, RecorderStreamCodec::Avc);
+    let choice = match format {
+        PreviewFormat::Flv => choose(RecorderStreamFormat::FlvOnly),
+        PreviewFormat::Hls => choose(RecorderStreamFormat::HlsOnly)
+            .or_else(|_| choose(RecorderStreamFormat::Fmp4Only)),
+    }
+    .map_err(|_| format!("直播间 {room_id} 没有提供该格式的公开直播流。"))?;
+    if !is_https_playlist_entry(&choice.url) {
+        return Err("直播平台没有返回有效的 HTTPS 播放地址。".to_owned());
+    }
+    Ok(choice.url)
+}
+
+#[cfg(windows)]
+fn restore_players(
+    executable: &Path,
+    mut layout: Layout,
+    room_ids: &[u32],
+    waker: Waker,
+) -> Result<(), String> {
+    let mut removed = Vec::new();
+    layout.previews.retain(|preview| {
+        let present = room_ids.contains(&preview.room_id);
+        if !present {
+            removed.push(preview.room_id.to_string());
+        }
+        present
+    });
+    if layout.previews.is_empty() {
+        return Err("保存的房间都已从录制池移除。".to_owned());
+    }
+    let generation = window::prepare(waker)?;
+    let tiles = window::restore(executable.to_path_buf(), layout, generation)?;
+    let waiting = play_reserved(tiles, generation)?;
+    let mut notes = Vec::new();
+    if !removed.is_empty() {
+        notes.push(format!("已从录制池移除的房间：{}", removed.join("、")));
+    }
+    if !waiting.is_empty() {
+        notes.push(format!(
+            "已保留占格、等待画面的房间：{}",
+            waiting.join("、")
+        ));
+    }
+    if !notes.is_empty() {
+        return Err(notes.join("。"));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn play_reserved(tiles: Vec<ActivePreview>, generation: u64) -> Result<Vec<String>, String> {
+    let mut waiting = Vec::new();
+    for tile in tiles {
+        if !window::is_current(generation) {
+            return Err("监控室窗口已关闭。".to_owned());
+        }
+        if restart_player(tile).is_err() {
+            waiting.push(tile.preview.room_id.to_string());
+        }
+    }
+    Ok(waiting)
+}
+
+#[cfg(not(windows))]
+fn restore_players(
+    _executable: &Path,
+    _layout: Layout,
+    _room_ids: &[u32],
+    _waker: Waker,
+) -> Result<(), String> {
+    Err("当前平台没有启用独立预览播放器。".to_owned())
+}
+
+#[cfg(any(windows, test))]
+fn is_https_playlist_entry(url: &str) -> bool {
+    if url.len() >= 4096
+        || url
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
+    {
+        return false;
+    }
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    !authority.is_empty() && !authority.contains('@')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batch_add_respects_grid_capacity_and_existing_rooms() {
+        let preview = |id| Preview::new(id, PreviewFormat::Flv);
+        assert!(fits_additions(Grid::Dual, &[preview(1)], [preview(2)]));
+        assert!(!fits_additions(
+            Grid::Dual,
+            &[preview(1)],
+            [preview(2), preview(3)]
+        ));
+        assert!(!fits_additions(Grid::Nine, &[preview(1)], [preview(1)]));
+        assert!(!fits_additions(Grid::Nine, &[], [preview(2), preview(2)]));
+    }
+
+    #[test]
+    fn playlist_accepts_one_https_url_without_credentials() {
+        assert!(is_https_playlist_entry(
+            "https://cdn.example/live.m3u8?key=abc&part=1"
+        ));
+        for invalid in [
+            "http://cdn.example/live.flv",
+            "file:///C:/private.txt",
+            "https:///missing-host",
+            "https://user@cdn.example/live.flv",
+            "https://cdn.example/live.flv\nfile:///C:/private.txt",
+            "https://cdn.example\\live.flv",
+        ] {
+            assert!(!is_https_playlist_entry(invalid));
+        }
+    }
+}

@@ -1,9 +1,4 @@
-//! Visual language: "Signal Deck" — a cool, crisp broadcast console.
-//!
-//! Two worlds built from the same grammar: porcelain-and-cobalt by day,
-//! deep navy-and-electric-blue by night. Cobalt marks actions and selection;
-//! coral marks anything on air. All colours are derived here so pages never
-//! introduce stray literals.
+//! Shared desktop palette. Blue marks actions and selection, coral marks live activity.
 
 use cpui::{BaseColor, Color, Theme};
 
@@ -77,22 +72,22 @@ pub fn themes() -> (Theme, Theme) {
 
     let mut dark = Theme::dark()
         .with_base_color(BaseColor::Slate)
-        .with_accent(Color::hex(0x5C8CFF))
+        .with_accent(Color::hex(0x51C6FA))
         .with_font_size(14.0)
         .with_radius(7.0);
-    dark.background = Color::hex(0x0B111C);
-    dark.surface = Color::hex(0x131C2B);
-    dark.muted = Color::hex(0x1B2739);
-    dark.border = Color::hex(0x28374F);
-    dark.border_strong = Color::hex(0x3D5273);
-    dark.foreground = Color::hex(0xEAF1FB);
-    dark.muted_foreground = Color::hex(0x9AAEC9);
-    dark.accent = Color::hex(0x5C8CFF);
-    dark.accent_hover = Color::hex(0x7AA2FF);
-    dark.accent_active = Color::hex(0x4070E8);
-    dark.accent_foreground = Color::hex(0x07142E);
-    dark.secondary = Color::hex(0x202E45);
-    dark.secondary_foreground = Color::hex(0xEAF1FB);
+    dark.background = Color::hex(0x202020);
+    dark.surface = Color::hex(0x282828);
+    dark.muted = Color::hex(0x303030);
+    dark.border = Color::hex(0x3E3E3E);
+    dark.border_strong = Color::hex(0x737373);
+    dark.foreground = Color::hex(0xF1F1F1);
+    dark.muted_foreground = Color::hex(0xB8B8BE);
+    dark.accent = Color::hex(0x51C6FA);
+    dark.accent_hover = Color::hex(0x79D6FF);
+    dark.accent_active = Color::hex(0x38AEDE);
+    dark.accent_foreground = Color::hex(0x102432);
+    dark.secondary = Color::hex(0x343434);
+    dark.secondary_foreground = Color::hex(0xF1F1F1);
     dark.success = Color::hex(0x3BD69F);
     dark.success_foreground = Color::hex(0x052218);
     dark.warning = Color::hex(0xF5B544);
@@ -101,7 +96,7 @@ pub fn themes() -> (Theme, Theme) {
     dark.danger_foreground = Color::hex(0x2E080E);
     dark.danger_hover = Color::hex(0xFF8793);
     dark.danger_active = Color::hex(0xE84F60);
-    dark.ring = Color::hex(0x5C8CFF).alpha(0.48);
+    dark.ring = dark.accent.alpha(0.65);
     dark.shadow = Color::hex(0x000000).alpha(0.55);
     dark.scrim = Color::hex(0x000000).alpha(0.55);
     dark.font_size = 14.0;
@@ -110,7 +105,7 @@ pub fn themes() -> (Theme, Theme) {
     dark.font_size_title = 22.0;
     dark.radius_sm = 5.0;
     dark.radius = 7.0;
-    dark.radius_lg = 12.0;
+    dark.radius_lg = 8.0;
     dark.control_height_sm = 27.0;
     dark.control_height = 32.0;
     dark.control_height_lg = 38.0;

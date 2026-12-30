@@ -193,6 +193,7 @@ struct RunResult {
     updates: Vec<SplitUpdate>,
     plan: SplitPlan,
     target_bytes: u64,
+    segment_duration: Option<Duration>,
 }
 
 /// Run the real recorder argv over `url` through the real splitter runtime and
@@ -207,6 +208,7 @@ fn run_split(
     target: RecorderOutputFormat,
     only_audio: bool,
     target_bytes: u64,
+    segment_duration: Option<Duration>,
 ) -> RunResult {
     let choice = StreamChoice {
         url: url.to_string(),
@@ -239,6 +241,7 @@ fn run_split(
         SplitConfig {
             plan: plan.clone(),
             policy: SplitPolicy::new(target_bytes).expect("positive target"),
+            segment_duration,
         },
         ffmpeg.to_path_buf(),
         move |_handle| {
@@ -259,7 +262,7 @@ fn run_split(
     // removed the hidden intermediate directory.
     drop(recording);
     assert!(!hidden.exists(), "{name}: hidden intermediate directory left behind");
-    RunResult { snapshot, updates, plan, target_bytes }
+    RunResult { snapshot, updates, plan, target_bytes, segment_duration }
 }
 
 /// Verify every closed part of a run: file exists, metadata size matches,
@@ -297,15 +300,17 @@ fn verify_parts(
         );
         assert!(*duration_ms > 0, "{name}: part {} has zero duration", part.index);
         assert_eq!(*partial, is_last, "{name}: only the final (EOF) part is partial");
-        // The threshold is measured on the intermediate FLV bytes: every
-        // non-final part must have reached it before the next keyframe rotated.
+        // This fixture's timed cut waits well beyond its 1.5 s threshold for
+        // the next keyframe at 2 s, so its last admitted frame exceeds 1.5 s.
         if !is_last {
             assert!(
-                *flv_bytes >= run.target_bytes,
-                "{name}: non-final part {} FLV bytes {} < target {}",
+                *flv_bytes >= run.target_bytes || run.segment_duration.is_some_and(|target| {
+                    Duration::from_millis(*duration_ms) >= target
+                }),
+                "{name}: non-final part {} reached neither threshold ({} bytes, {} ms)",
                 part.index,
                 flv_bytes,
-                run.target_bytes
+                duration_ms
             );
         }
         // Container checks.
@@ -360,7 +365,7 @@ fn real_ffmpeg_size_parts_for_flv_ts_mkv_and_mp4() {
     }
     let Some((ffmpeg, ffprobe)) = test_tools() else { return };
     let dir = temp_dir("containers");
-    // 8 s, 12 fps, 1 s GOP -> 12 video keyframes; audio AAC.
+    // 8 s, 12 fps, 1 s GOP; audio AAC.
     let source = generate_source(&ffmpeg, &dir, "source.flv", true, 8.0);
     let source_video = ffprobe_count(&ffprobe, &source, "v:0");
     let source_audio = ffprobe_count(&ffprobe, &source, "a:0");
@@ -368,13 +373,14 @@ fn real_ffmpeg_size_parts_for_flv_ts_mkv_and_mp4() {
     assert!(source_audio > 0);
     let port = serve_bytes(fs::read(&source).unwrap());
     let url = format!("http://127.0.0.1:{port}/source.flv");
-    for (name, target, container, format, target_bytes) in [
-        ("flv", RecorderOutputFormat::Flv, OutputContainer::Flv, "flv", 64u64 * 1024),
-        ("ts", RecorderOutputFormat::Ts, OutputContainer::Ts, "mpegts", 96 * 1024),
-        ("mkv", RecorderOutputFormat::Mkv, OutputContainer::Mkv, "matroska", 96 * 1024),
-        ("mp4", RecorderOutputFormat::Mp4, OutputContainer::Mp4, "mp4", 96 * 1024),
+    for (name, target, container, format, target_bytes, segment_duration) in [
+        ("flv", RecorderOutputFormat::Flv, OutputContainer::Flv, "flv", 64u64 * 1024, None),
+        ("ts", RecorderOutputFormat::Ts, OutputContainer::Ts, "mpegts", 96 * 1024, None),
+        ("mkv", RecorderOutputFormat::Mkv, OutputContainer::Mkv, "matroska", 96 * 1024, None),
+        ("mp4", RecorderOutputFormat::Mp4, OutputContainer::Mp4, "mp4", 96 * 1024, None),
+        ("combined", RecorderOutputFormat::Flv, OutputContainer::Flv, "flv", u64::MAX, Some(Duration::from_millis(1500))),
     ] {
-        let run = run_split(&ffmpeg, &dir, name, &url, "avc", target, false, target_bytes);
+        let run = run_split(&ffmpeg, &dir, name, &url, "avc", target, false, target_bytes, segment_duration);
         let (video, audio) = verify_parts(&ffmpeg, &ffprobe, name, &run, container, true, format);
         assert_eq!(video, source_video, "{name}: total video packet parity");
         assert_eq!(audio, source_audio, "{name}: total audio packet parity");
@@ -384,6 +390,9 @@ fn real_ffmpeg_size_parts_for_flv_ts_mkv_and_mp4() {
             .iter()
             .filter(|part| matches!(part.outcome, SplitPartOutcome::Closed { .. }))
             .count();
+        if segment_duration.is_some() {
+            assert_eq!(part_files, 4, "1.5 seconds rounds up to each next 2-second GOP boundary");
+        }
         eprintln!(
             "size-e2e {name}: {part_files} parts, video {video}/{source_video}, audio {audio}/{source_audio}, target {target_bytes} FLV bytes"
         );
@@ -417,7 +426,7 @@ fn real_ffmpeg_size_audio_only_flv_rotates_at_audio_tags() {
     let port = serve_bytes(fs::read(&source).unwrap());
     let url = format!("http://127.0.0.1:{port}/audio_only.flv");
     // only_audio + Auto follows the source container (FLV).
-    let run = run_split(&ffmpeg, &dir, "audio", &url, "avc", RecorderOutputFormat::Auto, true, 16 * 1024);
+    let run = run_split(&ffmpeg, &dir, "audio", &url, "avc", RecorderOutputFormat::Auto, true, 16 * 1024, None);
     let (video, audio) = verify_parts(&ffmpeg, &ffprobe, "audio", &run, OutputContainer::Flv, false, "flv");
     assert_eq!(video, 0, "audio-only FLV has no video packets");
     assert_eq!(audio, source_audio, "audio: packet parity");
@@ -457,7 +466,7 @@ fn real_ffmpeg_enhanced_flv_fixtures_split_with_fourcc_metadata() {
         // Enhanced-FLV fixtures are 4 s (~88 KB HEVC, ~46 KB AV1) with their
         // second keyframe at ~2 s: a 16 KiB threshold rotates there (the AV1
         // fixture is only ~23 KB per half, so a larger target would not).
-        let run = run_split(&ffmpeg, &dir, name, &url, codec, RecorderOutputFormat::Flv, false, 16 * 1024);
+        let run = run_split(&ffmpeg, &dir, name, &url, codec, RecorderOutputFormat::Flv, false, 16 * 1024, None);
         let (video, _audio) = verify_parts(&ffmpeg, &ffprobe, name, &run, OutputContainer::Flv, true, "flv");
         assert!(video > 0);
         // Codec survives the Enhanced-FLV pipe and host splitter.

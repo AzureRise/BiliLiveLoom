@@ -413,23 +413,12 @@ fn recording_options(request: &RecordingRequest) -> Result<RecordingOptions, Str
             request.output_path.display()
         ));
     }
-    let (max_duration_minutes, max_size_megabytes) = match request.segment_mode {
-        RecorderSegmentMode::Time => (
-            request
-                .segment_minutes
-                .map(|minutes| minutes as f64)
-                .filter(|minutes| *minutes > 0.0),
-            None,
-        ),
-        RecorderSegmentMode::Size => (
-            None,
-            request
-                .segment_size_mb
-                .map(|megabytes| megabytes as f64)
-                .filter(|megabytes| *megabytes > 0.0),
-        ),
-        RecorderSegmentMode::Off => (None, None),
-    };
+    let max_duration_minutes = request.segment_minutes
+        .filter(|minutes| request.segment_mode.uses_time_limit() && *minutes > 0)
+        .map(f64::from);
+    let max_size_megabytes = request.segment_size_mb
+        .filter(|megabytes| request.segment_mode.uses_size_limit() && *megabytes > 0)
+        .map(|megabytes| megabytes as f64);
     Ok(RecordingOptions {
         url: request.url.clone(),
         output_base_path: request.output_path.to_string_lossy().into_owned(),
@@ -1223,6 +1212,12 @@ mod tests {
         request.segment_size_mb = Some(512);
         let options = recording_options(&request).unwrap();
         assert_eq!(options.max_duration_minutes, None);
+        assert_eq!(options.max_size_megabytes, Some(512.0));
+
+        request.segment_mode = RecorderSegmentMode::TimeOrSize;
+        request.segment_minutes = Some(90);
+        let options = recording_options(&request).unwrap();
+        assert_eq!(options.max_duration_minutes, Some(90.0));
         assert_eq!(options.max_size_megabytes, Some(512.0));
 
         request.segment_mode = RecorderSegmentMode::Off;

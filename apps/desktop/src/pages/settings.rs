@@ -26,18 +26,47 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
             }
         });
         ui.row().w_fill().gap(20).items_start().children(|ui| {
-            ui.column().w(148.0).gap(4).children(|ui| {
-                for (tab, label, icon) in [
-                    (SettingsTab::General, "常规", IconName::Settings),
-                    (SettingsTab::Performance, "性能", IconName::Zap),
-                    (SettingsTab::Recorder, "直播录制", IconName::Video),
-                    (SettingsTab::Tools, "二进制文件", IconName::FileBinary),
-                    (SettingsTab::Notifications, "通知渠道", IconName::Bell),
-                    (SettingsTab::Backup, "备份与恢复", IconName::Download),
+            ui.column().w(156.0).gap(5).children(|ui| {
+                ui.text_input(&mut app.settings_search).w_fill().placeholder("搜索设置");
+                let query = app.settings_search.trim().to_lowercase();
+                let mut matched = false;
+                if !query.is_empty() {
+                    for (index, label, terms) in [
+                        (0, "录制 · 基础设置", "目录 保存文件夹 文件命名 封面 默认引擎 分段 时长 大小 输出容器 重试 监控时段 关键词 过滤 仅音频 通知 间隔 并发 等待 cdn host"),
+                        (0, "录制 · 弹幕", "弹幕 采集 礼物 聊天 醒目留言 superchat 舰长 原始消息 时间戳 房间变化"),
+                        (1, "录制 · B站", "b站 哔哩哔哩 bilibili 画质 原画 流格式 流编码 直播录制账户 账号 匿名 自定义host 检查间隔 并发 等待"),
+                    ] {
+                        if !terms.contains(&query) { continue; }
+                        matched = true;
+                        if ui.button(label).w_fill().ghost().clicked() {
+                            app.settings.tab = SettingsTab::Recorder;
+                            app.settings.recorder_tab = index;
+                            if label == "录制 · 弹幕" {
+                                app.settings_search = "弹幕".into();
+                            } else {
+                                app.settings_search.clear();
+                            }
+                        }
+                    }
+                }
+                for (tab, label, icon, keywords) in [
+                    (SettingsTab::General, "常规", IconName::Settings, "外观 主题 启动 后台 托盘 文件目录"),
+                    (SettingsTab::Performance, "性能", IconName::Zap, "并发 任务 队列"),
+                    (SettingsTab::Recorder, "直播录制", IconName::Video, "基础设置"),
+                    (SettingsTab::Tools, "工具与引擎", IconName::FileBinary, "二进制 ffmpeg mesio biliup 录播姬"),
+                    (SettingsTab::Notifications, "通知渠道", IconName::Bell, "消息 邮件 webhook"),
+                    (SettingsTab::Backup, "备份与恢复", IconName::Download, "配置 导入 导出"),
                 ] {
+                    if !label.contains(&query) && !keywords.to_lowercase().contains(&query) {
+                        continue;
+                    }
+                    matched = true;
                     if settings_nav_item(ui, icon, label, app.settings.tab == tab) {
                         app.settings.tab = tab;
                     }
+                }
+                if !matched {
+                    widgets::hint(ui, "没有匹配的分类");
                 }
             });
             ui.column().w_fill().gap(16).children(|ui| {
@@ -123,6 +152,11 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                     });
 
                     if app.settings.recorder_tab == 0 {
+                        let focus_danmaku = app.settings_search.trim() == "弹幕";
+                        if focus_danmaku && ui.button("显示全部基础设置").small().ghost().clicked() {
+                            app.settings_search.clear();
+                        }
+                        if !focus_danmaku {
                         widgets::card(ui, |ui| {
                             let d = &mut app.settings.draft;
                             recorder_field(ui, "保存文件夹", |ui| {
@@ -217,17 +251,21 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                                                 widgets::hint(ui, "当前引擎不支持原生按大小分段；在允许 FFmpeg 回退时会回退到 FFmpeg 并由宿主 FLV 管道继续按大小分段（Size 保留，不降级为单文件）。");
                                             }
                                         }
+                                        RecorderSegmentMode::TimeOrSize => {
+                                            widgets::hint(ui, "时长或大小先达到阈值时，在下一个可切分位置轮转。大小按 FLV 字节计算；两项阈值随新录制会话生效。");
+                                        }
                                     }
                                 });
                             });
-                            if d.recorder_segment_mode == RecorderSegmentMode::Time {
+                            if d.recorder_segment_mode.uses_time_limit() {
                                 recorder_field(ui, "分段时长（1–1440 分钟）", |ui| {
                                     ui.row().gap(8).items_center().children(|ui| {
                                         ui.number_input(&mut d.recorder_segment_minutes, 1_u32..=1440).w(140);
                                         ui.text("分钟").text_sm().muted();
                                     });
                                 });
-                            } else if d.recorder_segment_mode == RecorderSegmentMode::Size {
+                            }
+                            if d.recorder_segment_mode.uses_size_limit() {
                                 recorder_field(ui, "分段大小（16–1048576 MiB）", |ui| {
                                     ui.row().gap(8).items_center().children(|ui| {
                                         ui.number_input(&mut d.recorder_segment_size_mb, 16_u64..=1_048_576).w(160);
@@ -242,6 +280,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                                 ui.switch(&mut d.recorder_record_retry_immediately, "");
                             });
                         });
+                        }
 
                         widgets::card(ui, |ui| {
                             widgets::section_header(ui, "弹幕（随录制会话采集）", "无录制会话就不采集");
@@ -267,6 +306,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                             });
                         });
 
+                        if focus_danmaku { return; }
                         widgets::card(ui, |ui| {
                             widgets::section_header(ui, "录制内容与过滤", "");
                             let d = &mut app.settings.draft;
@@ -437,6 +477,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
             SettingsTab::Backup => {
                 widgets::card(ui, |ui| {
                     widgets::section_header(ui, "设置备份与恢复", "");
+                    widgets::hint(ui, "新版备份不含通知渠道和登录凭据，导入时保留本机已保存的渠道。旧版备份可能包含密钥，请妥善保管。");
                     ui.flow().gap(8).children(|ui| {
                         if ui.button("导出设置备份…").icon(IconName::Download).outline().clicked() {
                             ui.show_file_dialog(
