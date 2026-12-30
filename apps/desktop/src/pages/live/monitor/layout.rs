@@ -5,7 +5,7 @@ use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
-const VERSION: u8 = 2;
+const VERSION: u8 = 3;
 const MAX_FILE_BYTES: u64 = 4096;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -245,6 +245,8 @@ impl SavedLayout {
                     || !rooms.insert(preview.room_id)
                     || !preview.span.is_valid()
                     || (self.version == 1 && preview.span != Span::default())
+                    || preview.volume > 100
+                    || (self.version < 3 && (preview.volume != 100 || !preview.muted))
             })
             || !self.grid.fits(&self.previews)
         {
@@ -296,14 +298,18 @@ mod tests {
             room_id,
             format: PreviewFormat::Flv,
             span: Span { columns, rows },
+            volume: 100,
+            muted: true,
         }
     }
 
     #[test]
-    fn layout_round_trip_preserves_grid_spans_formats_and_room_order() {
+    fn layout_round_trip_preserves_grid_spans_formats_room_order_and_audio() {
         let previews = vec![
             Preview {
                 format: PreviewFormat::Hls,
+                volume: 35,
+                muted: false,
                 ..preview(42, 2, 1)
             },
             preview(10, 1, 2),
@@ -314,15 +320,20 @@ mod tests {
             previews: previews.clone(),
         };
         let json = serde_json::to_vec(&file).unwrap();
+        let decoded = decode(&json).unwrap();
         assert_eq!(
-            decode(&json).unwrap(),
+            decoded,
             Layout {
                 grid: Grid::Custom,
                 previews
             }
         );
+        assert_eq!(decoded.previews[0].volume, 35);
+        assert!(!decoded.previews[0].muted);
+        assert!(decoded.previews[1].muted, "default muted state survives");
         let json = String::from_utf8(json).unwrap();
         assert!(json.contains("\"grid\":\"custom\""));
+        assert!(json.contains("\"volume\":35"));
         assert!(!json.contains("url"));
     }
 
@@ -332,18 +343,30 @@ mod tests {
         let layout = decode(json).unwrap();
         assert_eq!(layout.grid, Grid::Auto);
         assert_eq!(layout.previews[0].span, Span::default());
+        assert_eq!(layout.previews[0].volume, 100);
+        assert!(layout.previews[0].muted, "old layouts keep previews muted");
     }
 
     #[test]
-    fn rejects_unsupported_versions_invalid_rooms_duplicate_entries_and_bad_spans() {
+    fn version_two_layouts_load_with_default_audio() {
+        let json = br#"{"version":2,"grid":"custom","previews":[{"room_id":2,"format":"hls","span":{"columns":2,"rows":1}},{"room_id":5,"format":"flv"}]}"#;
+        let layout = decode(json).unwrap();
+        assert_eq!(layout.previews[0].span, Span { columns: 2, rows: 1 });
+        assert!(layout.previews.iter().all(|preview| preview.volume == 100 && preview.muted));
+    }
+
+    #[test]
+    fn rejects_unsupported_versions_invalid_rooms_duplicate_entries_bad_spans_and_audio() {
         for json in [
-            r#"{"version":3,"grid":"auto","previews":[{"room_id":2,"format":"hls"}]}"#,
+            r#"{"version":4,"grid":"auto","previews":[{"room_id":2,"format":"hls"}]}"#,
             r#"{"version":1,"grid":"auto","previews":[{"room_id":0,"format":"hls"}]}"#,
             r#"{"version":1,"grid":"auto","previews":[{"room_id":2,"format":"hls"},{"room_id":2,"format":"flv"}]}"#,
             r#"{"version":2,"grid":"custom","previews":[{"room_id":2,"format":"hls","span":{"columns":0,"rows":2}}]}"#,
             r#"{"version":2,"grid":"custom","previews":[{"room_id":2,"format":"hls","span":{"columns":3,"rows":3}},{"room_id":5,"format":"flv"}]}"#,
+            r#"{"version":3,"grid":"auto","previews":[{"room_id":2,"format":"hls","volume":101}]}"#,
+            r#"{"version":2,"grid":"auto","previews":[{"room_id":2,"format":"hls","volume":40}]}"#,
         ] {
-            assert!(decode(json.as_bytes()).is_err());
+            assert!(decode(json.as_bytes()).is_err(), "{json}");
         }
     }
 

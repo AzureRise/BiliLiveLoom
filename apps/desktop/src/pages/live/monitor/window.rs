@@ -1,6 +1,9 @@
-use super::{ActivePreview, Grid, Layout, MAX_PREVIEWS, Preview, Span, fetch_preview_url};
+use super::{
+    ActivePreview, Grid, Layout, MAX_PREVIEWS, MonitorStatus, Preview, Span, fetch_preview_url,
+};
 use bililiveloom_core::ffmpeg_recorder::{RECORD_REFERER, RECORD_USER_AGENT};
 use cpui::Waker;
+use std::fs::OpenOptions;
 use std::io::Write;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -8,16 +11,16 @@ use std::process::{Child, Command, Stdio};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, mpsc};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{BLACK_BRUSH, GetStockObject, InvalidateRect};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
     IDC_ARROW, IsIconic, IsWindow, LoadCursorW, MSG, MoveWindow, PM_REMOVE, PeekMessageW,
-    PostMessageW, RegisterClassW, SW_RESTORE, SetForegroundWindow, SetWindowTextW, ShowWindow,
-    TranslateMessage, WM_APP, WM_CLOSE, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
-    WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    PostMessageW, RegisterClassW, SW_HIDE, SW_RESTORE, SW_SHOW, SetForegroundWindow,
+    SetWindowTextW, ShowWindow, TranslateMessage, WM_APP, WM_CLOSE, WNDCLASSW, WS_CHILD,
+    WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 
 type Reply<T> = mpsc::Sender<Result<T, String>>;
@@ -47,13 +50,27 @@ enum Request {
     Move(u32, isize),
     Grid(Grid),
     Span(u32, Span),
+    Audio {
+        room_id: u32,
+        volume: Option<u8>,
+        muted: Option<bool>,
+    },
+    AllMuted(bool),
+    Solo(Option<u32>),
+    Maximize(Option<u32>),
     Show,
     Close,
 }
 
 static REQUESTS: OnceLock<Result<mpsc::Sender<Request>, String>> = OnceLock::new();
 static ACTIVE: Mutex<(Grid, Vec<ActivePreview>)> = Mutex::new((Grid::Auto, Vec::new()));
+static STATUS: Mutex<MonitorStatus> = Mutex::new(MonitorStatus {
+    all_muted: false,
+    solo: None,
+    maximized: None,
+});
 static GENERATION: AtomicU64 = AtomicU64::new(0);
+static NEXT_PIPE: AtomicU64 = AtomicU64::new(0);
 
 pub(super) fn is_current(generation: u64) -> bool {
     GENERATION.load(Ordering::Acquire) == generation
@@ -165,6 +182,38 @@ pub(super) fn set_span(room_id: u32, span: Span) {
     }
 }
 
+pub(super) fn set_audio(room_id: u32, volume: Option<u8>, muted: Option<bool>) {
+    if let Ok(sender) = sender() {
+        let _ = sender.send(Request::Audio {
+            room_id,
+            volume,
+            muted,
+        });
+    }
+}
+
+pub(super) fn set_all_muted(muted: bool) {
+    if let Ok(sender) = sender() {
+        let _ = sender.send(Request::AllMuted(muted));
+    }
+}
+
+pub(super) fn set_solo(room_id: Option<u32>) {
+    if let Ok(sender) = sender() {
+        let _ = sender.send(Request::Solo(room_id));
+    }
+}
+
+pub(super) fn set_maximized(room_id: Option<u32>) {
+    if let Ok(sender) = sender() {
+        let _ = sender.send(Request::Maximize(room_id));
+    }
+}
+
+pub(super) fn status() -> MonitorStatus {
+    STATUS.lock().map(|status| *status).unwrap_or_default()
+}
+
 pub(super) fn show_window() {
     if let Ok(sender) = sender() {
         let _ = sender.send(Request::Show);
@@ -196,6 +245,8 @@ struct Tile {
     label: HWND,
     surface: HWND,
     child: Option<Child>,
+    /// Named-pipe IPC endpoint of the running mpv (`None` when not started).
+    ipc: String,
     startup: Option<(Instant, Reply<()>)>,
     retry_at: Instant,
 }
@@ -214,17 +265,23 @@ impl Tile {
             let _ = child.kill();
             let _ = child.wait();
         }
+        self.ipc.clear();
     }
 
-    fn reopen(&mut self, url: &str) -> Result<(), String> {
+    fn reopen(&mut self, url: &str, muted: bool) -> Result<(), String> {
         self.stop_player();
         self.retry_at = Instant::now() + RETRY_INTERVAL;
+        let ipc = pipe_name();
         self.child = Some(start_mpv(
             &self.executable,
             self.surface,
             self.preview.room_id,
             url,
+            self.preview.volume,
+            muted,
+            &ipc,
         )?);
+        self.ipc = ipc;
         Ok(())
     }
 
@@ -256,6 +313,12 @@ struct Monitor {
     next_id: u64,
     previews: Vec<Tile>,
     grid: Grid,
+    /// Master mute for this monitor window (not persisted).
+    all_muted: bool,
+    /// Room whose audio is isolated; every other room is muted while set.
+    solo: Option<u32>,
+    /// Room filling the whole preview window ("全屏"); `None` is the grid.
+    maximized: Option<u32>,
     last_size: Option<(i32, i32)>,
 }
 
@@ -284,6 +347,9 @@ impl Monitor {
                 next_id: 0,
                 previews: Vec::new(),
                 grid: Grid::Auto,
+                all_muted: false,
+                solo: None,
+                maximized: None,
                 last_size: None,
             })
         }
@@ -352,7 +418,13 @@ impl Monitor {
                     return;
                 }
                 tile.finish_startup(Err("预览已重新启动。".to_owned()));
-                let result = tile.reopen(&url);
+                let muted = super::effective_preview_muted(
+                    tile.preview.room_id,
+                    tile.preview.muted,
+                    self.all_muted,
+                    self.solo,
+                );
+                let result = tile.reopen(&url, muted);
                 if let Some(reply) = reply {
                     match result {
                         Ok(()) => tile.startup = Some((Instant::now(), reply)),
@@ -364,6 +436,13 @@ impl Monitor {
             }
             Request::Stop(id) => {
                 self.previews.retain(|tile| tile.preview.room_id != id);
+                if self.maximized == Some(id) {
+                    self.maximized = None;
+                }
+                if self.solo == Some(id) {
+                    self.solo = None;
+                    self.apply_all_mutes();
+                }
                 self.last_size = None;
             }
             Request::Move(id, offset) => {
@@ -381,6 +460,7 @@ impl Monitor {
             Request::Grid(grid) => {
                 if grid.fits(&self.specs()) {
                     self.grid = grid;
+                    self.maximized = None;
                     self.last_size = None;
                 }
             }
@@ -396,8 +476,83 @@ impl Monitor {
                     }
                 }
             }
+            Request::Audio {
+                room_id,
+                volume,
+                muted,
+            } => {
+                let (all_muted, solo) = (self.all_muted, self.solo);
+                if let Some(tile) = self
+                    .previews
+                    .iter_mut()
+                    .find(|tile| tile.preview.room_id == room_id)
+                {
+                    if let Some(volume) = volume {
+                        tile.preview.volume = volume.min(100);
+                        send_mpv(&tile.ipc, &volume_command(tile.preview.volume));
+                    }
+                    if let Some(muted) = muted {
+                        tile.preview.muted = muted;
+                    }
+                    let effective = super::effective_preview_muted(
+                        room_id,
+                        tile.preview.muted,
+                        all_muted,
+                        solo,
+                    );
+                    send_mpv(&tile.ipc, &mute_command(effective));
+                }
+            }
+            Request::AllMuted(muted) => {
+                self.all_muted = muted;
+                self.apply_all_mutes();
+            }
+            Request::Solo(room) => {
+                self.solo = room.filter(|id| {
+                    self.previews
+                        .iter()
+                        .any(|tile| tile.preview.room_id == *id)
+                });
+                // Choosing "only this stream" is an explicit request to hear
+                // that room, so a previously muted solo room is unmuted.
+                if let Some(solo) = self.solo
+                    && let Some(tile) = self
+                        .previews
+                        .iter_mut()
+                        .find(|tile| tile.preview.room_id == solo)
+                {
+                    tile.preview.muted = false;
+                }
+                self.apply_all_mutes();
+            }
+            Request::Maximize(room) => {
+                let room = room.filter(|id| {
+                    self.previews
+                        .iter()
+                        .any(|tile| tile.preview.room_id == *id)
+                });
+                if self.maximized != room {
+                    self.maximized = room;
+                    self.last_size = None;
+                }
+            }
             Request::Show => self.show(),
             Request::Close => self.close(),
+        }
+    }
+
+    /// Re-send the effective mute state to every running mpv. The desired
+    /// state also stays on each tile so a later reopen (retry or restart)
+    /// launches with the right `--mute` flag.
+    fn apply_all_mutes(&self) {
+        for tile in &self.previews {
+            let muted = super::effective_preview_muted(
+                tile.preview.room_id,
+                tile.preview.muted,
+                self.all_muted,
+                self.solo,
+            );
+            send_mpv(&tile.ipc, &mute_command(muted));
         }
     }
 
@@ -528,6 +683,7 @@ impl Monitor {
             label,
             surface,
             child: None,
+            ipc: String::new(),
             startup: None,
             retry_at: Instant::now() + RETRY_INTERVAL,
         })
@@ -596,7 +752,23 @@ impl Monitor {
         }
         let previews = self.previews.iter().map(Tile::snapshot).collect();
         let snapshot = (self.grid, previews);
-        if let Ok(mut active) = ACTIVE.lock()
+        let status = MonitorStatus {
+            all_muted: self.all_muted,
+            solo: self.solo,
+            maximized: self.maximized,
+        };
+        let status_changed = STATUS
+            .lock()
+            .map(|mut current| {
+                if *current != status {
+                    *current = status;
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false);
+        let active_changed = if let Ok(mut active) = ACTIVE.lock()
             && *active != snapshot
         {
             for preview in &snapshot.1 {
@@ -616,6 +788,11 @@ impl Monitor {
                 }
             }
             *active = snapshot;
+            true
+        } else {
+            false
+        };
+        if status_changed || active_changed {
             waker.wake();
         }
         self.layout();
@@ -624,6 +801,9 @@ impl Monitor {
     fn close(&mut self) {
         GENERATION.store(0, Ordering::Release);
         self.previews.clear();
+        self.all_muted = false;
+        self.solo = None;
+        self.maximized = None;
         unsafe { destroy(self.window) };
         self.window = null_mut();
         self.last_size = None;
@@ -649,14 +829,36 @@ impl Monitor {
                 .as_ptr(),
             );
             let specs = self.specs();
-            for (tile, (x, y, width, height)) in self
-                .previews
-                .iter()
-                .zip(self.grid.tiles(&specs, size.0, size.1))
-            {
-                let label = height.min(24);
-                MoveWindow(tile.label, x, y, width, label, 1);
-                MoveWindow(tile.surface, x, y + label, width, height - label, 1);
+            let maximized = self.maximized.and_then(|room| {
+                self.previews
+                    .iter()
+                    .position(|tile| tile.preview.room_id == room)
+            });
+            if let Some(index) = maximized {
+                // Single-stream view: the chosen surface fills the whole client
+                // area, every other tile keeps its process/state but is hidden
+                // until the user leaves fullscreen.
+                for (position, tile) in self.previews.iter().enumerate() {
+                    ShowWindow(tile.label, SW_HIDE);
+                    if position == index {
+                        ShowWindow(tile.surface, SW_SHOW);
+                        MoveWindow(tile.surface, 0, 0, size.0, size.1, 1);
+                    } else {
+                        ShowWindow(tile.surface, SW_HIDE);
+                    }
+                }
+            } else {
+                for (tile, (x, y, width, height)) in self
+                    .previews
+                    .iter()
+                    .zip(self.grid.tiles(&specs, size.0, size.1))
+                {
+                    let label = height.min(24);
+                    ShowWindow(tile.label, SW_SHOW);
+                    ShowWindow(tile.surface, SW_SHOW);
+                    MoveWindow(tile.label, x, y, width, label, 1);
+                    MoveWindow(tile.surface, x, y + label, width, height - label, 1);
+                }
             }
             InvalidateRect(self.window, null(), 1);
         }
@@ -689,12 +891,62 @@ fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-fn start_mpv(executable: &Path, surface: HWND, room_id: u32, url: &str) -> Result<Child, String> {
+/// Unguessable per-instance IPC pipe name under the local `\\.\pipe\`
+/// namespace. mpv's IPC server has no client authentication, so the name is
+/// random (per process and per start) instead of a fixed, discoverable path.
+fn pipe_name() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    hasher.write_u32(std::process::id());
+    hasher.write_u64(NEXT_PIPE.fetch_add(1, Ordering::Relaxed));
+    hasher.write_u128(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or(0),
+    );
+    format!(r"\\.\pipe\bililive-monitor-{:016x}", hasher.finish())
+}
+
+fn volume_command(volume: u8) -> String {
+    format!("[\"set_property\",\"volume\",{}]", volume.min(100))
+}
+
+fn mute_command(muted: bool) -> String {
+    format!("[\"set_property\",\"mute\",{}]", muted)
+}
+
+/// Send one JSON IPC command to an mpv instance. Best-effort: mpv may not
+/// have opened its pipe yet (the launch flags already carry the state) or the
+/// preview may be restarting. Returns whether the command was written.
+fn send_mpv(ipc: &str, command: &str) -> bool {
+    if ipc.is_empty() {
+        return false;
+    }
+    let Ok(mut pipe) = OpenOptions::new().read(true).write(true).open(ipc) else {
+        return false;
+    };
+    pipe.write_all(format!("{{\"command\":{command}}}\n").as_bytes())
+        .is_ok()
+}
+
+fn start_mpv(
+    executable: &Path,
+    surface: HWND,
+    room_id: u32,
+    url: &str,
+    volume: u8,
+    muted: bool,
+    ipc: &str,
+) -> Result<Child, String> {
     let mut child = Command::new(executable)
         .current_dir(executable.parent().ok_or("播放器路径无效。")?)
         .args([
             "--no-config",
             "--load-scripts=no",
+            // The app owns mute/volume state and sends it over IPC; mpv's own
+            // default key/mouse bindings (M, click-to-pause) would desync it.
+            "--input-default-bindings=no",
             "--ytdl=no",
             "--terminal=no",
             "--input-terminal=no",
@@ -702,9 +954,11 @@ fn start_mpv(executable: &Path, surface: HWND, room_id: u32, url: &str) -> Resul
             "--save-position-on-quit=no",
             "--tls-verify=yes",
             "--force-window=immediate",
-            "--mute=yes",
             "--playlist=-",
         ])
+        .arg(format!("--mute={}", if muted { "yes" } else { "no" }))
+        .arg(format!("--volume={}", volume.min(100)))
+        .arg(format!("--input-ipc-server={ipc}"))
         // mpv expects the unsigned 32-bit representation of a Windows HWND.
         .arg(format!("--wid={}", surface as usize as u32))
         .arg(format!("--force-media-title=直播间 #{room_id}"))
@@ -738,6 +992,18 @@ mod tests {
     use windows_sys::Win32::UI::WindowsAndMessaging::{GW_CHILD, GetWindow, GetWindowRect};
 
     #[test]
+    fn audio_ipc_commands_are_wellformed_and_pipe_names_are_unique() {
+        assert_eq!(volume_command(35), r#"["set_property","volume",35]"#);
+        assert_eq!(volume_command(150), r#"["set_property","volume",100]"#);
+        assert_eq!(mute_command(true), r#"["set_property","mute",true]"#);
+        assert_eq!(mute_command(false), r#"["set_property","mute",false]"#);
+        let first = pipe_name();
+        let second = pipe_name();
+        assert!(first.starts_with(r"\\.\pipe\bililive-monitor-"));
+        assert_ne!(first, second, "each mpv instance gets its own IPC pipe");
+    }
+
+    #[test]
     fn local_mpv_attaches_and_closes_with_the_monitor() {
         let (Some(mpv), Some(media)) = (
             std::env::var_os("BLLL_TEST_MPV"),
@@ -762,7 +1028,7 @@ mod tests {
             .reserve(&mpv, (1..=count).map(preview).collect(), generation)
             .unwrap();
         for tile in &mut monitor.previews {
-            tile.reopen(media).unwrap();
+            tile.reopen(media, true).unwrap();
         }
         let surfaces: Vec<_> = monitor.previews.iter().map(|tile| tile.surface).collect();
         monitor.layout();
@@ -792,6 +1058,16 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(20));
         };
+        // Once mpv is attached its per-tile IPC pipe accepts control commands.
+        let ipc_ready = (0..100).any(|_| {
+            if send_mpv(&monitor.previews[0].ipc, &mute_command(false)) {
+                true
+            } else {
+                std::thread::sleep(Duration::from_millis(20));
+                false
+            }
+        });
+        assert!(ipc_ready, "mpv IPC pipe should accept an audio command after attach");
         let left_edges = || {
             surfaces
                 .iter()

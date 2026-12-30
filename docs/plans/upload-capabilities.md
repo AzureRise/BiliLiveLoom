@@ -17,3 +17,17 @@
 | 返回与审核 | 解析 JSON envelope，将结果摘要写入任务日志 | 同左 | 未结构化持久化稿件、分 P ID 或审核状态。合集、分节、回复、置顶、审核后清理和网络不确定时的续传恢复待实现。 |
 
 参数构建由 `upload_args`、`precheck_args` 负责，真实工具离线用例为 `biliup_offline_auth_and_upload_validation_are_real`。本轮验收范围为本地预检和离线试运行。手动投稿仍受执行开关控制。[参数映射与单元测试](../../crates/bililiveloom-core/src/biliup.rs) · [任务执行与结果解析](../../crates/bililiveloom-core/src/tasks.rs) · [离线工具测试](../../crates/bililiveloom-core/tests/e2e_tools.rs) · [封面截帧测试](../../apps/desktop/src/pages/publish_cover.rs)
+
+## 2026-12-30 随包 CLI 能力复核（2C 前）
+
+对随包 `biliup.exe` 1.5.1 运行 `--help` 的结论（只读帮助输出，未联网、未使用账号）：
+
+| 能力 | CLI 现状 | 对 2C 的影响 |
+| --- | --- | --- |
+| 逐 P 标题 | `upload`、`video append`、`video edit` 都没有分 P 标题参数 | 需先验证 `--extra-fields` 或独立接口能否真正送达；否则界面禁用逐 P 标题，不静默丢字段 |
+| 稿件查询与归属 | `video list`（可按审核中/已通过/未通过筛选）、`video get <BV/av/链接>`（含标题、简介、封面、标签、分 P、合集、联合投稿） | 续传前可只读列出目标稿件、原稿标题与当前 P 数；归属需比对返回的 owner 与当前账户 UID |
+| 审核状态 | `video status <ID>`、`video list --pubed/--not-pubed/--is-pubing` | 第三批审核跟踪可基于此实现，需真实稿件核对返回结构 |
+| 上传与续传 | `video upload-file` 返回已上传分 P 清单并可写文件，`video publish` 用该清单发布，复用断点续传 checkpoint | 可做两阶段上传/恢复，避免重复上传；`append` 仍只有目标、文件与传输参数 |
+| 模板与预检 | `video upload --template`、`video precheck`、`video categories`、`video recommend-tags`、`--tid-v2`、`--charging-pay`、`--stdin-json` | 可用于分区/标签查询与预检增强；模板语义需实测确认 |
+| 话题、创作声明、预约、水印 | 帮助中均无对应参数 | 需查 `--extra-fields` 或底层接口；未验证前不加入界面 |
+| 提交接口 | `--submit` 支持 `app`、`web`、`b-cut-android` | 现有代码只映射 app/web，第三项未接入 |

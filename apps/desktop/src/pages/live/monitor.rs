@@ -45,6 +45,20 @@ struct Preview {
     format: PreviewFormat,
     #[serde(default)]
     span: Span,
+    /// Preview volume 0–100; saved with the layout.
+    #[serde(default = "default_preview_volume")]
+    volume: u8,
+    /// Per-room mute; previews start muted until the user unmutes them.
+    #[serde(default = "default_preview_muted")]
+    muted: bool,
+}
+
+fn default_preview_volume() -> u8 {
+    100
+}
+
+fn default_preview_muted() -> bool {
+    true
 }
 
 impl Preview {
@@ -53,8 +67,32 @@ impl Preview {
             room_id,
             format,
             span: Span::default(),
+            volume: default_preview_volume(),
+            muted: default_preview_muted(),
         }
     }
+}
+
+/// Window-level monitor state shared by the preview window and this UI.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct MonitorStatus {
+    pub(super) all_muted: bool,
+    pub(super) solo: Option<u32>,
+    pub(super) maximized: Option<u32>,
+}
+
+/// Effective mute for one preview: the master mute, the room's own mute, or
+/// another room being played solo.
+#[cfg(any(windows, test))]
+fn effective_preview_muted(room_id: u32, room_muted: bool, all_muted: bool, solo: Option<u32>) -> bool {
+    all_muted || room_muted || solo.is_some_and(|solo| solo != room_id)
+}
+
+fn monitor_status() -> MonitorStatus {
+    #[cfg(windows)]
+    return window::status();
+    #[cfg(not(windows))]
+    MonitorStatus::default()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,6 +166,7 @@ pub(super) fn show(
     }
     let player = MPV.get_or_init(find_player).as_deref();
     let (grid, active) = active_players();
+    let audio_status = monitor_status();
     let specs: Vec<_> = active.iter().map(|tile| tile.preview).collect();
     let room_for_more = fits_additions(grid, &specs, [Preview::new(0, PreviewFormat::Flv)]);
     let layout_path = (!app.snapshot.data_dir.is_empty())
@@ -166,6 +205,10 @@ pub(super) fn show(
     let mut change_span = None;
     let mut refresh = None;
     let mut batch = false;
+    let mut audio_change: Option<(u32, Option<u8>, Option<bool>)> = None;
+    let mut all_muted_change: Option<bool> = None;
+    let mut solo_change: Option<Option<u32>> = None;
+    let mut maximize_change: Option<Option<u32>> = None;
     let mut search = ROOM_SEARCH.with(|query| query.borrow().clone());
     let diagnostic = match player {
         Some(path) => format!("已找到 mpv · {}", path.display()),
@@ -253,7 +296,43 @@ pub(super) fn show(
                                 }
                             }
                         });
-                        widgets::hint(ui, "预览默认静音。点击画面后按 M 切换该路静音。");
+                        ui.row().w_fill().gap(6).items_center().children(|ui| {
+                            let all_label = if audio_status.all_muted {
+                                "取消全部静音"
+                            } else {
+                                "全部静音"
+                            };
+                            if ui
+                                .button(all_label)
+                                .outline()
+                                .small()
+                                .disabled(restoring)
+                                .clicked()
+                            {
+                                all_muted_change = Some(!audio_status.all_muted);
+                            }
+                            if let Some(solo) = audio_status.solo
+                                && ui
+                                    .button(format!("取消只听 #{solo}"))
+                                    .outline()
+                                    .small()
+                                    .disabled(restoring)
+                                    .clicked()
+                            {
+                                solo_change = Some(None);
+                            }
+                            if audio_status.maximized.is_some()
+                                && ui
+                                    .button("退出全屏")
+                                    .outline()
+                                    .small()
+                                    .disabled(restoring)
+                                    .clicked()
+                            {
+                                maximize_change = Some(None);
+                            }
+                        });
+                        widgets::hint(ui, "预览默认静音。每路可单独静音、调音量或「只听这路」；音量与静音随布局保存。「全部静音」只影响本次预览。「全屏」把该路铺满预览窗口。");
                     }
                     ui.text_input(&mut search)
                         .w_fill()
@@ -409,6 +488,54 @@ pub(super) fn show(
                                             stop = Some(id);
                                         }
                                     });
+                                    let preview = tile.preview;
+                                    ui.row().w_fill().gap(8).items_center().children(|ui| {
+                                        if ui
+                                            .button(if preview.muted { "取消静音" } else { "静音" })
+                                            .icon(if preview.muted {
+                                                IconName::VolumeOff
+                                            } else {
+                                                IconName::Volume
+                                            })
+                                            .outline()
+                                            .small()
+                                            .disabled(restoring)
+                                            .clicked()
+                                        {
+                                            audio_change = Some((id, None, Some(!preview.muted)));
+                                        }
+                                        let mut volume = preview.volume.min(100);
+                                        if ui
+                                            .slider(&mut volume, 0..=100)
+                                            .w(120)
+                                            .disabled(restoring)
+                                            .changed()
+                                        {
+                                            audio_change = Some((id, Some(volume), None));
+                                        }
+                                        widgets::hint(ui, format!("音量 {volume}%"));
+                                        let solo_here = audio_status.solo == Some(id);
+                                        if ui
+                                            .button(if solo_here { "取消只听" } else { "只听这路" })
+                                            .outline()
+                                            .small()
+                                            .disabled(restoring)
+                                            .clicked()
+                                        {
+                                            solo_change = Some(if solo_here { None } else { Some(id) });
+                                        }
+                                        let max_here = audio_status.maximized == Some(id);
+                                        if ui
+                                            .button(if max_here { "还原画面" } else { "全屏" })
+                                            .outline()
+                                            .small()
+                                            .disabled(restoring)
+                                            .clicked()
+                                        {
+                                            maximize_change =
+                                                Some(if max_here { None } else { Some(id) });
+                                        }
+                                    });
                                 }
                             });
                         });
@@ -436,6 +563,22 @@ pub(super) fn show(
     ROOM_SEARCH.with(|query| *query.borrow_mut() = search);
     if close {
         ui.close_dialog(DIALOG);
+    }
+    #[cfg(windows)]
+    if let Some((room_id, volume, muted)) = audio_change {
+        window::set_audio(room_id, volume, muted);
+    }
+    #[cfg(windows)]
+    if let Some(all_muted) = all_muted_change {
+        window::set_all_muted(all_muted);
+    }
+    #[cfg(windows)]
+    if let Some(solo) = solo_change {
+        window::set_solo(solo);
+    }
+    #[cfg(windows)]
+    if let Some(room) = maximize_change {
+        window::set_maximized(room);
     }
     #[cfg(windows)]
     if let Some(id) = stop {
@@ -716,6 +859,27 @@ mod tests {
         ));
         assert!(!fits_additions(Grid::Nine, &[preview(1)], [preview(1)]));
         assert!(!fits_additions(Grid::Nine, &[], [preview(2), preview(2)]));
+    }
+
+    #[test]
+    fn effective_mute_combines_master_room_and_solo_state() {
+        // Each preview starts muted; unmuting only affects that room.
+        assert!(effective_preview_muted(1, true, false, None));
+        assert!(!effective_preview_muted(1, false, false, None));
+        // Master mute silences every room regardless of its own switch.
+        assert!(effective_preview_muted(1, false, true, None));
+        // Solo silences all other rooms and leaves the soloed room's own state.
+        assert!(!effective_preview_muted(1, false, false, Some(1)));
+        assert!(effective_preview_muted(2, false, false, Some(1)));
+        assert!(effective_preview_muted(1, true, false, Some(1)));
+        assert!(effective_preview_muted(2, false, true, Some(1)));
+    }
+
+    #[test]
+    fn new_previews_start_muted_at_full_volume() {
+        let preview = Preview::new(42, PreviewFormat::Flv);
+        assert_eq!(preview.volume, 100);
+        assert!(preview.muted, "previews default to muted until the user unmutes");
     }
 
     #[test]
