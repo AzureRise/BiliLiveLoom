@@ -391,6 +391,10 @@ pub struct Settings {
     pub bili_recorder_wait_ms: u64,
     /// How often enabled Bilibili series/season subscriptions are checked.
     pub subscription_check_minutes: u64,
+    /// 断播归并窗口（分钟）。同一房间上一场录制结束后的该窗口内重新开始录制时，
+    /// 自动投稿规则会把新录制追加为上一稿件的分 P；0 表示关闭。
+    #[serde(default)]
+    pub break_merge_minutes: u64,
     pub notify_webhook_url: String,
     pub notify_task_finished: bool,
     /// Which terminal task results trigger the external/inbox notification
@@ -581,6 +585,7 @@ impl Default for Settings {
             bili_recorder_max_concurrent: 0,
             bili_recorder_wait_ms: 0,
             subscription_check_minutes: 60,
+            break_merge_minutes: 0,
             notify_webhook_url: String::new(),
             notify_task_finished: false,
             notify_task_success: true,

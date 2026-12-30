@@ -671,6 +671,7 @@ fn synthetic_upload_records(outputs: &Path) -> Vec<bililiveloom_core::upload_rec
         updated_at: now - chrono::Duration::minutes(12),
         last_checked_at: Some(now - chrono::Duration::minutes(12)),
         last_check_error: None,
+        ..Default::default()
     };
     let unknown = UploadRecord {
         id: "rec-demo-unknown".into(),
@@ -693,6 +694,11 @@ fn synthetic_upload_records(outputs: &Path) -> Vec<bililiveloom_core::upload_rec
         updated_at: now - chrono::Duration::minutes(30),
         last_checked_at: None,
         last_check_error: None,
+        room_id: Some(5440),
+        rule_id: Some("rule-auto-upload".into()),
+        recorded_started_at: Some(now - chrono::Duration::minutes(120)),
+        recorded_ended_at: Some(now - chrono::Duration::minutes(45)),
+        auto_merge: true,
     };
     vec![approved, unknown]
 }
@@ -1201,13 +1207,22 @@ fn capture(app: &mut DesktopApp, theme: Theme, path: &Path) -> Result<(), String
 fn capture_sized(app: &mut DesktopApp, theme: Theme, path: &Path, width: f32, height: f32) -> Result<(), String> {
     let mut target = Offscreen::new(width, height, 1.0).map_err(|e| e.to_string())?;
     let mut ctx = Context::new(theme);
+    // Screenshot scenarios inject synthetic snapshots into `app.snapshot`. Keep
+    // `last_rev` equal to the live backend revision before every frame so the
+    // app's normal `refresh_snapshot()` path cannot replace that synthetic
+    // display state with the (mostly empty) real background state.
+    app.last_rev = app.backend.revision();
     ctx.frame(&mut target, app);
+    app.last_rev = app.backend.revision();
     ctx.frame(&mut target, app);
     // Let CPUI's time-based open/selected/progress transitions settle.
     std::thread::sleep(std::time::Duration::from_millis(900));
+    app.last_rev = app.backend.revision();
     ctx.frame(&mut target, app);
+    app.last_rev = app.backend.revision();
     ctx.frame(&mut target, app);
     // One more frame lets the first declarative pass settle scrolling and list virtualization.
+    app.last_rev = app.backend.revision();
     ctx.frame(&mut target, app);
     let snap = target.snapshot();
     let (w, h) = (snap.width, snap.height);

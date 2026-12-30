@@ -1,12 +1,143 @@
 //! Group brief stream interruptions (断播归并) for one room into a single live
 //! event when the next session starts within a configurable gap.
 //!
-//! Only pure grouping lives here; the upload workflow uses the groups to
-//! decide whether a resumed session should append parts to an existing video
-//! instead of creating a new submission.
+//! Pure grouping plus the span tracker used by the automation pipeline. When a
+//! recording ends shortly after the previous one of the same room/account/rule,
+//! the automatic upload is planned as an append (新增分 P) to the previous
+//! submitted video instead of creating a new submission.
 
+use crate::models::WebhookEvent;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+/// `(started_at, ended_at)` of one completed recording file.
+pub type RecordingSpan = (DateTime<Utc>, DateTime<Utc>);
+
+fn duration_start(event: &WebhookEvent, ended: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    let seconds = event
+        .duration_seconds
+        .filter(|value| value.is_finite() && *value > 0.0)?;
+    // Clamp absurd reported durations so the chrono duration cannot overflow.
+    let ms = (seconds.min(31.0 * 24.0 * 3600.0) * 1000.0) as i64;
+    Some(ended - chrono::Duration::milliseconds(ms))
+}
+
+/// Best-effort span of a completed file from one event alone. Prefers the
+/// reported duration; without it the event time is both start and end, which
+/// keeps the merge gap conservative after a restart.
+pub fn span_from_event(event: &WebhookEvent) -> Option<RecordingSpan> {
+    if event.event_type != "FileClosed" {
+        return None;
+    }
+    event.room_id?;
+    let ended = event.occurred_at.unwrap_or(event.received_at);
+    let started = duration_start(event, ended).unwrap_or(ended);
+    Some((started.min(ended), ended))
+}
+
+/// Per-room in-memory memory of the latest `FileOpening`/`SessionStarted` time.
+/// DDTV and oneLiveRec report no media duration, so their `FileClosed` span
+/// uses the preceding synthesized opening event; events that do carry a
+/// duration use that instead. Tracker state is intentionally not persisted.
+#[derive(Debug, Default, Clone)]
+pub struct RecordingSpanTracker {
+    opened: HashMap<u32, DateTime<Utc>>,
+}
+
+impl RecordingSpanTracker {
+    /// Observe every recording event (even ones no rule matches) and return the
+    /// completed file's span for `FileClosed`.
+    pub fn observe(&mut self, event: &WebhookEvent) -> Option<RecordingSpan> {
+        let room = event.room_id?;
+        let at = event.occurred_at.unwrap_or(event.received_at);
+        match event.event_type.as_str() {
+            "SessionStarted" | "FileOpening" => {
+                self.opened.insert(room, at);
+                None
+            }
+            "SessionEnded" | "StreamEnded" => {
+                self.opened.remove(&room);
+                None
+            }
+            "FileClosed" => {
+                let opened = self.opened.remove(&room);
+                let ended = at;
+                let started = duration_start(event, ended).or(opened).unwrap_or(ended);
+                Some((started.min(ended), ended))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Flattened upload-record view used to decide whether a new recording should
+/// append to the previous submission of the same chain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BreakMergeRecord {
+    pub id: String,
+    pub room_id: Option<u32>,
+    pub account_id: String,
+    pub rule_id: Option<String>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub ended_at: Option<DateTime<Utc>>,
+    pub created_at: Option<DateTime<Utc>>,
+    /// Submitted/approved video id when this recording can be appended to.
+    pub append_target: Option<String>,
+}
+
+/// Return the append target (BV id) for `current` when the immediately
+/// preceding record of the same room/account/rule ended within
+/// `window_minutes` before `current` started. A previous pending/failed/rejected
+/// recording or a missing target breaks the chain instead of reaching further
+/// back to an older video.
+pub fn previous_append_target(
+    records: &[BreakMergeRecord],
+    current: &BreakMergeRecord,
+    window_minutes: u64,
+) -> Option<String> {
+    if window_minutes == 0 {
+        return None;
+    }
+    let room_id = current.room_id?;
+    let account_id = current.account_id.trim();
+    if account_id.is_empty() {
+        return None;
+    }
+    let rule_id = current
+        .rule_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())?;
+    let current_start = current.started_at?;
+    let max_gap = (window_minutes as i64).saturating_mul(60);
+    let previous = records
+        .iter()
+        .filter(|record| record.id != current.id)
+        .filter(|record| record.room_id == Some(room_id))
+        .filter(|record| record.account_id.trim() == account_id)
+        .filter(|record| record.rule_id.as_deref() == Some(rule_id))
+        .filter(|record| record.started_at.is_some() && record.ended_at.is_some())
+        .filter(|record| record.ended_at.is_some_and(|ended| ended <= current_start))
+        .max_by(|left, right| {
+            left.ended_at
+                .cmp(&right.ended_at)
+                .then(left.created_at.cmp(&right.created_at))
+                .then(left.started_at.cmp(&right.started_at))
+                .then(left.id.cmp(&right.id))
+        })?;
+    let ended = previous.ended_at?;
+    let gap = (current_start - ended).num_seconds();
+    if gap < 0 || gap > max_gap {
+        return None;
+    }
+    previous
+        .append_target
+        .as_deref()
+        .map(str::trim)
+        .filter(|target| !target.is_empty())
+        .map(str::to_owned)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BreakSpan {
@@ -148,5 +279,123 @@ mod tests {
         assert_eq!(groups.len(), 2);
         // Disabled window never merges.
         assert!(group_breaks(&[span("a", 1, 0, Some(1)), span("b", 1, 2, Some(3))], 0).is_empty());
+    }
+
+    fn recording_event(
+        kind: &str,
+        room: u32,
+        at: DateTime<Utc>,
+        duration: Option<f64>,
+    ) -> WebhookEvent {
+        WebhookEvent {
+            id: format!("{kind}-{room}-{}", at.timestamp()),
+            event_type: kind.into(),
+            raw_type: kind.into(),
+            occurred_at: Some(at),
+            received_at: at,
+            room_id: Some(room),
+            room_name: "主播".into(),
+            title: "直播".into(),
+            session_id: None,
+            relative_path: Some("room/file.flv".into()),
+            absolute_path: None,
+            records_root: None,
+            file_size: None,
+            duration_seconds: duration,
+            raw: serde_json::json!({}),
+        }
+    }
+
+    #[test]
+    fn span_tracker_prefers_duration_then_opening_then_end() {
+        let base = at(0);
+        let mut tracker = RecordingSpanTracker::default();
+        // No duration: use the preceding FileOpening time (DDTV/oneLiveRec).
+        assert!(tracker.observe(&recording_event("FileOpening", 5440, base, None)).is_none());
+        let closed = tracker
+            .observe(&recording_event("FileClosed", 5440, base + chrono::Duration::minutes(30), None))
+            .unwrap();
+        assert_eq!(closed, (base, base + chrono::Duration::minutes(30)));
+        // Duration present: media start is end - duration, regardless of the
+        // (possibly late) opening event.
+        tracker.observe(&recording_event("FileOpening", 5441, base, None));
+        let closed = tracker
+            .observe(&recording_event("FileClosed", 5441, base + chrono::Duration::minutes(20), Some(600.0)))
+            .unwrap();
+        assert_eq!(closed, (base + chrono::Duration::minutes(10), base + chrono::Duration::minutes(20)));
+        // Neither opening nor duration: start == end (conservative gap).
+        let alone = base + chrono::Duration::hours(2);
+        assert_eq!(
+            tracker.observe(&recording_event("FileClosed", 5442, alone, None)),
+            Some((alone, alone))
+        );
+        assert_eq!(span_from_event(&recording_event("FileClosed", 5442, alone, None)), Some((alone, alone)));
+        assert!(span_from_event(&recording_event("FileOpening", 5442, alone, Some(10.0))).is_none());
+        assert!(span_from_event(&recording_event("FileClosed", 5442, alone, Some(60.0)))
+            .is_some_and(|(start, _)| start == alone - chrono::Duration::seconds(60)));
+    }
+
+    fn merge_record(
+        id: &str,
+        room: u32,
+        rule: &str,
+        account: &str,
+        start_min: u32,
+        end_min: u32,
+        target: Option<&str>,
+    ) -> BreakMergeRecord {
+        BreakMergeRecord {
+            id: id.into(),
+            room_id: Some(room),
+            account_id: account.into(),
+            rule_id: Some(rule.into()),
+            started_at: Some(at(start_min)),
+            ended_at: Some(at(end_min)),
+            created_at: Some(at(end_min)),
+            append_target: target.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn previous_append_target_requires_adjacent_chain_member_within_window() {
+        let records = vec![
+            merge_record("first", 1, "rule-a", "acct", 0, 10, Some("BV1first")),
+            merge_record("second", 1, "rule-a", "acct", 15, 25, Some("BV1first")),
+        ];
+        let current = |start_min: u32| BreakMergeRecord {
+            id: "current".into(),
+            room_id: Some(1),
+            account_id: "acct".into(),
+            rule_id: Some("rule-a".into()),
+            started_at: Some(at(start_min)),
+            ended_at: Some(at(start_min + 10)),
+            created_at: None,
+            append_target: None,
+        };
+        // Within the window after the immediately previous recording.
+        assert_eq!(previous_append_target(&records, &current(35), 30).as_deref(), Some("BV1first"));
+        // Exactly at the window boundary still merges; one second over does not.
+        assert_eq!(previous_append_target(&records, &current(55), 30).as_deref(), Some("BV1first"));
+        assert_eq!(previous_append_target(&records, &current(56), 30), None);
+        // Disabled window never merges.
+        assert_eq!(previous_append_target(&records, &current(35), 0), None);
+        // Different account/rule or room is a separate chain.
+        let mut other = current(35);
+        other.account_id = "other".into();
+        assert_eq!(previous_append_target(&records, &other, 30), None);
+        let mut other = current(35);
+        other.rule_id = Some("rule-b".into());
+        assert_eq!(previous_append_target(&records, &other, 30), None);
+        // The latest preceding recording with no usable target (Pending /
+        // Failed / Rejected) breaks the chain instead of skipping to the first.
+        let mut broken = records.clone();
+        broken.push(merge_record("pending", 1, "rule-a", "acct", 30, 35, None));
+        assert_eq!(previous_append_target(&broken, &current(40), 30), None);
+        // Earlier recordings outside the window are irrelevant even if they
+        // have a target.
+        let old = vec![merge_record("first", 1, "rule-a", "acct", 0, 10, Some("BV1first"))];
+        assert_eq!(previous_append_target(&old, &current(60), 30), None);
+        // Overlapping records (negative gap) never merge.
+        assert_eq!(previous_append_target(&records, &current(8), 30), None);
     }
 }

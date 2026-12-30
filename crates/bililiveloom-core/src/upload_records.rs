@@ -227,6 +227,19 @@ pub struct RecycleState {
     pub updated_at: Option<DateTime<Utc>>,
 }
 
+/// Recording context of an upload created by an automation rule. Kept on the
+/// record so later recordings can be matched for break merging (断播归并).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UploadOrigin {
+    pub room_id: Option<u32>,
+    pub rule_id: Option<String>,
+    pub recorded_started_at: Option<DateTime<Utc>>,
+    pub recorded_ended_at: Option<DateTime<Utc>>,
+    /// True when this upload was automatically appended to the previous video
+    /// because it started within the configured break-merge window.
+    pub auto_merge: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(default)]
 pub struct UploadRecord {
@@ -254,6 +267,18 @@ pub struct UploadRecord {
     pub updated_at: DateTime<Utc>,
     pub last_checked_at: Option<DateTime<Utc>>,
     pub last_check_error: Option<String>,
+    /// Break-merge metadata for uploads created by automation rules. Manual
+    /// uploads and older records leave these empty/default.
+    #[serde(default)]
+    pub room_id: Option<u32>,
+    #[serde(default)]
+    pub rule_id: Option<String>,
+    #[serde(default)]
+    pub recorded_started_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub recorded_ended_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub auto_merge: bool,
 }
 
 impl UploadRecord {
@@ -284,6 +309,33 @@ impl UploadRecord {
                     None
                 }
             })
+    }
+
+    /// Video that this record can accept append parts for: only records
+    /// confirmed submitted/approved with a BV id qualify. Pending, unknown,
+    /// failed and rejected records never become break-merge targets.
+    pub fn break_merge_target(&self) -> Option<String> {
+        if !matches!(
+            self.status,
+            UploadRecordStatus::Submitted | UploadRecordStatus::Approved
+        ) {
+            return None;
+        }
+        self.bvid
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+    }
+
+    /// Apply automation-origin metadata when a rule-created upload record is
+    /// first stored.
+    pub fn apply_origin(&mut self, origin: &UploadOrigin) {
+        self.room_id = origin.room_id;
+        self.rule_id = origin.rule_id.clone();
+        self.recorded_started_at = origin.recorded_started_at;
+        self.recorded_ended_at = origin.recorded_ended_at;
+        self.auto_merge = origin.auto_merge;
     }
 }
 
@@ -358,6 +410,11 @@ pub fn new_record(
         updated_at: now,
         last_checked_at: None,
         last_check_error: None,
+        room_id: None,
+        rule_id: None,
+        recorded_started_at: None,
+        recorded_ended_at: None,
+        auto_merge: false,
     }
 }
 
@@ -745,5 +802,36 @@ mod tests {
         assert!(record.steps.is_empty());
         assert_eq!(record.recycle.status, RecycleStatus::Disabled);
         assert_eq!(record.link().as_deref(), Some("https://www.bilibili.com/video/BV1GJ411x7h7"));
+    }
+
+    #[test]
+    fn break_merge_target_requires_submitted_bvid_and_origin_applies() {
+        let now = Utc::now();
+        let mut record = new_record("r1".into(), "t1".into(), &spec(&["a.mp4"], UploadPost::default()), "acct", now);
+        record.bvid = Some("BV1GJ411x7h7".into());
+        assert_eq!(record.break_merge_target(), None, "Pending record is not an append target");
+        record.status = UploadRecordStatus::Failed;
+        assert_eq!(record.break_merge_target(), None);
+        record.status = UploadRecordStatus::Unknown;
+        assert_eq!(record.break_merge_target(), None);
+        record.status = UploadRecordStatus::Submitted;
+        assert_eq!(record.break_merge_target().as_deref(), Some("BV1GJ411x7h7"));
+        record.status = UploadRecordStatus::Approved;
+        assert_eq!(record.break_merge_target().as_deref(), Some("BV1GJ411x7h7"));
+        record.bvid = Some("  ".into());
+        assert_eq!(record.break_merge_target(), None);
+        let origin = UploadOrigin {
+            room_id: Some(5440),
+            rule_id: Some("rule-1".into()),
+            recorded_started_at: Some(now),
+            recorded_ended_at: Some(now),
+            auto_merge: true,
+        };
+        let mut merged = new_record("r2".into(), "t2".into(), &spec(&["b.mp4"], UploadPost::default()), "acct", now);
+        merged.apply_origin(&origin);
+        assert_eq!(merged.room_id, Some(5440));
+        assert_eq!(merged.rule_id.as_deref(), Some("rule-1"));
+        assert!(merged.auto_merge);
+        assert_eq!(merged.recorded_started_at, Some(now));
     }
 }

@@ -612,6 +612,9 @@ fn records_tab(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                         if record.is_append() { "追加分 P" } else { "新投稿" },
                         widgets::Tone::Neutral,
                     );
+                    if record.auto_merge {
+                        widgets::badge(ui, "断播自动追加", widgets::Tone::Accent);
+                    }
                     ui.text(if record.title.trim().is_empty() { "（无标题）" } else { record.title.trim() })
                         .font_medium()
                         .w_fill()

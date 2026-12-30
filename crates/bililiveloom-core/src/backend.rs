@@ -539,6 +539,10 @@ pub(crate) struct Inner {
     /// Per-room automatic-retry schedule after a failed attempt while the room
     /// is still live: failure kind, attempt count and next retry time.
     room_retry: Mutex<HashMap<u32, recording::RoomRetryState>>,
+    /// Latest recording opening times per room, used to estimate a completed
+    /// file's span for break-merge (断播归并) decisions when an event carries
+    /// no media duration (DDTV / oneLiveRec).
+    recording_spans: Mutex<crate::break_merge::RecordingSpanTracker>,
     ffmpeg_tick_lock: Mutex<()>,
     /// Serializes user/API auto-record switch mutations against the start gate
     /// and start commit, so a stale tick can never overwrite a newer switch or
@@ -1472,6 +1476,9 @@ pub fn validate_settings(settings: &Settings) -> Result<(), String> {
     if !(1..=1440).contains(&settings.subscription_check_minutes) {
         return Err("订阅自动检查间隔需在 1–1440 分钟之间".into());
     }
+    if settings.break_merge_minutes > 1440 {
+        return Err("断播归并窗口需在 0–1440 分钟之间（0 表示关闭）".into());
+    }
     settings.default_encode.validate()?;
     settings.default_danmaku.validate()?;
     if settings.default_upload.tid == 0 {
@@ -1883,6 +1890,7 @@ impl Backend {
             ffmpeg_manual_stop: Mutex::new(HashMap::new()),
             auto_start_pending_poll: Mutex::new(HashSet::new()),
             room_retry: Mutex::new(HashMap::new()),
+            recording_spans: Mutex::new(crate::break_merge::RecordingSpanTracker::default()),
             ffmpeg_tick_lock: Mutex::new(()),
             monitor_transition_lock: Mutex::new(()),
             monitor_generation: Mutex::new(HashMap::new()),
@@ -8934,7 +8942,15 @@ impl Backend {
             .spec
             .clone()
             .ok_or_else(|| "该记录未保存原始投稿参数，无法重新提交".to_string())?;
-        self.inner.add_task_spec(TaskSpec::Upload(spec), false)
+        let origin = crate::upload_records::UploadOrigin {
+            room_id: record.room_id,
+            rule_id: record.rule_id.clone(),
+            recorded_started_at: record.recorded_started_at,
+            recorded_ended_at: record.recorded_ended_at,
+            auto_merge: record.auto_merge,
+        };
+        self.inner
+            .add_task_spec_with_upload_origin(TaskSpec::Upload(spec), false, Some(origin))
     }
 
     /// Query `biliup video status` for one record, persist the audit result and
@@ -9670,8 +9686,9 @@ impl Backend {
             .ok_or_else(|| "该运行记录未保存事件快照，无法重试".to_string())?;
         let settings = lock(&self.inner.settings).clone();
         let records_dir = PathBuf::from(&settings.records_dir);
+        let span = crate::break_merge::span_from_event(&event);
         let (status, message, task_id, notification_id) =
-            self.inner.execute_rule_action(&rule, &event, &settings, &records_dir);
+            self.inner.execute_rule_action(&rule, &event, &settings, &records_dir, span);
         let updated = {
             let mut store = lock(&self.inner.automation);
             let run = store
@@ -10358,7 +10375,7 @@ impl Backend {
                             pages: String::new(),
                         });
                         let origin = format!("订阅 · {}", current.name);
-                        match self.inner.enqueue_task(spec, true, None, Some(origin), Some((id, &item.bvid))) {
+                        match self.inner.enqueue_task(spec, true, None, Some(origin), Some((id, &item.bvid)), None) {
                             Ok(Some(task)) => {
                                 queued_task_ids.push(task.id);
                                 queued_bvids.push(item.bvid.clone());
@@ -10850,20 +10867,27 @@ impl Inner {
     }
 
     /// Create a Pending submission record when an upload task is enqueued.
-    fn record_upload_enqueued(&self, snapshot: &TaskSnapshot) {
+    fn record_upload_enqueued(
+        &self,
+        snapshot: &TaskSnapshot,
+        origin: Option<&crate::upload_records::UploadOrigin>,
+    ) {
         let TaskSpec::Upload(spec) = &snapshot.spec else { return };
         let account_id = if !spec.account_id.trim().is_empty() {
             spec.account_id.clone()
         } else {
             spec.account.clone()
         };
-        let record = crate::upload_records::new_record(
+        let mut record = crate::upload_records::new_record(
             uuid::Uuid::new_v4().to_string(),
             snapshot.id.clone(),
             spec,
             &account_id,
             now(),
         );
+        if let Some(origin) = origin {
+            record.apply_origin(origin);
+        }
         let mut store = lock(&self.upload_records);
         store.records.push(record);
         store.normalize();
@@ -10942,6 +10966,16 @@ impl Inner {
         self.add_task_spec_with_origin(spec, automated, None)
     }
 
+    fn add_task_spec_with_upload_origin(
+        self: &Arc<Self>,
+        spec: TaskSpec,
+        automated: bool,
+        upload_origin: Option<crate::upload_records::UploadOrigin>,
+    ) -> Result<TaskSnapshot, String> {
+        self.enqueue_task(spec, automated, None, None, None, upload_origin)?
+            .ok_or_else(|| "任务未加入队列".to_string())
+    }
+
     /// Add a task whose source must survive scheduling (used for subscription
     /// tasks so the subscription gate can be enforced independently of the
     /// generic automation gate).
@@ -10970,7 +11004,7 @@ impl Inner {
         follow_up: Option<TaskSpec>,
         origin: Option<String>,
     ) -> Result<TaskSnapshot, String> {
-        self.enqueue_task(spec, automated, follow_up, origin, None)?
+        self.enqueue_task(spec, automated, follow_up, origin, None, None)?
             .ok_or_else(|| "任务未加入队列".to_string())
     }
 
@@ -10981,6 +11015,7 @@ impl Inner {
         mut follow_up: Option<TaskSpec>,
         origin: Option<String>,
         subscription_item: Option<(&str, &str)>,
+        upload_origin: Option<crate::upload_records::UploadOrigin>,
     ) -> Result<Option<TaskSnapshot>, String> {
         self.normalize_task_account(&mut spec)?;
         validate_spec(&spec)?;
@@ -11036,7 +11071,7 @@ impl Inner {
             *state = next;
         }
         if matches!(snapshot.spec, TaskSpec::Upload(_)) {
-            self.record_upload_enqueued(&snapshot);
+            self.record_upload_enqueued(&snapshot, upload_origin.as_ref());
         }
         self.bump();
         self.schedule();
@@ -11526,6 +11561,41 @@ impl Inner {
         Ok(WebhookIngestOutcome::Accepted)
     }
 
+    fn break_merge_target(
+        &self,
+        account_id: &str,
+        started_at: chrono::DateTime<chrono::Utc>,
+        origin: &crate::upload_records::UploadOrigin,
+        window_minutes: u64,
+    ) -> Option<String> {
+        let current = crate::break_merge::BreakMergeRecord {
+            id: String::new(),
+            room_id: origin.room_id,
+            account_id: account_id.to_string(),
+            rule_id: origin.rule_id.clone(),
+            started_at: Some(started_at),
+            ended_at: origin.recorded_ended_at,
+            created_at: None,
+            append_target: None,
+        };
+        let records = lock(&self.upload_records);
+        let candidates: Vec<crate::break_merge::BreakMergeRecord> = records
+            .records
+            .iter()
+            .map(|record| crate::break_merge::BreakMergeRecord {
+                id: record.id.clone(),
+                room_id: record.room_id,
+                account_id: record.account_id.clone(),
+                rule_id: record.rule_id.clone(),
+                started_at: record.recorded_started_at,
+                ended_at: record.recorded_ended_at,
+                created_at: Some(record.created_at),
+                append_target: record.break_merge_target(),
+            })
+            .collect();
+        crate::break_merge::previous_append_target(&candidates, &current, window_minutes)
+    }
+
     /// Execute one rule action once; returns `(status, message, task_id,
     /// notification_id)`. Shared by live event delivery and manual retry of a
     /// failed run, so both paths create exactly the same task/notification.
@@ -11535,17 +11605,57 @@ impl Inner {
         event: &WebhookEvent,
         settings: &Settings,
         records_dir: &Path,
+        span: Option<crate::break_merge::RecordingSpan>,
     ) -> (String, String, Option<String>, Option<String>) {
         match plan_action(rule, event, settings, records_dir) {
-            Ok(RuleEffect::Task(spec)) => match self.add_task_spec(spec, true) {
-                Ok(task) => (
-                    "success".to_string(),
-                    format!("已创建任务：{}", task.title),
-                    Some(task.id),
-                    None,
-                ),
-                Err(err) => ("failed".to_string(), format!("无法创建任务：{err}"), None, None),
-            },
+            Ok(RuleEffect::Task(mut spec)) => {
+                let mut merged_target: Option<String> = None;
+                let mut upload_origin: Option<crate::upload_records::UploadOrigin> = None;
+                if matches!(spec, TaskSpec::Upload(_)) {
+                    if let Some((started_at, ended_at)) = span {
+                        let mut normalized = spec.clone();
+                        if self.normalize_task_account(&mut normalized).is_ok() {
+                            if let TaskSpec::Upload(probe) = &normalized {
+                                let mut origin = crate::upload_records::UploadOrigin {
+                                    room_id: event.room_id,
+                                    rule_id: Some(rule.id.clone()),
+                                    recorded_started_at: Some(started_at),
+                                    recorded_ended_at: Some(ended_at),
+                                    auto_merge: false,
+                                };
+                                if settings.break_merge_minutes > 0 {
+                                    if let Some(target) = self.break_merge_target(
+                                        &probe.account_id,
+                                        started_at,
+                                        &origin,
+                                        settings.break_merge_minutes,
+                                    ) {
+                                        if let TaskSpec::Upload(upload) = &mut spec {
+                                            upload.append_to = target.clone();
+                                            upload.append_only = true;
+                                            upload.post = crate::models::UploadPost::default();
+                                            origin.auto_merge = true;
+                                            merged_target = Some(target);
+                                        }
+                                    }
+                                }
+                                upload_origin = Some(origin);
+                            }
+                        }
+                    }
+                }
+                match self.add_task_spec_with_upload_origin(spec, true, upload_origin) {
+                    Ok(task) => {
+                        let message = if let Some(target) = merged_target {
+                            format!("已创建断播归并任务：追加到 {target}（{}）", task.title)
+                        } else {
+                            format!("已创建任务：{}", task.title)
+                        };
+                        ("success".to_string(), message, Some(task.id), None)
+                    }
+                    Err(err) => ("failed".to_string(), format!("无法创建任务：{err}"), None, None),
+                }
+            }
             Ok(RuleEffect::Notify { title, body }) => {
                 let notification_id = uuid::Uuid::new_v4().to_string();
                 let notification = Notification {
@@ -11591,6 +11701,10 @@ impl Inner {
     }
 
     fn run_rules_for_event(self: &Arc<Self>, event: &WebhookEvent) {
+        // Track recording spans for every event, even when no rule matches:
+        // DDTV/oneLiveRec `FileClosed` events carry no duration and rely on
+        // the preceding synthesized `FileOpening`.
+        let span = lock(&self.recording_spans).observe(event);
         let rules = lock(&self.automation).rules.clone();
         if rules.is_empty() {
             return;
@@ -11628,7 +11742,7 @@ impl Inner {
                 committed: false,
             };
             let (status, message, task_id, notification_id) =
-                self.execute_rule_action(&rule, event, &settings, &records_dir);
+                self.execute_rule_action(&rule, event, &settings, &records_dir, span);
             {
                 let mut store = lock(&self.automation);
                 store.runs.push(RuleRun {
@@ -14956,7 +15070,7 @@ mod tests {
             subtitle_only: false,
             subtitle_lang: String::new(),
             pages: String::new(),
-        }), true, None, Some("订阅 · 原名".into()), Some((&sub.id, bvid))).unwrap().unwrap();
+        }), true, None, Some("订阅 · 原名".into()), Some((&sub.id, bvid)), None).unwrap().unwrap();
         backend.cancel_task(&task.id).unwrap();
         backend.remove_task(&task.id).unwrap();
         drop(backend);
@@ -23472,6 +23586,222 @@ mod tests {
         assert!(b.retry_task(&task.id).is_ok());
         let after = b.snapshot().upload_records;
         assert_eq!(after.len(), 2, "each attempt gets its own record");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn break_merge_appends_next_auto_upload_within_window_and_starts_new_after_gap() {
+        let (b, dir) = backend();
+        b.set_queue_paused(true);
+        add_test_account(&b, "main");
+        let mut settings = b.snapshot().settings;
+        let records_dir = PathBuf::from(&settings.records_dir);
+        std::fs::create_dir_all(records_dir.join("5440")).unwrap();
+        for name in ["first.flv", "second.flv", "third.flv"] {
+            std::fs::write(records_dir.join("5440").join(name), b"flv").unwrap();
+        }
+        settings.break_merge_minutes = 30;
+        b.save_settings(settings).unwrap();
+
+        let rule = b
+            .save_rule(AutomationRule {
+                id: String::new(),
+                name: "录制完成自动投稿".into(),
+                enabled: true,
+                event_type: "FileClosed".into(),
+                room_id: Some(5440),
+                title_contains: String::new(),
+                action: RuleAction::Upload {
+                    title_template: "{title}".into(),
+                    tid: 171,
+                    tags: "录播".into(),
+                    copyright: 1,
+                    source: String::new(),
+                    account: "main".into(),
+                    account_id: "test-main".into(),
+                },
+                created_at: now(),
+            })
+            .unwrap();
+
+        let base = chrono::TimeZone::with_ymd_and_hms(&chrono::Utc, 2026, 12, 30, 10, 0, 0).unwrap();
+        let send = |id: &str,
+                    kind: &str,
+                    path: Option<&str>,
+                    at: chrono::DateTime<chrono::Utc>,
+                    duration: Option<f64>,
+                    session: &str| {
+            let mut data = serde_json::Map::new();
+            data.insert("SessionId".into(), serde_json::json!(session));
+            if let Some(path) = path {
+                data.insert("RelativePath".into(), serde_json::json!(path));
+                data.insert("FileSize".into(), serde_json::json!(128));
+            }
+            if let Some(duration) = duration {
+                data.insert("Duration".into(), serde_json::json!(duration));
+            }
+            let payload = serde_json::json!({
+                "version": 3,
+                "type": kind,
+                "id": id,
+                "occurredAt": at.to_rfc3339(),
+                "room": {"number": 5440, "name": "主播", "title": "直播标题"},
+                "data": Value::Object(data),
+                "_loomRecordsRoot": records_dir.to_string_lossy(),
+            });
+            b.inner
+                .clone()
+                .ingest_webhook("/webhook/internal-ffmpeg", payload)
+                .unwrap();
+        };
+
+        // First recording: 10:01 - 10:11.
+        send(
+            "evt-open-1",
+            "FileOpening",
+            Some("5440/first.flv"),
+            base,
+            None,
+            "s1",
+        );
+        send(
+            "evt-close-1",
+            "FileClosed",
+            Some("5440/first.flv"),
+            base + chrono::Duration::minutes(11),
+            Some(600.0),
+            "s1",
+        );
+        let records = b.snapshot().upload_records;
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].room_id, Some(5440));
+        assert_eq!(records[0].rule_id.as_deref(), Some(rule.id.as_str()));
+        assert_eq!(records[0].kind, "new");
+        assert!(!records[0].auto_merge);
+        assert_eq!(
+            records[0].recorded_started_at,
+            Some(base + chrono::Duration::minutes(1))
+        );
+        assert_eq!(
+            records[0].recorded_ended_at,
+            Some(base + chrono::Duration::minutes(11))
+        );
+        let first_spec = b
+            .snapshot()
+            .tasks
+            .iter()
+            .find_map(|task| match &task.spec {
+                TaskSpec::Upload(spec) => Some(spec.clone()),
+                _ => None,
+            })
+            .expect("first upload task");
+        assert!(first_spec.append_to.is_empty() && !first_spec.append_only);
+
+        // Simulate the first upload being submitted and returning a BV id.
+        {
+            let mut store = lock(&b.inner.upload_records);
+            store.records[0].status = crate::upload_records::UploadRecordStatus::Submitted;
+            store.records[0].bvid = Some("BV1GJ411x7h7".into());
+            b.inner.persist_upload_records(&store).unwrap();
+        }
+
+        // Second recording starts 5 minutes after the first ended (within 30).
+        send(
+            "evt-open-2",
+            "FileOpening",
+            Some("5440/second.flv"),
+            base + chrono::Duration::minutes(16),
+            None,
+            "s2",
+        );
+        // No Duration: the tracker's FileOpening time is the start (as for
+        // DDTV / oneLiveRec events).
+        send(
+            "evt-close-2",
+            "FileClosed",
+            Some("5440/second.flv"),
+            base + chrono::Duration::minutes(26),
+            None,
+            "s2",
+        );
+        let snap = b.snapshot();
+        assert_eq!(snap.upload_records.len(), 2);
+        let appended = snap
+            .upload_records
+            .iter()
+            .find(|record| record.kind == "append")
+            .expect("second recording appended");
+        assert!(appended.auto_merge);
+        assert_eq!(appended.bvid.as_deref(), Some("BV1GJ411x7h7"));
+        assert_eq!(appended.room_id, Some(5440));
+        assert_eq!(
+            appended.recorded_started_at,
+            Some(base + chrono::Duration::minutes(16))
+        );
+        let second_spec = snap
+            .tasks
+            .iter()
+            .find_map(|task| match &task.spec {
+                TaskSpec::Upload(spec) if spec.files.iter().any(|file| file.ends_with("second.flv")) => {
+                    Some(spec.clone())
+                }
+                _ => None,
+            })
+            .expect("second upload task");
+        assert_eq!(second_spec.append_to, "BV1GJ411x7h7");
+        assert!(second_spec.append_only);
+        assert_eq!(second_spec.post, crate::models::UploadPost::default());
+        let runs = lock(&b.inner.automation).runs.clone();
+        let last = runs
+            .iter()
+            .max_by_key(|run| run.created_at)
+            .expect("rule run recorded");
+        assert!(last.message.contains("断播归并"), "{}", last.message);
+
+        // The appended upload is submitted; the next one starts 44 minutes after
+        // it ended (outside 30): it must create a new submission, not append.
+        {
+            let mut store = lock(&b.inner.upload_records);
+            let record = store.records.iter_mut().find(|record| record.kind == "append").unwrap();
+            record.status = crate::upload_records::UploadRecordStatus::Submitted;
+            b.inner.persist_upload_records(&store).unwrap();
+        }
+        send(
+            "evt-open-3",
+            "FileOpening",
+            Some("5440/third.flv"),
+            base + chrono::Duration::minutes(70),
+            None,
+            "s3",
+        );
+        send(
+            "evt-close-3",
+            "FileClosed",
+            Some("5440/third.flv"),
+            base + chrono::Duration::minutes(80),
+            Some(600.0),
+            "s3",
+        );
+        let snap = b.snapshot();
+        let third = snap
+            .upload_records
+            .iter()
+            .find(|record| record.files.iter().any(|file| file.path.ends_with("third.flv")))
+            .expect("third record");
+        assert_eq!(third.kind, "new");
+        assert!(!third.auto_merge);
+        let third_spec = snap
+            .tasks
+            .iter()
+            .find_map(|task| match &task.spec {
+                TaskSpec::Upload(spec) if spec.files.iter().any(|file| file.ends_with("third.flv")) => {
+                    Some(spec.clone())
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert!(third_spec.append_to.is_empty() && !third_spec.append_only);
+        b.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

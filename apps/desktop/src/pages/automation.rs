@@ -62,6 +62,12 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                             app.automation.tab = AutomationTab::Events;
                         }
                     });
+                    let merge_minutes = app.snapshot.settings.break_merge_minutes;
+                    if merge_minutes > 0 {
+                        widgets::hint(ui, format!("断播归并已开启（{merge_minutes} 分钟）：同一房间断播后再次录制，自动投稿规则会在上一稿已提交时自动追加为分 P（同一规则、同一账户）。"));
+                    } else {
+                        widgets::hint(ui, "断播归并当前关闭：每次录制完成仍会创建新投稿。可在“事件与 WebHook”页设置断播归并窗口。");
+                    }
                 });
                 if rules.is_empty() {
                     widgets::inset(ui, |ui| {
@@ -171,7 +177,11 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                         ui.field("黑名单（直播间号，逗号分隔；* 为全部）").children(|ui| {
                             ui.text_input(&mut app.settings.draft.webhook_blacklist).w_fill().placeholder("例如：123456,5440（* 忽略全部事件）");
                         });
+                        ui.field("断播归并窗口（分钟，0 关闭）").children(|ui| {
+                            ui.number_input(&mut app.settings.draft.break_merge_minutes, 0_u64..=1440).w_fill();
+                        });
                     });
+                    widgets::hint(ui, "断播归并仅作用于自动上传规则：同一房间上一场录制结束后的窗口内又开始录制，且上一场已提交取得 BV 号、属于同一规则与同一账户时，新录制会自动追加为上一稿件的分 P；否则仍创建新投稿。");
                     ui.switch(&mut app.settings.draft.auto_start_webhook, "启用 WebHook 接收器（应用启动时自动开始监听）");
                     ui.switch(&mut app.settings.draft.webhook_allow_external_files, "允许 custom / blrec / ddtv / oneliverec WebHook 引用录制目录之外的绝对文件路径（高风险）");
                     if ui.button("保存 WebHook 设置").icon(IconName::Save).outline().small().clicked() {
@@ -363,6 +373,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
         let mut settings = app.snapshot.settings.clone();
         settings.webhook_port = app.settings.draft.webhook_port;
         settings.webhook_blacklist = app.settings.draft.webhook_blacklist.clone();
+        settings.break_merge_minutes = app.settings.draft.break_merge_minutes;
         settings.auto_start_webhook = app.settings.draft.auto_start_webhook;
         settings.webhook_allow_external_files = app.settings.draft.webhook_allow_external_files;
         match app.backend.save_settings(settings) {
@@ -402,6 +413,7 @@ fn tone_color(t: &cpui::Theme, tone: &str) -> cpui::Color {
 fn rule_sheet(app: &mut DesktopApp, ui: &mut Ui<'_>) {
     let title = if app.automation.editing_id.is_some() { "编辑自动化规则" } else { "新建自动化规则" };
     let accounts = app.snapshot.accounts.accounts.clone();
+    let break_merge_minutes = app.snapshot.settings.break_merge_minutes;
     app.automation.draft.upload_account =
         widgets::account_choice_id(&accounts, &app.automation.draft.upload_account);
     let mut save = false;
@@ -500,6 +512,14 @@ fn rule_sheet(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                                 ui.field("转载来源（必填）").children(|ui| {
                                     ui.text_input(&mut draft.upload_source).w_fill();
                                 });
+                            }
+                            if break_merge_minutes > 0 {
+                                widgets::hint(
+                                    ui,
+                                    format!("断播归并已开启（{break_merge_minutes} 分钟）：同一房间断播后再次录制，在上一场已提交、同一规则且同一账户时自动追加为上一稿件的分 P。"),
+                                );
+                            } else {
+                                widgets::hint(ui, "断播归并当前关闭：每次录制完成都创建新投稿。可在“事件与 WebHook”页开启断播归并窗口。");
                             }
                         }
                         RuleActionKind::Notify => {
