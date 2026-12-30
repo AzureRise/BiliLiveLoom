@@ -321,6 +321,15 @@ fn run() -> Result<(), String> {
         app.publish.preflight = None;
         app.page = Page::Publish;
         capture(&mut app, light, &out_dir.join("12-publish-upload-light.png"))?;
+        let original_files = app.publish.upload_files.clone();
+        app.publish.upload_files.extend([
+            outputs.join("深夜电台_第02段.mp4").to_string_lossy().into_owned(),
+            outputs.join("深夜电台_第03段.mp4").to_string_lossy().into_owned(),
+        ]);
+        app.publish.upload_part_title = "第 {{index}} 段".into();
+        capture_sized(&mut app, light, &out_dir.join("37-publish-parts-light.png"), 1180.0, 1700.0)?;
+        app.publish.upload_files = original_files;
+        app.publish.upload_part_title.clear();
     }
 
     // 13 Settings tools (light).
@@ -674,6 +683,7 @@ fn synthetic_upload_records(outputs: &Path) -> Vec<bililiveloom_core::upload_rec
         ..Default::default()
     };
     let unknown = UploadRecord {
+        retry_claimed: false,
         id: "rec-demo-unknown".into(),
         task_id: Some("t-upload-0007".into()),
         account_id: "main".into(),
@@ -693,6 +703,8 @@ fn synthetic_upload_records(outputs: &Path) -> Vec<bililiveloom_core::upload_rec
         created_at: now - chrono::Duration::minutes(40),
         updated_at: now - chrono::Duration::minutes(30),
         last_checked_at: None,
+        audit_failures: 0,
+        event_source: String::new(),
         last_check_error: None,
         room_id: Some(5440),
         rule_id: Some("rule-auto-upload".into()),
@@ -706,6 +718,7 @@ fn synthetic_upload_records(outputs: &Path) -> Vec<bililiveloom_core::upload_rec
 fn synthetic_upload_templates() -> Vec<UploadTemplate> {
     vec![
         UploadTemplate {
+            part_title: String::new(),
             id: "tpl-readcomments-demo".into(), name: "读评论 · 周四夜谈".into(),
             title: "【弹幕版】周五夜谈 · 读评论".into(),
             desc: "由 BiliLiveLoom 自动投稿。\n评论区精选合辑".into(),
@@ -716,6 +729,7 @@ fn synthetic_upload_templates() -> Vec<UploadTemplate> {
             cover_fit: 0,
 },
         UploadTemplate {
+            part_title: String::new(),
             id: "tpl-daily-demo".into(), name: "日常录播 · 自制".into(),
             title: "【录播】日常直播回放".into(), desc: "录播原片弹幕版".into(), tags: "录播,弹幕版".into(),
             tid: 171, copyright: 1, source: String::new(), submit: "app".into(),
@@ -924,6 +938,8 @@ fn synthetic_tasks(records: &Path, outputs: &Path) -> Vec<TaskSnapshot> {
         "[压制] 正在编码视频帧，已处理 00:05:42，速度 1.8x",
     ]);
     t1.follow_up = Some(Box::new(TaskSpec::Upload(UploadSpec {
+        part_titles: Vec::new(),
+        append_expected_parts: None,
         files: vec![format!("{out}\\深夜电台_成片.mp4")],
         title: "【弹幕版】深夜电台：把这一年聊完".into(), desc: String::new(),
         tags: "录播,电台,弹幕版".into(), tid: 171, copyright: 1, source: String::new(),
@@ -933,7 +949,7 @@ fn synthetic_tasks(records: &Path, outputs: &Path) -> Vec<TaskSnapshot> {
             post: Default::default(),
         })));
     tasks.push(t1);
-    let upload = UploadSpec { files: vec![format!("{out}\\周五夜谈_成片.mp4")], title: "【弹幕版】周五夜谈 · 读评论".into(), desc: "由 BiliLiveLoom 自动投稿。".into(), tags: "录播,杂谈".into(), tid: 171, copyright: 1, source: String::new(), cover: String::new(), account_id: "main".into(), account: String::new(), submit: "app".into(), dynamic: String::new(), no_reprint: false, only_self: false, dolby: false, hires: false, up_selection_reply: false, up_close_reply: false, up_close_danmu: false, dtime: 0, append_to: String::new(), append_only: false, line: String::new(), limit: 3,
+    let upload = UploadSpec { part_titles: Vec::new(), append_expected_parts: None, files: vec![format!("{out}\\周五夜谈_成片.mp4")], title: "【弹幕版】周五夜谈 · 读评论".into(), desc: "由 BiliLiveLoom 自动投稿。".into(), tags: "录播,杂谈".into(), tid: 171, copyright: 1, source: String::new(), cover: String::new(), account_id: "main".into(), account: String::new(), submit: "app".into(), dynamic: String::new(), no_reprint: false, only_self: false, dolby: false, hires: false, up_selection_reply: false, up_close_reply: false, up_close_danmu: false, dtime: 0, append_to: String::new(), append_only: false, line: String::new(), limit: 3,
         no_watermark: false,
             post: Default::default(),
         };

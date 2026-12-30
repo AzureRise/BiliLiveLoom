@@ -338,6 +338,12 @@ pub fn upload_args(spec: &UploadSpec, dry_run: bool) -> Result<Vec<String>, Stri
     }
     args.push("upload".into());
     args.extend(spec.files.iter().cloned());
+    push_upload_metadata(&mut args, spec)?;
+    push_upload_transport_args(&mut args, spec)?;
+    Ok(args)
+}
+
+fn push_upload_metadata(args: &mut Vec<String>, spec: &UploadSpec) -> Result<(), String> {
     args.push("--title".into());
     args.push(spec.title.trim().to_string());
     args.push("--desc".into());
@@ -375,13 +381,56 @@ pub fn upload_args(spec: &UploadSpec, dry_run: bool) -> Result<Vec<String>, Stri
         args.push("--dtime".into());
         args.push(spec.dtime.to_string());
     }
-    push_upload_audio_and_interaction_args(&mut args, spec)?;
+    push_upload_audio_and_interaction_args(args, spec)?;
     if spec.no_watermark {
         args.push("--extra-fields".into());
         args.push(WATERMARK_OFF_FIELDS.into());
     }
+    Ok(())
+}
+
+pub(crate) fn video_stage_args(spec: &UploadSpec, action: &str) -> Vec<String> {
+    let mut args = vec!["--json".into(), "--no-interactive".into(), "--yes".into()];
+    if !spec.account.trim().is_empty() {
+        args.extend(["--account".into(), spec.account.clone()]);
+    }
+    args.extend(["video".into(), action.into()]);
+    args
+}
+
+pub(crate) fn upload_parts_args(spec: &UploadSpec, manifest: &Path) -> Result<Vec<String>, String> {
+    let mut args = video_stage_args(spec, "upload-file");
     push_upload_transport_args(&mut args, spec)?;
+    args.extend(["--output".into(), manifest.to_string_lossy().into_owned()]);
+    args.extend(spec.files.iter().cloned());
     Ok(args)
+}
+
+pub(crate) fn publish_uploaded_parts_args(
+    spec: &UploadSpec, manifest: &str, dry_run: bool,
+) -> Result<Vec<String>, String> {
+    let mut args = video_stage_args(spec, "publish");
+    if dry_run { args.push("--dry-run".into()); }
+    args.extend(["--videos-json".into(), manifest.to_owned()]);
+    push_upload_metadata(&mut args, spec)?;
+    Ok(args)
+}
+
+pub(crate) fn apply_uploaded_part_titles(manifest: Value, titles: &[String]) -> Result<Value, String> {
+    let items = manifest.as_array().or_else(|| manifest.get("videos").and_then(Value::as_array))
+        .ok_or("上传结果缺少已上传视频清单")?;
+    if items.len() != titles.len() {
+        return Err("已上传视频数量与分 P 标题不一致".into());
+    }
+    let mut names = std::collections::HashSet::new();
+    let mut parts = Vec::with_capacity(items.len());
+    for (item, title) in items.iter().zip(titles) {
+        let filename = item.get("filename").and_then(Value::as_str)
+            .filter(|name| !name.trim().is_empty()).ok_or("已上传分 P 缺少平台文件名")?;
+        if !names.insert(filename) { return Err("已上传清单包含重复平台文件名".into()); }
+        parts.push(serde_json::json!({"filename": filename, "title": title, "desc": ""}));
+    }
+    Ok(Value::Array(parts))
 }
 
 fn push_upload_audio_and_interaction_args(args: &mut Vec<String>, spec: &UploadSpec) -> Result<(), String> {
@@ -1200,7 +1249,7 @@ pub fn video_status_args(account: &str, vid: &str) -> Result<Vec<String>, String
         args.push("--account".into());
         args.push(account.trim().to_string());
     }
-    args.extend(["video".into(), "status".into(), vid]);
+    args.extend(["--read-only".into(), "--timeout".into(), "25s".into(), "video".into(), "status".into(), vid]);
     Ok(args)
 }
 
@@ -1255,20 +1304,16 @@ pub fn parse_video_audit(stdout: &str) -> Result<VideoAudit, String> {
         .iter()
         .find_map(|key| raw.get(*key).filter(|value| value.is_object()))
         .unwrap_or(&raw);
-    let code = ["state", "state_code", "audit_status", "audit"]
-        .iter()
-        .find_map(|key| inner.get(*key))
-        .and_then(|field| {
-            field
-                .as_i64()
-                .or_else(|| field.as_str().and_then(|text| text.trim().parse::<i64>().ok()))
-        });
-    let text_fields = ["state_desc", "status", "audit_text", "audit_status_text", "desc", "message", "reason"];
-    let text = text_fields
-        .iter()
-        .filter_map(|key| inner.get(*key).and_then(Value::as_str))
-        .collect::<Vec<_>>()
-        .join(" ");
+    let code = ["state", "state_code"].iter().find_map(|key| inner.get(*key))
+        .map(|field| field.as_i64().or_else(|| field.as_str()?.trim().parse().ok())
+            .ok_or_else(|| "无法识别稿件审核状态码".to_string())).transpose()?;
+    // Descriptions and error messages can contain arbitrary user text.
+    let labels = ["state_desc", "status", "audit_text", "audit_status_text", "audit_status", "audit"]
+        .iter().filter_map(|key| inner.get(*key))
+        .filter(|v| !v.is_null())
+        .map(|v| v.as_str().map(str::trim).map(str::to_owned).unwrap_or_else(|| v.to_string()))
+        .filter(|v| !v.is_empty()).collect::<Vec<_>>();
+    let text = labels.join(" ");
     let reject_reason = ["reject_reason", "reject_reason_url", "reason"]
         .iter()
         .filter_map(|key| inner.get(*key).and_then(Value::as_str))
@@ -1276,7 +1321,10 @@ pub fn parse_video_audit(stdout: &str) -> Result<VideoAudit, String> {
         .find(|text| !text.is_empty())
         .unwrap_or("")
         .to_string();
-    let state = parse_audit_state(code, &text);
+    let mut state = parse_audit_state(code, &text);
+    if state == AuditState::Approved && !reject_reason.is_empty() {
+        state = AuditState::Unknown;
+    }
     let parts = {
         let direct = audit_part_list(inner);
         if !direct.is_empty() {
@@ -1423,6 +1471,8 @@ mod tests {
 
     fn upload() -> UploadSpec {
         UploadSpec {
+            part_titles: Vec::new(),
+            append_expected_parts: None,
             files: vec!["C:/rec/测试.mp4".into(), "C:/rec/part2.mp4".into()],
             title: "测试投稿".into(),
             desc: "简介".into(),
@@ -1450,6 +1500,33 @@ mod tests {
             no_watermark: false,
             post: Default::default(),
         }
+    }
+
+    #[test]
+    fn title_manifest_preserves_part_order_and_rejects_duplicate_upload_ids() {
+        let mut spec = upload();
+        spec.part_titles = vec!["开场".into(), "下半场".into()];
+        let manifest = serde_json::json!([{"filename":"first"}, {"filename":"second"}]);
+        let titled = apply_uploaded_part_titles(manifest, &spec.part_titles).unwrap();
+        assert_eq!(titled[0]["filename"], "first");
+        assert_eq!(titled[0]["title"], "开场");
+        assert_eq!(titled[1]["title"], "下半场");
+        let args = publish_uploaded_parts_args(&spec, &titled.to_string(), true).unwrap();
+        assert!(args.iter().any(|arg| arg == "--dry-run"));
+        assert!(args.iter().any(|arg| arg.contains("下半场")));
+        if let Some(binary) = std::env::var_os("BLT_BILIUP") {
+            spec.account.clear();
+            spec.cover = "https://i0.hdslb.com/bfs/archive/fixture.jpg".into();
+            let args = publish_uploaded_parts_args(&spec, &titled.to_string(), true).unwrap();
+            let output = Command::new(binary).args(args).output().unwrap();
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            assert!(output.status.success(), "{stdout}");
+            let result = parse_envelope(&stdout).unwrap();
+            assert_eq!(result["data"]["dry_run"], true);
+            assert_eq!(result["data"]["preview"]["studio"]["videos"], titled);
+        }
+        let duplicate = serde_json::json!([{"filename":"same"}, {"filename":"same"}]);
+        assert!(apply_uploaded_part_titles(duplicate, &spec.part_titles).is_err());
     }
 
     #[test]
@@ -1884,6 +1961,22 @@ mod tests {
         let objects = r#"{"success":true,"data":{"tags":[{"tag":"录播"},{"name":"杂谈"},"录播"]}}"#;
         assert_eq!(parse_recommend_tags(objects).unwrap(), vec!["录播", "杂谈"]);
         assert!(parse_recommend_tags(r#"{"success":true,"data":[]}"#).is_err());
+    }
+
+    #[test]
+    fn audit_free_text_and_conflicting_states_cannot_authorize_recycling() {
+        for data in [
+            r#"{"state":-1,"desc":"审核通过","message":"approved"}"#,
+            r#"{"state":-2,"state_desc":"开放浏览"}"#,
+            r#"{"state":0,"status":"pending"}"#,
+            r#"{"state":0,"reject_reason":"不通过"}"#,
+            r#"{"state":1,"status":"approved"}"#,
+            r#"{"desc":"审核通过"}"#,
+            r#"{"status":"not approved"}"#,
+        ] {
+            let raw = format!(r#"{{"success":true,"data":{data}}}"#);
+            assert_ne!(parse_video_audit(&raw).ok().map(|a| a.state), Some(AuditState::Approved), "{data}");
+        }
     }
 
     #[test]

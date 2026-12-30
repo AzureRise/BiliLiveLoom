@@ -94,7 +94,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                     match app.tools.tab {
                         ToolsTab::Transcode => {
                             widgets::section_header(ui, "转码参数", "");
-                            encode_preset_bar(ui, app, &presets, true);
+                            encode_preset_bar(ui, app, &presets);
                             widgets::encode_fields(ui, &mut app.tools.encode, true);
                         }
                         ToolsTab::Audio => {
@@ -163,6 +163,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                             });
                             ui.switch(&mut app.tools.clip_reencode, "精确切片（重新编码）");
                             if app.tools.clip_reencode {
+                                encode_preset_bar(ui, app, &presets);
                                 widgets::encode_fields(ui, &mut app.tools.clip_encode, false);
                             } else {
                             }
@@ -170,7 +171,16 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                         ToolsTab::Merge => {
                             widgets::section_header(ui, "合并参数", "");
                             ui.switch(&mut app.tools.merge_reencode, "重新编码（不同编码/分辨率/帧率时使用）");
+                            if ui.button("检查输入流兼容性").outline().small()
+                                .disabled(app.tools.merge_inputs.len() < 2 || app.async_rt.is_pending("tools.merge_check")).clicked()
+                            {
+                                let inputs = app.tools.merge_inputs.clone();
+                                app.async_rt.spawn(app.backend.clone(), "tools.merge_check", false, Some("输入流参数相容"), move |backend| {
+                                    backend.check_merge_inputs(&inputs).map(|_| crate::async_rt::Payload::None)
+                                });
+                            }
                             if app.tools.merge_reencode {
+                                encode_preset_bar(ui, app, &presets);
                                 widgets::encode_fields(ui, &mut app.tools.merge_encode, false);
                             } else {
                             }
@@ -238,6 +248,14 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                     }
                 });
 
+                match app.tools.tab {
+                    ToolsTab::Transcode | ToolsTab::Clip => source_preview(app, ui),
+                    _ => {}
+                }
+                if matches!(app.tools.tab, ToolsTab::Transcode | ToolsTab::Repair) {
+                    batch_media(app, ui);
+                }
+
                 let recent: Vec<&TaskSnapshot> = all_tasks
                     .iter()
                     .filter(|t| t.spec.kind() == kind_for_tools(app.tools.tab))
@@ -268,6 +286,150 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
         app.tasks.selected_id = Some(id);
         app.navigate(Page::Tasks);
     }
+}
+
+fn source_preview(app: &mut DesktopApp, ui: &mut Ui<'_>) {
+    widgets::card(ui, |ui| {
+        widgets::section_header(ui, "画面预览", "");
+        ui.field("取帧时间（秒）").children(|ui| {
+            ui.number_input(&mut app.tools.preview_timestamp, 0.0..=604800.0).w_fill();
+        });
+        if app.tools.tab == ToolsTab::Clip {
+            if ui.button("使用切片起点").ghost().small().clicked() {
+                app.tools.preview_timestamp = app.tools.clip_start;
+            }
+        }
+        let options = match app.tools.tab {
+            ToolsTab::Transcode if !app.tools.encode.encoder.is_copy() => Some(app.tools.encode.clone()),
+            ToolsTab::Clip if app.tools.clip_reencode => Some(app.tools.clip_encode.clone()),
+            _ => None,
+        };
+        if options.is_some() {
+            ui.switch(&mut app.tools.preview_encoded, "按当前参数编码一秒再预览");
+        }
+        let encode = if app.tools.preview_encoded { options } else { None };
+        let input = app.tools.input.trim().to_owned();
+        let second = app.tools.preview_timestamp;
+        let pending = app.async_rt.is_pending("tools.frame");
+        if ui.button(if pending { "读取中…" } else { "生成预览" })
+            .outline().disabled(pending || input.is_empty()).clicked()
+        {
+            let encode_for_job = encode.clone();
+            app.async_rt.spawn(app.backend.clone(), "tools.frame", false, None, move |backend| {
+                let input_path = std::path::Path::new(&input);
+                if !input_path.is_file() {
+                    return Err("素材文件不可读取".into());
+                }
+                let tools = backend.resolved_tools();
+                let mut encoded_sample = None;
+                if let Some(encode) = &encode_for_job {
+                    let temp = backend.data_dir().join("tmp");
+                    std::fs::create_dir_all(&temp).map_err(|e| e.to_string())?;
+                    let name = chrono::Utc::now().timestamp_nanos_opt().ok_or("无法生成预览文件名")?;
+                    let sample = TemporaryPreview(temp.join(format!("encoded-preview-{}-{name}.mp4", std::process::id())));
+                    let spec = TranscodeSpec {
+                        input: input.clone(),
+                        output: sample.0.to_string_lossy().into_owned(),
+                        trim_start: second,
+                        trim_duration: Some(1.0),
+                        encode: encode.clone(),
+                        overwrite: false,
+                    };
+                    let mut command = std::process::Command::new(tools.ffmpeg()?);
+                    command.args(bililiveloom_core::ffmpeg::build_transcode_args(&spec, &sample.0)?);
+                    let (outcome, _, stderr) = bililiveloom_core::process::capture(command)?;
+                    if !outcome.success {
+                        return Err(format!("当前编码参数无法生成预览：{}", stderr.lines().last().unwrap_or("FFmpeg 失败")));
+                    }
+                    encoded_sample = Some(sample);
+                }
+                let (input_path, seek) = encoded_sample.as_ref().map(|sample| (sample.0.as_path(), 0.0))
+                    .unwrap_or((input_path, second));
+                let mut command = std::process::Command::new(tools.ffmpeg()?);
+                bililiveloom_core::process::hide_console(&mut command);
+                command.args(["-nostdin", "-v", "error", "-ss", &format!("{seek:.3}"), "-i"])
+                    .arg(input_path).args(["-frames:v", "1", "-an", "-sn", "-vf",
+                        "scale=576:324:force_original_aspect_ratio=decrease", "-f", "image2pipe",
+                        "-vcodec", "png", "pipe:1"]);
+                let output = command.output().map_err(|e| e.to_string())?;
+                if !output.status.success() || output.stdout.is_empty() {
+                    return Err("该时间点无法读取画面，请检查视频与时间".into());
+                }
+                let bitmap = cpui::Bitmap::from_png(&output.stdout).map_err(|error| error.to_string())?;
+                Ok(crate::async_rt::Payload::ToolPreview { input, second, encode: encode_for_job, bitmap })
+            });
+        }
+        if let Some((source, at, applied_encode, image)) = &app.tools.preview_frame {
+            if source == app.tools.input.trim() && (*at - second).abs() < 0.001 && applied_encode == &encode {
+                let (width, height) = image.size();
+                let scale = (305.0 / width as f32).min(210.0 / height as f32);
+                ui.image(image).size(width as f32 * scale, height as f32 * scale).alt("源画面");
+            }
+        }
+    });
+}
+
+struct TemporaryPreview(std::path::PathBuf);
+
+impl Drop for TemporaryPreview {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn batch_media(app: &mut DesktopApp, ui: &mut Ui<'_>) {
+    let repair = app.tools.tab == ToolsTab::Repair;
+    widgets::card(ui, |ui| {
+        widgets::section_header(ui, if repair { "批量 FLV 修复" } else { "批量转码" }, "");
+        if ui.button("添加批量素材…").outline().small().clicked() {
+            let extensions = if repair { &["flv"][..] } else { bililiveloom_core::media::VIDEO_EXTENSIONS };
+            ui.show_file_dialog("tools.batch_inputs", FileDialog::open_files().filter("视频", extensions));
+        }
+        if !app.tools.batch_inputs.is_empty() && ui.button("清空批量素材").ghost().small().clicked() {
+            app.tools.batch_inputs.clear();
+        }
+        let count = app.tools.batch_inputs.len();
+        for input in app.tools.batch_inputs.iter().take(4) {
+            ui.text(crate::forms::path_file_name(input)).text_sm().truncate();
+        }
+        let pending = app.async_rt.is_pending("tools.batch");
+        if ui.button(format!("加入队列 ({count})")).primary().small().disabled(count == 0 || pending).clicked() {
+            let files = app.tools.batch_inputs.clone();
+            let encode = app.tools.encode.clone();
+            let engine = app.tools.repair_engine;
+            app.async_rt.spawn(app.backend.clone(), "tools.batch", false, None, move |backend| {
+                use crate::pages::media_batch::{BatchOutputs, ReportRow, check_source, path_key};
+                let mut seen = std::collections::HashSet::new();
+                let mut outputs = BatchOutputs::new(&backend);
+                let mut report = Vec::new();
+                let (suffix, extension) = if repair { ("-修复", "flv") } else { ("-转码", "mp4") };
+                for input in files {
+                    if !seen.insert(path_key(&input)) { continue; }
+                    let outcome = (|| {
+                        check_source(&input)?;
+                        let output = outputs.reserve(&backend.suggest_output(&input, suffix, extension))?;
+                        let spec = if repair {
+                            TaskSpec::Repair(RepairSpec { input: input.clone(), output, engine, overwrite: false })
+                        } else {
+                            TaskSpec::Transcode(TranscodeSpec { input: input.clone(), output, encode: encode.clone(),
+                                overwrite: false, trim_start: 0.0, trim_duration: None })
+                        };
+                        backend.add_task(spec).map(|task| task.id)
+                    })();
+                    report.push(ReportRow { input, outcome });
+                }
+                Ok(crate::async_rt::Payload::MediaBatch(report))
+            });
+        }
+        if let Some(task) = crate::pages::media_batch::report(ui, &app.tools.batch_report, &app.snapshot.tasks) {
+            app.tasks.group = crate::forms::TaskGroup::All;
+            app.tasks.kind_filter = None;
+            app.tasks.source_filter = 0;
+            app.tasks.search.clear();
+            app.tasks.selected_id = Some(task);
+            app.navigate(Page::Tasks);
+        }
+    });
 }
 
 fn display_name_or_missing(text: &str) -> String {
@@ -383,7 +545,14 @@ fn merge_inputs_ui(ui: &mut Ui<'_>, tools: &mut ToolsForm, backend: &bililiveloo
     }
 }
 
-fn encode_preset_bar(ui: &mut Ui<'_>, app: &mut DesktopApp, presets: &PresetStore, allow_copy: bool) {
+fn encode_preset_bar(ui: &mut Ui<'_>, app: &mut DesktopApp, presets: &PresetStore) {
+    let tab = app.tools.tab;
+    let allow_copy = tab == ToolsTab::Transcode;
+    let encode = match tab {
+        ToolsTab::Clip => &mut app.tools.clip_encode,
+        ToolsTab::Merge => &mut app.tools.merge_encode,
+        _ => &mut app.tools.encode,
+    };
     let options: Vec<(String, &str)> = std::iter::once((String::new(), "选择编码模板…"))
         .chain(presets.encodes.iter().map(|p| (p.id.clone(), p.name.as_str())))
         .collect();
@@ -396,13 +565,13 @@ fn encode_preset_bar(ui: &mut Ui<'_>, app: &mut DesktopApp, presets: &PresetStor
                 if !allow_copy && preset.encode.encoder.is_copy() {
                     app.async_rt.toast("该模板为仅封装", "此工具需要重新编码，请选择其他模板", ToastTone::Warning);
                 } else {
-                    app.tools.encode = preset.encode.clone();
+                    *encode = preset.encode.clone();
                 }
             }
         }
         ui.text_input(&mut app.tools.encode_preset_name).placeholder("新编码模板名称").w(150);
         if ui.button("保存模板").small().outline().clicked() {
-            match app.backend.save_encode_preset(&app.tools.encode_preset_name, app.tools.encode.clone()) {
+            match app.backend.save_encode_preset(&app.tools.encode_preset_name, encode.clone()) {
                 Ok(p) => {
                     app.tools.encode_preset_id = p.id;
                     app.tools.encode_preset_name.clear();

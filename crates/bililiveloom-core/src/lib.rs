@@ -11,6 +11,7 @@ pub mod backend;
 pub mod bili_api;
 pub mod biliup;
 pub mod danmaku;
+pub mod download_batch;
 mod danmaku_binding;
 pub mod embedded_engine;
 pub mod engine;

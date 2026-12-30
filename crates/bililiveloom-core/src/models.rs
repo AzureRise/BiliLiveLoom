@@ -397,6 +397,9 @@ pub struct Settings {
     pub break_merge_minutes: u64,
     pub notify_webhook_url: String,
     pub notify_task_finished: bool,
+    /// Empty values retain the built-in notification wording.
+    pub notify_task_title_template: String,
+    pub notify_task_body_template: String,
     /// Which terminal task results trigger the external/inbox notification
     /// when `notify_task_finished` is enabled. Defaults preserve old behavior.
     #[serde(default = "default_true")]
@@ -588,6 +591,8 @@ impl Default for Settings {
             break_merge_minutes: 0,
             notify_webhook_url: String::new(),
             notify_task_finished: false,
+            notify_task_title_template: String::new(),
+            notify_task_body_template: String::new(),
             notify_task_success: true,
             notify_task_failure: true,
             notify_task_cancelled: true,
@@ -817,6 +822,22 @@ pub fn is_plausible_email_address(input: &str) -> bool {
     domain.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
 }
 
+pub fn notification_member_phones(input: &str) -> Result<Vec<&str>, String> {
+    let mut phones = Vec::new();
+    for phone in input.split([',', '，']).map(str::trim).filter(|phone| !phone.is_empty()) {
+        if !(7..=15).contains(&phone.len()) || !phone.bytes().all(|digit| digit.is_ascii_digit()) {
+            return Err("成员手机号应为 7 至 15 位数字，多个号码用逗号分隔".into());
+        }
+        if !phones.contains(&phone) {
+            phones.push(phone);
+        }
+        if phones.len() > 20 {
+            return Err("单个渠道最多提醒 20 位成员".into());
+        }
+    }
+    Ok(phones)
+}
+
 impl NotificationChannel {
     pub fn create(kind: NotificationChannelKind, name: &str, url: &str, token: &str, target: &str) -> Self {
         Self {
@@ -846,7 +867,9 @@ impl NotificationChannel {
         }
         let token = self.token.trim();
         let target = self.target.trim();
-        if self.kind != NotificationChannelKind::Email && target.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        if matches!(self.kind, NotificationChannelKind::Wecom | NotificationChannelKind::Dingtalk) {
+            notification_member_phones(target)?;
+        } else if self.kind != NotificationChannelKind::Email && target.chars().any(|c| c.is_whitespace() || c.is_control()) {
             return Err("目标 / Chat ID / Topic 不能包含空白".into());
         }
         match self.kind {
@@ -1594,6 +1617,10 @@ pub struct UploadPost {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct UploadSpec {
     pub files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub part_titles: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub append_expected_parts: Option<usize>,
     pub title: String,
     #[serde(default)]
     pub desc: String,
@@ -2118,6 +2145,8 @@ mod redaction_tests {
     #[test]
     fn upload_schedule_validation_accepts_immediate_and_rejects_invalid_or_too_soon() {
         let mut spec = UploadSpec {
+            part_titles: Vec::new(),
+            append_expected_parts: None,
             files: vec!["recording.mp4".into()],
             title: "定时投稿测试".into(),
             desc: String::new(), tags: "录播".into(), tid: 171, copyright: 1,
@@ -2141,6 +2170,8 @@ mod redaction_tests {
     #[test]
     fn append_submission_validates_only_target_files_and_submit_endpoint() {
         let mut spec = UploadSpec {
+            part_titles: Vec::new(),
+            append_expected_parts: None,
             files: vec!["C:/rec/part3.mp4".into()],
             title: String::new(), desc: String::new(), tags: String::new(), tid: 0,
             copyright: 99, source: String::new(), cover: "missing-cover.jpg".into(),
@@ -2189,6 +2220,8 @@ mod redaction_tests {
     #[test]
     fn upload_metadata_validation_caps_tags_and_checks_tid_range() {
         let mut spec = UploadSpec {
+            part_titles: Vec::new(),
+            append_expected_parts: None,
             files: vec!["recording.mp4".into()],
             title: "投稿校验".into(), desc: String::new(), tags: (1..=12).map(|i| format!("标签{i}")).collect::<Vec<_>>().join(","),
             tid: 171, copyright: 1, source: String::new(), cover: String::new(), account_id: String::new(), account: String::new(),
@@ -2380,6 +2413,16 @@ pub fn validate_spec(spec: &TaskSpec) -> Result<(), String> {
             parse_hex_color(&s.fill_color)?;
         }
         TaskSpec::Upload(s) => {
+            if !s.part_titles.is_empty() {
+                if s.append_only || !s.append_to.trim().is_empty() {
+                    return Err("当前追加通道只能使用文件名作为分 P 标题".into());
+                }
+                if s.part_titles.len() != s.files.len()
+                    || s.part_titles.iter().any(|title| title.trim().is_empty())
+                {
+                    return Err("每个投稿视频都需要一个有效分 P 标题".into());
+                }
+            }
             if s.append_only || !s.append_to.trim().is_empty() {
                 // Append mode never edits existing metadata, so only the target
                 // id, file list and submit endpoint are meaningful.
@@ -2458,13 +2501,7 @@ pub fn validate_spec(spec: &TaskSpec) -> Result<(), String> {
         TaskSpec::Download(s) => {
             non_empty("下载链接", &s.url)?;
             non_empty("下载目录", &s.output_dir)?;
-            let url = s.url.trim().to_ascii_lowercase();
-            if !(url.starts_with("https://") || url.starts_with("http://")) {
-                return Err("下载链接需以 http:// 或 https:// 开头".into());
-            }
-            if !(url.contains("bilibili.com") || url.contains("b23.tv")) {
-                return Err("当前仅支持 B 站视频/直播链接".into());
-            }
+            crate::download_batch::parse_download_url(&s.url)?;
             if s.quality.trim().is_empty() {
                 return Err("请选择清晰度".into());
             }
@@ -2513,6 +2550,10 @@ pub fn validate_spec(spec: &TaskSpec) -> Result<(), String> {
             }
             if base.chars().any(|c| c.is_whitespace() || c.is_control()) || base.contains('?') || base.contains('#') {
                 return Err("WebDAV 地址不能包含空格、查询参数或片段；请填写集合目录的 URL".into());
+            }
+            let parsed = url::Url::parse(base).map_err(|_| "WebDAV 地址格式无效".to_string())?;
+            if parsed.host_str().is_none() || !parsed.username().is_empty() || parsed.password().is_some() {
+                return Err("请在独立字段填写 WebDAV 用户名和密码".into());
             }
             for (label, value) in [("用户名", &s.username), ("密码", &s.password)] {
                 if value.chars().any(|c| c == '\r' || c == '\n') {
@@ -2759,6 +2800,7 @@ pub struct UploadTemplate {
     pub id: String,
     pub name: String,
     pub title: String,
+    pub part_title: String,
     pub desc: String,
     pub tags: String,
     pub tid: u32,
@@ -2794,6 +2836,7 @@ impl Default for UploadTemplate {
             id: String::new(),
             name: String::new(),
             title: String::new(),
+            part_title: String::new(),
             desc: String::new(),
             tags: String::new(),
             tid: 0,
@@ -3114,6 +3157,12 @@ pub struct RuleRun {
     pub rule_id: String,
     pub rule_name: String,
     pub event_id: String,
+    #[serde(default)]
+    pub event_source: String,
+    #[serde(default)]
+    pub recording_span: Option<(DateTime<Utc>, DateTime<Utc>)>,
+    #[serde(default)]
+    pub retry_in_flight: bool,
     pub status: String,
     pub message: String,
     #[serde(default)]

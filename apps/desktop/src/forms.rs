@@ -200,6 +200,7 @@ pub enum CreateTab {
 }
 
 pub struct CreateForm {
+    pub batch_sources: Vec<String>,
     pub video: String,
     pub subtitle: String,
     pub output: String,
@@ -240,6 +241,7 @@ impl CreateForm {
         let mut encode_preset_id = String::new();
         let _ = (&mut danmaku_preset_id, &mut encode_preset_id);
         Self {
+            batch_sources: Vec::new(),
             video: String::new(),
             subtitle: String::new(),
             output: String::new(),
@@ -452,6 +454,11 @@ impl ToolsTab {
 }
 
 pub struct ToolsForm {
+    pub batch_inputs: Vec<String>,
+    pub batch_report: Vec<crate::pages::media_batch::ReportRow>,
+    pub preview_timestamp: f64,
+    pub preview_frame: Option<(String, f64, Option<EncodeOptions>, cpui::Bitmap)>,
+    pub preview_encoded: bool,
     pub tab: ToolsTab,
     pub last_tab: ToolsTab,
     pub input: String,
@@ -486,6 +493,11 @@ pub struct ToolsForm {
 impl ToolsForm {
     pub fn new(settings: &Settings) -> Self {
         Self {
+            batch_inputs: Vec::new(),
+            batch_report: Vec::new(),
+            preview_timestamp: 0.0,
+            preview_frame: None,
+            preview_encoded: false,
             tab: ToolsTab::Transcode,
             last_tab: ToolsTab::Transcode,
             input: String::new(),
@@ -661,6 +673,86 @@ pub fn next_account_name(accounts: &[Account]) -> String {
     "account".into()
 }
 
+fn upload_file_stem(file: &str) -> String {
+    std::path::Path::new(file).file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path_file_name(file))
+}
+
+#[cfg(test)]
+#[test]
+fn auto_cover_prefers_sidecar_and_leaves_ties_unselected() {
+    let dir = std::env::temp_dir().join(format!("blll-cover-match-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let p1 = dir.join("主播_2026-12-30_20-00-00_01.mp4");
+    let sidecar = p1.with_extension("cover.jpg");
+    let matching = p1.with_extension("png");
+    let tied = p1.with_extension("webp");
+    for path in [&p1, &matching, &tied] {
+        std::fs::write(path, b"fixture").unwrap();
+    }
+    assert!(find_upload_cover(&p1.to_string_lossy()).is_none());
+    std::fs::write(&sidecar, b"fixture").unwrap();
+    assert_eq!(find_upload_cover(&p1.to_string_lossy()).as_deref(), sidecar.to_str());
+    for path in [&p1, &matching, &tied, &sidecar] { std::fs::remove_file(path).unwrap(); }
+    std::fs::remove_dir(dir).unwrap();
+}
+
+fn find_upload_cover(file: &str) -> Option<String> {
+    let video = std::path::Path::new(file);
+    let directory = video.parent().filter(|path| !path.as_os_str().is_empty())?;
+    let stem = upload_file_stem(file).to_lowercase();
+    let normalize = |value: &str| {
+        let mut value = value.strip_suffix(".cover").unwrap_or(value);
+        while let Some((head, tail)) = value.rsplit_once(['_', '-', ' ', '.']) {
+            if !matches!(tail, "cover" | "copy" | "x264" | "x265" | "hevc" | "av1" | "h264" | "h265") {
+                break;
+            }
+            value = head;
+        }
+        if let Some((head, tail)) = value.rsplit_once('_') {
+            let part = tail.strip_prefix('p').unwrap_or(tail);
+            if !part.is_empty() && part.len() <= 2 && part.bytes().all(|c| c.is_ascii_digit())
+                && (tail.starts_with('p') || head.contains('_'))
+            {
+                value = head;
+            }
+        }
+        value.split(|c: char| !c.is_alphanumeric()).filter(|token| !token.is_empty())
+            .collect::<Vec<_>>().join(" ")
+    };
+    let normalized = normalize(&stem);
+    let mut best = None;
+    let mut rank = 0;
+    let mut tied = false;
+    for entry in std::fs::read_dir(directory).ok()?.flatten() {
+        let path = entry.path();
+        let Some(extension) = path.extension() else { continue };
+        let extension = extension.to_string_lossy().to_ascii_lowercase();
+        if !matches!(extension.as_str(), "jpg" | "jpeg" | "png" | "webp") || !path.is_file() {
+            continue;
+        }
+        let image = path.file_stem()?.to_string_lossy().to_lowercase();
+        let score = if extension == "jpg" && image.strip_suffix(".cover") == Some(stem.as_str()) {
+            3
+        } else if image == stem {
+            2
+        } else if normalized.split_whitespace().count() >= 2 && normalize(&image) == normalized {
+            1
+        } else {
+            0
+        };
+        if score > rank {
+            best = Some(path.to_string_lossy().into_owned());
+            rank = score;
+            tied = false;
+        } else if score != 0 && score == rank {
+            tied = true;
+        }
+    }
+    if tied { None } else { best }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum PublishTab {
     Upload,
@@ -686,15 +778,21 @@ impl PublishTab {
 }
 
 pub struct PublishForm {
+    pub upload_record_task_filter: Option<String>,
     pub tab: PublishTab,
     pub upload_files: Vec<String>,
     pub upload_title: String,
+    pub upload_part_title: String,
+    pub upload_part_titles: std::collections::HashMap<String, String>,
+    pub upload_selected_part: Option<String>,
     pub upload_desc: String,
     pub upload_tags: String,
     pub upload_tid: u32,
     pub upload_copyright: u8,
     pub upload_source: String,
     pub upload_cover: String,
+    pub upload_cover_cleared: bool,
+    matched_cover: Option<(String, String)>,
     pub upload_account: String,
     pub upload_submit: String,
     pub upload_submit_pref: usize,
@@ -813,14 +911,20 @@ impl PublishForm {
         let submit_pref = if settings.default_upload.submit == "web" { 1 } else { 0 };
         Self {
             tab: PublishTab::Upload,
+            upload_record_task_filter: None,
             upload_files: Vec::new(),
             upload_title: String::new(),
+            upload_part_title: String::new(),
+            upload_part_titles: Default::default(),
+            upload_selected_part: None,
             upload_desc: String::new(),
             upload_tags: settings.default_upload.tags.clone(),
             upload_tid: settings.default_upload.tid,
             upload_copyright: settings.default_upload.copyright,
             upload_source: settings.default_upload.source.clone(),
             upload_cover: String::new(),
+            upload_cover_cleared: false,
+            matched_cover: None,
             upload_account: settings.biliup_account.clone(),
             upload_submit: submit_pref_label(submit_pref).into(),
             upload_submit_pref: submit_pref,
@@ -932,15 +1036,65 @@ impl PublishForm {
         None
     }
 
+    pub fn refresh_upload_cover(&mut self) {
+        let Some(first) = self.first_upload_file() else {
+            self.matched_cover = None;
+            return;
+        };
+        if self.matched_cover.as_ref().is_some_and(|(file, _)| file == first) {
+            return;
+        }
+        self.matched_cover = Some((first.to_owned(), find_upload_cover(first).unwrap_or_default()));
+    }
+
     pub fn effective_upload_cover(&self) -> &str {
         let manual = self.upload_cover.trim();
         if !manual.is_empty() {
             return manual;
         }
-        self.first_upload_recording()
-            .filter(|(context, _)| context.use_cover)
-            .and_then(|(context, _)| context.cover.as_deref())
-            .unwrap_or_default()
+        if self.upload_cover_cleared {
+            return "";
+        }
+        if self.upload_recording.as_ref().is_some_and(|context| context.use_cover) {
+            if let Some(cover) = self.recording_cover() {
+                return cover;
+            }
+        } else if self.recording_cover().is_some() {
+            return "";
+        }
+        self.matched_cover.as_ref()
+            .filter(|(file, _)| self.first_upload_file() == Some(file.as_str()))
+            .map(|(_, cover)| cover.as_str()).unwrap_or_default()
+    }
+
+    pub fn part_title(&self, file: &str, index: usize) -> String {
+        let template = self.upload_part_titles.get(file).map(String::as_str)
+            .filter(|text| !text.trim().is_empty()).unwrap_or(&self.upload_part_title);
+        if template.trim().is_empty() {
+            return upload_file_stem(file);
+        }
+        self.preview_upload_file_text(template, Some(file), index).text.trim().to_owned()
+    }
+
+    pub fn upload_part_offset(&self) -> usize {
+        if !self.upload_append_mode {
+            return 0;
+        }
+        self.remote_video.as_ref()
+            .filter(|(account, target, _)| account == &self.upload_account && target == self.upload_append_to.trim())
+            .and_then(|(_, _, result)| result.as_ref().ok())
+            .map_or(0, |video| (video.part_count as usize).max(video.parts.len()))
+    }
+
+    pub fn validate_part_titles(&self) -> Result<(), String> {
+        if !self.upload_append_mode { return Ok(()); }
+        let offset = self.upload_part_offset();
+        for (index, file) in self.upload_files.iter().enumerate() {
+            if self.part_title(file, index + 1 + offset) != upload_file_stem(file) {
+                return Err("当前投稿通道只支持使用文件名作为分 P 标题。请清除自定义标题后提交。".into());
+            }
+        }
+        Ok(())
     }
 
     pub fn preview_upload_text(&self, template: &str) -> UploadTextPreview {
@@ -1031,6 +1185,17 @@ impl PublishForm {
     pub fn upload_spec(&self) -> UploadSpec {
         let append_mode = self.upload_append_mode;
         UploadSpec {
+            append_expected_parts: self.upload_append_mode.then(|| self.upload_part_offset()).filter(|count| *count > 0),
+            part_titles: {
+                let files = self.upload_files.iter().filter(|file| !file.trim().is_empty());
+                let titles: Vec<_> = files.clone().enumerate()
+                    .map(|(i, file)| self.part_title(file, i + 1 + self.upload_part_offset())).collect();
+                if files.zip(&titles).any(|(file, title)| upload_file_stem(file) != *title) {
+                    titles
+                } else {
+                    Vec::new()
+                }
+            },
             files: self.upload_files.iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
             title: self.preview_upload_text(&self.upload_title).text.trim().to_string(),
             desc: self.preview_upload_text(&self.upload_desc).text,
@@ -1086,6 +1251,7 @@ impl PublishForm {
 
     pub fn validated_upload(&self, require_video_files: bool) -> Result<UploadSpec, String> {
         self.validate_upload_local_metadata()?;
+        self.validate_part_titles()?;
         let spec = self.upload_spec();
         validate_spec(&TaskSpec::Upload(spec.clone()))?;
         if let Some(issue) = upload_source_issues(&spec, require_video_files).into_iter().next() {
@@ -1098,6 +1264,7 @@ impl PublishForm {
         UploadTemplate {
             name: self.upload_template_name.trim().to_string(),
             title: self.upload_title.trim().to_string(),
+            part_title: self.upload_part_title.trim().to_string(),
             desc: self.upload_desc.clone(),
             tags: self.upload_tags.trim().to_string(),
             tid: self.upload_tid,
@@ -1135,6 +1302,7 @@ impl PublishForm {
     pub fn apply_upload_template(&mut self, template: &UploadTemplate) {
         self.upload_template_time = chrono::Local::now();
         self.upload_title = template.title.clone();
+        self.upload_part_title = template.part_title.clone();
         self.upload_desc = template.desc.clone();
         self.upload_tags = template.tags.clone();
         self.upload_tid = template.tid;
@@ -1238,6 +1406,10 @@ impl PublishForm {
         }
     }
 
+    pub fn download_batch(&self) -> Vec<(usize, Result<DownloadSpec, String>)> {
+        bililiveloom_core::download_batch::download_batch_rows(&self.download_spec())
+    }
+
     pub fn sub_quality(&self) -> &'static str {
         SUB_QUALITIES.get(self.sub_quality).map(|(q, _)| *q).unwrap_or("best")
     }
@@ -1300,6 +1472,8 @@ pub enum LiveTab {
 }
 
 pub struct LiveForm {
+    pub history_selected: std::collections::HashSet<String>,
+    pub relocate_history_id: Option<String>,
     pub tab: LiveTab,
     pub add_room_input: String,
     pub auto_record: bool,
@@ -1347,6 +1521,8 @@ pub struct LiveForm {
 impl LiveForm {
     pub fn new() -> Self {
         Self {
+            history_selected: Default::default(),
+            relocate_history_id: None,
             tab: LiveTab::Rooms,
             add_room_input: String::new(),
             auto_record: true,
@@ -1579,6 +1755,7 @@ impl RuleDraft {
 }
 
 pub struct AutomationForm {
+    pub inbox_notification_filter: Option<String>,
     pub tab: AutomationTab,
     pub draft: RuleDraft,
     pub editing_id: Option<String>,
@@ -1597,6 +1774,7 @@ impl AutomationForm {
     pub fn new(settings: &Settings) -> Self {
         Self {
             tab: AutomationTab::Rules,
+            inbox_notification_filter: None,
             draft: RuleDraft::new(settings),
             editing_id: None,
             simulation: RuleSimulationForm::default(),
@@ -1678,7 +1856,14 @@ impl TaskGroup {
     }
 }
 
+#[derive(Clone, Copy)]
+pub enum TaskBatchOp { Cancel, Retry, Remove }
+
 pub struct TasksForm {
+    pub compact_details: bool,
+    pub source_filter: usize,
+    pub marked: std::collections::HashSet<String>,
+    pub batch: Option<(TaskBatchOp, Vec<String>)>,
     pub group: TaskGroup,
     pub kind_filter: Option<TaskKind>,
     pub search: String,
@@ -1688,6 +1873,10 @@ pub struct TasksForm {
 impl TasksForm {
     pub fn new() -> Self {
         Self {
+            source_filter: 0,
+            compact_details: false,
+            marked: Default::default(),
+            batch: None,
             group: TaskGroup::All,
             kind_filter: None,
             search: String::new(),

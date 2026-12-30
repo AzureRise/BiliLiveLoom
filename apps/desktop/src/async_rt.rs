@@ -49,6 +49,8 @@ pub enum Payload {
     Subscription(bililiveloom_core::models::Subscription),
     SubscriptionCheck(bililiveloom_core::models::SubscriptionCheck),
     SubscriptionsChecked(Vec<bililiveloom_core::models::SubscriptionCheck>),
+    MediaBatch(Vec<crate::pages::media_batch::ReportRow>),
+    ToolPreview { input: String, second: f64, encode: Option<bililiveloom_core::models::EncodeOptions>, bitmap: Bitmap },
     Preview { spec: bililiveloom_core::models::PreviewSpec, path: String },
     UploadCoverThumb { source: String, bitmap: Result<Bitmap, String> },
     Preflight {

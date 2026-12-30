@@ -325,6 +325,8 @@ pub fn plan_action(
             }
             let file_name = video.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
             Ok(RuleEffect::Task(TaskSpec::Upload(UploadSpec {
+                part_titles: Vec::new(),
+                append_expected_parts: None,
                 files: vec![video.to_string_lossy().into_owned()],
                 title,
                 desc: format!("由 BiliLiveLoom 自动投稿。\n录制文件：{file_name}"),

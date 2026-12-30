@@ -5,6 +5,7 @@ pub mod create;
 pub mod dashboard;
 pub mod library;
 pub mod live;
+pub mod media_batch;
 pub mod publish;
 pub mod settings;
 pub mod tasks;

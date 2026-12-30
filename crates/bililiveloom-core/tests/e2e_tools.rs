@@ -662,6 +662,8 @@ fn biliup_offline_auth_and_upload_validation_are_real() {
 
     // Uploading a missing file is rejected before biliup is launched.
     let spec = UploadSpec {
+        part_titles: Vec::new(),
+        append_expected_parts: None,
         files: vec![root.join("missing.mp4").to_string_lossy().into()],
         title: "测试".into(), desc: String::new(), tags: "测试".into(), tid: 171, copyright: 1,
         source: String::new(), cover: String::new(), account_id: String::new(), account: String::new(), submit: "app".into(),
@@ -680,6 +682,8 @@ fn biliup_offline_auth_and_upload_validation_are_real() {
     // The new upload metadata switches + scheduled dtime are real biliup 1.5.1 options: a local
     // dry-run (no login, no upload) must accept them and report dry_run=true.
     let dry_spec = UploadSpec {
+        part_titles: Vec::new(),
+        append_expected_parts: None,
         files: vec![video.to_string_lossy().into()],
         title: "干跑测试".into(), desc: "本地干跑".into(), tags: "录播".into(), tid: 171, copyright: 1,
         source: String::new(), cover: String::new(), account_id: String::new(), account: String::new(), submit: "app".into(),
@@ -723,6 +727,8 @@ fn biliup_offline_auth_and_upload_validation_are_real() {
     // Real local `video precheck` (no login/online): valid metadata passes and
     // a 13th tag is rejected via data.valid=false despite CLI exit code 0.
     let precheck_spec = UploadSpec {
+        part_titles: Vec::new(),
+        append_expected_parts: None,
         files: dry_spec.files.clone(), title: "干跑测试".into(), desc: "本地预检".into(),
         tags: "录播,测试".into(), tid: 171, copyright: 1, source: String::new(),
         cover: String::new(), account_id: String::new(), account: String::new(), submit: "app".into(),

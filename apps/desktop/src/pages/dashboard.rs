@@ -402,6 +402,7 @@ impl Destination {
             Self::Tasks(group, id) => {
                 app.tasks.group = group;
                 app.tasks.kind_filter = None;
+        app.tasks.source_filter = 0;
                 app.tasks.search.clear();
                 app.tasks.selected_id = id;
                 Page::Tasks

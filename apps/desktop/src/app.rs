@@ -155,6 +155,7 @@ pub struct DesktopApp {
     pub confirm_upload_template_overwrite: Option<String>,
     pub confirm_upload_template_delete: Option<String>,
     pub confirm_append_upload: Option<String>,
+    pub confirm_upload_post_retry: Option<(String, String, bool)>,
     pub confirm_sub_edit_switch: Option<String>,
     pub confirm_sub_edit_cancel: bool,
     pub confirm_library_trash: Option<String>,
@@ -225,6 +226,7 @@ impl DesktopApp {
             confirm_upload_template_overwrite: None,
             confirm_upload_template_delete: None,
             confirm_append_upload: None,
+            confirm_upload_post_retry: None,
             confirm_sub_edit_switch: None,
             confirm_sub_edit_cancel: false,
             confirm_library_trash: None,
@@ -521,6 +523,9 @@ impl DesktopApp {
                     self.publish.remote_video = Some((account_id, target, result));
                 }
             }
+            ("publish.download", Payload::Text(result)) => {
+                self.toast("批量下载", result, ToastTone::Success);
+            }
             ("automation.simulate", Payload::Text(result)) => {
                 self.toast("规则模拟结果", result, ToastTone::Info);
             }
@@ -535,6 +540,15 @@ impl DesktopApp {
                     format!("已尝试发送到 {count} 个启用目标（使用当前草稿，不会自动保存）"),
                     ToastTone::Success,
                 );
+            }
+            ("tools.frame", Payload::ToolPreview { input, second, encode, bitmap }) => {
+                self.tools.preview_frame = Some((input, second, encode, bitmap));
+            }
+            ("tools.batch", Payload::MediaBatch(rows)) => {
+                let accepted = rows.iter().filter(|row| row.outcome.is_ok()).count();
+                self.toast("批量媒体处理", format!("已入队 {accepted} 项，未入队 {} 项", rows.len() - accepted),
+                    if rows.len() == accepted { ToastTone::Success } else { ToastTone::Warning });
+                self.tools.batch_report = rows;
             }
             ("create.preview", Payload::Preview { spec, path }) => {
                 self.create.preview_pending_spec = None;
@@ -771,6 +785,17 @@ impl DesktopApp {
             self.library.selected_path = None;
             self.scan_library_now();
         }
+        let batch_inputs = many("tools.batch_inputs");
+        if !batch_inputs.is_empty() {
+            self.tools.batch_inputs = batch_inputs.into_iter().map(|path| path.to_string_lossy().into_owned()).collect();
+        }
+        if let Some(path) = one("live.relocate_video") {
+            if let Some(id) = self.live.relocate_history_id.take() {
+                self.async_rt.spawn(self.backend.clone(), "live.relocate_video", false, Some("录像位置已更新"), move |backend| {
+                    backend.relocate_recorded_video(&id, &path).map(|_| Payload::None)
+                });
+            }
+        }
         let upload_added = many("publish.upload.add");
         if !upload_added.is_empty() {
             for p in upload_added {
@@ -791,6 +816,7 @@ impl DesktopApp {
         }
         if let Some(p) = one("publish.upload.cover") {
             self.publish.upload_cover = p.to_string_lossy().into_owned();
+            self.publish.upload_cover_cleared = false;
             self.publish.preflight = None;
         }
         if let Some(p) = one("publish.download.dir") {
@@ -874,21 +900,28 @@ impl DesktopApp {
             self.toast("任务不存在", "", ToastTone::Warning);
             return;
         };
-        let task = task.redacted_for_export();
-        let settings = self.snapshot.settings.redacted_for_export();
+        let tools: Vec<_> = self.snapshot.tools.tools.iter()
+            .map(|tool| serde_json::json!({"key": tool.key, "available": tool.available}))
+            .collect();
         let doc = serde_json::json!({
             "schema": "bililiveloom/task-diagnostics",
-            "version": 1,
+            "version": 2,
             "exported_at": chrono::Utc::now(),
             "application_version": env!("CARGO_PKG_VERSION"),
-            "task": task,
-            "settings": settings,
-            "tools": self.snapshot.tools,
-            "recorder": {
-                "running": self.snapshot.recorder.running,
-                "version": self.snapshot.recorder.version,
-                "error": self.snapshot.recorder.error,
+            "task": {
+                "kind": task.spec.kind().label(),
+                "status": task.status.label(),
+                "progress": task.progress,
+                "created_at": task.created_at,
+                "started_at": task.started_at,
+                "finished_at": task.finished_at,
+                "outputs": task.outputs.len(),
+                "has_error": task.error.is_some(),
+                "retained_log_lines": task.logs.len(),
+                "automated": task.automated,
             },
+            "tools": tools,
+            "recorder_running": self.snapshot.recorder.running,
         });
         match serde_json::to_string_pretty(&doc) {
             Ok(text) => match fsutil::write_atomic(path, text.as_bytes()) {
@@ -962,7 +995,16 @@ impl DesktopApp {
             Page::Publish => {
                 let mut added = 0usize;
                 for path in paths {
-                    if path.is_file() {
+                    let extension = extension_lower(&path.to_string_lossy());
+                    if !self.publish.upload_append_mode && path.is_file()
+                        && matches!(extension.as_str(), "jpg" | "jpeg" | "png" | "webp")
+                    {
+                        self.publish.upload_cover = path.to_string_lossy().into_owned();
+                        self.publish.upload_cover_cleared = false;
+                        self.publish.preflight = None;
+                        continue;
+                    }
+                    if path.is_file() && is_video_ext(&extension) {
                         let s = path.to_string_lossy().into_owned();
                         if !self.publish.upload_files.contains(&s) {
                             self.publish.upload_files.push(s);
@@ -1144,7 +1186,7 @@ impl DesktopApp {
         });
     }
 
-    pub fn run_upload_post_step(&mut self, id: &str, kind: &str) {
+    pub fn run_upload_post_step(&mut self, id: &str, kind: &str, confirmed_missing: bool) {
         let key = format!("publish.record.step.{id}.{kind}");
         if self.async_rt.is_pending(&key) {
             return;
@@ -1152,7 +1194,11 @@ impl DesktopApp {
         let id = id.to_string();
         let kind = kind.to_string();
         self.async_rt.spawn(self.backend.clone(), key, false, None, move |b| {
-            b.run_upload_post_step(&id, &kind).map(|_| Payload::None)
+            if confirmed_missing {
+                b.retry_unknown_upload_post_step(&id, &kind).map(|_| Payload::None)
+            } else {
+                b.run_upload_post_step(&id, &kind).map(|_| Payload::None)
+            }
         });
     }
 
@@ -1390,13 +1436,48 @@ impl DesktopApp {
     }
 
     pub fn submit_download(&mut self) {
-        let spec = self.publish.download_spec();
-        if let Err(err) = validate_spec(&TaskSpec::Download(spec.clone())) {
-            self.toast("下载信息不完整", &err, ToastTone::Warning);
+        let entries = self.publish.download_batch();
+        if !entries.iter().any(|(_, result)| result.is_ok()) {
+            self.toast("下载信息不完整", "请填写至少一条有效链接", ToastTone::Warning);
             return;
         }
-        self.async_rt.spawn(self.backend.clone(), "publish.download", false, Some("已加入下载队列"), move |b| {
-            b.add_task(TaskSpec::Download(spec)).map(|_| Payload::None)
+        self.async_rt.spawn(self.backend.clone(), "publish.download", false, None, move |backend| {
+            let mut added = 0;
+            let mut skipped = 0;
+            let mut errors = Vec::new();
+            let mut seen = Vec::new();
+            for task in backend.snapshot().tasks {
+                if !matches!(task.status, TaskStatus::Failed | TaskStatus::Cancelled) {
+                    if let TaskSpec::Download(mut spec) = task.spec {
+                        spec.account.clear();
+                        seen.push(spec);
+                    }
+                }
+            }
+            for (line, result) in entries {
+                let spec = match result {
+                    Ok(spec) => spec,
+                    Err(error) => {
+                        errors.push(format!("第 {line} 行 {error}"));
+                        continue;
+                    }
+                };
+                if seen.iter().any(|existing| bililiveloom_core::download_batch::same_download_request(existing, &spec)) {
+                    skipped += 1;
+                    continue;
+                }
+                match backend.add_task(TaskSpec::Download(spec.clone())) {
+                    Ok(_) => { added += 1; seen.push(spec); }
+                    Err(error) => errors.push(format!("第 {line} 行 {error}")),
+                }
+            }
+            let summary = format!("已入队 {added} 项，跳过重复 {skipped} 项");
+            if errors.is_empty() {
+                Ok(Payload::Text(summary))
+            } else {
+                Err(format!("{summary}，失败 {} 项。{}", errors.len(),
+                    errors.into_iter().take(3).collect::<Vec<_>>().join(" / ")))
+            }
         });
     }
 
@@ -1586,9 +1667,19 @@ impl DesktopApp {
         crate::forms::UploadFileScene,
         Option<String>,
     )> {
-        let path = path.trim();
+        let mut path = path.trim();
         let store = &self.snapshot.recording;
-        let media = store.media_files.iter().find(|file| file.path.trim() == path)?;
+        let media = (0..8).find_map(|_| {
+            if let Some(media) = store.media_files.iter().find(|file| file.path.trim() == path) {
+                return Some(media);
+            }
+            path = self.snapshot.tasks.iter().rev().find(|task| {
+                task.status == TaskStatus::Succeeded
+                    && matches!(task.spec.kind(), TaskKind::Transcode | TaskKind::Burn | TaskKind::Clip | TaskKind::Repair)
+                    && task.outputs.iter().any(|output| output.trim() == path)
+            })?.spec.primary_input();
+            None
+        })?;
         let session = store.sessions.iter().find(|session| session.id == media.session_id)?;
         let xml = std::path::Path::new(path).with_extension("xml");
         let has_danmaku = xml.is_file();
@@ -2088,6 +2179,7 @@ fn topbar(app: &mut DesktopApp, ui: &mut Ui<'_>) {
         if bell.clicked() {
             app.page = Page::Automation;
             app.automation.tab = AutomationTab::Inbox;
+            app.automation.inbox_notification_filter = None;
         }
     });
 }
@@ -2406,6 +2498,36 @@ impl DesktopApp {
                 self.delete_upload_template_by_id(&template_id);
             } else if !ui.is_dialog_open("confirm.upload_template_delete") {
                 self.confirm_upload_template_delete = None;
+            }
+        }
+        if let Some((id, kind, already_done)) = self.confirm_upload_post_retry.clone() {
+            let dialog = "confirm.upload_post_retry";
+            if !ui.is_dialog_open(dialog) {
+                ui.open_dialog(dialog);
+            }
+            let label = bililiveloom_core::upload_records::step_label(&kind);
+            let (title, detail, confirm) = if already_done {
+                (format!("标记「{label}」已在平台完成？"), "应用会保存核对结果。若评论 ID 未知，请在 B 站完成置顶。", "标为已完成")
+            } else {
+                (format!("确认重新执行「{label}」？"), "请先在 B 站核对这一步是否已经生效。只有确认尚未执行时才可重试。", "已核对，重试")
+            };
+            let confirmed = ui.alert_dialog(dialog, title)
+                .description(detail)
+                .cancel("取消")
+                .confirm(confirm)
+                .danger()
+                .confirmed();
+            if confirmed {
+                self.confirm_upload_post_retry = None;
+                if already_done {
+                    self.async_rt.spawn(self.backend.clone(), "publish.record.mark_step_done", false, None, move |b| {
+                        b.mark_upload_post_step_done(&id, &kind).map(|_| Payload::None)
+                    });
+                } else {
+                    self.run_upload_post_step(&id, &kind, true);
+                }
+            } else if !ui.is_dialog_open(dialog) {
+                self.confirm_upload_post_retry = None;
             }
         }
         if let Some(target) = self.confirm_append_upload.clone() {

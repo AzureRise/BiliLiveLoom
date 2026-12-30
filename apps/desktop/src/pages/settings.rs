@@ -31,6 +31,19 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                 let query = app.settings_search.trim().to_lowercase();
                 let mut matched = false;
                 if !query.is_empty() {
+                    for (label, terms, tab) in [
+                        ("任务通知标题模板", "通知模板 任务模板 变量 标题模板", SettingsTab::Notifications),
+                        ("并发任务数", "并发 性能 队列", SettingsTab::Performance),
+                        ("启用弹幕采集", "弹幕 采集", SettingsTab::Recorder),
+                        ("复制脱敏环境诊断", "诊断 环境 脱敏", SettingsTab::Backup),
+                    ] {
+                        if (label.contains(&query) || terms.contains(&query)) && ui.button(label).w_fill().ghost().clicked() {
+                            app.settings.tab = tab;
+                            app.settings_search = label.to_owned();
+                            if tab == SettingsTab::Recorder { app.settings.recorder_tab = 0; }
+                        }
+                        matched |= label.contains(&query) || terms.contains(&query);
+                    }
                     for (index, label, terms) in [
                         (0, "录制 · 基础设置", "目录 保存文件夹 文件命名 封面 默认引擎 分段 时长 大小 输出容器 重试 监控时段 关键词 过滤 仅音频 通知 间隔 并发 等待 cdn host"),
                         (0, "录制 · 弹幕", "弹幕 采集 礼物 聊天 醒目留言 superchat 舰长 原始消息 时间戳 房间变化"),
@@ -54,8 +67,8 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                     (SettingsTab::Performance, "性能", IconName::Zap, "并发 任务 队列"),
                     (SettingsTab::Recorder, "直播录制", IconName::Video, "基础设置"),
                     (SettingsTab::Tools, "工具与引擎", IconName::FileBinary, "二进制 ffmpeg mesio biliup 录播姬"),
-                    (SettingsTab::Notifications, "通知渠道", IconName::Bell, "消息 邮件 webhook"),
-                    (SettingsTab::Backup, "备份与恢复", IconName::Download, "配置 导入 导出"),
+                    (SettingsTab::Notifications, "通知渠道", IconName::Bell, "消息 邮件 webhook 模板 变量 成员 提醒"),
+                    (SettingsTab::Backup, "备份与恢复", IconName::Download, "配置 导入 导出 诊断"),
                 ] {
                     if !label.contains(&query) && !keywords.to_lowercase().contains(&query) {
                         continue;
@@ -70,6 +83,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                 }
             });
             ui.column().w_fill().gap(16).children(|ui| {
+        show_focused_setting(app, ui);
         match app.settings.tab {
             SettingsTab::General => {
                 ui.column().w_fill().gap(10).children(|ui| {
@@ -498,6 +512,9 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                 });
                 widgets::card(ui, |ui| {
                     widgets::section_header(ui, "本机数据", "");
+                    if ui.button("复制脱敏环境诊断").icon(IconName::Copy).outline().small().clicked() {
+                        ui.copy_text(environment_diagnostics(&app.snapshot));
+                    }
                     ui.row().w_fill().gap(8).items_center().children(|ui| {
                         ui.text(app.snapshot.data_dir.clone()).text_sm().mono().w_fill();
                         if ui.button("打开数据目录").icon(IconName::FolderOpen).outline().small().clicked() {
@@ -714,9 +731,62 @@ fn notify_target_label(kind: NotificationChannelKind) -> &'static str {
     match kind {
         NotificationChannelKind::Telegram => "Chat ID（必填）",
         NotificationChannelKind::Ntfy => "Topic（必填）",
+        NotificationChannelKind::Wecom | NotificationChannelKind::Dingtalk => "提醒成员手机号（可选，逗号分隔）",
         NotificationChannelKind::Email => "收件邮箱（必填，多个用逗号分隔，最多 16 个）",
         _ => "目标 / Chat ID / Topic",
     }
+}
+
+fn show_focused_setting(app: &mut DesktopApp, ui: &mut Ui<'_>) {
+    let field = app.settings_search.as_str();
+    let tab = app.settings.tab;
+    let found = matches!((field, tab),
+        ("任务通知标题模板", SettingsTab::Notifications)
+        | ("并发任务数", SettingsTab::Performance)
+        | ("启用弹幕采集", SettingsTab::Recorder)
+        | ("复制脱敏环境诊断", SettingsTab::Backup));
+    if !found { return; }
+    widgets::card(ui, |ui| {
+        widgets::section_header(ui, field, "");
+        match tab {
+            SettingsTab::Notifications => {
+                ui.text_input(&mut app.settings.draft.notify_task_title_template).w_fill()
+                    .placeholder("留空使用任务结果").max_length(100);
+            }
+            SettingsTab::Performance => {
+                ui.number_input(&mut app.settings.draft.max_concurrent, 1_usize..=16).w(160);
+            }
+            SettingsTab::Recorder => {
+                ui.switch(&mut app.settings.draft.recorder_danmaku, "随录制会话采集弹幕");
+            }
+            SettingsTab::Backup => {
+                if ui.button("复制诊断").outline().clicked() {
+                    ui.copy_text(environment_diagnostics(&app.snapshot));
+                }
+            }
+            _ => {}
+        }
+    });
+}
+
+fn environment_diagnostics(snapshot: &AppSnapshot) -> String {
+    let tools = snapshot.tools.tools.iter().map(|tool| {
+        serde_json::json!({"key": tool.key, "available": tool.available})
+    }).collect::<Vec<_>>();
+    serde_json::json!({
+        "schema": "bililiveloom/environment",
+        "version": env!("CARGO_PKG_VERSION"),
+        "platform": std::env::consts::OS,
+        "architecture": std::env::consts::ARCH,
+        "tools": tools,
+        "encoders_detected": snapshot.tools.ffmpeg_encoders.len(),
+        "tasks": {
+            "queued": snapshot.stats.queued,
+            "running": snapshot.stats.running,
+            "failed": snapshot.stats.failed,
+        },
+        "recorder_running": snapshot.recorder.running
+    }).to_string()
 }
 
 fn notification_channels_card(app: &mut DesktopApp, ui: &mut Ui<'_>, test_notify: &mut bool) {
@@ -724,6 +794,25 @@ fn notification_channels_card(app: &mut DesktopApp, ui: &mut Ui<'_>, test_notify
     widgets::card(ui, |ui| {
         widgets::section_header(ui, "通知渠道", "");
         ui.switch(&mut app.settings.draft.notify_task_finished, "任务结束时发送通知（写入收件箱 + 启用渠道）");
+        if app.settings.draft.notify_task_finished {
+            let draft = &mut app.settings.draft;
+            ui.field("任务通知标题模板").children(|ui| {
+                ui.text_input(&mut draft.notify_task_title_template).w_fill()
+                    .placeholder("留空使用任务结果").max_length(100);
+            });
+            ui.field("任务通知正文模板").children(|ui| {
+                ui.textarea(&mut draft.notify_task_body_template).w_fill().multiline(2)
+                    .placeholder("留空使用任务标题与错误摘要");
+            });
+            let vars = bililiveloom_core::notifications::TASK_TEMPLATE_VARIABLES;
+            widgets::hint(ui, format!("可用变量 {}", vars.join("  ")));
+            if !draft.notify_task_title_template.is_empty() || !draft.notify_task_body_template.is_empty() {
+                let values = ["任务完成", "直播回放", "转码", "示例任务", ""];
+                let render = bililiveloom_core::notifications::render_task_template;
+                ui.text(render(&draft.notify_task_title_template, values)).text_sm().muted();
+                ui.text(render(&draft.notify_task_body_template, values)).text_sm().muted();
+            }
+        }
         if app.settings.draft.notify_task_finished {
             ui.flow().w_fill().gap(16).items_center().children(|ui| {
                 ui.text("发送哪些结果").text_sm().muted();
@@ -793,7 +882,7 @@ fn notification_channels_card(app: &mut DesktopApp, ui: &mut Ui<'_>, test_notify
         });
         let kind = app.settings.notify_new_kind;
         let uses_token = matches!(kind, NotificationChannelKind::Telegram | NotificationChannelKind::ServerChan | NotificationChannelKind::Ntfy | NotificationChannelKind::Bark | NotificationChannelKind::Dingtalk | NotificationChannelKind::Email);
-        let uses_target = matches!(kind, NotificationChannelKind::Telegram | NotificationChannelKind::Ntfy | NotificationChannelKind::Email);
+        let uses_target = matches!(kind, NotificationChannelKind::Telegram | NotificationChannelKind::Ntfy | NotificationChannelKind::Email | NotificationChannelKind::Wecom | NotificationChannelKind::Dingtalk);
         if !uses_token {
             app.settings.notify_new_token.clear();
         }
@@ -820,7 +909,7 @@ fn notification_channels_card(app: &mut DesktopApp, ui: &mut Ui<'_>, test_notify
                 }
                 if uses_target {
                     ui.field(notify_target_label(kind)).children(|ui| {
-                    ui.text_input(&mut app.settings.notify_new_target).w_fill().placeholder(if kind == NotificationChannelKind::Telegram { "例如：123456789" } else if kind == NotificationChannelKind::Email { "例如：you@example.com, friend@example.com" } else { "例如：blt-alerts" });
+                    ui.text_input(&mut app.settings.notify_new_target).w_fill().placeholder(if matches!(kind, NotificationChannelKind::Wecom | NotificationChannelKind::Dingtalk) { "例如 13800000000,13900000000" } else if kind == NotificationChannelKind::Telegram { "例如：123456789" } else if kind == NotificationChannelKind::Email { "例如：you@example.com, friend@example.com" } else { "例如：blt-alerts" });
                     });
                 }
             });

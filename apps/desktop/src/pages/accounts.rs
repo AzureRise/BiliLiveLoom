@@ -90,10 +90,16 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
         } else {
             ui.grid(340.0).w_fill().gap(12).children(|ui| {
                 for account in &accounts {
+                    let posting = app.publish.upload_account == account.id
+                        || app.snapshot.upload_records.iter().any(|record| record.account_id == account.id);
+                    let downloading = app.publish.download_account == account.id
+                        || app.snapshot.subscriptions.iter().any(|sub| sub.account_id == account.id);
                     account_card(
                         ui,
                         account,
                         &danmaku_account_id,
+                        posting,
+                        downloading,
                         &mut delete_account,
                         deleting,
                     );
@@ -117,6 +123,8 @@ fn account_card(
     ui: &mut Ui<'_>,
     account: &Account,
     danmaku_account_id: &str,
+    posting: bool,
+    downloading: bool,
     delete: &mut Option<String>,
     deleting: bool,
 ) {
@@ -129,6 +137,12 @@ fn account_card(
                         && danmaku_account_id.trim() == account.id;
                 if danmaku_selected {
                     widgets::badge(ui, "直播录制账户", Tone::Accent);
+                }
+                if posting {
+                    widgets::badge(ui, "投稿", Tone::Neutral);
+                }
+                if downloading {
+                    widgets::badge(ui, "下载或订阅", Tone::Neutral);
                 }
                 ui.text(account.display_name()).font_semibold().truncate();
                 ui.text(format!(

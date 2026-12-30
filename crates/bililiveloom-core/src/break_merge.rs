@@ -23,48 +23,53 @@ fn duration_start(event: &WebhookEvent, ended: DateTime<Utc>) -> Option<DateTime
     Some(ended - chrono::Duration::milliseconds(ms))
 }
 
-/// Best-effort span of a completed file from one event alone. Prefers the
-/// reported duration; without it the event time is both start and end, which
-/// keeps the merge gap conservative after a restart.
+/// A close event can stand alone only when it reports a usable duration.
 pub fn span_from_event(event: &WebhookEvent) -> Option<RecordingSpan> {
     if event.event_type != "FileClosed" {
         return None;
     }
     event.room_id?;
     let ended = event.occurred_at.unwrap_or(event.received_at);
-    let started = duration_start(event, ended).unwrap_or(ended);
-    Some((started.min(ended), ended))
+    let started = duration_start(event, ended)?;
+    (started < ended).then_some((started, ended))
 }
 
-/// Per-room in-memory memory of the latest `FileOpening`/`SessionStarted` time.
-/// DDTV and oneLiveRec report no media duration, so their `FileClosed` span
-/// uses the preceding synthesized opening event; events that do carry a
-/// duration use that instead. Tracker state is intentionally not persisted.
+type FileKey = (crate::events::EventSource, u32, Option<String>, String);
+
 #[derive(Debug, Default, Clone)]
 pub struct RecordingSpanTracker {
-    opened: HashMap<u32, DateTime<Utc>>,
+    opened: HashMap<FileKey, DateTime<Utc>>,
 }
 
 impl RecordingSpanTracker {
-    /// Observe every recording event (even ones no rule matches) and return the
-    /// completed file's span for `FileClosed`.
-    pub fn observe(&mut self, event: &WebhookEvent) -> Option<RecordingSpan> {
+    pub fn observe(&mut self, source: crate::events::EventSource, event: &WebhookEvent) -> Option<RecordingSpan> {
         let room = event.room_id?;
         let at = event.occurred_at.unwrap_or(event.received_at);
-        match event.event_type.as_str() {
-            "SessionStarted" | "FileOpening" => {
-                self.opened.insert(room, at);
-                None
+        let path = event.relative_path.as_deref().or(event.absolute_path.as_deref())
+            .filter(|path| !path.trim().is_empty());
+        if event.event_type == "SessionEnded" || event.event_type == "StreamEnded" {
+            if let Some(session) = &event.session_id {
+                self.opened.retain(|(src, id, active, _), _| {
+                    *src != source || *id != room || active.as_ref() != Some(session)
+                });
             }
-            "SessionEnded" | "StreamEnded" => {
-                self.opened.remove(&room);
+            return None;
+        }
+        let key = path.map(|path| (source, room, event.session_id.clone(), path.replace('\\', "/")));
+        match event.event_type.as_str() {
+            "FileOpening" => {
+                if let Some(key) = key {
+                    let expiry = at - chrono::Duration::hours(36);
+                    self.opened.retain(|_, opened| *opened >= expiry);
+                    if self.opened.len() < 4096 {
+                        self.opened.entry(key).and_modify(|opened| *opened = (*opened).min(at)).or_insert(at);
+                    }
+                }
                 None
             }
             "FileClosed" => {
-                let opened = self.opened.remove(&room);
-                let ended = at;
-                let started = duration_start(event, ended).or(opened).unwrap_or(ended);
-                Some((started.min(ended), ended))
+                let opened = key.and_then(|key| self.opened.remove(&key));
+                span_from_event(event).or_else(|| opened.filter(|opened| *opened < at).map(|opened| (opened, at)))
             }
             _ => None,
         }
@@ -307,29 +312,37 @@ mod tests {
     }
 
     #[test]
-    fn span_tracker_prefers_duration_then_opening_then_end() {
+    fn span_tracker_requires_duration_or_matching_opening() {
         let base = at(0);
         let mut tracker = RecordingSpanTracker::default();
         // No duration: use the preceding FileOpening time (DDTV/oneLiveRec).
-        assert!(tracker.observe(&recording_event("FileOpening", 5440, base, None)).is_none());
+        assert!(tracker.observe(crate::events::EventSource::Ddtv, &recording_event("FileOpening", 5440, base, None)).is_none());
         let closed = tracker
-            .observe(&recording_event("FileClosed", 5440, base + chrono::Duration::minutes(30), None))
+            .observe(crate::events::EventSource::Ddtv, &recording_event("FileClosed", 5440, base + chrono::Duration::minutes(30), None))
             .unwrap();
         assert_eq!(closed, (base, base + chrono::Duration::minutes(30)));
         // Duration present: media start is end - duration, regardless of the
         // (possibly late) opening event.
-        tracker.observe(&recording_event("FileOpening", 5441, base, None));
+        tracker.observe(crate::events::EventSource::Ddtv, &recording_event("FileOpening", 5441, base, None));
         let closed = tracker
-            .observe(&recording_event("FileClosed", 5441, base + chrono::Duration::minutes(20), Some(600.0)))
+            .observe(crate::events::EventSource::Ddtv, &recording_event("FileClosed", 5441, base + chrono::Duration::minutes(20), Some(600.0)))
             .unwrap();
         assert_eq!(closed, (base + chrono::Duration::minutes(10), base + chrono::Duration::minutes(20)));
-        // Neither opening nor duration: start == end (conservative gap).
+        // A close alone must not borrow a start from another source, file or room.
         let alone = base + chrono::Duration::hours(2);
         assert_eq!(
-            tracker.observe(&recording_event("FileClosed", 5442, alone, None)),
-            Some((alone, alone))
+            tracker.observe(crate::events::EventSource::Ddtv, &recording_event("FileClosed", 5442, alone, None)),
+            None
         );
-        assert_eq!(span_from_event(&recording_event("FileClosed", 5442, alone, None)), Some((alone, alone)));
+        assert_eq!(span_from_event(&recording_event("FileClosed", 5442, alone, None)), None);
+        let opening = recording_event("FileOpening", 7, base, None);
+        let closing = recording_event("FileClosed", 7, alone, None);
+        tracker.observe(crate::events::EventSource::Ddtv, &opening);
+        assert!(tracker.observe(crate::events::EventSource::OneliveRec, &closing).is_none());
+        let mut other = closing.clone();
+        other.session_id = Some("other".into());
+        assert!(tracker.observe(crate::events::EventSource::Ddtv, &other).is_none());
+        assert_eq!(tracker.observe(crate::events::EventSource::Ddtv, &closing), Some((base, alone)));
         assert!(span_from_event(&recording_event("FileOpening", 5442, alone, Some(10.0))).is_none());
         assert!(span_from_event(&recording_event("FileClosed", 5442, alone, Some(60.0)))
             .is_some_and(|(start, _)| start == alone - chrono::Duration::seconds(60)));

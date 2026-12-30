@@ -195,7 +195,7 @@ impl Read for CancelReader<'_> {
     }
 }
 
-fn put_file(agent: &ureq::Agent, auth: &Option<String>, url: &str, file: &RemoteFile, cancel: &CancelToken) -> Result<(), WebDavError> {
+fn put_file(agent: &ureq::Agent, auth: &Option<String>, url: &str, file: &RemoteFile, cancel: &CancelToken, create_only: bool) -> Result<bool, WebDavError> {
     let handle = File::open(&file.local).map_err(|e| WebDavError::Failed(format!("无法打开 {}：{e}", file.local.display())))?;
     let reader = CancelReader { file: handle, cancel };
     let mut req = agent
@@ -205,10 +205,14 @@ fn put_file(agent: &ureq::Agent, auth: &Option<String>, url: &str, file: &Remote
     if let Some(auth) = auth {
         req = req.set("Authorization", auth);
     }
+    if create_only {
+        req = req.set("If-None-Match", "*");
+    }
     match req.send(reader) {
-        Ok(resp) if matches!(resp.status(), 200 | 201 | 204) => Ok(()),
+        Ok(resp) if matches!(resp.status(), 200 | 201 | 204) => Ok(true),
         Ok(resp) => Err(WebDavError::Failed(format!("PUT {url} 返回 HTTP {}", resp.status()))),
-        Err(err) if status_of(&err) == Some(201) || status_of(&err) == Some(204) => Ok(()),
+        Err(err) if status_of(&err) == Some(201) || status_of(&err) == Some(204) => Ok(true),
+        Err(err) if create_only && status_of(&err) == Some(412) => Ok(false),
         Err(_) if cancel.is_cancelled() => Err(WebDavError::Cancelled),
         Err(err) => Err(WebDavError::Failed(describe_http("PUT", url, &err))),
     }
@@ -329,8 +333,12 @@ pub fn upload_all_report<F: FnMut(UploadEvent)>(
             if cancel.is_cancelled() {
                 return Err(WebDavError::Cancelled);
             }
-            match put_file(&agent, &auth, &url, file, cancel) {
-                Ok(()) => {}
+            match put_file(&agent, &auth, &url, file, cancel, spec.skip_existing) {
+                Ok(true) => {}
+                Ok(false) => {
+                    on_event(UploadEvent::FileSkipped { relative: file.relative.clone() });
+                    continue;
+                }
                 Err(WebDavError::Cancelled) => return Err(WebDavError::Cancelled),
                 Err(WebDavError::Failed(msg)) => failure = Some(msg),
             }
@@ -433,6 +441,7 @@ mod tests {
         files: Mutex<std::collections::HashMap<String, Vec<u8>>>,
         puts: AtomicUsize,
         fail_put_substring: Mutex<Option<String>>,
+        race_on_put: AtomicBool,
     }
 
     fn mock_server(expected_auth: &'static str) -> (String, Arc<MockState>, Arc<AtomicBool>, thread::JoinHandle<()>) {
@@ -443,6 +452,7 @@ mod tests {
             files: Mutex::new(std::collections::HashMap::new()),
             puts: AtomicUsize::new(0),
             fail_put_substring: Mutex::new(None),
+            race_on_put: AtomicBool::new(false),
         });
         let stop = Arc::new(AtomicBool::new(false));
         let st = state.clone();
@@ -498,6 +508,13 @@ mod tests {
                             if method == "HEAD" { (if exists { 200 } else { 404 }, if exists { "OK" } else { "Not Found" }) } else if exists { (207, "Multi-Status") } else { (404, "Not Found") }
                         }
                         "PUT" => {
+                            if headers.get("if-none-match").is_some_and(|value| value == "*")
+                                && st.race_on_put.swap(false, Ordering::SeqCst)
+                            {
+                                st.files.lock().unwrap().insert(target.clone(), b"concurrent writer".to_vec());
+                                let _ = write!(stream, "HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                                continue;
+                            }
                             let fail = st
                                 .fail_put_substring
                                 .lock()
@@ -520,6 +537,31 @@ mod tests {
             }
         });
         (format!("http://{addr}"), state, stop, handle)
+    }
+
+    #[test]
+    fn no_overwrite_protects_remote_file_created_between_probe_and_put() {
+        let dir = std::env::temp_dir().join(format!("blt-webdav-race-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("test.txt");
+        fs::write(&file, b"mine").unwrap();
+        let (base_url, state, stop, handle) = mock_server("Basic dTpw");
+        let spec = WebDavSpec {
+            source: file.to_string_lossy().into_owned(),
+            base_url, username: "u".into(), password: "p".into(),
+            skip_existing: true, ..Default::default()
+        };
+        state.race_on_put.store(true, Ordering::SeqCst);
+        let mut skipped = false;
+        let out = upload_all(&spec, &CancelToken::new(), &mut |event| {
+            skipped |= matches!(event, UploadEvent::FileSkipped { .. });
+        }).unwrap();
+        assert!(out.is_empty() && skipped);
+        assert_eq!(state.files.lock().unwrap()["/test.txt"], b"concurrent writer");
+        stop.store(true, Ordering::SeqCst);
+        handle.join().unwrap();
+        fs::remove_file(file).unwrap();
+        fs::remove_dir(dir).unwrap();
     }
 
     #[test]

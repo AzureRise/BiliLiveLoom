@@ -9,7 +9,7 @@ use crate::models::{UploadPost, UploadSpec};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-pub const RECORDS_VERSION: u32 = 1;
+pub const RECORDS_VERSION: u32 = 3;
 pub const MAX_RECORDS: usize = 500;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -109,6 +109,8 @@ pub enum PostStepStatus {
     #[default]
     Pending,
     Blocked,
+    Running,
+    Unknown,
     Succeeded,
     Failed,
     Skipped,
@@ -119,6 +121,8 @@ impl PostStepStatus {
         match self {
             Self::Pending => "待执行",
             Self::Blocked => "等待前置步骤",
+            Self::Running => "执行中",
+            Self::Unknown => "结果未知",
             Self::Succeeded => "已完成",
             Self::Failed => "失败",
             Self::Skipped => "已跳过",
@@ -193,6 +197,7 @@ pub enum RecycleStatus {
     Disabled,
     /// Requested; waiting for approval and safety checks.
     Pending,
+    Running,
     Done,
     /// Approval reached but a safety check refused recycling.
     Skipped,
@@ -204,6 +209,7 @@ impl RecycleStatus {
         match self {
             Self::Disabled => "不回收",
             Self::Pending => "待审核通过后回收",
+            Self::Running => "正在回收",
             Self::Done => "已移至回收站",
             Self::Skipped => "已跳过回收",
             Self::Failed => "回收失败",
@@ -231,6 +237,7 @@ pub struct RecycleState {
 /// record so later recordings can be matched for break merging (断播归并).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UploadOrigin {
+    pub event_source: String,
     pub room_id: Option<u32>,
     pub rule_id: Option<String>,
     pub recorded_started_at: Option<DateTime<Utc>>,
@@ -245,6 +252,7 @@ pub struct UploadOrigin {
 pub struct UploadRecord {
     pub id: String,
     pub task_id: Option<String>,
+    pub retry_claimed: bool,
     pub account_id: String,
     /// `new` or `append`
     pub kind: String,
@@ -266,10 +274,12 @@ pub struct UploadRecord {
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub last_checked_at: Option<DateTime<Utc>>,
+    pub audit_failures: u8,
     pub last_check_error: Option<String>,
     /// Break-merge metadata for uploads created by automation rules. Manual
     /// uploads and older records leave these empty/default.
     #[serde(default)]
+    pub event_source: String,
     pub room_id: Option<u32>,
     #[serde(default)]
     pub rule_id: Option<String>,
@@ -282,6 +292,25 @@ pub struct UploadRecord {
 }
 
 impl UploadRecord {
+    pub fn next_audit_at(&self) -> Option<DateTime<Utc>> {
+        use UploadRecordStatus::{Approved, Submitted};
+        if self.retry_claimed || self.is_append() || self.account_id.trim().is_empty() || self.link().is_none() {
+            return None;
+        }
+        let pending_actions = self.status == Approved && (
+            self.steps.iter().any(|step| step.status == PostStepStatus::Pending)
+                || self.recycle.status == RecycleStatus::Pending
+        );
+        if self.status != Submitted && !pending_actions {
+            return None;
+        }
+        let Some(last) = self.last_checked_at else {
+            return Some(self.updated_at.max(self.created_at) + chrono::Duration::minutes(2));
+        };
+        let shift = u32::from(self.audit_failures.min(4));
+        Some(last + chrono::Duration::minutes((5_i64 << shift).min(60)))
+    }
+
     pub fn is_append(&self) -> bool {
         self.kind == "append"
     }
@@ -332,6 +361,7 @@ impl UploadRecord {
     /// first stored.
     pub fn apply_origin(&mut self, origin: &UploadOrigin) {
         self.room_id = origin.room_id;
+        self.event_source = origin.event_source.clone();
         self.rule_id = origin.rule_id.clone();
         self.recorded_started_at = origin.recorded_started_at;
         self.recorded_ended_at = origin.recorded_ended_at;
@@ -348,9 +378,32 @@ pub struct UploadRecordStore {
 
 impl UploadRecordStore {
     pub fn normalize(&mut self) {
-        if self.version == 0 {
-            self.version = RECORDS_VERSION;
+        if self.version < 2 {
+            // v1 inferred approvals and pre-submit failures from free text.
+            for record in &mut self.records {
+                match record.status {
+                    UploadRecordStatus::Approved => {
+                        record.status = UploadRecordStatus::Submitted;
+                        record.status_message = "旧版审核结果需重新查询".into();
+                    }
+                    UploadRecordStatus::Failed => {
+                        record.status = UploadRecordStatus::Unknown;
+                        record.status_message = "旧版失败记录需核对平台后再重试".into();
+                    }
+                    _ => {}
+                }
+            }
         }
+        if self.version < 3 {
+            for record in &mut self.records {
+                for step in &mut record.steps {
+                    if step.status == PostStepStatus::Failed {
+                        step.status = PostStepStatus::Unknown;
+                    }
+                }
+            }
+        }
+        self.version = self.version.max(RECORDS_VERSION);
         self.records.sort_by(|left, right| right.created_at.cmp(&left.created_at));
         if self.records.len() > MAX_RECORDS {
             self.records.truncate(MAX_RECORDS);
@@ -388,6 +441,7 @@ pub fn new_record(
     UploadRecord {
         id,
         task_id: Some(task_id),
+        retry_claimed: false,
         account_id: account_id.trim().to_string(),
         kind: if append { "append".into() } else { "new".into() },
         target,
@@ -409,7 +463,9 @@ pub fn new_record(
         created_at: now,
         updated_at: now,
         last_checked_at: None,
+        audit_failures: 0,
         last_check_error: None,
+        event_source: String::new(),
         room_id: None,
         rule_id: None,
         recorded_started_at: None,
@@ -424,37 +480,6 @@ pub struct UploadRunInfo {
     /// Discovered BV/av id (if the CLI result contained one).
     pub target: Option<String>,
     pub link: Option<String>,
-}
-
-/// Decide whether an upload failure clearly happened before submission or may
-/// have reached the platform. Conservative on anything ambiguous.
-pub fn classify_upload_failure(message: &str) -> UploadRecordStatus {
-    let lower = message.to_lowercase();
-    const CLEAR_PRE_SUBMIT: [&str; 18] = [
-        "未登录",
-        "登录凭据",
-        "请先登录",
-        "auth_required",
-        "invalid_argument",
-        "参数",
-        "格式无效",
-        "不能为空",
-        "不存在",
-        "找不到文件",
-        "文件为空",
-        "不可读取",
-        "预检",
-        "read_only",
-        "不支持",
-        "超过",
-        "failed to start",
-        "无法启动",
-    ];
-    if CLEAR_PRE_SUBMIT.iter().any(|needle| lower.contains(needle)) {
-        UploadRecordStatus::Failed
-    } else {
-        UploadRecordStatus::Unknown
-    }
 }
 
 /// Audit state returned by `biliup video status`.
@@ -478,24 +503,20 @@ pub struct VideoAudit {
     pub title: Option<String>,
 }
 
-/// Map a Bilibili archive state code and/or human status text to an audit
-/// outcome. Numbers follow the public archive `state` values: 0/1 accepted,
-/// negative states pending or rejected (-2 rejected), other values unknown.
+/// Only an explicit, unambiguous archive status may authorize side effects.
 pub fn parse_audit_state(code: Option<i64>, text: &str) -> AuditState {
-    let lower = text.to_lowercase();
-    if lower.contains("退回") || lower.contains("未通过") || lower.contains("打回") || lower.contains("驳回") || lower.contains("reject") {
+    let text = text.trim().to_lowercase();
+    if code == Some(-2) || ["退回", "未通过", "打回", "驳回", "reject"]
+        .iter().any(|word| text.contains(word)) {
         return AuditState::Rejected;
     }
-    if lower.contains("通过") || lower.contains("开放浏览") || lower.contains("approved") || lower.contains("passed") {
-        return AuditState::Approved;
-    }
-    if lower.contains("审核中") || lower.contains("待审") || lower.contains("处理中") || lower.contains("pending") || lower.contains("pubing") {
+    if code.is_some_and(|n| n < 0) || ["审核中", "待审", "处理中", "pending", "pubing"]
+        .iter().any(|word| text.contains(word)) {
         return AuditState::Pending;
     }
-    match code {
-        Some(0) | Some(1) => AuditState::Approved,
-        Some(-2) => AuditState::Rejected,
-        Some(value) if value < 0 => AuditState::Pending,
+    match (code, text.as_str()) {
+        (Some(0), "") => AuditState::Approved,
+        (None | Some(0), "通过" | "审核通过" | "已通过" | "开放浏览" | "approved" | "passed") => AuditState::Approved,
         _ => AuditState::Unknown,
     }
 }
@@ -503,7 +524,7 @@ pub fn parse_audit_state(code: Option<i64>, text: &str) -> AuditState {
 /// Apply an audit result to a record. Returns true when something changed.
 pub fn apply_audit(record: &mut UploadRecord, audit: &VideoAudit, now: DateTime<Utc>) -> bool {
     let mut changed = false;
-    if !audit.parts.is_empty() && record.parts != audit.parts {
+    if record.parts != audit.parts {
         record.parts = audit.parts.clone();
         changed = true;
     }
@@ -517,6 +538,7 @@ pub fn apply_audit(record: &mut UploadRecord, audit: &VideoAudit, now: DateTime<
         AuditState::Approved => Some(UploadRecordStatus::Approved),
         AuditState::Rejected => Some(UploadRecordStatus::Rejected),
         AuditState::Pending => Some(UploadRecordStatus::Submitted),
+        AuditState::Unknown if record.status == UploadRecordStatus::Approved => Some(UploadRecordStatus::Submitted),
         AuditState::Unknown => None,
     };
     if let Some(next) = next {
@@ -572,6 +594,11 @@ pub fn recycle_block_reason(
     }
     if record.bvid.as_deref().map(str::trim).unwrap_or("").is_empty() {
         return Err("稿件缺少 BV 号，无法确认审核归属，保留源文件".into());
+    }
+    if record.parts.len() != record.files.len()
+        || record.parts.iter().any(|part| part.cid == 0)
+        || record.parts.iter().map(|part| part.cid).collect::<std::collections::HashSet<_>>().len() != record.parts.len() {
+        return Err("未核实完整分 P 列表，保留源文件".into());
     }
     if record.files.is_empty() {
         return Err("未记录源文件身份，保留源文件".into());
@@ -641,6 +668,8 @@ mod tests {
 
     fn spec(files: &[&str], post: UploadPost) -> UploadSpec {
         UploadSpec {
+            part_titles: Vec::new(),
+            append_expected_parts: None,
             files: files.iter().map(|f| f.to_string()).collect(),
             title: "测试稿件".into(),
             desc: String::new(),
@@ -671,6 +700,44 @@ mod tests {
     }
 
     #[test]
+    fn audit_schedule_survives_reload_and_backs_off_unknown_results() {
+        let now = Utc::now();
+        let mut record = new_record("r".into(), "t".into(),
+            &spec(&["part.mp4"], UploadPost::default()), "acct", now);
+        record.bvid = Some("BV1GJ411x7h7".into());
+        record.status = UploadRecordStatus::Submitted;
+        assert_eq!(record.next_audit_at(), Some(now + chrono::Duration::minutes(2)));
+        record.last_checked_at = Some(now);
+        record.audit_failures = 2;
+        assert_eq!(record.next_audit_at(), Some(now + chrono::Duration::minutes(20)));
+        let restored: UploadRecord = serde_json::from_str(&serde_json::to_string(&record).unwrap()).unwrap();
+        assert_eq!(record.next_audit_at(), restored.next_audit_at());
+        record.audit_failures = u8::MAX;
+        assert_eq!(record.next_audit_at(), Some(now + chrono::Duration::hours(1)));
+        for status in [UploadRecordStatus::Unknown, UploadRecordStatus::Approved, UploadRecordStatus::Rejected] {
+            record.status = status;
+            assert_eq!(record.next_audit_at(), None);
+        }
+        record.status = UploadRecordStatus::Submitted;
+        record.kind = "append".into();
+        assert_eq!(record.next_audit_at(), None);
+    }
+
+    #[test]
+    fn v1_unverified_outcomes_require_rechecking_once() {
+        let mut store = UploadRecordStore { version: 1, ..Default::default() };
+        for status in [UploadRecordStatus::Approved, UploadRecordStatus::Failed] {
+            store.records.push(UploadRecord { status, ..Default::default() });
+        }
+        store.normalize();
+        assert_eq!(store.records[0].status, UploadRecordStatus::Submitted);
+        assert_eq!(store.records[1].status, UploadRecordStatus::Unknown);
+        store.records[0].status = UploadRecordStatus::Approved;
+        store.normalize();
+        assert_eq!(store.records[0].status, UploadRecordStatus::Approved);
+    }
+
+    #[test]
     fn status_retry_guard_blocks_uncertain_and_duplicate_submissions() {
         for status in [
             UploadRecordStatus::Pending,
@@ -689,10 +756,6 @@ mod tests {
             assert!(status.can_retry(), "{status:?}");
             assert!(!status.blocks_retry(), "{status:?}");
         }
-        assert_eq!(classify_upload_failure("未检测到 biliup 登录凭据"), UploadRecordStatus::Failed);
-        assert_eq!(classify_upload_failure("路径参数格式无效"), UploadRecordStatus::Failed);
-        assert_eq!(classify_upload_failure("连接超时，等待服务器响应"), UploadRecordStatus::Unknown);
-        assert_eq!(classify_upload_failure("退出码 Some(1)"), UploadRecordStatus::Unknown);
     }
 
     #[test]
@@ -719,7 +782,7 @@ mod tests {
     #[test]
     fn audit_mapping_handles_codes_text_and_reasons() {
         assert_eq!(parse_audit_state(Some(0), ""), AuditState::Approved);
-        assert_eq!(parse_audit_state(Some(1), ""), AuditState::Approved);
+        assert_eq!(parse_audit_state(Some(1), ""), AuditState::Unknown);
         assert_eq!(parse_audit_state(Some(-1), ""), AuditState::Pending);
         assert_eq!(parse_audit_state(Some(-2), ""), AuditState::Rejected);
         assert_eq!(parse_audit_state(None, "审核中"), AuditState::Pending);
@@ -748,6 +811,9 @@ mod tests {
         assert_eq!(record.status, UploadRecordStatus::Approved);
         assert_eq!(record.status_message, "审核通过");
         assert!(record.reject_reason.is_empty());
+        apply_audit(&mut record, &VideoAudit::default(), now);
+        assert_eq!(record.status, UploadRecordStatus::Submitted);
+        assert!(recycle_block_reason(&record, true, &[]).is_err());
     }
 
     #[test]
@@ -763,6 +829,8 @@ mod tests {
         assert!(recycle_block_reason(&record, false, &[]).unwrap_err().contains("尚未审核"));
         record.status = UploadRecordStatus::Approved;
         record.bvid = Some("BV1xx411c7mD".into());
+        assert!(recycle_block_reason(&record, false, &[]).is_err());
+        record.parts.push(UploadPartInfo { index: 1, cid: 42, ..Default::default() });
         assert!(recycle_block_reason(&record, false, &[]).is_ok());
         assert!(recycle_block_reason(&record, false, &["其他投稿引用".into()])
             .unwrap_err()
@@ -780,6 +848,7 @@ mod tests {
         opt_in.bvid = Some("BV1xx411c7mD".into());
         // refresh fingerprint for the new content
         opt_in.files[0] = UploadFileFingerprint::from_path(&path).unwrap();
+        opt_in.parts.push(UploadPartInfo { index: 1, cid: 42, ..Default::default() });
         assert!(recycle_block_reason(&opt_in, false, &[]).unwrap_err().contains("未选择"));
         assert!(recycle_block_reason(&opt_in, true, &[]).is_ok());
         // Other active records referencing the same path block recycling.
@@ -821,6 +890,7 @@ mod tests {
         record.bvid = Some("  ".into());
         assert_eq!(record.break_merge_target(), None);
         let origin = UploadOrigin {
+            event_source: "ddtv".into(),
             room_id: Some(5440),
             rule_id: Some("rule-1".into()),
             recorded_started_at: Some(now),

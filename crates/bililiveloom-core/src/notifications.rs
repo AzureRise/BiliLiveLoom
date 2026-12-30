@@ -187,34 +187,76 @@ fn send_ntfy(channel: &NotificationChannel, title: &str, body: &str) -> Result<(
     Ok(())
 }
 
-fn send_group_bot(url: &str, label: &str, title: &str, body: &str) -> Result<(), String> {
+fn group_bot_payload(
+    kind: NotificationChannelKind,
+    title: &str,
+    body: &str,
+    members: &[&str],
+) -> Value {
+    let mut content = format!("{title}\n{body}");
+    if kind == NotificationChannelKind::Dingtalk && !members.is_empty() {
+        let mentions = members.iter().map(|phone| format!("@{phone}")).collect::<Vec<_>>().join(" ");
+        content = format!("{}\n{mentions}", clip_bytes(&content, 1799 - mentions.len()));
+    }
+    let mut payload = json!({"msgtype": "text", "text": {"content": clip_bytes(&content, 1800)}});
+    if !members.is_empty() {
+        match kind {
+            NotificationChannelKind::Wecom => {
+                payload["text"]["mentioned_mobile_list"] = json!(members);
+            }
+            NotificationChannelKind::Dingtalk => {
+                payload["at"] = json!({"atMobiles": members, "isAtAll": false});
+            }
+            _ => {}
+        }
+    }
+    payload
+}
+
+fn send_group_bot(channel: &NotificationChannel, url: &str, title: &str, body: &str) -> Result<(), String> {
+    let label = channel.kind.label();
+    let members = crate::models::notification_member_phones(&channel.target)?;
     let response = agent()
         .post(url)
-        .send_json(json!({
-            "msgtype": "text",
-            "text": {"content": clip_bytes(&format!("{title}\n{body}"), 1800)},
-        }))
+        .send_json(group_bot_payload(channel.kind, title, body, &members))
         .map_err(|e| describe_request_error(&format!("{label} 请求失败"), e))?;
     ensure_2xx(&response, &format!("{label} 请求失败"))?;
     let value: Value = response.into_json().map_err(|_| format!("{label} 返回了无法识别的响应（需要 JSON）"))?;
     match numeric_code(&value, "errcode") {
-        Some(0) => {}
-        Some(code) => {
-            let message = value.get("errmsg").and_then(Value::as_str).unwrap_or("");
-            return Err(format!("{label} 拒绝发送：errcode {code} {message}"));
-        }
-        None => return Err(format!("{label} 返回格式无法识别（缺少 errcode）")),
+        Some(0) => Ok(()),
+        Some(code) => Err(format!("{label} 拒绝发送：errcode {code}")),
+        None => Err(format!("{label} 返回格式无法识别（缺少 errcode）")),
     }
-    Ok(())
 }
 
 fn send_wecom_like(channel: &NotificationChannel, title: &str, body: &str) -> Result<(), String> {
-    send_group_bot(channel.url.trim(), channel.kind.label(), title, body)
+    send_group_bot(channel, channel.url.trim(), title, body)
 }
 
 fn send_dingtalk(channel: &NotificationChannel, title: &str, body: &str) -> Result<(), String> {
     let url = dingtalk_signed_url(&channel.url, &channel.token, chrono::Utc::now().timestamp_millis());
-    send_group_bot(&url, channel.kind.label(), title, body)
+    send_group_bot(channel, &url, title, body)
+}
+
+pub const TASK_TEMPLATE_VARIABLES: &[&str] = &["{{result}}", "{{task}}", "{{kind}}", "{{id}}", "{{error}}"];
+
+/// Substitute from the template exactly once; metadata can contain braces verbatim.
+pub fn render_task_template(template: &str, values: [&str; 5]) -> String {
+    let mut rest = template;
+    let mut result = String::new();
+    while let Some(start) = rest.find("{{") {
+        result.push_str(&rest[..start]);
+        let token = &rest[start..];
+        if let Some((index, key)) = TASK_TEMPLATE_VARIABLES.iter().enumerate().find(|(_, key)| token.starts_with(**key)) {
+            result.push_str(values[index]);
+            rest = &token[key.len()..];
+        } else {
+            result.push_str("{{");
+            rest = &token[2..];
+        }
+    }
+    result.push_str(rest);
+    result
 }
 
 fn query_encode(input: &str) -> String {
@@ -515,6 +557,21 @@ pub fn send_all(
     } else {
         Err(errors.join("；"))
     }
+}
+
+#[cfg(test)]
+#[test]
+fn member_payloads_and_task_substitution_are_scoped() {
+    let members = crate::models::notification_member_phones("13800000000， 13800000000, 13900000000").unwrap();
+    assert_eq!(members.len(), 2);
+    assert!(crate::models::notification_member_phones("@all").is_err());
+    let wecom = group_bot_payload(NotificationChannelKind::Wecom, "标题", "正文", &members);
+    assert_eq!(wecom["text"]["mentioned_mobile_list"], json!(members));
+    let ding = group_bot_payload(NotificationChannelKind::Dingtalk, "标题", "正文", &members);
+    assert!(!ding["at"]["isAtAll"].as_bool().unwrap());
+    assert!(ding["text"]["content"].as_str().unwrap().contains("@13900000000"));
+    assert_eq!(render_task_template("{{result}} {{task}} {{id}} {{unknown}}",
+        ["成功", "{{error}}", "压制", "t1", ""]), "成功 {{error}} t1 {{unknown}}");
 }
 
 #[cfg(test)]

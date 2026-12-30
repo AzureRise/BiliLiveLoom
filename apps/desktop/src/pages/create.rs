@@ -306,6 +306,9 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                         submission = validation.ok();
                     }
                 });
+                if !app.create.batch_sources.is_empty() {
+                    workbench_batch(app, ui);
+                }
                 widgets::card(ui, |ui| {
                     widgets::section_header(ui, "画面预览", "");
                     if app.create.burn_hot_progress {
@@ -378,6 +381,65 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
     }
 }
 
+fn workbench_batch(app: &mut DesktopApp, ui: &mut Ui<'_>) {
+    widgets::card(ui, |ui| {
+        widgets::section_header(ui, "批量工作台", "按当前编码和弹幕参数逐个处理，成片生成后可从任务队列送去投稿。");
+        let count = app.create.batch_sources.len();
+        for path in app.create.batch_sources.iter().take(4) {
+            ui.text(crate::forms::path_file_name(path)).text_sm().truncate();
+        }
+        if ui.button("清空批量素材").ghost().small().clicked() {
+            app.create.batch_sources.clear();
+        }
+        let busy = app.async_rt.is_pending("tools.batch");
+        if ui.button(format!("批量处理 ({count})")).primary().disabled(busy || count == 0).clicked() {
+            let sources = app.create.batch_sources.clone();
+            let burn_template = app.create.burn_spec();
+            let transcode_template = app.create.transcode_spec();
+            app.async_rt.spawn(app.backend.clone(), "tools.batch", false, None, move |backend| {
+                use crate::pages::media_batch::{BatchOutputs, ReportRow, check_source, path_key};
+                let mut outputs = BatchOutputs::new(&backend);
+                let mut seen = std::collections::HashSet::new();
+                let mut report = Vec::new();
+                for input in sources {
+                    if !seen.insert(path_key(&input)) { continue; }
+                    let outcome = (|| {
+                        check_source(&input)?;
+                        let source = std::path::Path::new(&input);
+                        let subtitle = ["xml", "ass", "srt"].into_iter()
+                            .map(|extension| source.with_extension(extension)).find(|candidate| {
+                                std::fs::metadata(candidate).is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+                            });
+                        let suffix = if subtitle.is_some() { "-成片" } else { "-转码" };
+                        let output = outputs.reserve(&backend.suggest_output(&input, suffix, "mp4"))?;
+                        let spec = if let Some(subtitle) = subtitle {
+                            TaskSpec::Burn(bililiveloom_core::models::BurnSpec {
+                                input: input.clone(), subtitle: subtitle.to_string_lossy().into_owned(),
+                                output, overwrite: false, ..burn_template.clone()
+                            })
+                        } else {
+                            TaskSpec::Transcode(bililiveloom_core::models::TranscodeSpec {
+                                input: input.clone(), output, overwrite: false, ..transcode_template.clone()
+                            })
+                        };
+                        backend.add_task(spec).map(|task| task.id)
+                    })();
+                    report.push(ReportRow { input, outcome });
+                }
+                Ok(crate::async_rt::Payload::MediaBatch(report))
+            });
+        }
+        if let Some(id) = crate::pages::media_batch::report(ui, &app.tools.batch_report, &app.snapshot.tasks) {
+            app.tasks.selected_id = Some(id);
+            app.tasks.group = crate::forms::TaskGroup::All;
+            app.tasks.kind_filter = None;
+            app.tasks.source_filter = 0;
+            app.tasks.search.clear();
+            app.navigate(crate::app::Page::Tasks);
+        }
+    });
+}
+
 fn upload_settings(app: &mut DesktopApp, ui: &mut Ui<'_>, xml_only: bool) -> Option<String> {
     if xml_only {
         widgets::hint(ui, "当前素材将转换为 ASS 字幕。选择视频后可填写投稿资料。");
@@ -405,8 +467,6 @@ fn upload_settings(app: &mut DesktopApp, ui: &mut Ui<'_>, xml_only: bool) -> Opt
     };
     if source.is_empty() {
         widgets::hint(ui, "请先添加视频并确认所选来源的文件路径。");
-    } else {
-        ui.text(&source).text_sm();
     }
     let open_draft = ui.button("带入 B站投稿草稿")
         .outline()
@@ -419,6 +479,9 @@ fn upload_settings(app: &mut DesktopApp, ui: &mut Ui<'_>, xml_only: bool) -> Opt
     ui.separator();
     let cover_video = (output && has_video).then(|| app.create.video.trim().to_owned());
     with_workbench_source(app, &source, |app| {
+        if !source.is_empty() {
+            upload::file_cards(app, ui, false);
+        }
         if !source.is_empty() && app.publish.upload_title.trim().is_empty() {
             app.publish.upload_title = "{{stem}}".into();
         }
@@ -445,6 +508,7 @@ fn with_workbench_source<T>(
     );
     let recording = app.publish.upload_recording.take();
     let append_mode = std::mem::replace(&mut app.publish.upload_append_mode, false);
+    app.publish.refresh_upload_cover();
     let result = use_draft(app);
     app.publish.upload_files = files;
     app.publish.upload_recording = recording;

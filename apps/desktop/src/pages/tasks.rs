@@ -1,6 +1,6 @@
 use crate::app::DesktopApp;
 use crate::async_rt::ToastTone;
-use crate::forms::{TaskGroup, ToolsTab};
+use crate::forms::{TaskBatchOp, TaskGroup, ToolsTab};
 use crate::pages;
 use crate::widgets;
 use bililiveloom_core::models::*;
@@ -12,16 +12,36 @@ enum TaskOp {
     Move(String, bool),
 }
 
+fn task_source(task: &TaskSnapshot) -> usize {
+    match task.origin.as_deref() {
+        Some(origin) if origin.starts_with("订阅 · ") => 3,
+        Some(origin) if origin.starts_with("工作台") => 4,
+        _ if task.automated => 2,
+        _ => 1,
+    }
+}
+
+fn batch_allowed(op: TaskBatchOp, task: &TaskSnapshot) -> bool {
+    match op {
+        TaskBatchOp::Cancel => !task.status.is_terminal(),
+        TaskBatchOp::Retry => matches!(task.status, TaskStatus::Failed | TaskStatus::Cancelled),
+        TaskBatchOp::Remove => task.status.is_terminal(),
+    }
+}
+
 pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
     let (window_w, _) = ui.window_size();
-    let detail_width = if window_w < 1250.0 { 344.0 } else { 384.0 };
+    let compact = window_w < 1250.0;
+    let detail_width = if compact { 328.0 } else { 384.0 };
     let tasks = app.snapshot.tasks.clone();
+    app.tasks.marked.retain(|id| tasks.iter().any(|task| &task.id == id));
     let query = app.tasks.search.trim().to_lowercase();
     let group = app.tasks.group;
     let kind_filter = app.tasks.kind_filter;
     let mut filtered: Vec<TaskSnapshot> = tasks
         .iter()
         .filter(|t| group.matches(t.status))
+        .filter(|t| app.tasks.source_filter == 0 || task_source(t) == app.tasks.source_filter)
         .filter(|t| kind_filter.is_none_or(|k| t.spec.kind() == k))
         .filter(|t| {
             query.is_empty()
@@ -64,6 +84,12 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
 
     ui.column().fill().px(26).py(20).gap(14).children(|ui| {
         pages::page_header(ui, "任务队列", app.page.subtitle(), |ui| {
+            if compact && selected.is_some()
+                && ui.button(if app.tasks.compact_details { "收起详情" } else { "查看详情" })
+                    .outline().small().clicked()
+            {
+                app.tasks.compact_details = !app.tasks.compact_details;
+            }
             let pause_button = ui.button(if paused { "继续队列" } else { "暂停队列" }).small();
             let pause_button = if paused { pause_button.primary() } else { pause_button.outline() };
             if pause_button.clicked() {
@@ -89,11 +115,40 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                     .chain(TaskKind::ALL.iter().map(|k| (Some(*k), k.label())))
                     .collect();
                 ui.select(&mut app.tasks.kind_filter, &kind_options).w(136);
+                ui.select(&mut app.tasks.source_filter, &[(0, "全部来源"), (1, "手动"),
+                    (2, "自动化"), (3, "订阅"), (4, "工作台后续")]).w(118);
                 ui.text_input(&mut app.tasks.search).placeholder("搜索标题、路径、ID、错误…").icon(IconName::Search).w_fill().clearable();
                 ui.text(format!("{} / {}", filtered.len(), tasks.len())).text_sm().muted();
             });
-            if paused {
-            }
+            ui.flow().gap(6).items_center().children(|ui| {
+                if ui.button("选择筛选结果").outline().small().disabled(filtered.is_empty()).clicked() {
+                    app.tasks.marked.extend(filtered.iter().map(|task| task.id.clone()));
+                }
+                if let Some(task) = &selected {
+                    let marked = app.tasks.marked.contains(&task.id);
+                    if ui.button(if marked { "取消选择当前任务" } else { "选择当前任务" })
+                        .outline().small().clicked()
+                    {
+                        if marked { app.tasks.marked.remove(&task.id); }
+                        else { app.tasks.marked.insert(task.id.clone()); }
+                    }
+                }
+                if ui.button("取消全选").ghost().small().disabled(app.tasks.marked.is_empty()).clicked() {
+                    app.tasks.marked.clear();
+                }
+                for (operation, label) in [(TaskBatchOp::Cancel, "批量取消"), (TaskBatchOp::Retry, "批量重试"),
+                    (TaskBatchOp::Remove, "清理所选")]
+                {
+                    let ids: Vec<_> = tasks.iter().filter(|t| app.tasks.marked.contains(&t.id) && batch_allowed(operation, t))
+                        .map(|t| t.id.clone()).collect();
+                    if ui.button(format!("{label} ({})", ids.len())).outline().small()
+                        .disabled(ids.is_empty()).clicked()
+                    {
+                        app.tasks.batch = Some((operation, ids));
+                        ui.open_dialog("tasks.batch.confirm");
+                    }
+                }
+            });
         });
 
         ui.row().w_fill().h_fill().gap(14).items_start().children(|ui| {
@@ -137,7 +192,8 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                         } else {
                             ""
                         };
-                        row.text(format!("{prefix}{}", task.title));
+                        let selected_prefix = if app.tasks.marked.contains(&task.id) { "✓ " } else { "" };
+                        row.text(format!("{selected_prefix}{prefix}{}", task.title));
                         let (label, color) = match task.status {
                             TaskStatus::Queued if task.needs_confirmation => ("待确认", t.warning),
                             TaskStatus::Queued => ("排队中", t.muted_foreground),
@@ -157,6 +213,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                 }
             });
 
+            if compact && !app.tasks.compact_details { return; }
             let Some(task) = &selected else { return };
             let t = ui.theme();
             ui.container(
@@ -185,6 +242,9 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                     ui.text(format!("{:.0}%", task.progress * 100.0)).text_sm().font_medium();
                     ui.text(&task.stage).text_sm().muted().w_fill().truncate();
                 });
+                if task.status == TaskStatus::Running && !task.stage.contains("预计剩余") {
+                    ui.text("速度与剩余时间未知").text_sm().muted();
+                }
                 if let Some(err) = &task.error {
                     ui.alert(err).title("任务失败原因").danger();
                 }
@@ -333,7 +393,8 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                     ui.text("运行日志").text_sm().muted();
                     ui.spacer();
                     if !task.logs.is_empty() {
-                        if ui.button("复制日志").icon(IconName::Copy).ghost().small().clicked() {
+                        if ui.button("复制日志").icon(IconName::Copy).ghost().small()
+                            .tooltip("复制当前原始日志，可能包含本地路径").clicked() {
                             copy_logs = Some(task.logs.join("\n"));
                         }
                     }
@@ -356,6 +417,39 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
         });
     });
 
+    if let Some((operation, ids)) = app.tasks.batch.clone() {
+        let dialog = "tasks.batch.confirm";
+        let label = match operation {
+            TaskBatchOp::Cancel => "取消任务",
+            TaskBatchOp::Retry => "重试任务",
+            TaskBatchOp::Remove => "清理任务记录",
+        };
+        let confirmed = ui.alert_dialog(dialog, format!("{label}（{} 个）", ids.len()))
+            .description("按选中的任务处理。任务状态发生变化时会逐项校验。")
+            .cancel("返回").confirm(label).confirmed();
+        if confirmed {
+            app.tasks.batch = None;
+            app.async_rt.spawn(app.backend.clone(), "tasks.batch", false, None, move |backend| {
+                let mut errors = Vec::new();
+                for id in &ids {
+                    let result = match operation {
+                        TaskBatchOp::Cancel => backend.cancel_task(id),
+                        TaskBatchOp::Retry => backend.retry_task(id).map(|_| ()),
+                        TaskBatchOp::Remove => backend.remove_task(id),
+                    };
+                    if let Err(error) = result { errors.push(format!("{id} {error}")); }
+                }
+                if errors.is_empty() {
+                    Ok(crate::async_rt::Payload::None)
+                } else {
+                    Err(format!("完成 {} 项，失败 {} 项。{}",
+                        ids.len() - errors.len(), errors.len(), errors.into_iter().take(3).collect::<Vec<_>>().join(" / ")))
+                }
+            });
+        } else if !ui.is_dialog_open(dialog) {
+            app.tasks.batch = None;
+        }
+    }
     if clear_finished {
         app.confirm_clear_tasks = true;
     }

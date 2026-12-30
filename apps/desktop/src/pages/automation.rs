@@ -38,7 +38,8 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
     let mut clear_read = false;
     let mut clear_runs = false;
     let mut retry_run: Option<String> = None;
-    let mut view_inbox = false;
+    let mut view_inbox = None;
+    let mut open_upload = None;
 
     pages::page_scroll(ui, |ui| {
         pages::page_header(ui, "自动化", app.page.subtitle(), |ui| {
@@ -240,17 +241,32 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                                     });
                                 });
                                 ui.column().gap(4).children(|ui| {
+                                    if !run.event_source.is_empty() {
+                                        ui.text(format!("来源 {} · {}", run.event_source, run.event_id))
+                                            .text_sm().muted().truncate();
+                                    }
                                     if let Some(task_id) = &run.task_id {
                                         if ui.button("打开任务").icon(IconName::ArrowRight).outline().small().clicked() {
                                             open_tasks = Some(task_id.clone());
                                         }
                                     }
-                                    if run.notification_id.is_some() {
-                                        if ui.button("查看通知").icon(IconName::ArrowRight).outline().small().clicked() {
-                                            view_inbox = true;
+                                    if let Some(task_id) = &run.task_id {
+                                        if app.snapshot.upload_records.iter().any(|record| record.task_id.as_ref() == Some(task_id))
+                                            && ui.button("打开投稿记录").outline().small().clicked()
+                                        {
+                                            open_upload = Some(task_id.clone());
                                         }
                                     }
+                                    if let Some(notification_id) = &run.notification_id {
+                                        if ui.button("查看通知").icon(IconName::ArrowRight).outline().small().clicked() {
+                                            view_inbox = Some(notification_id.clone());
+                                        }
+                                    }
+                                    if run.retry_in_flight {
+                                        widgets::hint(ui, "重试结果待核对");
+                                    }
                                     if run.status == "failed"
+                                        && !run.retry_in_flight
                                         && run.task_id.is_none()
                                         && run.notification_id.is_none()
                                     {
@@ -275,6 +291,14 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                 }
             }
             AutomationTab::Inbox => {
+                if app.automation.inbox_notification_filter.is_some()
+                    && ui.button("显示全部通知").outline().small().clicked()
+                {
+                    app.automation.inbox_notification_filter = None;
+                }
+                let inbox: Vec<_> = inbox.iter().filter(|item| {
+                    app.automation.inbox_notification_filter.as_ref().is_none_or(|id| id == &item.id)
+                }).collect();
                 widgets::card(ui, |ui| {
                     ui.row().w_fill().items_center().children(|ui| {
                         ui.column().w_fill().gap(2).children(|ui| {
@@ -387,12 +411,19 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
     if let Some(id) = retry_run {
         app.retry_rule_run(&id);
     }
-    if view_inbox {
+    if let Some(id) = view_inbox {
+        app.automation.inbox_notification_filter = Some(id);
         app.automation.tab = AutomationTab::Inbox;
+    }
+    if let Some(id) = open_upload {
+        app.publish.upload_record_task_filter = Some(id);
+        app.publish.tab = crate::forms::PublishTab::Records;
+        app.navigate(Page::Publish);
     }
     if let Some(id) = open_tasks {
         app.tasks.group = crate::forms::TaskGroup::All;
         app.tasks.kind_filter = None;
+        app.tasks.source_filter = 0;
         app.tasks.search.clear();
         app.tasks.selected_id = Some(id);
         app.navigate(Page::Tasks);

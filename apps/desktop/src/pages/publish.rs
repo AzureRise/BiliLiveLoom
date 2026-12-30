@@ -86,8 +86,10 @@ fn download_tab(app: &mut DesktopApp, ui: &mut Ui<'_>, do_download: &mut bool) {
         ui.column().w_fill().gap(16).children(|ui| {
             widgets::card(ui, |ui| {
                 widgets::section_header(ui, "B 站视频 / 直播回放下载", "");
-                ui.field("视频链接").children(|ui| {
-                    ui.text_input(&mut app.publish.download_url).w_fill().placeholder("https://www.bilibili.com/video/BV… 或直播回放链接").icon(IconName::Link);
+                ui.field("视频链接（每行一条）").children(|ui| {
+                    ui.textarea(&mut app.publish.download_url).w_fill().multiline(3)
+                        .placeholder("https://www.bilibili.com/video/BV… 1-3,5");
+                    widgets::hint(ui, "每行链接后可用空格指定分 P 范围。省略时使用下方的共同设置。");
                 });
                 ui.field("下载账户").children(|ui| {
                     widgets::account_select(
@@ -150,13 +152,17 @@ fn download_tab(app: &mut DesktopApp, ui: &mut Ui<'_>, do_download: &mut bool) {
                             "未解析的账户（需重新选择）".into()
                         }),
                 );
-                let spec = app.publish.download_spec();
-                let validation = validate_spec(&TaskSpec::Download(spec));
-                widgets::validation_message(ui, &validation.as_ref().map(|_| ()).map_err(|e| e.clone()));
+                let entries = app.publish.download_batch();
+                let valid = entries.iter().filter(|(_, result)| result.is_ok()).count();
+                for (line, result) in entries.iter().filter(|(_, result)| result.is_err()).take(4) {
+                    if let Err(error) = result {
+                        widgets::inline_error(ui, &format!("第 {line} 行 {error}"));
+                    }
+                }
                 if !account_ok {
                     ui.alert("当前保存的下载账户无法解析或不可用；请重新选择，系统不会自动改用其他账号或匿名下载。").title("需要可用账户").warning();
                 }
-                if ui.button("解析并下载").icon(IconName::Download).primary().w_fill().disabled(validation.is_err() || !account_ok).clicked() {
+                if ui.button(format!("加入下载队列 ({valid})")).icon(IconName::Download).primary().w_fill().disabled(valid == 0 || !account_ok || app.async_rt.is_pending("publish.download")).clicked() {
                     *do_download = true;
                 }
             });
@@ -408,6 +414,8 @@ fn subscribe_tab(
                 }
                 if sub.last_found > 0 {
                     widgets::badge(ui, format!("上次新增 {}", sub.last_found), widgets::Tone::Accent);
+                } else if sub.last_checked.is_some() && sub.last_error.is_none() && sub.baseline_done {
+                    widgets::hint(ui, "上次检查无新增");
                 }
                 if !sub.baseline_done {
                     widgets::badge(ui, if sub.include_existing { "待检查历史稿件" } else { "待建立基线" }, widgets::Tone::Warning);
@@ -538,6 +546,8 @@ fn subscribe_tab(
 enum RecordAct {
     Check(String),
     Step(String, String),
+    ResolveStep(String, String, bool),
+    Task(String),
     Recycle(String),
     Confirm(String),
     Retry(String),
@@ -560,7 +570,8 @@ fn record_step_tone(status: bililiveloom_core::upload_records::PostStepStatus) -
     match status {
         S::Succeeded => widgets::Tone::Success,
         S::Failed => widgets::Tone::Danger,
-        S::Pending => widgets::Tone::Accent,
+        S::Unknown => widgets::Tone::Warning,
+        S::Pending | S::Running => widgets::Tone::Accent,
         S::Blocked | S::Skipped => widgets::Tone::Neutral,
     }
 }
@@ -569,7 +580,15 @@ fn records_tab(app: &mut DesktopApp, ui: &mut Ui<'_>) {
     use bililiveloom_core::upload_records::{
         step_label, PostStepStatus, RecycleStatus, UploadRecordStatus,
     };
-    let records = app.snapshot.upload_records.clone();
+    if app.publish.upload_record_task_filter.is_some()
+        && ui.button("显示全部投稿记录").outline().small().clicked()
+    {
+        app.publish.upload_record_task_filter = None;
+    }
+    let records: Vec<_> = app.snapshot.upload_records.iter()
+        .filter(|record| app.publish.upload_record_task_filter.as_ref()
+            .is_none_or(|task| record.task_id.as_ref() == Some(task)))
+        .cloned().collect();
     if records.is_empty() {
         widgets::card(ui, |ui| {
             widgets::empty_block(
@@ -635,6 +654,9 @@ fn records_tab(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                 if !record.reject_reason.trim().is_empty() {
                     widgets::inline_error(ui, &format!("退回原因：{}", record.reject_reason));
                 }
+                if record.is_append() {
+                    widgets::hint(ui, "追加审核结果请在 B 站稿件管理核对新增分 P。");
+                }
                 if let Some(err) = &record.last_check_error {
                     widgets::inline_error(ui, &format!("最近一次审核查询失败：{err}"));
                 }
@@ -646,7 +668,17 @@ fn records_tab(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                 if let Some(checked) = record.last_checked_at {
                     meta.push_str(&format!(" · 上次核对 {}", widgets::ago(checked)));
                 }
+                if let Some(next) = record.next_audit_at() {
+                    meta.push_str(&format!(" · 下次核对 {}", widgets::short_time(next)));
+                }
                 ui.text(meta).text_sm().muted();
+                if let Some(task_id) = &record.task_id {
+                    if app.snapshot.tasks.iter().any(|task| &task.id == task_id)
+                        && ui.button("打开上传任务").ghost().small().clicked()
+                    {
+                        action = Some(RecordAct::Task(task_id.clone()));
+                    }
+                }
                 if !record.files.is_empty() {
                     let names: Vec<String> = record
                         .files
@@ -682,10 +714,17 @@ fn records_tab(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                             }
                             ui.text(&step.message).text_sm().muted().w_fill().truncate();
                             if record.status == UploadRecordStatus::Approved
-                                && step.status != PostStepStatus::Succeeded
+                                && matches!(step.status, PostStepStatus::Pending | PostStepStatus::Failed | PostStepStatus::Unknown)
                             {
                                 if pin_waiting {
                                     widgets::hint(ui, "等待评论步骤成功");
+                                } else if step.status == PostStepStatus::Unknown {
+                                    if ui.button("已完成…").ghost().small().disabled(step_pending).clicked() {
+                                        action = Some(RecordAct::ResolveStep(id.clone(), step.kind.clone(), true));
+                                    }
+                                    if ui.button("核对后重试…").outline().small().disabled(step_pending).clicked() {
+                                        action = Some(RecordAct::ResolveStep(id.clone(), step.kind.clone(), false));
+                                    }
                                 } else {
                                     let label = if step.status == PostStepStatus::Failed {
                                         "重试此步骤"
@@ -718,7 +757,7 @@ fn records_tab(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                     );
                 }
                 ui.row().w_fill().gap(8).items_center().children(|ui| {
-                    if has_vid
+                    if has_vid && !record.is_append()
                         && matches!(
                             record.status,
                             UploadRecordStatus::Submitted
@@ -750,7 +789,7 @@ fn records_tab(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                             action = Some(RecordAct::Confirm(id.clone()));
                         }
                     }
-                    if record.status.can_retry() {
+                    if record.status.can_retry() && !record.retry_claimed {
                         if ui
                             .button(if retry_pending { "提交中…" } else { "按原参数重新投稿" })
                             .icon(IconName::Upload)
@@ -786,7 +825,16 @@ fn records_tab(app: &mut DesktopApp, ui: &mut Ui<'_>) {
     }
     match action {
         Some(RecordAct::Check(id)) => app.check_upload_record(&id),
-        Some(RecordAct::Step(id, kind)) => app.run_upload_post_step(&id, &kind),
+        Some(RecordAct::Step(id, kind)) => app.run_upload_post_step(&id, &kind, false),
+        Some(RecordAct::ResolveStep(id, kind, done)) => app.confirm_upload_post_retry = Some((id, kind, done)),
+        Some(RecordAct::Task(id)) => {
+            app.tasks.group = crate::forms::TaskGroup::All;
+            app.tasks.kind_filter = None;
+        app.tasks.source_filter = 0;
+            app.tasks.search.clear();
+            app.tasks.selected_id = Some(id);
+            app.navigate(crate::app::Page::Tasks);
+        }
         Some(RecordAct::Recycle(id)) => app.recycle_upload_sources(&id, true),
         Some(RecordAct::Confirm(id)) => app.confirm_upload_record_not_submitted(&id),
         Some(RecordAct::Retry(id)) => app.retry_upload_record(&id),

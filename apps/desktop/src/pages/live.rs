@@ -34,6 +34,9 @@ enum LiveAct {
     RecycleSource(String, String),
     CreateFrom { video: String, subtitle: Option<String> },
     ToolFrom(ToolsTab, String),
+    BatchUploadFiles(Vec<String>),
+    BatchWorkbenchFiles(Vec<String>),
+    Relocate(String),
     UploadFrom {
         files: Vec<String>,
         context: UploadRecordingContext,
@@ -231,6 +234,19 @@ fn apply_live_action(app: &mut DesktopApp, ui: &mut Ui<'_>, act: LiveAct) {
                     Ok(Payload::None)
                 },
             );
+        }
+        LiveAct::BatchUploadFiles(files) => app.use_files_in_upload(files, None),
+        LiveAct::BatchWorkbenchFiles(files) => {
+            if let Some(first) = files.first() {
+                let subtitle = find_subtitle_for(first);
+                app.use_in_create(first, subtitle.as_deref());
+                app.create.batch_sources = files;
+            }
+        }
+        LiveAct::Relocate(id) => {
+            app.live.relocate_history_id = Some(id);
+            ui.show_file_dialog("live.relocate_video", cpui::FileDialog::open_file()
+                .title("重新定位录像").filter("视频", bililiveloom_core::media::VIDEO_EXTENSIONS));
         }
         LiveAct::CreateFrom { video, subtitle } => app.use_in_create(&video, subtitle.as_deref()),
         LiveAct::ToolFrom(tab, input) => app.use_in_tools(tab, &input),
@@ -1138,6 +1154,24 @@ fn history_tab(
     runtime: &AsyncRuntime,
     act: &mut LiveAct,
 ) {
+    let selected_paths: Vec<_> = store.media_files.iter().filter(|file| {
+        live.history_selected.contains(&file.id) && file.kind == MediaFileKind::Video
+            && file.state == MediaFileState::Closed && is_non_empty_file(&file.path)
+    }).map(|file| file.path.clone()).collect();
+    widgets::card(ui, |ui| {
+        ui.flow().gap(8).items_center().children(|ui| {
+            let count = selected_paths.len();
+            if ui.button(format!("所选送去投稿 ({count})")).outline().small().disabled(count == 0).clicked() {
+                *act = LiveAct::BatchUploadFiles(selected_paths.clone());
+            }
+            if ui.button(format!("所选送去工作台 ({count})")).outline().small().disabled(count == 0).clicked() {
+                *act = LiveAct::BatchWorkbenchFiles(selected_paths.clone());
+            }
+            if ui.button("清空选择").ghost().small().disabled(live.history_selected.is_empty()).clicked() {
+                live.history_selected.clear();
+            }
+        });
+    });
     widgets::card(ui, |ui| {
         ui.row().w_fill().gap(8).items_center().children(|ui| {
             let mut date = live.history_date.and_then(|date| {
@@ -1286,6 +1320,20 @@ fn history_tab(
                             ui.text(format!("{} · {}", human_size(file.size_bytes), file.duration_seconds.map(human_duration).unwrap_or_else(|| "时长未知".into()))).text_sm().muted();
                         });
                         ui.flow().gap(6).children(|ui| {
+                            if eligible.iter().any(|eligible| eligible.id == file.id) {
+                                let mut marked = live.history_selected.contains(&file.id);
+                                if ui.checkbox(&mut marked, "选择").changed() {
+                                    if marked { live.history_selected.insert(file.id.clone()); }
+                                    else { live.history_selected.remove(&file.id); }
+                                }
+                            }
+                            if !exists && is_video && session.state.is_terminal() && file.closed_at.is_some()
+                                && file.recovery.is_none()
+                                && matches!(file.state, MediaFileState::Missing | MediaFileState::Closed)
+                                && ui.button("重新定位…").outline().small().clicked()
+                            {
+                                *act = LiveAct::Relocate(file.id.clone());
+                            }
                             if session.state.is_terminal()
                                 && file.segment_index.is_some()
                                 && matches!(file.state, MediaFileState::Failed | MediaFileState::Missing)

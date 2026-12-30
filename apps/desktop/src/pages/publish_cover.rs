@@ -161,6 +161,7 @@ fn thumbnail(source: &str, ffmpeg: Option<&Path>) -> Result<Bitmap, String> {
 
 #[derive(Default)]
 pub(crate) struct Design {
+    editor_open: bool,
     source_kind: SourceKind,
     video: String,
     second: u32,
@@ -205,8 +206,39 @@ pub(super) fn show(app: &mut DesktopApp, ui: &mut Ui<'_>, cover_video: Option<&s
             .map(|(index, video)| (video.to_owned(), format!("P{} · {}", index + 1, path_file_name(video))))
             .collect(),
     };
-    show_thumbnail(app, ui, &cover);
-    if cover.is_empty() && videos.is_empty() {
+    let palette = ui.theme();
+    let (_, frame) = ui.container(cpui::Style::column().w(256).h(144)
+        .items_center().justify_center().border_dashed()
+        .border(1, palette.border_strong).rounded(palette.radius_sm))
+        .children_with_response(|ui| {
+            if cover.is_empty() {
+                ui.text("选择图片").muted();
+            } else {
+                show_thumbnail(app, ui, &cover);
+            }
+        });
+    let mut choose = frame.clicked();
+    ui.flow().gap(8).items_center().children(|ui| {
+        choose |= ui.button("选择图片").outline().clicked();
+        if ui.button("设计封面").primary().disabled(cover.is_empty() && videos.is_empty()).clicked() {
+            app.upload_cover_design.editor_open = !app.upload_cover_design.editor_open;
+        }
+        if !cover.is_empty() && ui.button("清除").ghost().clicked() {
+            app.publish.upload_cover.clear();
+            app.publish.upload_cover_cleared = true;
+        }
+        if (app.publish.upload_cover_cleared || !app.publish.upload_cover.is_empty())
+            && ui.button("自动匹配").ghost().clicked()
+        {
+            app.publish.upload_cover.clear();
+            app.publish.upload_cover_cleared = false;
+        }
+    });
+    if choose {
+        ui.show_file_dialog("publish.upload.cover", cpui::FileDialog::open_file()
+            .filter("图片", &["png", "jpg", "jpeg", "webp"]));
+    }
+    if !app.upload_cover_design.editor_open || (cover.is_empty() && videos.is_empty()) {
         return;
     }
 
@@ -306,6 +338,7 @@ pub(super) fn show(app: &mut DesktopApp, ui: &mut Ui<'_>, cover_video: Option<&s
                 cover_image(ui, bitmap, "封面编辑预览");
                 if ui.button("用作投稿封面").primary().small().clicked() {
                     app.publish.upload_cover = path.clone();
+                    app.publish.upload_cover_cleared = false;
                     state.source_kind = SourceKind::Image;
                 }
             }
@@ -344,7 +377,7 @@ fn show_thumbnail(app: &mut DesktopApp, ui: &mut Ui<'_>, cover: &str) {
 
 fn cover_image(ui: &mut Ui<'_>, bitmap: &Bitmap, alt: &str) {
     let (width, height) = bitmap.size();
-    let scale = (180.0 / width as f32).min(110.0 / height as f32);
+    let scale = (254.0 / width as f32).min(142.0 / height as f32);
     ui.image(bitmap).size(width as f32 * scale, height as f32 * scale).alt(alt);
 }
 

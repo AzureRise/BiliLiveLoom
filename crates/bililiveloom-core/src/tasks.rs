@@ -296,7 +296,8 @@ fn run_ffmpeg(
                             .filter(|d| *d > 0.0)
                             .map(|d| progress_base + progress_span * (last_out_seconds / d).clamp(0.0, 1.0))
                             .unwrap_or(progress_base);
-                        inner.progress_task(id, fraction, &stage);
+                        let remaining = encoding_remaining(total_duration, last_out_seconds, &last_speed);
+                        inner.progress_task(id, fraction, &format!("{stage} · 预计剩余 {remaining}"));
                     }
                 }
                 _ => {}
@@ -316,6 +317,16 @@ fn run_ffmpeg(
         code: outcome.code,
         tail: tail.join(" | "),
     })
+}
+
+fn encoding_remaining(duration: Option<f64>, processed: f64, speed: &str) -> String {
+    let speed = speed.trim().strip_suffix('x').and_then(|value| value.trim().parse::<f64>().ok());
+    if let (Some(duration), Some(speed)) = (duration, speed) {
+        if speed.is_finite() && speed > 0.01 && duration.is_finite() && processed.is_finite() {
+            return human_duration((duration - processed).max(0.0) / speed);
+        }
+    }
+    "未知".into()
 }
 
 fn parse_clock_time(text: &str) -> Option<f64> {
@@ -754,7 +765,8 @@ fn run_prepared_ffmpeg(
                         stage_tick = Instant::now();
                         let stage = format!("压制中 · {} · 已处理 {}{}", if last_speed.is_empty() { "—" } else { &last_speed }, human_duration(last_out_seconds), total_duration.map(|d| format!(" / {}", human_duration(d))).unwrap_or_default());
                         let fraction = total_duration.filter(|d| *d > 0.0).map(|d| progress_base + progress_span * (last_out_seconds / d).clamp(0.0, 1.0)).unwrap_or(progress_base);
-                        inner.progress_task(id, fraction, &stage);
+                        let remaining = encoding_remaining(total_duration, last_out_seconds, &last_speed);
+                        inner.progress_task(id, fraction, &format!("{stage} · 预计剩余 {remaining}"));
                     }
                 }
                 _ => {}
@@ -821,20 +833,8 @@ fn run_merge(inner: &Arc<Inner>, id: &str, spec: &MergeSpec, cancel: &CancelToke
     // picture geometry (and sane fps) plus audio presence/codec. Check with
     // ffprobe before creating any output; re-encoding skips this constraint.
     if spec.encode.is_none() {
-        if let Some(ffprobe) = ffprobe.as_deref() {
-            let mut infos = Vec::with_capacity(spec.inputs.len());
-            for input in &spec.inputs {
-                match probe_media(ffprobe, Path::new(input)) {
-                    Ok(info) if info.probe_error.is_none() => infos.push(info),
-                    _ => { infos.clear(); break; }
-                }
-            }
-            if infos.len() == spec.inputs.len() {
-                if let Some(reason) = merge_stream_mismatch(&infos) {
-                    return Err(ExecError::Failed(format!("输入视频参数不一致，无法安全复制码流合并：{reason}。请勾选“重新编码”或先统一转码。")));
-                }
-            }
-        }
+        let ffprobe = ffprobe.as_deref().ok_or_else(|| ExecError::Failed("启用 FFprobe 后才能检查复制码流合并的输入".into()))?;
+        check_merge_compatibility(ffprobe, &spec.inputs).map_err(ExecError::Failed)?;
     }
     let scratch = Scratch::new(inner, id).map_err(ExecError::Failed)?;
     let list_path = scratch.dir.join("concat.txt");
@@ -871,6 +871,25 @@ fn run_merge(inner: &Arc<Inner>, id: &str, spec: &MergeSpec, cancel: &CancelToke
         Err(err) => { let _ = fs::remove_file(&temp); return Err(ExecError::Failed(err)); }
     };
     Ok((vec![published], "已完成".into()))
+}
+
+pub(crate) fn check_merge_compatibility(ffprobe: &Path, inputs: &[String]) -> Result<(), String> {
+    if inputs.len() < 2 { return Err("至少选择两个文件进行检查".into()); }
+    let mut infos = Vec::with_capacity(inputs.len());
+    for (index, input) in inputs.iter().enumerate() {
+        let info = probe_media(ffprobe, Path::new(input))?;
+        if let Some(error) = info.probe_error.as_deref() {
+            return Err(format!("第 {} 个输入无法探测：{error}", index + 1));
+        }
+        if info.video_codec.is_empty() || info.width.is_none() || info.height.is_none() {
+            return Err(format!("第 {} 个输入缺少可用的视频流参数", index + 1));
+        }
+        infos.push(info);
+    }
+    if let Some(reason) = merge_stream_mismatch(&infos) {
+        return Err(format!("输入流参数不一致：{reason}。请选择重新编码或先统一转码。"));
+    }
+    Ok(())
 }
 
 /// Return a human-readable reason when stream-copy concatenation of `infos`
@@ -1468,7 +1487,16 @@ pub fn preflight_upload(biliup: &Path, spec: &UploadSpec) -> Result<biliup::Pref
             "未检测到 biliup 登录凭据（{account}）。请先在发布中心打开登录终端，完成扫码后再预检。"
         ));
     }
-    let args = biliup::upload_args(spec, true)?;
+    let args = if spec.part_titles.is_empty() {
+        biliup::upload_args(spec, true)?
+    } else {
+        let entries = spec.part_titles.iter().enumerate().map(|(index, title)| {
+            serde_json::json!({"filename": format!("preview-{}", index + 1), "title": title, "desc": ""})
+        }).collect::<Vec<_>>();
+        let mut draft = spec.clone();
+        draft.cover.clear(); // The file was checked above. No image is transmitted in preflight.
+        biliup::publish_uploaded_parts_args(&draft, &Value::Array(entries).to_string(), true)?
+    };
     let mut cmd = Command::new(biliup);
     cmd.args(&args);
     let (outcome, stdout, stderr) = crate::process::capture(cmd)?;
@@ -1505,6 +1533,79 @@ pub fn preflight_upload(biliup: &Path, spec: &UploadSpec) -> Result<biliup::Pref
     })
 }
 
+fn run_upload_stage(binary: &Path, args: Vec<String>, cancel: &CancelToken) -> Result<Value, ExecError> {
+    let mut command = Command::new(binary);
+    command.args(args);
+    let mut stdout = String::new();
+    let mut stderr = String::new();
+    let outcome = run_streaming(command, cancel, |line, is_error| {
+        let output = if is_error { &mut stderr } else { &mut stdout };
+        if output.len() < 4 * 1024 * 1024 {
+            output.push_str(line);
+            output.push('\n');
+        }
+    }).map_err(ExecError::Failed)?;
+    if outcome.cancelled || cancel.is_cancelled() {
+        return Err(cancelled());
+    }
+    if !outcome.success {
+        return Err(ExecError::Failed(biliup::format_cli_error(&stderr, &stdout, outcome.code)));
+    }
+    let envelope = biliup::parse_envelope(&stdout).map_err(ExecError::Failed)?;
+    Ok(envelope.get("data").cloned().unwrap_or(Value::Null))
+}
+
+fn prepare_titled_upload(
+    inner: &Arc<Inner>, id: &str, binary: &Path, spec: &UploadSpec, cancel: &CancelToken,
+) -> Result<(Vec<String>, UploadManifest), ExecError> {
+    let path = inner.data_dir.join(format!("upload-manifest-{}.json", uuid::Uuid::new_v4()));
+    let manifest = UploadManifest(path);
+    let mut videos = Vec::with_capacity(spec.files.len());
+    for (index, file) in spec.files.iter().enumerate() {
+        let mut part = spec.clone();
+        part.files = vec![file.clone()];
+        inner.progress_task(id, 0.05 + 0.8 * index as f64 / spec.files.len() as f64,
+            &format!("上传 P{} / {}", index + 1, spec.files.len()));
+        let args = biliup::upload_parts_args(&part, &manifest.0).map_err(ExecError::Failed)?;
+        run_upload_stage(binary, args, cancel)?;
+        let content = std::fs::read(&manifest.0).map_err(|e| ExecError::Failed(format!("读取上传清单失败：{e}")))?;
+        let value = serde_json::from_slice(&content).map_err(|e| ExecError::Failed(format!("上传清单无效：{e}")))?;
+        let part = biliup::apply_uploaded_part_titles(value, &spec.part_titles[index..=index])
+            .map_err(ExecError::Failed)?;
+        videos.extend(part.as_array().into_iter().flatten().cloned());
+        std::fs::remove_file(&manifest.0).map_err(|e| ExecError::Failed(format!("清理临时清单失败：{e}")))?;
+    }
+    let videos = biliup::apply_uploaded_part_titles(Value::Array(videos), &spec.part_titles)
+        .map_err(ExecError::Failed)?;
+    let content = serde_json::to_vec(&videos).map_err(|e| ExecError::Failed(e.to_string()))?;
+    std::fs::write(&manifest.0, content).map_err(|e| ExecError::Failed(format!("保存投稿清单失败：{e}")))?;
+    let mut publish = spec.clone();
+    if !spec.cover.is_empty() {
+        let mut args = biliup::video_stage_args(spec, "upload-cover");
+        args.push(spec.cover.clone());
+        let cover = run_upload_stage(binary, args, cancel)?;
+        let raw = cover.as_str().or_else(|| ["url", "cover", "cover_url"].into_iter()
+            .find_map(|key| cover.get(key).and_then(Value::as_str)))
+            .ok_or_else(|| ExecError::Failed("封面上传结果缺少 URL".into()))?;
+        let url = if raw.starts_with("//") { format!("https:{raw}") } else { raw.to_owned() };
+        let parsed = url::Url::parse(&url).map_err(|_| ExecError::Failed("封面地址无效".into()))?;
+        if parsed.scheme() != "https" || !parsed.host_str().is_some_and(|host| host.ends_with(".hdslb.com")) {
+            return Err(ExecError::Failed("封面上传结果不是 B 站图片地址".into()));
+        }
+        publish.cover = url;
+    }
+    let args = biliup::publish_uploaded_parts_args(&publish, &manifest.0.to_string_lossy(), false).map_err(ExecError::Failed)?;
+    Ok((args, manifest))
+}
+
+struct UploadManifest(PathBuf);
+
+impl Drop for UploadManifest {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 fn run_upload(inner: &Arc<Inner>, id: &str, spec: &UploadSpec, cancel: &CancelToken) -> Result<(Vec<String>, String), ExecError> {
     let append_mode = spec.append_only || !spec.append_to.trim().is_empty();
     for (i, file) in spec.files.iter().enumerate() {
@@ -1515,8 +1616,31 @@ fn run_upload(inner: &Arc<Inner>, id: &str, spec: &UploadSpec, cancel: &CancelTo
     }
     let settings = inner.settings.lock().unwrap_or_else(|p| p.into_inner()).clone();
     let binary = tools::resolve(&settings).biliup().map_err(|e| ExecError::Failed(e))?.to_path_buf();
-    let args = biliup::upload_args(spec, false)?;
-    inner.progress_task(id, 0.03, if append_mode { "调用 biliup 向已有稿件追加分 P" } else { "调用 biliup 上传到 B 站" });
+    if append_mode {
+        // The draft check can be stale by the time a queued task runs.
+        let auth = biliup::check_auth(&binary, &spec.account).map_err(ExecError::Failed)?;
+        if !auth.logged_in {
+            return Err(ExecError::Failed("追加前验证失败，投稿账户未登录".into()));
+        }
+        let target = biliup::get_remote_video(&binary, &spec.account, &spec.append_to)
+            .map_err(ExecError::Failed)?;
+        biliup::verify_remote_ownership(&target, auth.uid).map_err(ExecError::Failed)?;
+        let part_count = (target.part_count as usize).max(target.parts.len());
+        if let Some(expected) = spec.append_expected_parts {
+            if expected != part_count {
+                return Err(ExecError::Failed(format!(
+                    "目标原有分 P 已从 {expected} 变为 {part_count}，请重新核对后再添加任务"
+                )));
+            }
+        }
+    }
+    let (args, _manifest) = if spec.part_titles.is_empty() {
+        (biliup::upload_args(spec, false)?, None)
+    } else {
+        let (args, manifest) = prepare_titled_upload(inner, id, &binary, spec, cancel)?;
+        (args, Some(manifest))
+    };
+    inner.progress_task(id, if spec.part_titles.is_empty() { 0.03 } else { 0.9 }, if append_mode { "调用 biliup 向已有稿件追加分 P" } else { "调用 biliup 上传到 B 站" });
     inner.log_task(id, &format!("[命令] {} {}", binary.display(), args.join(" ")));
     let mut cmd = Command::new(&binary);
     cmd.args(&args);
@@ -1539,6 +1663,8 @@ fn run_upload(inner: &Arc<Inner>, id: &str, spec: &UploadSpec, cancel: &CancelTo
     let mut stdout_buf = String::new();
     let mut stderr_tail: VecDeque<String> = VecDeque::new();
     let mut last_stage = Instant::now();
+    // From this point even a transport error may follow a successful submission.
+    inner.set_upload_run_info(id, crate::upload_records::UploadRunInfo::default());
     let outcome = run_streaming(cmd, cancel, |line, is_err| {
         if is_err {
             if !line.trim().is_empty() {
@@ -1561,7 +1687,7 @@ fn run_upload(inner: &Arc<Inner>, id: &str, spec: &UploadSpec, cancel: &CancelTo
             last_stage = Instant::now();
             inner.progress_task(
                 id,
-                0.05,
+                if spec.part_titles.is_empty() { 0.05 } else { 0.9 },
                 &format!(
                     "上传中 · 共 {} 个文件 · {} · 已运行 {}",
                     spec.files.len(),
@@ -1844,16 +1970,14 @@ fn run_sync(inner: &Arc<Inner>, id: &str, spec: &SyncSpec, cancel: &CancelToken)
         cancel,
         |fraction, stage| {
             let adjusted = 0.03 + fraction * 0.92;
-            let stage = if stage == "正在复制文件" { format!("{} · {}", stage, human_duration(0.0).replace("00:00", "")) } else { stage.to_string() };
-            let _ = stage;
-            inner.progress_task(id, adjusted, "正在复制文件");
+            inner.progress_task(id, adjusted, stage);
         },
         |line| inner.log_task(id, &line),
     );
     match outcome {
         Ok(result) => {
             inner.log_task(id, &format!("[同步完成] 复制 {} 个，跳过 {} 个，共 {} 字节", result.copied, result.skipped, result.copied_bytes));
-            Ok((vec![output_text(dst)], "同步完成".into()))
+            Ok((vec![output_text(dst)], format!("同步完成 · 复制 {} 项 · 跳过 {} 项", result.copied, result.skipped)))
         }
         Err(err) if err == "已取消" || cancel.is_cancelled() => Err(cancelled()),
         Err(err) => Err(ExecError::Failed(err)),

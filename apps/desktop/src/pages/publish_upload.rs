@@ -27,6 +27,7 @@ const VARIABLES: [&str; 14] = [
 ];
 
 pub(super) fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
+    app.publish.refresh_upload_cover();
     let previous_spec = app.publish.upload_spec();
     normalize_account(app);
     let preflight_pending = app.async_rt.is_pending("publish.preflight");
@@ -347,6 +348,9 @@ pub(crate) fn fields(app: &mut DesktopApp, ui: &mut Ui<'_>, cover_video: Option<
             .into();
         }
     });
+    if app.publish.upload_append_mode {
+        part_title_field(app, ui);
+    }
     transfer_fields(app, ui);
 }
 
@@ -364,125 +368,92 @@ enum FileAction {
 
 struct PartDrag(String);
 
-fn files(app: &mut DesktopApp, ui: &mut Ui<'_>) {
-    widgets::section_header(ui, "投稿视频", "");
-    if app.publish.upload_files.is_empty() {
+pub(crate) fn file_cards(app: &mut DesktopApp, ui: &mut Ui<'_>, selectable: bool) {
+    use cpui::Style;
+
+    if app.publish.upload_files.is_empty() && selectable {
         widgets::file_drop_zone(
-            ui,
-            "选择或拖放视频",
-            "也可从已完成的任务中选择“送去上传”",
-            &[],
-            "publish.upload.add",
-            video_dialog(),
+            ui, "选择或拖放视频", "也可从已完成的任务中选择“送去上传”",
+            &[], "publish.upload.add", video_dialog(),
         );
+        return;
     }
-    let mut action = None;
+
+    let theme = ui.theme();
     let len = app.publish.upload_files.len();
-    for (index, file) in app.publish.upload_files.iter().enumerate() {
-        let (_, row) = ui
-            .row()
-            .w_fill()
-            .gap(10)
-            .items_center()
-            .children_with_response(|ui| {
-                let part = format!("P{}", index + 1);
-                if len > 1 {
-                    let handle = ui
-                        .button(&part)
-                        .ghost()
-                        .small()
-                        .tooltip("拖动调整分 P 顺序")
-                        .response();
-                    if ui.drag_source(&handle, || PartDrag(file.clone())) {
-                        ui.drag_preview(|ui| {
-                            ui.text(format!("{part} · {}", path_file_name(file)));
-                        });
-                    }
-                } else {
-                    ui.text(part).text_sm().muted().w(38);
-                }
-                ui.column().w_fill().gap(2).children(|ui| {
-                    ui.text(path_file_name(file)).truncate();
-                    ui.text(file).text_sm().muted().truncate();
-                    if let Some(scene) = app.publish.upload_scene_for_file(file) {
-                        let mut line = scene.label();
-                        match scene.has_danmaku {
-                            Some(true) => line.push_str(" · 有配对弹幕"),
-                            Some(false) => line.push_str(" · 无配对弹幕"),
-                            None => {}
+    let mut action = None;
+    let mut selected = None;
+    ui.container(Style::column().w_fill().p(12).gap(6)
+        .bg(crate::theme::inset_bg(&theme)).border_dashed()
+        .border(1, theme.border_strong).rounded(theme.radius_lg))
+        .children(|ui| {
+            let mut rows = |ui: &mut Ui<'_>| {
+            for (index, file) in app.publish.upload_files.iter().enumerate() {
+                let (_, row) = ui.container(Style::row().w_fill().gap(8).px(8).py(4)
+                    .items_center().border(1, theme.border_strong).rounded(theme.radius_sm))
+                    .children_with_response(|ui| {
+                        let part = format!("P{}", index + 1);
+                        let handle = ui.button(&part).ghost().small()
+                            .tooltip("拖动调整顺序").response();
+                        if selectable && len > 1 && ui.drag_source(&handle, || PartDrag(file.clone())) {
+                            ui.drag_preview(|ui| { ui.text(path_file_name(file)); });
                         }
-                        ui.text(line).text_sm().muted().truncate();
-                    }
-                    if !app.publish.upload_append_mode {
-                        ui.text(format!(
-                            "分 P 标题：{}（由上传文件名决定）",
-                            Path::new(file)
-                                .file_stem()
-                                .map(|stem| stem.to_string_lossy().into_owned())
-                                .unwrap_or_else(|| path_file_name(file))
-                        ))
-                        .text_sm()
-                        .muted()
-                        .truncate();
-                    }
-                    match std::fs::metadata(file) {
-                        Ok(meta) if meta.is_file() && meta.len() > 0 => {}
-                        Ok(meta) if meta.is_file() => widgets::inline_error(ui, "空文件"),
-                        _ => widgets::inline_error(ui, "文件不可读取"),
-                    }
-                });
-                if ui
-                    .button("上移")
-                    .icon(IconName::ArrowUp)
-                    .ghost()
-                    .small()
-                    .icon_only()
-                    .tooltip("上移一位")
-                    .disabled(index == 0)
-                    .clicked()
-                {
-                    action = Some(FileAction::Move {
-                        from: index,
-                        to: index - 1,
+                        let label = path_file_name(file);
+                        let chars: Vec<_> = label.chars().collect();
+                        let label = if chars.len() > 58 {
+                            format!("{}…{}", chars[..35].iter().collect::<String>(),
+                                chars[chars.len() - 21..].iter().collect::<String>())
+                        } else {
+                            label
+                        };
+                        let name = ui.button(label).w_fill().tooltip(file);
+                        let name = if app.publish.upload_selected_part.as_ref() == Some(file) {
+                            name.outline()
+                        } else {
+                            name.ghost()
+                        };
+                        if name.clicked() {
+                            selected = Some(file.clone());
+                        }
+                        if selectable {
+                            for (label, icon, to) in [
+                                ("上移", IconName::ArrowUp, index.checked_sub(1)),
+                                ("下移", IconName::ArrowDown, (index + 1 < len).then_some(index + 1)),
+                            ] {
+                                if ui.button(label).icon(icon).ghost().small().icon_only()
+                                    .tooltip(label).disabled(to.is_none()).clicked() {
+                                    if let Some(to) = to {
+                                        action = Some(FileAction::Move { from: index, to });
+                                    }
+                                }
+                            }
+                            if ui.button("移除视频").icon(IconName::Close).ghost().small()
+                                .icon_only().tooltip("移除视频").clicked() {
+                                action = Some(FileAction::Remove(index));
+                            }
+                        }
                     });
+                if selectable {
+                    if let Some(PartDrag(path)) = ui.drop_target::<PartDrag>(&row).drop() {
+                        if let Some(from) = app.publish.upload_files.iter().position(|file| file == &path) {
+                            action = Some(FileAction::Move { from, to: index });
+                        }
+                    }
                 }
-                if ui
-                    .button("下移")
-                    .icon(IconName::ArrowDown)
-                    .ghost()
-                    .small()
-                    .icon_only()
-                    .tooltip("下移一位")
-                    .disabled(index + 1 == len)
-                    .clicked()
-                {
-                    action = Some(FileAction::Move {
-                        from: index,
-                        to: index + 1,
-                    });
-                }
-                if ui
-                    .button("移除视频")
-                    .icon(IconName::Close)
-                    .ghost()
-                    .small()
-                    .icon_only()
-                    .tooltip("移除视频")
-                    .clicked()
-                {
-                    action = Some(FileAction::Remove(index));
-                }
-            });
-        if let Some(PartDrag(path)) = ui.drop_target::<PartDrag>(&row).drop() {
-            if let Some(from) = app
-                .publish
-                .upload_files
-                .iter()
-                .position(|file| file == &path)
-            {
-                action = Some(FileAction::Move { from, to: index });
             }
-        }
+            };
+            if len > 5 {
+                ui.scroll().w_fill().h(250).children(&mut rows);
+            } else {
+                rows(ui);
+            }
+            if selectable && ui.button("添加视频").outline().small().clicked() {
+                ui.show_file_dialog("publish.upload.add", video_dialog());
+            }
+        });
+
+    if let Some(file) = selected {
+        app.publish.upload_selected_part = Some(file);
     }
     match action {
         Some(FileAction::Move { from, to }) => {
@@ -491,89 +462,18 @@ fn files(app: &mut DesktopApp, ui: &mut Ui<'_>) {
         }
         Some(FileAction::Remove(index)) => {
             let file = app.publish.upload_files.remove(index);
+            app.publish.upload_part_titles.remove(&file);
             if let Some(context) = &mut app.publish.upload_recording {
                 context.files_with_danmaku.remove(file.trim());
             }
         }
         None => {}
     }
-    if len > 1 {
-        widgets::hint(
-            ui,
-            "拖动分 P 编号或使用上下箭头调整提交顺序。分 P 名称由上传引擎取文件名产生。",
-        );
-    }
-    if !app.publish.upload_append_mode {
-        widgets::hint(
-            ui,
-            "biliup 1.5.1 没有逐 P 标题提交参数，逐 P 改名已禁用（避免静默丢字段）；分 P 名称由上传文件名决定。下方批量预览使用与提交相同的分 P 顺序和变量数据。",
-        );
-    }
-    part_preview(app, ui);
 }
 
-fn part_preview(app: &DesktopApp, ui: &mut Ui<'_>) {
-    let previews = app.publish.upload_part_previews();
-    if previews.is_empty() {
-        return;
-    }
-    let append_mode = app.publish.upload_append_mode;
-    widgets::section_header(ui, "分 P 批量预览", "");
-    if append_mode {
-        widgets::hint(
-            ui,
-            "追加分 P 只提交文件与顺序，不携带标题模板；以下为各分 P 的场次、时间与弹幕信息。",
-        );
-    } else {
-        widgets::hint(
-            ui,
-            "每个分 P 的场次、时间、弹幕与标题模板渲染（整稿标题按 P1 变量提交；分 P 标题仍取文件名）。",
-        );
-    }
-    for part in previews {
-        let scene = part
-            .scene
-            .as_ref()
-            .map(|scene| {
-                let mut line = scene.label();
-                match scene.has_danmaku {
-                    Some(true) => line.push_str(" · 有配对弹幕"),
-                    Some(false) => line.push_str(" · 无配对弹幕"),
-                    None => {}
-                }
-                line
-            })
-            .unwrap_or_else(|| "本地视频资料（见上方本地视频模板资料）".into());
-        let state = if part.exists {
-            human_size(part.bytes)
-        } else {
-            "文件不可读取".into()
-        };
-        widgets::card(ui, |ui| {
-            ui.column().w_fill().gap(2).children(|ui| {
-            ui.row().w_fill().gap(8).items_center().children(|ui| {
-                widgets::badge(ui, format!("P{}", part.index), widgets::Tone::Accent);
-                ui.text(&part.name).text_sm().font_medium().w_fill().truncate();
-                ui.text(state).text_sm().muted();
-            });
-            ui.text(scene).text_sm().muted().truncate();
-            if !append_mode && !part.rendered_title.is_empty() {
-                ui.text(format!("标题渲染：{}", part.rendered_title))
-                    .text_sm()
-                    .truncate();
-            }
-            if !append_mode && !part.title_missing.is_empty() {
-                widgets::hint(
-                    ui,
-                    format!(
-                        "缺少 {} 的值，提交时保留变量原文。",
-                        part.title_missing.join("、")
-                    ),
-                );
-            }
-            });
-        });
-    }
+fn files(app: &mut DesktopApp, ui: &mut Ui<'_>) {
+    widgets::section_header(ui, "投稿视频", "");
+    file_cards(app, ui, true);
 }
 
 fn template_text_fields(app: &mut DesktopApp, ui: &mut Ui<'_>, title_errors: &[String]) {
@@ -594,6 +494,8 @@ fn template_text_fields(app: &mut DesktopApp, ui: &mut Ui<'_>, title_errors: &[S
         }
         inline_errors(ui, title_errors);
     });
+    part_title_field(app, ui);
+    let form = &mut app.publish;
     ui.field("简介").children(|ui| {
         ui.textarea(&mut form.upload_desc)
             .multiline(4)
@@ -604,6 +506,30 @@ fn template_text_fields(app: &mut DesktopApp, ui: &mut Ui<'_>, title_errors: &[S
         let preview = form.preview_upload_text(&form.upload_desc);
         preview_text(ui, &form.upload_desc, &preview.text, &preview);
         widgets::hint(ui, format!("{} 字", preview.text.chars().count()));
+    });
+}
+
+fn part_title_field(app: &mut DesktopApp, ui: &mut Ui<'_>) {
+    let form = &mut app.publish;
+    ui.field("分 P 标题").children(|ui| {
+        ui.text_input(&mut form.upload_part_title).w_fill().placeholder("留空使用文件名");
+        variable_buttons(ui, &mut form.upload_part_title);
+        let selected = form.upload_selected_part.as_ref()
+            .and_then(|key| form.upload_files.iter().position(|file| file == key)).unwrap_or(0);
+        if let Some(file) = form.upload_files.get(selected).cloned() {
+            let remote_count = form.upload_part_offset();
+            let index = selected + 1 + remote_count;
+            let title = form.part_title(&file, index);
+            widgets::hint(ui, format!("P{index} · {title}"));
+            let override_title = form.upload_part_titles.entry(file.clone()).or_default();
+            ui.text_input(override_title).w_fill().placeholder("仅修改选中的分 P");
+            if ui.button("恢复模板").ghost().small().clicked() {
+                form.upload_part_titles.remove(&file);
+            }
+        }
+        if let Err(message) = form.validate_part_titles() {
+            widgets::inline_error(ui, &message);
+        }
     });
 }
 
@@ -751,47 +677,17 @@ fn tag_field(app: &mut DesktopApp, ui: &mut Ui<'_>, tag_errors: &[String]) {
 }
 
 fn cover_field(app: &mut DesktopApp, ui: &mut Ui<'_>, cover_video: Option<&str>, cover_errors: &[String]) {
-    ui.field("封面图片（可选）").children(|ui| {
-        widgets::path_picker(
-            ui,
-            &mut app.publish.upload_cover,
-            "选择本地图片",
-            "publish.upload.cover",
-            FileDialog::open_file().filter("图片", &["png", "jpg", "jpeg", "webp"]),
-            "选择封面",
-        );
-        if !app.publish.upload_cover.trim().is_empty() {
-            if ui.button("清除所选图片").small().ghost().clicked() {
-                app.publish.upload_cover.clear();
-            }
-        } else if let Some(cover) = app.publish.recording_cover() {
-            let use_cover = !app.publish.effective_upload_cover().is_empty();
-            if use_cover {
-                ui.text(format!("录播封面 · {}", path_file_name(cover)))
-                    .text_sm()
-                    .muted()
-                    .truncate();
-            }
-            let label = if use_cover {
-                "移除录播封面"
-            } else {
-                "使用录播封面"
-            };
-            if ui.button(label).small().ghost().clicked() {
-                if let Some(context) = &mut app.publish.upload_recording {
-                    context.use_cover = !use_cover;
-                }
-            }
-        }
-        let cover = app.publish.effective_upload_cover();
-        if !cover.is_empty()
-            && !std::fs::metadata(cover)
-                .is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
-        {
-            widgets::inline_error(ui, "封面图片不可读取。");
-        }
-        super::cover::show(app, ui, cover_video);
-        inline_errors(ui, cover_errors);
+    app.publish.refresh_upload_cover();
+    ui.row().w_fill().gap(12).children(|ui| {
+        ui.row().w(88).gap(3).items_center().children(|ui| {
+            ui.text("封面");
+            ui.button("?").ghost().small()
+                .tooltip("默认按 P1 的场次与文件名匹配，可手动更换或设计封面。");
+        });
+        ui.column().w_fill().gap(6).children(|ui| {
+            super::cover::show(app, ui, cover_video);
+            inline_errors(ui, cover_errors);
+        });
     });
 }
 
