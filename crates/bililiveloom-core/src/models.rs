@@ -1640,6 +1640,11 @@ pub struct UploadSpec {
     /// Maximum concurrent uploads per video (`--limit`), default 3.
     #[serde(default = "default_upload_limit")]
     pub limit: u32,
+    /// Ask the platform not to stamp its automatic watermark on this upload
+    /// (biliup `--extra-fields '{"watermark":{"state":0}}'`). Only new
+    /// submissions use it; append mode never edits the existing video.
+    #[serde(default)]
+    pub no_watermark: bool,
 }
 
 fn default_tid() -> u32 { 171 }
@@ -2095,7 +2100,8 @@ mod redaction_tests {
             source: String::new(), cover: String::new(), account_id: String::new(), account: String::new(),
             submit: "app".into(), dynamic: String::new(), no_reprint: false,
             only_self: false, dolby: false, hires: false, up_selection_reply: false, up_close_reply: false, up_close_danmu: false, dtime: 0, append_to: String::new(), append_only: false, line: String::new(), limit: 3,
-        };
+            no_watermark: false,
+};
         assert!(validate_spec(&TaskSpec::Upload(spec.clone())).is_ok());
         spec.dtime = Utc::now().timestamp() + 5 * 3600;
         assert!(validate_spec(&TaskSpec::Upload(spec.clone())).is_ok());
@@ -2115,7 +2121,8 @@ mod redaction_tests {
             copyright: 99, source: String::new(), cover: "missing-cover.jpg".into(),
             account_id: String::new(), account: String::new(), submit: "app".into(), dynamic: "ignored".into(),
             no_reprint: true, only_self: true, dolby: false, hires: false, up_selection_reply: false, up_close_reply: false, up_close_danmu: false, dtime: -1, append_to: "BV1GJ411x7h7".into(), append_only: true, line: String::new(), limit: 3,
-        };
+            no_watermark: false,
+};
         // Metadata that would be invalid for a new post is deliberately ignored in append mode.
         validate_spec(&TaskSpec::Upload(spec.clone())).unwrap();
         spec.append_to = "av170001".into();
@@ -2161,7 +2168,8 @@ mod redaction_tests {
             tid: 171, copyright: 1, source: String::new(), cover: String::new(), account_id: String::new(), account: String::new(),
             submit: "app".into(), dynamic: String::new(), no_reprint: false, only_self: false, dolby: false, hires: false, up_selection_reply: false, up_close_reply: false, up_close_danmu: false,
             dtime: 0, append_to: String::new(), append_only: false, line: String::new(), limit: 3,
-        };
+            no_watermark: false,
+};
         validate_spec(&TaskSpec::Upload(spec.clone())).unwrap();
         spec.tags = (1..=12).map(|i| format!("标签{i}")).collect::<Vec<_>>().join("，");
         validate_spec(&TaskSpec::Upload(spec.clone())).unwrap();
@@ -2730,6 +2738,14 @@ pub struct UploadTemplate {
     pub line: String,
     #[serde(default = "default_upload_limit")]
     pub limit: u32,
+    #[serde(default)]
+    pub no_watermark: bool,
+    /// Cover design preset: 0 = 16:9 (default), 1 = 4:3.
+    #[serde(default)]
+    pub cover_ratio: u8,
+    /// Cover design preset: 0 = crop to fill (default), 1 = fit with padding.
+    #[serde(default)]
+    pub cover_fit: u8,
     pub created_at: DateTime<Utc>,
 }
 
@@ -2755,6 +2771,9 @@ impl Default for UploadTemplate {
             up_close_danmu: false,
             line: String::new(),
             limit: default_upload_limit(),
+            no_watermark: false,
+            cover_ratio: 0,
+            cover_fit: 0,
             created_at: DateTime::<Utc>::default(),
         }
     }
@@ -2789,6 +2808,12 @@ impl UploadTemplate {
         }
         if !(1..=16).contains(&self.limit) {
             return Err("模板单文件并发上传数需在 1–16 之间".into());
+        }
+        if self.cover_ratio > 1 {
+            return Err("模板封面比例只能是 16:9 或 4:3".into());
+        }
+        if self.cover_fit > 1 {
+            return Err("模板封面适配方式只能是居中裁切或按比例留边".into());
         }
         Ok(())
     }

@@ -9403,12 +9403,42 @@ impl Backend {
         Ok(())
     }
 
-    pub fn preflight_upload(&self, spec: &UploadSpec) -> Result<String, String> {
+    pub fn preflight_upload(&self, spec: &UploadSpec) -> Result<crate::biliup::PreflightOutcome, String> {
         let mut resolved = spec.clone();
         self.inner
             .normalize_account_ref(&mut resolved.account_id, &mut resolved.account, false)?;
         let binary = self.resolved_tools().biliup()?.to_path_buf();
         crate::tasks::preflight_upload(&binary, &resolved)
+    }
+
+    /// Read-only submission category list for the selected account.
+    pub fn list_upload_categories(&self, account_id: &str) -> Result<Vec<crate::biliup::RemoteCategory>, String> {
+        let backend_key = self.inner.resolve_account(account_id, "")?;
+        let settings = lock(&self.inner.settings).clone();
+        let binary = tools::resolve(&settings).biliup()?.to_path_buf();
+        let args = crate::biliup::categories_args(&backend_key);
+        let mut cmd = std::process::Command::new(binary);
+        cmd.args(args);
+        let (outcome, stdout, stderr) = crate::process::capture(cmd)?;
+        if !outcome.success {
+            return Err(crate::biliup::format_cli_error(&stderr, &stdout, outcome.code));
+        }
+        crate::biliup::parse_categories(&stdout)
+    }
+
+    /// Read-only recommended tag query for the selected account.
+    pub fn recommend_upload_tags(&self, account_id: &str, title: &str, tid: u32) -> Result<Vec<String>, String> {
+        let backend_key = self.inner.resolve_account(account_id, "")?;
+        let settings = lock(&self.inner.settings).clone();
+        let binary = tools::resolve(&settings).biliup()?.to_path_buf();
+        let args = crate::biliup::recommend_tags_args(&backend_key, title, tid);
+        let mut cmd = std::process::Command::new(binary);
+        cmd.args(args);
+        let (outcome, stdout, stderr) = crate::process::capture(cmd)?;
+        if !outcome.success {
+            return Err(crate::biliup::format_cli_error(&stderr, &stdout, outcome.code));
+        }
+        crate::biliup::parse_recommend_tags(&stdout)
     }
 
     /// Send a test notification to the saved legacy webhook (if any) and the
@@ -11405,7 +11435,8 @@ mod tests {
             append_only: false,
             line: String::new(),
             limit: 3,
-        })
+            no_watermark: false,
+})
     }
 
     fn download_for(account_id: &str, account: &str) -> TaskSpec {
@@ -14254,7 +14285,8 @@ mod tests {
             files: vec![], title: String::new(), desc: String::new(), tags: String::new(), tid: 171, copyright: 1,
             source: String::new(), cover: String::new(), account_id: String::new(), account: String::new(), submit: "app".into(),
             dynamic: String::new(), no_reprint: false, only_self: false, dolby: false, hires: false, up_selection_reply: false, up_close_reply: false, up_close_danmu: false, dtime: 0, append_to: String::new(), append_only: false, line: String::new(), limit: 3,
-        });
+            no_watermark: false,
+});
         assert!(b.add_task(bad_upload).is_err());
         let rule = AutomationRule {
             id: String::new(), name: "x".into(), enabled: true, event_type: "FileClosed".into(), room_id: None,

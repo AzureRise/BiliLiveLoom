@@ -10,6 +10,18 @@ use cpui::Bitmap;
 use std::collections::HashMap;
 use std::path::Path;
 
+/// Scene metadata for one file when a submission batches files from different
+/// recording sessions (or a file whose session differs from the batch base).
+#[derive(Clone)]
+pub struct UploadFileScene {
+    pub title: String,
+    pub user: String,
+    pub room_id: u32,
+    pub started_at: chrono::DateTime<chrono::Utc>,
+    pub has_danmaku: Option<bool>,
+    pub cover: Option<String>,
+}
+
 pub struct UploadRecordingContext {
     pub title: String,
     pub user: String,
@@ -19,6 +31,51 @@ pub struct UploadRecordingContext {
     pub use_cover: bool,
     /// Paths imported from this session, with their recorded paired XML status.
     pub files_with_danmaku: HashMap<String, bool>,
+    /// Optional per-file scene overrides. Files not listed here fall back to
+    /// the batch-level fields above.
+    pub file_scenes: HashMap<String, UploadFileScene>,
+}
+
+/// Resolved scene/time/danmaku information for one upload part.
+#[derive(Clone, PartialEq, Eq)]
+pub struct UploadSceneView {
+    pub title: String,
+    pub user: String,
+    pub room_id: Option<u32>,
+    pub started_at: chrono::DateTime<chrono::Utc>,
+    pub has_danmaku: Option<bool>,
+}
+
+impl UploadSceneView {
+    /// Human label combining streamer / room / start time for previews.
+    pub fn label(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if !self.user.trim().is_empty() {
+            parts.push(self.user.trim().to_string());
+        }
+        if let Some(room) = self.room_id {
+            parts.push(format!("房间 {room}"));
+        }
+        parts.push(self.started_at.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string());
+        parts.join(" · ")
+    }
+}
+
+/// One row of the per-part batch preview. Built from the same resolved data
+/// used to build `UploadSpec`, so preview and submission cannot diverge.
+#[derive(Clone, PartialEq, Eq)]
+pub struct UploadPartPreview {
+    pub index: usize,
+    pub file: String,
+    pub name: String,
+    pub exists: bool,
+    pub bytes: u64,
+    pub scene: Option<UploadSceneView>,
+    /// Title template rendered with this part's variables (the submission
+    /// itself uses the first part; shown per part so `{{index}}`/`{{filename}}`
+    /// templates can be reviewed across all parts).
+    pub rendered_title: String,
+    pub title_missing: Vec<&'static str>,
 }
 
 pub struct UploadTextPreview {
@@ -648,6 +705,12 @@ pub struct PublishForm {
     pub upload_only_self: bool,
     pub upload_dolby: bool,
     pub upload_hires: bool,
+    /// Ask the platform not to stamp its automatic watermark (extra_fields).
+    pub upload_no_watermark: bool,
+    /// Cover design preset: 0 = 16:9, 1 = 4:3.
+    pub cover_ratio: usize,
+    /// Cover design preset: 0 = crop to fill, 1 = fit with padding.
+    pub cover_fit: usize,
     pub upload_up_selection_reply: bool,
     pub upload_up_close_reply: bool,
     pub upload_up_close_danmu: bool,
@@ -668,7 +731,20 @@ pub struct PublishForm {
         String,
         Result<bililiveloom_core::biliup::RemoteVideo, String>,
     )>,
-    pub preflight: Option<String>,
+    /// Last read-only "my submissions" list for the selected account.
+    pub remote_videos: Option<(String, Result<Vec<bililiveloom_core::biliup::RemoteVideo>, String>)>,
+    /// Target picked from `remote_videos` (BV id); selecting triggers a fresh
+    /// ownership lookup before appending.
+    pub remote_video_pick: String,
+    /// Structured preflight outcome (summary + per-field precheck report).
+    pub preflight: Option<bililiveloom_core::biliup::PreflightOutcome>,
+    /// Last read-only category list query for the selected account.
+    pub upload_categories: Option<(
+        String,
+        Result<Vec<bililiveloom_core::biliup::RemoteCategory>, String>,
+    )>,
+    /// Last read-only recommended-tags query.
+    pub upload_tag_suggestions: Option<Result<Vec<String>, String>>,
     /// Spec of the currently in-flight read-only preflight; used to discard
     /// stale failures as well as stale successes after the draft changes.
     pub preflight_spec: Option<UploadSpec>,
@@ -751,6 +827,9 @@ impl PublishForm {
             upload_only_self: false,
             upload_dolby: false,
             upload_hires: false,
+            upload_no_watermark: false,
+            cover_ratio: 0,
+            cover_fit: 0,
             upload_up_selection_reply: false,
             upload_up_close_reply: false,
             upload_up_close_danmu: false,
@@ -762,7 +841,11 @@ impl PublishForm {
             upload_append_mode: false,
             upload_append_to: String::new(),
             remote_video: None,
+            remote_videos: None,
+            remote_video_pick: String::new(),
             preflight: None,
+            upload_categories: None,
+            upload_tag_suggestions: None,
             preflight_spec: None,
             download_url: String::new(),
             download_dir: settings.downloads_dir.clone(),
@@ -827,8 +910,20 @@ impl PublishForm {
         Ok(())
     }
 
+    /// Cover attached to the first file: its per-file scene cover wins, then
+    /// the batch recording cover. The returned path must outlive `self`.
     pub fn recording_cover(&self) -> Option<&str> {
-        self.first_upload_recording()?.0.cover.as_deref()
+        let file = self.first_upload_file()?;
+        let context = self.upload_recording.as_ref()?;
+        if context.files_with_danmaku.contains_key(file) || context.file_scenes.contains_key(file) {
+            if let Some(scene) = context.file_scenes.get(file) {
+                if scene.cover.as_deref().is_some_and(|cover| !cover.trim().is_empty()) {
+                    return scene.cover.as_deref();
+                }
+            }
+            return context.cover.as_deref();
+        }
+        None
     }
 
     pub fn effective_upload_cover(&self) -> &str {
@@ -846,16 +941,46 @@ impl PublishForm {
         self.preview_upload_file_text(template, self.first_upload_file(), 1)
     }
 
+    /// Resolve the scene/time/danmaku metadata for one file: a per-file scene
+    /// override wins, otherwise the batch recording context (for files that
+    /// belong to it) applies. `None` means the file uses the manual local
+    /// metadata fields.
+    pub fn upload_scene_for_file(&self, file: &str) -> Option<UploadSceneView> {
+        let file = file.trim();
+        let context = self.upload_recording.as_ref()?;
+        if let Some(scene) = context.file_scenes.get(file) {
+            let has_danmaku = scene
+                .has_danmaku
+                .or_else(|| context.files_with_danmaku.get(file).copied());
+            return Some(UploadSceneView {
+                title: scene.title.clone(),
+                user: scene.user.clone(),
+                room_id: (scene.room_id > 0).then_some(scene.room_id),
+                started_at: scene.started_at,
+                has_danmaku,
+            });
+        }
+        let has_danmaku = context.files_with_danmaku.get(file).copied()?;
+        Some(UploadSceneView {
+            title: context.title.clone(),
+            user: context.user.clone(),
+            room_id: (context.room_id > 0).then_some(context.room_id),
+            started_at: context.started_at,
+            has_danmaku: Some(has_danmaku),
+        })
+    }
+
     fn preview_upload_file_text(&self, template: &str, file: Option<&str>, index: usize) -> UploadTextPreview {
         let path = file.map(|file| (Path::new(file), index));
-        let vars = if let Some((context, has_danmaku)) = file.and_then(|file| self.upload_recording_for_file(file)) {
+        let resolved = file.and_then(|file| self.upload_scene_for_file(file));
+        let vars = if let Some(scene) = resolved.as_ref() {
             UploadTemplateVariables {
                 file: path,
-                time: Some(context.started_at.with_timezone(&chrono::Local)),
-                title: &context.title,
-                user: &context.user,
-                room_id: (context.room_id > 0).then_some(context.room_id),
-                has_danmaku: Some(has_danmaku),
+                time: Some(scene.started_at.with_timezone(&chrono::Local)),
+                title: &scene.title,
+                user: &scene.user,
+                room_id: scene.room_id,
+                has_danmaku: scene.has_danmaku,
             }
         } else {
             let metadata = &self.upload_local_metadata;
@@ -869,6 +994,32 @@ impl PublishForm {
             }
         };
         render_upload_template_vars(template, vars)
+    }
+
+    /// Batch preview for every part: file identity, resolved scene/time/danmaku
+    /// and the title template rendered with each part's own variables. Uses
+    /// the same file ordering and variable rendering as `upload_spec`.
+    pub fn upload_part_previews(&self) -> Vec<UploadPartPreview> {
+        self.upload_files
+            .iter()
+            .map(|file| file.trim())
+            .filter(|file| !file.is_empty())
+            .enumerate()
+            .map(|(position, file)| {
+                let metadata = std::fs::metadata(file).ok();
+                let rendered = self.preview_upload_file_text(&self.upload_title, Some(file), position + 1);
+                UploadPartPreview {
+                    index: position + 1,
+                    file: file.to_string(),
+                    name: path_file_name(file),
+                    exists: metadata.as_ref().is_some_and(|meta| meta.is_file() && meta.len() > 0),
+                    bytes: metadata.filter(|meta| meta.is_file()).map(|meta| meta.len()).unwrap_or(0),
+                    scene: self.upload_scene_for_file(file),
+                    rendered_title: rendered.text.trim().to_string(),
+                    title_missing: rendered.missing,
+                }
+            })
+            .collect()
     }
 
     pub fn upload_spec(&self) -> UploadSpec {
@@ -891,6 +1042,7 @@ impl PublishForm {
             only_self: !append_mode && self.upload_only_self,
             dolby: !append_mode && self.upload_dolby,
             hires: !append_mode && self.upload_hires,
+            no_watermark: !append_mode && self.upload_no_watermark,
             up_selection_reply: !append_mode && self.upload_up_selection_reply,
             up_close_reply: !append_mode && self.upload_up_close_reply,
             up_close_danmu: !append_mode && self.upload_up_close_danmu,
@@ -950,6 +1102,9 @@ impl PublishForm {
             only_self: self.upload_only_self,
             dolby: self.upload_dolby,
             hires: self.upload_hires,
+            no_watermark: self.upload_no_watermark,
+            cover_ratio: self.cover_ratio.min(1) as u8,
+            cover_fit: self.cover_fit.min(1) as u8,
             up_selection_reply: self.upload_up_selection_reply,
             up_close_reply: self.upload_up_close_reply,
             up_close_danmu: self.upload_up_close_danmu,
@@ -985,6 +1140,9 @@ impl PublishForm {
         self.upload_only_self = template.only_self;
         self.upload_dolby = template.dolby;
         self.upload_hires = template.hires;
+        self.upload_no_watermark = template.no_watermark;
+        self.cover_ratio = usize::from(template.cover_ratio.min(1));
+        self.cover_fit = usize::from(template.cover_fit.min(1));
         self.upload_up_selection_reply = template.up_selection_reply;
         self.upload_up_close_reply = template.up_close_reply;
         self.upload_up_close_danmu = template.up_close_danmu;
@@ -1744,6 +1902,7 @@ mod upload_template_tests {
                 ("first.mp4".into(), true),
                 ("second.mp4".into(), false),
             ]),
+            file_scenes: HashMap::new(),
         });
         form.upload_files = vec!["first.mp4".into(), "second.mp4".into(), "local.mp4".into()];
         form.upload_title = "{{title}} - {{stem}}".into();
@@ -2044,5 +2203,108 @@ mod append_verification_tests {
             Err("目标稿件不存在".into()),
         ));
         assert!(form.remote_video_verified(Some(5440)).unwrap_err().contains("目标稿件不存在"));
+    }
+}
+
+#[cfg(test)]
+mod two_c_publish_tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    fn scene(title: &str, user: &str, room: u32, hour: u32, has_danmaku: bool) -> UploadFileScene {
+        UploadFileScene {
+            title: title.into(),
+            user: user.into(),
+            room_id: room,
+            started_at: chrono::Utc.with_ymd_and_hms(2024, 6, 24, hour, 0, 0).unwrap(),
+            has_danmaku: Some(has_danmaku),
+            cover: None,
+        }
+    }
+
+    #[test]
+    fn per_file_scenes_drive_part_preview_variables_and_danmaku() {
+        let mut form = PublishForm::new(&Settings::default());
+        form.upload_files = vec!["a.mp4".into(), "b.mp4".into(), "local.mp4".into()];
+        form.upload_title = "{{index}} {{stem}} {{user}} {{hasDanmaStr}}".into();
+        let mut scenes = HashMap::new();
+        scenes.insert("a.mp4".into(), scene("场次A", "主播甲", 11, 8, true));
+        scenes.insert("b.mp4".into(), scene("场次B", "主播乙", 22, 9, false));
+        form.upload_recording = Some(UploadRecordingContext {
+            title: "场次A".into(),
+            user: "主播甲".into(),
+            room_id: 11,
+            started_at: chrono::Utc.with_ymd_and_hms(2024, 6, 24, 8, 0, 0).unwrap(),
+            cover: None,
+            use_cover: false,
+            files_with_danmaku: HashMap::from([("a.mp4".into(), true), ("b.mp4".into(), false)]),
+            file_scenes: scenes,
+        });
+        let previews = form.upload_part_previews();
+        assert_eq!(previews.len(), 3);
+        assert_eq!(previews[0].rendered_title, "1 a 主播甲 有弹幕");
+        assert_eq!(previews[1].rendered_title, "2 b 主播乙");
+        assert_eq!(previews[1].scene.as_ref().unwrap().user, "主播乙");
+        assert_eq!(previews[1].scene.as_ref().unwrap().room_id, Some(22));
+        assert!(previews[2].scene.is_none(), "manual local file keeps local metadata");
+        // Per-file variables also follow the first-file resolution when reordered.
+        form.upload_files.swap(0, 1);
+        let previews = form.upload_part_previews();
+        assert_eq!(previews[0].rendered_title, "1 b 主播乙");
+        assert!(form.preview_upload_text(&form.upload_title).text.contains("主播乙"));
+    }
+
+    #[test]
+    fn toggling_append_mode_preserves_the_new_submission_draft() {
+        let mut form = PublishForm::new(&Settings::default());
+        form.upload_files = vec!["part.mp4".into()];
+        form.upload_title = "新稿标题".into();
+        form.upload_desc = "新稿简介".into();
+        form.upload_tags = "录播".into();
+        form.upload_dynamic = "动态".into();
+        form.upload_only_self = true;
+        form.upload_no_watermark = true;
+        form.upload_tid = 171;
+        form.upload_append_to = "BV1GJ411x7h7".into();
+        form.upload_append_mode = true;
+        let append_spec = form.upload_spec();
+        assert!(append_spec.append_only && append_spec.append_to == "BV1GJ411x7h7");
+        // New-post-only metadata is dropped from the append spec (never submitted).
+        assert_eq!(append_spec.cover, "");
+        assert_eq!(append_spec.dynamic, "");
+        assert!(!append_spec.no_watermark && !append_spec.only_self);
+        assert_eq!(append_spec.dtime, 0);
+        form.upload_append_mode = false;
+        let new_spec = form.upload_spec();
+        assert_eq!(new_spec.title, "新稿标题");
+        assert_eq!(new_spec.desc, "新稿简介");
+        assert_eq!(new_spec.dynamic, "动态");
+        assert!(new_spec.only_self && new_spec.no_watermark);
+        assert!(!new_spec.append_only);
+    }
+
+    #[test]
+    fn upload_template_keeps_watermark_and_cover_design_preset() {
+        let mut form = PublishForm::new(&Settings::default());
+        let template = UploadTemplate {
+            name: "模板".into(),
+            title: "{{title}}".into(),
+            tid: 171,
+            copyright: 1,
+            submit: "app".into(),
+            no_watermark: true,
+            cover_ratio: 1,
+            cover_fit: 1,
+            ..UploadTemplate::default()
+        };
+        template.validate().unwrap();
+        form.apply_upload_template(&template);
+        assert!(form.upload_no_watermark);
+        assert_eq!((form.cover_ratio, form.cover_fit), (1, 1));
+        let captured = form.upload_template();
+        assert!(captured.no_watermark);
+        assert_eq!((captured.cover_ratio, captured.cover_fit), (1, 1));
+        let bad = UploadTemplate { cover_ratio: 2, ..template };
+        assert!(bad.validate().unwrap_err().contains("封面比例"));
     }
 }

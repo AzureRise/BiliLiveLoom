@@ -36,6 +36,11 @@ pub fn format_upload_dtime(timestamp: i64) -> String {
         .unwrap_or_else(|| timestamp.to_string())
 }
 
+/// biliup `--extra-fields` payload that asks the platform not to stamp its
+/// automatic watermark. Documented by biliup-rs PR #171 and the bundled
+/// CLI config template; online effect still needs an authorised test upload.
+pub const WATERMARK_OFF_FIELDS: &str = r#"{"watermark":{"state":0}}"#;
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct AuthStatus {
     pub logged_in: bool,
@@ -87,6 +92,28 @@ pub fn parse_envelope(stdout: &str) -> Result<Value, String> {
                     return Err(error);
                 }
             }
+        }
+    }
+    // Pretty-printed / multi-line JSON envelope (tests or future CLI output).
+    if let Ok(value) = serde_json::from_str::<Value>(stdout.trim()) {
+        if let Some(success) = value.get("success").and_then(Value::as_bool) {
+            if success {
+                return Ok(value);
+            }
+            let error = value
+                .get("error")
+                .or_else(|| value.get("message"))
+                .map(|e| {
+                    if let Some(s) = e.as_str() {
+                        s.to_string()
+                    } else if let Some(s) = e.get("message").and_then(Value::as_str) {
+                        s.to_string()
+                    } else {
+                        e.to_string()
+                    }
+                })
+                .unwrap_or_else(|| "biliup 返回失败".into());
+            return Err(error);
         }
     }
     Err("biliup 未返回可识别的 JSON 结果".into())
@@ -348,6 +375,10 @@ pub fn upload_args(spec: &UploadSpec, dry_run: bool) -> Result<Vec<String>, Stri
         args.push(spec.dtime.to_string());
     }
     push_upload_audio_and_interaction_args(&mut args, spec)?;
+    if spec.no_watermark {
+        args.push("--extra-fields".into());
+        args.push(WATERMARK_OFF_FIELDS.into());
+    }
     push_upload_transport_args(&mut args, spec)?;
     Ok(args)
 }
@@ -444,19 +475,90 @@ pub fn precheck_args(spec: &UploadSpec, online: bool) -> Result<Vec<String>, Str
         args.push("1".into());
     }
     push_upload_audio_and_interaction_args(&mut args, spec)?;
+    if spec.no_watermark {
+        args.push("--extra-fields".into());
+        args.push(WATERMARK_OFF_FIELDS.into());
+    }
     if online {
         args.push("--online".into());
     }
     Ok(args)
 }
 
-/// Interpret the biliup JSON envelope returned by `video precheck`. The CLI
-/// exits successfully even when `data.valid=false`, so the checks/errors have
-/// to be inspected explicitly. Warnings and duplicate hits are reported but do
-/// not turn a valid precheck into a failure.
-pub fn format_precheck(stdout: &str, stderr: &str, code: Option<i32>) -> Result<String, String> {
-    let envelope = parse_envelope(stdout)
-        .map_err(|e| format!("{e}。{}", format_cli_error(stderr, stdout, code)))?;
+/// One entry of the structured `biliup video precheck` result.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct PrecheckItem {
+    pub name: String,
+    pub status: String,
+    pub message: String,
+}
+
+/// Structured result of `biliup video precheck --json`. The CLI exits 0 even
+/// when `valid=false`, so the caller must inspect this report.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct PrecheckReport {
+    pub valid: Option<bool>,
+    pub checks: Vec<PrecheckItem>,
+    pub errors: Vec<String>,
+    pub warnings: Vec<String>,
+    pub duplicate: Option<String>,
+}
+
+impl PrecheckReport {
+    pub fn passed(&self) -> bool {
+        self.valid == Some(true) && self.errors.is_empty()
+            && !self.checks.iter().any(|check| check.status == "error")
+    }
+
+    /// Error messages attached to one biliup check name (`title`, `tags`,
+    /// `tid`, `dtime`, `cover`, `videos`, ...).
+    pub fn field_errors(&self, field: &str) -> Vec<String> {
+        self.checks
+            .iter()
+            .filter(|check| check.name == field && check.status == "error")
+            .map(|check| check.message.trim().to_string())
+            .filter(|message| !message.is_empty())
+            .collect()
+    }
+
+    /// Metadata fields that currently failed, in display order.
+    pub fn failed_fields(&self) -> Vec<&'static str> {
+        const FIELDS: [&str; 7] = ["title", "tags", "tid", "dtime", "cover", "source", "videos"];
+        FIELDS
+            .into_iter()
+            .filter(|field| self.checks.iter().any(|check| check.name == *field && check.status == "error"))
+            .collect()
+    }
+
+    pub fn summary(&self) -> String {
+        if !self.passed() {
+            let message = if self.errors.is_empty() {
+                "请检查投稿信息".to_string()
+            } else {
+                self.errors.join("；")
+            };
+            return format!("biliup 视频预检未通过：{message}");
+        }
+        let passed = self.checks.iter().filter(|check| check.status == "ok").count();
+        let mut message = format!("biliup 视频预检通过（{passed} 项检查）");
+        if self.valid.is_none() {
+            message.push_str("；CLI 未返回 valid 字段，请留意输出");
+        }
+        if !self.warnings.is_empty() {
+            message.push_str(&format!("；提醒：{}", self.warnings.join("；")));
+        }
+        if let Some(dup) = &self.duplicate {
+            message.push_str(&format!("；可能重复投稿：{}", dup.chars().take(240).collect::<String>()));
+        }
+        message
+    }
+}
+
+/// Parse the JSON envelope of `biliup video precheck` into a structured report.
+pub fn parse_precheck(stdout: &str) -> Result<PrecheckReport, String> {
+    let envelope = parse_envelope(stdout)?;
     if envelope.get("success").and_then(Value::as_bool) != Some(true) {
         let msg = envelope
             .get("error")
@@ -469,33 +571,85 @@ pub fn format_precheck(stdout: &str, stderr: &str, code: Option<i32>) -> Result<
     let strings = |key: &str| -> Vec<String> {
         data.get(key)
             .and_then(Value::as_array)
-            .map(|items| items.iter().filter_map(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
             .unwrap_or_default()
     };
-    let errors = strings("errors");
-    let warnings = strings("warnings");
-    let valid = data.get("valid").and_then(Value::as_bool);
-    if valid == Some(false) || !errors.is_empty() {
-        let msg = if errors.is_empty() { "请检查投稿信息".to_string() } else { errors.join("；") };
-        return Err(format!("biliup 视频预检未通过：{msg}"));
-    }
-    let passed = data
+    let checks = data
         .get("checks")
         .and_then(Value::as_array)
-        .map(|items| items.iter().filter(|c| c.get("status").and_then(Value::as_str) == Some("ok")).count())
-        .unwrap_or(0);
-    let mut message = format!("biliup 视频预检通过（{passed} 项检查）");
-    if valid.is_none() {
-        message.push_str("；CLI 未返回 valid 字段，请留意输出");
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    let name = item.get("name").and_then(Value::as_str).unwrap_or("").trim();
+                    if name.is_empty() {
+                        return None;
+                    }
+                    Some(PrecheckItem {
+                        name: name.to_string(),
+                        status: item.get("status").and_then(Value::as_str).unwrap_or("").trim().to_string(),
+                        message: item.get("message").and_then(Value::as_str).unwrap_or("").trim().to_string(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let duplicate = data
+        .get("duplicate")
+        .filter(|value| !value.is_null())
+        .map(|value| match value {
+            Value::String(text) => text.trim().to_string(),
+            other => other.to_string(),
+        })
+        .filter(|text| !text.is_empty());
+    Ok(PrecheckReport {
+        valid: data.get("valid").and_then(Value::as_bool),
+        checks,
+        errors: strings("errors"),
+        warnings: strings("warnings"),
+        duplicate,
+    })
+}
+
+/// Result of a synchronous upload preflight: an overall summary plus, for new
+/// submissions, the structured video-precheck report with per-field statuses.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct PreflightOutcome {
+    pub ok: bool,
+    pub summary: String,
+    pub report: Option<PrecheckReport>,
+}
+
+impl PreflightOutcome {
+    pub fn field_errors(&self, field: &str) -> Vec<String> {
+        self.report
+            .as_ref()
+            .map(|report| report.field_errors(field))
+            .unwrap_or_default()
     }
-    if !warnings.is_empty() {
-        message.push_str(&format!("；提醒：{}", warnings.join("；")));
+}
+
+/// Interpret the biliup JSON envelope returned by `video precheck`. Invalid
+/// reports become an `Err` with the joined error list; callers that want
+/// field-level detail use `parse_precheck` directly.
+pub fn format_precheck(stdout: &str, stderr: &str, code: Option<i32>) -> Result<String, String> {
+    let report = parse_precheck(stdout)
+        .map_err(|e| format!("{e}。{}", format_cli_error(stderr, stdout, code)))?;
+    let summary = report.summary();
+    if report.passed() {
+        Ok(summary)
+    } else {
+        Err(summary)
     }
-    if let Some(dup) = data.get("duplicate").filter(|v| !v.is_null()) {
-        let raw = dup.to_string();
-        message.push_str(&format!("；可能重复投稿：{}", raw.chars().take(240).collect::<String>()));
-    }
-    Ok(message)
 }
 
 pub fn download_args(spec: &DownloadSpec) -> Result<Vec<String>, String> {
@@ -812,6 +966,205 @@ pub fn get_remote_video(biliup: &Path, account: &str, target: &str) -> Result<Re
     remote_payload(&stdout, &stderr).and_then(|_| parse_remote_video(&stdout))
 }
 
+/// Extract the public video link from an upload result payload. Tolerant to
+/// `bvid`/`bv_id`/`aid` appearing at top level or inside one nested object.
+pub fn upload_link(data: &Value) -> Option<String> {
+    fn find(value: &Value, depth: u8) -> Option<String> {
+        if depth == 0 {
+            return None;
+        }
+        if let Some(bvid) = value.get("bvid").or_else(|| value.get("bv_id")).and_then(Value::as_str) {
+            let bvid = bvid.trim();
+            if !bvid.is_empty() {
+                return Some(format!("https://www.bilibili.com/video/{bvid}"));
+            }
+        }
+        for key in ["aid", "avid"] {
+            if let Some(aid) = value.get(key).and_then(Value::as_u64).filter(|id| *id > 0) {
+                return Some(format!("https://www.bilibili.com/video/av{aid}"));
+            }
+        }
+        for key in ["data", "video", "archive", "result"] {
+            if let Some(inner) = value.get(key) {
+                if let Some(link) = find(inner, depth - 1) {
+                    return Some(link);
+                }
+            }
+        }
+        None
+    }
+    find(data, 3)
+}
+
+// ---------------------------------------------------------------------------
+// Read-only category and tag suggestion queries
+// ---------------------------------------------------------------------------
+
+/// One Bilibili submission category (分区) returned by `biliup video categories`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct RemoteCategory {
+    pub id: u32,
+    pub name: String,
+    /// Parent names joined with ` / ` so nested categories stay unambiguous.
+    pub path: String,
+}
+
+pub fn categories_args(account: &str) -> Vec<String> {
+    let mut args: Vec<String> = vec!["--json".into(), "--no-interactive".into(), "--yes".into()];
+    if !account.trim().is_empty() {
+        args.push("--account".into());
+        args.push(account.trim().to_string());
+    }
+    args.extend(["video".into(), "categories".into()]);
+    args
+}
+
+pub fn recommend_tags_args(account: &str, title: &str, tid: u32) -> Vec<String> {
+    let mut args: Vec<String> = vec!["--json".into(), "--no-interactive".into(), "--yes".into()];
+    if !account.trim().is_empty() {
+        args.push("--account".into());
+        args.push(account.trim().to_string());
+    }
+    args.extend([
+        "video".into(),
+        "recommend-tags".into(),
+        "--title".into(),
+        title.trim().to_string(),
+        "--tid".into(),
+        tid.to_string(),
+    ]);
+    args
+}
+
+fn collect_categories(value: &Value, prefix: &str, out: &mut Vec<RemoteCategory>, depth: u8) {
+    if depth == 0 {
+        return;
+    }
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                collect_categories(item, prefix, out, depth);
+            }
+        }
+        Value::Object(map) => {
+            let id = map
+                .get("tid")
+                .or_else(|| map.get("id"))
+                .or_else(|| map.get("tid_v2"))
+                .and_then(|field| {
+                    field
+                        .as_u64()
+                        .or_else(|| field.as_str().and_then(|text| text.trim().parse().ok()))
+                })
+                .filter(|id| *id > 0 && *id <= u32::MAX as u64)
+                .map(|id| id as u32);
+            let name = map
+                .get("name")
+                .or_else(|| map.get("tname"))
+                .or_else(|| map.get("title"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_string);
+            let (next_prefix, matched) = if let (Some(id), Some(name)) = (id, name) {
+                let path = if prefix.is_empty() { name.clone() } else { format!("{prefix} / {name}") };
+                out.push(RemoteCategory { id, name, path: path.clone() });
+                (format!("{path}"), true)
+            } else {
+                (prefix.to_string(), false)
+            };
+            let child_prefix = if matched { next_prefix } else { prefix.to_string() };
+            for key in ["children", "sub", "list", "data", "categories", "result"] {
+                if let Some(inner) = map.get(key) {
+                    collect_categories(inner, &child_prefix, out, depth - 1);
+                }
+            }
+            if !matched {
+                // Arrays nested under arbitrary keys (e.g. grouped category lists).
+                for value in map.values() {
+                    if value.is_array() || value.is_object() {
+                        collect_categories(value, &child_prefix, out, depth - 1);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn parse_categories(stdout: &str) -> Result<Vec<RemoteCategory>, String> {
+    let envelope = parse_envelope(stdout)?;
+    if envelope.get("success").and_then(Value::as_bool) != Some(true) {
+        let msg = envelope
+            .get("error")
+            .and_then(|e| e.get("message"))
+            .and_then(Value::as_str)
+            .unwrap_or("biliup 分区查询失败");
+        return Err(format!("biliup 分区查询失败：{}", msg.trim()));
+    }
+    let data = envelope.get("data").cloned().unwrap_or(Value::Null);
+    let mut out = Vec::new();
+    collect_categories(&data, "", &mut out, 6);
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|category| seen.insert(category.id));
+    if out.is_empty() {
+        return Err("biliup 返回的分区列表为空或格式不可识别".into());
+    }
+    Ok(out)
+}
+
+pub fn parse_recommend_tags(stdout: &str) -> Result<Vec<String>, String> {
+    let envelope = parse_envelope(stdout)?;
+    if envelope.get("success").and_then(Value::as_bool) != Some(true) {
+        let msg = envelope
+            .get("error")
+            .and_then(|e| e.get("message"))
+            .and_then(Value::as_str)
+            .unwrap_or("biliup 标签推荐失败");
+        return Err(format!("biliup 标签推荐失败：{}", msg.trim()));
+    }
+    let data = envelope.get("data").cloned().unwrap_or(Value::Null);
+    let container = match &data {
+        Value::Object(map) => ["tags", "tag", "list", "result"]
+            .iter()
+            .find_map(|key| map.get(*key))
+            .unwrap_or(&data),
+        other => other,
+    };
+    let mut tags: Vec<String> = Vec::new();
+    let mut push = |tag: &str| {
+        let tag = tag.trim();
+        if !tag.is_empty() && !tags.iter().any(|existing| existing == tag) {
+            tags.push(tag.to_string());
+        }
+    };
+    match container {
+        Value::Array(items) => {
+            for item in items {
+                match item {
+                    Value::String(text) => push(text),
+                    Value::Object(map) => {
+                        if let Some(text) = map.get("tag").or_else(|| map.get("name")).or_else(|| map.get("title")).and_then(Value::as_str) {
+                            push(text);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Value::String(text) => {
+            for tag in text.split([',', '，']) {
+                push(tag);
+            }
+        }
+        _ => {}
+    }
+    if tags.is_empty() {
+        return Err("biliup 没有返回可用的推荐标签".into());
+    }
+    Ok(tags)
+}
+
 pub fn summarize_data(data: &Value) -> String {
     let pick = |keys: &[&str]| -> Option<String> {
         for key in keys {
@@ -867,6 +1220,7 @@ mod tests {
             append_only: false,
             line: String::new(),
             limit: 3,
+            no_watermark: false,
         }
     }
 
@@ -1213,6 +1567,95 @@ mod tests {
         assert!(parse_remote_video(failed).unwrap_err().contains("未登录"));
         assert!(parse_remote_video("not json").is_err());
         assert!(parse_remote_video(r#"{"success": true, "data": {}}"#).is_err());
+    }
+
+    #[test]
+    fn no_watermark_uses_extra_fields_only_for_new_submissions() {
+        let mut spec = upload();
+        spec.no_watermark = true;
+        for args in [upload_args(&spec, false).unwrap(), upload_args(&spec, true).unwrap(), precheck_args(&spec, false).unwrap()] {
+            let text = args.join(" ");
+            assert!(
+                text.contains(&format!("--extra-fields {WATERMARK_OFF_FIELDS}")),
+                "missing extra-fields in {text}"
+            );
+        }
+        let mut plain = upload();
+        plain.no_watermark = false;
+        assert!(!upload_args(&plain, false).unwrap().iter().any(|arg| arg == "--extra-fields"));
+        // Append mode never edits the existing video's metadata.
+        spec.append_only = true;
+        spec.append_to = "BV1GJ411x7h7".into();
+        let append = upload_args(&spec, true).unwrap().join(" ");
+        assert!(!append.contains("--extra-fields"), "{append}");
+    }
+
+    #[test]
+    fn upload_link_reads_bvid_or_aid_from_nested_results() {
+        let bv = serde_json::json!({"bvid": "BV1xx411c7mD", "aid": 1});
+        assert_eq!(upload_link(&bv).unwrap(), "https://www.bilibili.com/video/BV1xx411c7mD");
+        let nested = serde_json::json!({"result": {"data": {"aid": 170001}}});
+        assert_eq!(upload_link(&nested).unwrap(), "https://www.bilibili.com/video/av170001");
+        assert!(upload_link(&serde_json::json!({"ok": true})).is_none());
+        assert!(upload_link(&serde_json::json!({"bvid": "  "})).is_none());
+    }
+
+    #[test]
+    fn precheck_report_parses_checks_and_field_errors() {
+        let stdout = r#"{
+            "success": true,
+            "data": {
+                "checks": [
+                    {"message": "稿件标题超过 80 字上限（当前 81 字）", "name": "title", "status": "error"},
+                    {"message": "投稿分区 tid 必须大于 0", "name": "tid", "status": "error"},
+                    {"message": "视频标签数量超过 12 个上限（当前 14 个）", "name": "tags", "status": "error"},
+                    {"message": "自制稿件", "name": "copyright", "status": "ok"},
+                    {"message": "定时发布时间必须晚于当前时间至少 4 小时", "name": "dtime", "status": "error"},
+                    {"message": "封面不可读", "name": "cover", "status": "error"},
+                    {"message": "1 个本地视频文件均存在且可读", "name": "videos", "status": "ok"}
+                ],
+                "duplicate": null,
+                "errors": ["标题超长", "tid 无效"],
+                "valid": false,
+                "warnings": ["标签重复"]
+            }
+        }"#;
+        let report = parse_precheck(stdout).unwrap();
+        assert!(!report.passed());
+        assert_eq!(report.field_errors("title"), vec!["稿件标题超过 80 字上限（当前 81 字）"]);
+        assert_eq!(report.field_errors("tags").len(), 1);
+        assert!(report.field_errors("videos").is_empty());
+        assert_eq!(report.failed_fields(), vec!["title", "tags", "tid", "dtime", "cover"]);
+        assert!(report.summary().contains("未通过") && report.summary().contains("标题超长"));
+        let ok = r#"{"success":true,"data":{"checks":[{"name":"title","status":"ok","message":"ok"}],"valid":true,"errors":[],"warnings":["提醒"],"duplicate":{"bvid":"BV1x"}}}"#;
+        let report = parse_precheck(ok).unwrap();
+        assert!(report.passed());
+        assert!(report.field_errors("title").is_empty());
+        let summary = report.summary();
+        assert!(summary.contains("通过") && summary.contains("提醒") && summary.contains("可能重复投稿"), "{summary}");
+        assert!(parse_precheck("not json").is_err());
+    }
+
+    #[test]
+    fn categories_and_recommend_tags_parse_tolerant_shapes() {
+        let flat = r#"{"success":true,"data":[{"tid":171,"name":"电子竞技"},{"tid":172,"name":"手机游戏"}]}"#;
+        let list = parse_categories(flat).unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].id, 171);
+        assert_eq!(list[0].path, "电子竞技");
+        let nested = r#"{"success":true,"data":{"list":[{"id":1,"name":"动画","children":[{"tid":25,"name":"MAD·AMV"}]}]}}"#;
+        let list = parse_categories(nested).unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[1].id, 25);
+        assert!(list[1].path.contains("动画") && list[1].path.contains("MAD·AMV"));
+        assert!(parse_categories(r#"{"success":true,"data":[]}"#).is_err());
+        assert!(parse_categories(r#"{"success":false,"error":{"message":"未登录"}}"#).unwrap_err().contains("未登录"));
+
+        let tags = r#"{"success":true,"data":["录播","杂谈"]}"#;
+        assert_eq!(parse_recommend_tags(tags).unwrap(), vec!["录播", "杂谈"]);
+        let objects = r#"{"success":true,"data":{"tags":[{"tag":"录播"},{"name":"杂谈"},"录播"]}}"#;
+        assert_eq!(parse_recommend_tags(objects).unwrap(), vec!["录播", "杂谈"]);
+        assert!(parse_recommend_tags(r#"{"success":true,"data":[]}"#).is_err());
     }
 
 }

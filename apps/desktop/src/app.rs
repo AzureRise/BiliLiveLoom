@@ -384,6 +384,9 @@ impl DesktopApp {
                         "accounts.delete" => "删除账户失败",
                         "publish.preflight" => "上传预检未通过",
                         "publish.remote_video" => "查询目标稿件失败",
+                        "publish.remote_videos" => "列出稿件失败",
+                        "publish.categories" => "获取投稿分区失败",
+                        "publish.recommend_tags" => "获取推荐标签失败",
                         "publish.upload" => "加入上传队列失败",
                         "publish.download" => "加入下载队列失败",
                         "publish.sub.add" => "添加订阅失败",
@@ -476,12 +479,34 @@ impl DesktopApp {
                 self.toast("已从应用回收站还原", format!("{} · 已刷新素材目录", crate::forms::path_file_name(&original)), ToastTone::Success);
                 self.scan_library_now();
             }
-            ("publish.preflight", Payload::Preflight { spec, text }) => {
+            ("publish.preflight", Payload::Preflight { spec, outcome }) => {
                 // Never label an old preflight result as approval of a draft
                 // that changed (e.g. a template was applied while biliup ran).
                 if self.publish.upload_spec() == spec {
-                    self.publish.preflight = Some(text);
-                    self.publish.preflight_spec = None;
+                    self.publish.preflight = Some(outcome);
+                    // Keep the spec the outcome belongs to; review and field
+                    // error helpers only show it while the draft still matches.
+                    self.publish.preflight_spec = Some(spec);
+                }
+            }
+            ("publish.remote_videos", Payload::RemoteVideoList { account_id, result }) => {
+                // Only apply to the account that is still selected.
+                if self.publish.upload_account.trim() == account_id {
+                    self.publish.remote_videos = Some((account_id, result));
+                    self.publish.remote_video_pick.clear();
+                }
+            }
+            ("publish.categories", Payload::UploadCategories { account_id, result }) => {
+                if self.publish.upload_account.trim() == account_id {
+                    self.publish.upload_categories = Some((account_id, result));
+                }
+            }
+            ("publish.recommend_tags", Payload::UploadTagSuggestions { account_id, title, tid, result }) => {
+                if self.publish.upload_account.trim() == account_id
+                    && self.publish.upload_title.trim() == title
+                    && self.publish.upload_tid == tid
+                {
+                    self.publish.upload_tag_suggestions = Some(result);
                 }
             }
             ("publish.remote_video", Payload::RemoteVideo { account_id, target, result }) => {
@@ -1145,6 +1170,57 @@ impl DesktopApp {
         });
     }
 
+    /// Read-only listing of the selected account's submissions for picking an
+    /// append target. Selecting an entry still triggers a fresh detail lookup
+    /// so ownership and current parts are verified before appending.
+    pub fn list_remote_videos(&mut self) {
+        let account_id = self.publish.upload_account.trim().to_string();
+        if account_id.is_empty() {
+            self.toast("无法列出稿件", "请先选择上传账户", ToastTone::Warning);
+            return;
+        }
+        if !self.upload_account_ready(&account_id) {
+            self.toast("无法列出稿件", "所选账户不可用，请先在账户页登录", ToastTone::Warning);
+            return;
+        }
+        self.publish.remote_videos = None;
+        let list_account = account_id.clone();
+        self.async_rt.spawn(self.backend.clone(), "publish.remote_videos", false, None, move |b| {
+            let result = b.list_remote_videos(&list_account);
+            Ok(Payload::RemoteVideoList { account_id: list_account, result })
+        });
+    }
+
+    pub fn load_upload_categories(&mut self) {
+        let account_id = self.publish.upload_account.trim().to_string();
+        if account_id.is_empty() || !self.upload_account_ready(&account_id) {
+            self.toast("无法获取分区", "请先选择可用的上传账户", ToastTone::Warning);
+            return;
+        }
+        self.publish.upload_categories = None;
+        let query_account = account_id.clone();
+        self.async_rt.spawn(self.backend.clone(), "publish.categories", false, None, move |b| {
+            let result = b.list_upload_categories(&query_account);
+            Ok(Payload::UploadCategories { account_id: query_account, result })
+        });
+    }
+
+    pub fn load_tag_suggestions(&mut self) {
+        let account_id = self.publish.upload_account.trim().to_string();
+        if account_id.is_empty() || !self.upload_account_ready(&account_id) {
+            self.toast("无法获取推荐标签", "请先选择可用的上传账户", ToastTone::Warning);
+            return;
+        }
+        let title = self.publish.upload_title.trim().to_string();
+        let tid = self.publish.upload_tid;
+        self.publish.upload_tag_suggestions = None;
+        let query_account = account_id.clone();
+        self.async_rt.spawn(self.backend.clone(), "publish.recommend_tags", false, None, move |b| {
+            let result = b.recommend_upload_tags(&query_account, &title, tid);
+            Ok(Payload::UploadTagSuggestions { account_id: query_account, title, tid, result })
+        });
+    }
+
     pub fn upload_account_ready(&self, account_id: &str) -> bool {
         self.snapshot.accounts.accounts.iter().any(|account| {
             account.id == account_id.trim() && account.is_usable()
@@ -1163,7 +1239,7 @@ impl DesktopApp {
         self.publish.preflight_spec = Some(spec.clone());
         let preflight_spec = spec.clone();
         self.async_rt.spawn(self.backend.clone(), "publish.preflight", false, None, move |b| {
-            b.preflight_upload(&spec).map(|text| Payload::Preflight { spec: preflight_spec, text })
+            b.preflight_upload(&spec).map(|outcome| Payload::Preflight { spec: preflight_spec, outcome })
         });
     }
 
@@ -1432,6 +1508,95 @@ impl DesktopApp {
         });
         self.use_in_upload(files, title);
         self.publish.upload_recording = Some(context);
+    }
+
+    /// Resolve recording scene/time/danmaku/cover metadata for one local file
+    /// from the known sessions (history, workbench outputs, library). Returns
+    /// `None` for files that were never recorded here.
+    fn local_file_scene(&self, path: &str) -> Option<(
+        crate::forms::UploadFileScene,
+        Option<String>,
+    )> {
+        let path = path.trim();
+        let store = &self.snapshot.recording;
+        let media = store.media_files.iter().find(|file| file.path.trim() == path)?;
+        let session = store.sessions.iter().find(|session| session.id == media.session_id)?;
+        let xml = std::path::Path::new(path).with_extension("xml");
+        let has_danmaku = xml.is_file();
+        let cover = store
+            .media_files
+            .iter()
+            .filter(|file| {
+                file.session_id == session.id
+                    && file.kind == bililiveloom_core::recording::MediaFileKind::Cover
+                    && !file.path.trim().is_empty()
+                    && std::path::Path::new(file.path.trim()).is_file()
+            })
+            .min_by(|left, right| left.opened_at.cmp(&right.opened_at).then_with(|| left.id.cmp(&right.id)))
+            .map(|file| file.path.clone())
+            .or_else(|| {
+                let sidecar = std::path::Path::new(path).with_extension("cover.jpg");
+                sidecar.is_file().then(|| sidecar.to_string_lossy().into_owned())
+            });
+        let scene = crate::forms::UploadFileScene {
+            title: session.title.clone(),
+            user: session.room_name.clone(),
+            room_id: session.room_id,
+            started_at: session.started_at,
+            has_danmaku: Some(has_danmaku),
+            cover: cover.clone(),
+        };
+        Some((scene, cover))
+    }
+
+    /// Bring local files into the upload draft while preserving whatever scene
+    /// metadata is known for each file (history session, workbench output,
+    /// library file). Files without a known session fall back to the manual
+    /// local metadata fields.
+    pub fn use_files_in_upload(&mut self, files: Vec<String>, title: Option<String>) {
+        self.publish.upload_local_metadata = Default::default();
+        self.publish.upload_recording = None;
+        let mut scenes = std::collections::HashMap::new();
+        let mut danmaku = std::collections::HashMap::new();
+        let mut base: Option<(String, String, u32, chrono::DateTime<chrono::Utc>, Option<String>)> = None;
+        for file in &files {
+            let key = file.trim().to_string();
+            if key.is_empty() || scenes.contains_key(&key) {
+                continue;
+            }
+            if let Some((scene, cover)) = self.local_file_scene(&key) {
+                danmaku.insert(key.clone(), scene.has_danmaku.unwrap_or(false));
+                if base.is_none() {
+                    base = Some((
+                        scene.title.clone(),
+                        scene.user.clone(),
+                        scene.room_id,
+                        scene.started_at,
+                        cover,
+                    ));
+                }
+                scenes.insert(key, scene);
+            }
+        }
+        self.publish.upload_files = files;
+        if let Some(title) = title {
+            self.publish.upload_title = title;
+        }
+        if let Some((title, user, room_id, started_at, cover)) = base {
+            self.publish.upload_recording = Some(crate::forms::UploadRecordingContext {
+                title,
+                user,
+                room_id,
+                started_at,
+                use_cover: cover.is_some(),
+                cover,
+                files_with_danmaku: danmaku,
+                file_scenes: scenes,
+            });
+        }
+        self.publish.preflight = None;
+        self.publish.tab = PublishTab::Upload;
+        self.navigate(Page::Publish);
     }
 }
 

@@ -414,7 +414,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
     }
     if let Some(outputs) = upload_files {
         let files = outputs.into_iter().filter(|p| std::path::Path::new(p).is_file()).collect();
-        app.use_in_upload(files, selected.as_ref().map(|t| t.title.clone()));
+        app.use_files_in_upload(files, selected.as_ref().map(|t| t.title.clone()));
     }
     if let Some(op) = op {
         match op {

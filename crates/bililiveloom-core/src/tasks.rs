@@ -1444,15 +1444,15 @@ fn run_hot_progress(inner: &Arc<Inner>, id: &str, spec: &HotProgressSpec, cancel
 // biliup pipelines
 // ---------------------------------------------------------------------------
 
-/// Synchronous upload preflight; called by a UI background worker.
-pub fn preflight_upload(biliup: &Path, spec: &UploadSpec) -> Result<String, String> {
+/// Synchronous upload preflight; called by a UI background worker. Returns a
+/// structured outcome even when metadata precheck fails (`ok=false` with the
+/// per-field report) so the UI can point at the offending fields; only
+/// infrastructure failures return `Err`.
+pub fn preflight_upload(biliup: &Path, spec: &UploadSpec) -> Result<biliup::PreflightOutcome, String> {
     validate_spec(&TaskSpec::Upload(spec.clone()))?;
     for file in &spec.files {
         let path = Path::new(file);
         check_source(path, "上传文件")?;
-        if extension_lower(file) == "flv" && !spec.files.is_empty() {
-            // FLV upload is allowed; no special handling required here.
-        }
     }
     if !(spec.append_only || !spec.append_to.trim().is_empty()) && !spec.cover.trim().is_empty() {
         check_source(Path::new(spec.cover.trim()), "封面图片")?;
@@ -1480,7 +1480,11 @@ pub fn preflight_upload(biliup: &Path, spec: &UploadSpec) -> Result<String, Stri
     let data = envelope.get("data").cloned().unwrap_or(Value::Null);
     let dry_summary = format!("上传命令预检通过（未上传文件）：{}", biliup::summarize_data(&data));
     if spec.append_only || !spec.append_to.trim().is_empty() {
-        return Ok(dry_summary);
+        return Ok(biliup::PreflightOutcome {
+            ok: true,
+            summary: dry_summary,
+            report: None,
+        });
     }
     // New submissions get biliup's metadata precheck as well: local checks
     // (title/tags/tid/cover/files) plus online login/tid/duplicate checks.
@@ -1491,8 +1495,14 @@ pub fn preflight_upload(biliup: &Path, spec: &UploadSpec) -> Result<String, Stri
     if !precheck_outcome.success {
         return Err(biliup::format_cli_error(&precheck_stderr, &precheck_stdout, precheck_outcome.code));
     }
-    let precheck_message = biliup::format_precheck(&precheck_stdout, &precheck_stderr, precheck_outcome.code)?;
-    Ok(format!("{precheck_message}；{dry_summary}"))
+    let report = biliup::parse_precheck(&precheck_stdout)?;
+    let ok = report.passed();
+    let summary = format!("{}；{dry_summary}", report.summary());
+    Ok(biliup::PreflightOutcome {
+        ok,
+        summary,
+        report: Some(report),
+    })
 }
 
 fn run_upload(inner: &Arc<Inner>, id: &str, spec: &UploadSpec, cancel: &CancelToken) -> Result<(Vec<String>, String), ExecError> {
@@ -1510,8 +1520,25 @@ fn run_upload(inner: &Arc<Inner>, id: &str, spec: &UploadSpec, cancel: &CancelTo
     inner.log_task(id, &format!("[命令] {} {}", binary.display(), args.join(" ")));
     let mut cmd = Command::new(&binary);
     cmd.args(&args);
+    let total_bytes: u64 = spec
+        .files
+        .iter()
+        .filter_map(|file| std::fs::metadata(file.trim()).ok())
+        .map(|meta| meta.len())
+        .sum();
+    inner.log_task(
+        id,
+        &format!(
+            "[上传] {} 个文件 · {} · {}",
+            spec.files.len(),
+            human_size(total_bytes),
+            if append_mode { format!("追加到 {}", spec.append_to.trim()) } else { format!("提交接口 {}", spec.submit) }
+        ),
+    );
+    let started = Instant::now();
     let mut stdout_buf = String::new();
     let mut stderr_tail: VecDeque<String> = VecDeque::new();
+    let mut last_stage = Instant::now();
     let outcome = run_streaming(cmd, cancel, |line, is_err| {
         if is_err {
             if !line.trim().is_empty() {
@@ -1528,8 +1555,27 @@ fn run_upload(inner: &Arc<Inner>, id: &str, spec: &UploadSpec, cancel: &CancelTo
                 inner.log_task(id, line);
             }
         }
+        // biliup's `--json` mode does not stream per-byte progress, so the
+        // measurable feedback is elapsed time plus the queued payload size.
+        if last_stage.elapsed() >= Duration::from_millis(800) && !cancel.is_cancelled() {
+            last_stage = Instant::now();
+            inner.progress_task(
+                id,
+                0.05,
+                &format!(
+                    "上传中 · 共 {} 个文件 · {} · 已运行 {}",
+                    spec.files.len(),
+                    human_size(total_bytes),
+                    human_duration(started.elapsed().as_secs_f64())
+                ),
+            );
+        }
     }).map_err(ExecError::Failed)?;
     if outcome.cancelled || cancel.is_cancelled() {
+        inner.log_task(
+            id,
+            "[取消] 上传进程已终止；平台可能已接收到部分分片或分 P。若为追加分 P，请到稿件管理核对实际分 P 后再决定是否重试。",
+        );
         return Err(cancelled());
     }
     let envelope = biliup::parse_envelope(&stdout_buf);
@@ -1546,8 +1592,29 @@ fn run_upload(inner: &Arc<Inner>, id: &str, spec: &UploadSpec, cancel: &CancelTo
     let data = envelope.get("data").cloned().unwrap_or(Value::Null);
     let summary = biliup::summarize_data(&data);
     inner.log_task(id, &format!("[上传结果] {summary}"));
+    // The CLI's `--json` result only carries the final envelope: total time is
+    // measurable, realtime transfer speed is not reported by this channel.
+    inner.log_task(
+        id,
+        &format!(
+            "[上传耗时] {} · {} · 文件 {} 个",
+            human_duration(started.elapsed().as_secs_f64()),
+            human_size(total_bytes),
+            spec.files.len()
+        ),
+    );
+    let link = biliup::upload_link(&data);
+    if let Some(link) = &link {
+        inner.log_task(id, &format!("[稿件链接] {link}"));
+    }
     inner.progress_task(id, 0.97, "上传提交完成，等待平台处理");
-    Ok((Vec::new(), if append_mode { "分 P 已追加到已有稿件".into() } else { "上传已完成".into() }))
+    let stage = match (append_mode, link) {
+        (true, Some(link)) => format!("分 P 已追加 · {link}"),
+        (true, None) => "分 P 已追加到已有稿件".into(),
+        (false, Some(link)) => format!("上传已完成 · {link}"),
+        (false, None) => "上传已完成".into(),
+    };
+    Ok((Vec::new(), stage))
 }
 
 fn collect_recent_files(dir: &Path, since: std::time::SystemTime) -> Vec<PathBuf> {

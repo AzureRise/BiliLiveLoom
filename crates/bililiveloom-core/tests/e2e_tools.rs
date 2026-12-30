@@ -666,7 +666,8 @@ fn biliup_offline_auth_and_upload_validation_are_real() {
         title: "测试".into(), desc: String::new(), tags: "测试".into(), tid: 171, copyright: 1,
         source: String::new(), cover: String::new(), account_id: String::new(), account: String::new(), submit: "app".into(),
         dynamic: String::new(), no_reprint: false, only_self: false, dolby: false, hires: false, up_selection_reply: false, up_close_reply: false, up_close_danmu: false, dtime: 0, append_to: String::new(), append_only: false, line: String::new(), limit: 3,
-    };
+            no_watermark: false,
+};
     assert!(tasks::preflight_upload(&binary, &spec).unwrap_err().contains("不存在"));
 
     // A real file without login fails closed with a useful message (not a fake success).
@@ -687,7 +688,8 @@ fn biliup_offline_auth_and_upload_validation_are_real() {
         append_only: false,
         line: "tx".into(),
         limit: 5,
-    };
+            no_watermark: false,
+};
     let args = bililiveloom_core::biliup::upload_args(&dry_spec, true).expect("dry-run args");
     let output = Command::new(&binary).args(&args).output().expect("run biliup dry-run");
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -724,7 +726,8 @@ fn biliup_offline_auth_and_upload_validation_are_real() {
         cover: String::new(), account_id: String::new(), account: String::new(), submit: "app".into(),
         dynamic: String::new(), no_reprint: false, only_self: false, dolby: false, hires: false, up_selection_reply: false, up_close_reply: false, up_close_danmu: false, dtime: 0,
         append_to: String::new(), append_only: false, line: String::new(), limit: 3,
-    };
+            no_watermark: false,
+};
     let precheck_cli = |spec: &UploadSpec| -> (String, String, Option<i32>) {
         let args = bililiveloom_core::biliup::precheck_args(spec, false).expect("precheck args");
         let out = Command::new(&binary).args(&args).output().expect("run biliup video precheck");

@@ -164,11 +164,21 @@ pub(crate) struct Design {
     source_kind: SourceKind,
     video: String,
     second: u32,
-    ratio: Ratio,
-    fit: Fit,
     pending: Option<Spec>,
     preview: Option<(Spec, String, Bitmap)>,
     thumbnail: Option<(String, Result<Bitmap, String>)>,
+}
+
+impl Ratio {
+    fn from_index(index: usize) -> Self {
+        if index == 1 { Ratio::Standard } else { Ratio::Wide }
+    }
+}
+
+impl Fit {
+    fn from_index(index: usize) -> Self {
+        if index == 1 { Fit::Pad } else { Fit::Crop }
+    }
 }
 
 impl Design {
@@ -234,24 +244,31 @@ pub(super) fn show(app: &mut DesktopApp, ui: &mut Ui<'_>, cover_video: Option<&s
     }
     let working = app.async_rt.is_pending("publish.cover_design");
     let ready = app.snapshot.tools.available("ffmpeg");
+    let mut ratio = app.publish.cover_ratio;
+    let mut fit = app.publish.cover_fit;
     ui.flow().w_fill().gap(6).items_center().children(|ui| {
-        ui.select(
-            &mut state.ratio,
-            &[(Ratio::Wide, "16:9"), (Ratio::Standard, "4:3")],
-        )
-        .w(90.0);
-        ui.select(
-            &mut state.fit,
-            &[(Fit::Crop, "居中裁切"), (Fit::Pad, "按比例留边")],
-        )
-        .w(120.0);
+        if ui
+            .select(&mut ratio, &[(0_usize, "16:9"), (1, "4:3")])
+            .w(90.0)
+            .changed()
+        {
+            app.publish.cover_ratio = ratio.min(1);
+        }
+        if ui
+            .select(&mut fit, &[(0_usize, "居中裁切"), (1, "按比例留边")])
+            .w(120.0)
+            .changed()
+        {
+            app.publish.cover_fit = fit.min(1);
+        }
+        let state = &mut app.upload_cover_design;
         let spec = Spec {
             source: match state.source_kind {
                 SourceKind::Image => Source::Image(cover),
                 SourceKind::Frame => Source::Frame { video: state.video.clone(), second: state.second },
             },
-            ratio: state.ratio,
-            fit: state.fit,
+            ratio: Ratio::from_index(ratio),
+            fit: Fit::from_index(fit),
         };
         if ui
             .button(if working {

@@ -384,7 +384,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                                         }
                                         if ui.button("加入上传").icon(IconName::Upload).outline().small().clicked() {
                                             let title = std::path::Path::new(&f.path).file_stem().map(|s| s.to_string_lossy().into_owned());
-                                            app.use_in_upload(vec![f.path.clone()], title);
+                                            app.use_files_in_upload(vec![f.path.clone()], title);
                                         }
                                     }
                                     "audio" => {

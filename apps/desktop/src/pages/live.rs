@@ -1393,6 +1393,7 @@ fn upload_from_recording<'a>(
             cover,
             use_cover: true,
             files_with_danmaku,
+            file_scenes: Default::default(),
         },
     }
 }

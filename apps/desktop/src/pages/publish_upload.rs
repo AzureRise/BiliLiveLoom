@@ -7,6 +7,7 @@ use crate::forms::{
 use crate::{pages, widgets};
 use bililiveloom_core::models::{human_size, validate_spec, TaskSpec, UploadSpec, UPLOAD_LINES};
 use cpui::{FileDialog, IconName, Style, Ui};
+use std::path::Path;
 
 const VARIABLES: [&str; 14] = [
     "{{filename}}",
@@ -136,7 +137,53 @@ pub(crate) fn missing_tool_alert(app: &DesktopApp, ui: &mut Ui<'_>) {
     }
 }
 
+struct FieldErrors {
+    title: Vec<String>,
+    tags: Vec<String>,
+    tid: Vec<String>,
+    dtime: Vec<String>,
+    cover: Vec<String>,
+    videos: Vec<String>,
+}
+
+fn preflight_field_errors(app: &DesktopApp) -> FieldErrors {
+    let empty = || FieldErrors {
+        title: Vec::new(),
+        tags: Vec::new(),
+        tid: Vec::new(),
+        dtime: Vec::new(),
+        cover: Vec::new(),
+        videos: Vec::new(),
+    };
+    if app.publish.upload_append_mode {
+        return empty();
+    }
+    let spec = app.publish.upload_spec();
+    if app.publish.preflight_spec.as_ref() != Some(&spec) {
+        return empty();
+    }
+    let Some(outcome) = &app.publish.preflight else {
+        return empty();
+    };
+    let errors = |field: &str| outcome.field_errors(field);
+    FieldErrors {
+        title: errors("title"),
+        tags: errors("tags"),
+        tid: errors("tid"),
+        dtime: errors("dtime"),
+        cover: errors("cover"),
+        videos: errors("videos"),
+    }
+}
+
+fn inline_errors(ui: &mut Ui<'_>, errors: &[String]) {
+    for error in errors {
+        widgets::inline_error(ui, error);
+    }
+}
+
 pub(crate) fn fields(app: &mut DesktopApp, ui: &mut Ui<'_>, cover_video: Option<&str>) {
+    let field_errors = preflight_field_errors(app);
     ui.field("上传账户").children(|ui| {
         widgets::account_select(ui, &mut app.publish.upload_account, &app.snapshot.accounts.accounts, None);
         if !app.upload_account_ready(&app.publish.upload_account) {
@@ -149,10 +196,13 @@ pub(crate) fn fields(app: &mut DesktopApp, ui: &mut Ui<'_>, cover_video: Option<
                 .w_fill()
                 .placeholder("例如 BV1GJ411x7h7 或 av170001");
             widgets::hint(ui, "将按列表顺序追加到当前账户稿件的末尾。追加前必须查询并核对稿件归属。");
+            widgets::hint(ui, "追加分 P 会直接修改线上稿件；若传输中断，重试前请先核对当前分 P 数，避免重复追加。追加只提交文件与顺序，不携带新稿标题、封面与投稿资料。");
         });
         let lookup_pending = app.async_rt.is_pending("publish.remote_video");
+        let list_pending = app.async_rt.is_pending("publish.remote_videos");
         let target_ready = !app.publish.upload_append_to.trim().is_empty()
             && app.upload_account_ready(&app.publish.upload_account);
+        let can_list = app.upload_account_ready(&app.publish.upload_account);
         ui.row().w_fill().gap(8).items_center().children(|ui| {
             if ui
                 .button(if lookup_pending { "查询中…" } else { "核对目标稿件" })
@@ -163,8 +213,46 @@ pub(crate) fn fields(app: &mut DesktopApp, ui: &mut Ui<'_>, cover_video: Option<
             {
                 app.lookup_remote_video();
             }
+            if ui
+                .button(if list_pending { "列出中…" } else { "列出我的稿件" })
+                .outline()
+                .disabled(list_pending || !can_list)
+                .clicked()
+            {
+                app.list_remote_videos();
+            }
             widgets::hint(ui, "只读查询原稿标题、UP 主 UID 与当前分 P 数量，不会修改线上稿件。");
         });
+        if list_pending {
+            widgets::hint(ui, "正在读取当前账户的投稿列表…");
+        } else if let Some((listed_account, result)) = &app.publish.remote_videos {
+            if *listed_account != app.publish.upload_account.trim() {
+                widgets::hint(ui, "账户已变更，请重新点击“列出我的稿件”。");
+            } else {
+                match result {
+                    Ok(videos) if videos.is_empty() => {
+                        widgets::hint(ui, "当前账户没有可追加的已投稿稿件。");
+                    }
+                    Ok(videos) => {
+                        let mut options: Vec<(String, String)> = vec![(String::new(), "从稿件列表选择…".into())];
+                        options.extend(
+                            videos
+                                .iter()
+                                .map(|video| (video.bvid.clone(), video.label())),
+                        );
+                        let selected = ui
+                            .select(&mut app.publish.remote_video_pick, &options)
+                            .w_fill();
+                        if selected.changed() && !app.publish.remote_video_pick.trim().is_empty() {
+                            app.publish.upload_append_to = app.publish.remote_video_pick.trim().to_string();
+                            app.publish.remote_video = None;
+                            app.lookup_remote_video();
+                        }
+                    }
+                    Err(err) => widgets::inline_error(ui, err),
+                }
+            }
+        }
         if lookup_pending {
             widgets::hint(ui, "正在查询目标稿件…");
         } else if let Some((account_id, checked_target, result)) = &app.publish.remote_video {
@@ -230,14 +318,14 @@ pub(crate) fn fields(app: &mut DesktopApp, ui: &mut Ui<'_>, cover_video: Option<
         preset_picker(app, ui);
         ui.separator();
         widgets::section_header(ui, "稿件信息", "");
-        cover_field(app, ui, cover_video);
+        cover_field(app, ui, cover_video, &field_errors.cover);
         if app.publish.has_local_upload_files() {
             local_metadata_fields(&mut app.publish.upload_local_metadata, ui);
         }
-        template_text_fields(&mut app.publish, ui);
-        new_submission_fields(app, ui);
+        template_text_fields(app, ui, &field_errors.title);
+        new_submission_fields(app, ui, &field_errors);
         ui.separator();
-        publication_fields(&mut app.publish, ui);
+        publication_fields(app, ui, &field_errors.dtime);
     }
 
     ui.separator();
@@ -316,17 +404,26 @@ fn files(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                 ui.column().w_fill().gap(2).children(|ui| {
                     ui.text(path_file_name(file)).truncate();
                     ui.text(file).text_sm().muted().truncate();
-                    if let Some(context) = &app.publish.upload_recording {
-                        if context.files_with_danmaku.contains_key(file.trim()) {
-                            ui.text(format!(
-                                "直播间 {} · 开播 {}",
-                                context.room_id,
-                                widgets::short_time(context.started_at)
-                            ))
-                            .text_sm()
-                            .muted()
-                            .truncate();
+                    if let Some(scene) = app.publish.upload_scene_for_file(file) {
+                        let mut line = scene.label();
+                        match scene.has_danmaku {
+                            Some(true) => line.push_str(" · 有配对弹幕"),
+                            Some(false) => line.push_str(" · 无配对弹幕"),
+                            None => {}
                         }
+                        ui.text(line).text_sm().muted().truncate();
+                    }
+                    if !app.publish.upload_append_mode {
+                        ui.text(format!(
+                            "分 P 标题：{}（由上传文件名决定）",
+                            Path::new(file)
+                                .file_stem()
+                                .map(|stem| stem.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| path_file_name(file))
+                        ))
+                        .text_sm()
+                        .muted()
+                        .truncate();
                     }
                     match std::fs::metadata(file) {
                         Ok(meta) if meta.is_file() && meta.len() > 0 => {}
@@ -403,12 +500,84 @@ fn files(app: &mut DesktopApp, ui: &mut Ui<'_>) {
     if len > 1 {
         widgets::hint(
             ui,
-            "拖动分 P 编号或使用上下箭头调整提交顺序。分 P 名称由上传引擎生成。",
+            "拖动分 P 编号或使用上下箭头调整提交顺序。分 P 名称由上传引擎取文件名产生。",
         );
+    }
+    if !app.publish.upload_append_mode {
+        widgets::hint(
+            ui,
+            "biliup 1.5.1 没有逐 P 标题提交参数，逐 P 改名已禁用（避免静默丢字段）；分 P 名称由上传文件名决定。下方批量预览使用与提交相同的分 P 顺序和变量数据。",
+        );
+    }
+    part_preview(app, ui);
+}
+
+fn part_preview(app: &DesktopApp, ui: &mut Ui<'_>) {
+    let previews = app.publish.upload_part_previews();
+    if previews.is_empty() {
+        return;
+    }
+    let append_mode = app.publish.upload_append_mode;
+    widgets::section_header(ui, "分 P 批量预览", "");
+    if append_mode {
+        widgets::hint(
+            ui,
+            "追加分 P 只提交文件与顺序，不携带标题模板；以下为各分 P 的场次、时间与弹幕信息。",
+        );
+    } else {
+        widgets::hint(
+            ui,
+            "每个分 P 的场次、时间、弹幕与标题模板渲染（整稿标题按 P1 变量提交；分 P 标题仍取文件名）。",
+        );
+    }
+    for part in previews {
+        let scene = part
+            .scene
+            .as_ref()
+            .map(|scene| {
+                let mut line = scene.label();
+                match scene.has_danmaku {
+                    Some(true) => line.push_str(" · 有配对弹幕"),
+                    Some(false) => line.push_str(" · 无配对弹幕"),
+                    None => {}
+                }
+                line
+            })
+            .unwrap_or_else(|| "本地视频资料（见上方本地视频模板资料）".into());
+        let state = if part.exists {
+            human_size(part.bytes)
+        } else {
+            "文件不可读取".into()
+        };
+        widgets::card(ui, |ui| {
+            ui.column().w_fill().gap(2).children(|ui| {
+            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                widgets::badge(ui, format!("P{}", part.index), widgets::Tone::Accent);
+                ui.text(&part.name).text_sm().font_medium().w_fill().truncate();
+                ui.text(state).text_sm().muted();
+            });
+            ui.text(scene).text_sm().muted().truncate();
+            if !append_mode && !part.rendered_title.is_empty() {
+                ui.text(format!("标题渲染：{}", part.rendered_title))
+                    .text_sm()
+                    .truncate();
+            }
+            if !append_mode && !part.title_missing.is_empty() {
+                widgets::hint(
+                    ui,
+                    format!(
+                        "缺少 {} 的值，提交时保留变量原文。",
+                        part.title_missing.join("、")
+                    ),
+                );
+            }
+            });
+        });
     }
 }
 
-fn template_text_fields(form: &mut PublishForm, ui: &mut Ui<'_>) {
+fn template_text_fields(app: &mut DesktopApp, ui: &mut Ui<'_>, title_errors: &[String]) {
+    let form = &mut app.publish;
     ui.field("视频标题").children(|ui| {
         ui.text_input(&mut form.upload_title)
             .w_fill()
@@ -423,6 +592,7 @@ fn template_text_fields(form: &mut PublishForm, ui: &mut Ui<'_>) {
         } else {
             widgets::hint(ui, format!("{length} / 80 字"));
         }
+        inline_errors(ui, title_errors);
     });
     ui.field("简介").children(|ui| {
         ui.textarea(&mut form.upload_desc)
@@ -496,12 +666,18 @@ fn preview_text(ui: &mut Ui<'_>, template: &str, rendered: &str, preview: &Uploa
     }
 }
 
-fn tag_field(form: &mut PublishForm, ui: &mut Ui<'_>) {
+fn tag_field(app: &mut DesktopApp, ui: &mut Ui<'_>, tag_errors: &[String]) {
+    let pending = app.async_rt.is_pending("publish.recommend_tags");
+    let can_recommend = app.upload_account_ready(&app.publish.upload_account)
+        && app.snapshot.tools.available("biliup");
+    let mut request_tags = false;
+    let mut add_tag: Option<String> = None;
     ui.field("标签").children(|ui| {
+        let form = &mut app.publish;
         ui.text_input(&mut form.upload_tags)
             .w_fill()
             .placeholder("输入标签，用逗号分隔，例如 录播,切片");
-        let mut tags: Vec<_> = upload_tag_values(&form.upload_tags).collect();
+        let mut tags: Vec<_> = upload_tag_values(&form.upload_tags).map(str::to_string).collect();
         let mut remove = None;
         if !tags.is_empty() {
             ui.flow().w_fill().gap(6).items_center().children(|ui| {
@@ -524,7 +700,7 @@ fn tag_field(form: &mut PublishForm, ui: &mut Ui<'_>) {
             form.upload_tags = tags.join(",");
         }
         let preview = form.preview_upload_text(&form.upload_tags);
-        let rendered: Vec<_> = upload_tag_values(&preview.text).collect();
+        let rendered: Vec<_> = upload_tag_values(&preview.text).map(str::to_string).collect();
         let count = rendered.len();
         preview_text(ui, &form.upload_tags, &rendered.join("、"), &preview);
         if count > 12 {
@@ -532,10 +708,49 @@ fn tag_field(form: &mut PublishForm, ui: &mut Ui<'_>) {
         } else {
             widgets::hint(ui, format!("{count} / 12 个标签"));
         }
+        inline_errors(ui, tag_errors);
+        ui.row().w_fill().gap(8).items_center().children(|ui| {
+            if ui
+                .button(if pending { "获取中…" } else { "获取推荐标签" })
+                .outline()
+                .small()
+                .disabled(pending || !can_recommend)
+                .clicked()
+            {
+                request_tags = true;
+            }
+            widgets::hint(ui, "根据当前标题与分区向 B 站查询推荐标签（只读）。");
+        });
     });
+    if request_tags {
+        app.load_tag_suggestions();
+    }
+    if let Some(result) = &app.publish.upload_tag_suggestions {
+        match result {
+            Ok(suggestions) => {
+                ui.flow().w_fill().gap(6).items_center().children(|ui| {
+                    for tag in suggestions.iter().take(12) {
+                        if ui.button(format!("+ {tag}")).small().outline().clicked() {
+                            add_tag = Some(tag.clone());
+                        }
+                    }
+                });
+            }
+            Err(err) => widgets::inline_error(ui, err),
+        }
+    }
+    if let Some(tag) = add_tag {
+        let mut tags: Vec<String> = upload_tag_values(&app.publish.upload_tags)
+            .map(str::to_string)
+            .collect();
+        if !tags.iter().any(|existing| existing == &tag) {
+            tags.push(tag);
+            app.publish.upload_tags = tags.join(",");
+        }
+    }
 }
 
-fn cover_field(app: &mut DesktopApp, ui: &mut Ui<'_>, cover_video: Option<&str>) {
+fn cover_field(app: &mut DesktopApp, ui: &mut Ui<'_>, cover_video: Option<&str>, cover_errors: &[String]) {
     ui.field("封面图片（可选）").children(|ui| {
         widgets::path_picker(
             ui,
@@ -576,15 +791,32 @@ fn cover_field(app: &mut DesktopApp, ui: &mut Ui<'_>, cover_video: Option<&str>)
             widgets::inline_error(ui, "封面图片不可读取。");
         }
         super::cover::show(app, ui, cover_video);
+        inline_errors(ui, cover_errors);
     });
 }
 
-fn new_submission_fields(app: &mut DesktopApp, ui: &mut Ui<'_>) {
-    tag_field(&mut app.publish, ui);
+fn new_submission_fields(app: &mut DesktopApp, ui: &mut Ui<'_>, errors: &FieldErrors) {
+    tag_field(app, ui, &errors.tags);
+    let categories_pending = app.async_rt.is_pending("publish.categories");
+    let can_query_categories = app.upload_account_ready(&app.publish.upload_account)
+        && app.snapshot.tools.available("biliup");
+    let mut request_categories = false;
     ui.grid(230.0).w_fill().gap(12).children(|ui| {
         ui.field("投稿分区 tid").children(|ui| {
-            ui.number_input(&mut app.publish.upload_tid, 1_u32..=99999)
-                .w_fill();
+            ui.row().w_fill().gap(6).items_center().children(|ui| {
+                ui.number_input(&mut app.publish.upload_tid, 1_u32..=99999)
+                    .w_fill();
+                if ui
+                    .button(if categories_pending { "查询中…" } else { "分区列表" })
+                    .outline()
+                    .small()
+                    .disabled(categories_pending || !can_query_categories)
+                    .clicked()
+                {
+                    request_categories = true;
+                }
+            });
+            inline_errors(ui, &errors.tid);
         });
         ui.field("投稿类型").children(|ui| {
             ui.select(
@@ -601,9 +833,37 @@ fn new_submission_fields(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                 .placeholder("原始链接或作者授权说明");
         });
     }
+    if request_categories {
+        app.load_upload_categories();
+    }
+    if let Some((account_id, result)) = &app.publish.upload_categories {
+        if *account_id != app.publish.upload_account.trim() {
+            widgets::hint(ui, "账户已变更，请重新获取分区列表。");
+        } else {
+            match result {
+                Ok(categories) => {
+                    let options: Vec<(u32, String)> = categories
+                        .iter()
+                        .map(|category| (category.id, format!("{} · {}", category.id, category.path)))
+                        .collect();
+                    let rendered: Vec<(u32, &str)> = options
+                        .iter()
+                        .map(|(id, label)| (*id, label.as_str()))
+                        .collect();
+                    ui.field("从分区列表选择").children(|ui| {
+                        if ui.select(&mut app.publish.upload_tid, &rendered).w_fill().changed() {
+                            // selection writes directly into tid
+                        }
+                    });
+                }
+                Err(err) => widgets::inline_error(ui, err),
+            }
+        }
+    }
 }
 
-fn publication_fields(form: &mut PublishForm, ui: &mut Ui<'_>) {
+fn publication_fields(app: &mut DesktopApp, ui: &mut Ui<'_>, dtime_errors: &[String]) {
+    let form = &mut app.publish;
     widgets::section_header(ui, "发布与声音", "");
     ui.field("空间动态（可选，发布时同步发送）").children(|ui| {
         ui.textarea(&mut form.upload_dynamic)
@@ -619,7 +879,7 @@ fn publication_fields(form: &mut PublishForm, ui: &mut Ui<'_>) {
         .text_sm()
         .muted();
     });
-    ui.field("定时发布（可选，本地时间 YYYY-MM-DD HH:MM）")
+    ui.field("预约 / 定时发布（可选，本地时间 YYYY-MM-DD HH:MM）")
         .children(|ui| {
             ui.text_input(&mut form.upload_dtime)
                 .w_fill()
@@ -630,7 +890,7 @@ fn publication_fields(form: &mut PublishForm, ui: &mut Ui<'_>) {
                     widgets::hint(
                         ui,
                         format!(
-                            "将于本地时间 {} 定时发布；若不足 4 小时会在预检前拦截。",
+                            "将于本地时间 {} 定时发布；app 与 web 接口均须至少提前 4 小时，不足时会在预检和提交前拦截。",
                             bililiveloom_core::biliup::format_upload_dtime(ts)
                         ),
                     );
@@ -639,6 +899,7 @@ fn publication_fields(form: &mut PublishForm, ui: &mut Ui<'_>) {
                     widgets::inline_error(ui, &err);
                 }
             }
+            inline_errors(ui, dtime_errors);
         });
     if form.upload_copyright == 1 {
         ui.switch(&mut form.upload_no_reprint, "自制稿件禁止转载");
@@ -649,6 +910,20 @@ fn publication_fields(form: &mut PublishForm, ui: &mut Ui<'_>) {
         ui.switch(&mut form.upload_dolby, "杜比音效");
         ui.switch(&mut form.upload_hires, "Hi-Res 无损音质");
     });
+    ui.switch(
+        &mut form.upload_no_watermark,
+        "关闭平台自动水印（--extra-fields watermark.state=0）",
+    );
+    widgets::hint(
+        ui,
+        "水印通过 biliup --extra-fields 发送；随包 CLI 的干跑与预检已接受该参数，实际线上效果需在授权测试稿件上核对。",
+    );
+    ui.separator();
+    widgets::section_header(ui, "暂不支持直接配置的资料", "");
+    widgets::hint(
+        ui,
+        "话题、创作声明在当前随包 biliup 1.5.1 通道没有提交参数（extra_fields 未经线上验证），本版未提供输入框，避免界面可填但提交时静默丢失。",
+    );
     ui.separator();
     widgets::section_header(ui, "互动与可见性", "");
     ui.switch(&mut form.upload_only_self, "仅自己可见");
@@ -728,10 +1003,31 @@ pub(crate) fn review(app: &DesktopApp, ui: &mut Ui<'_>, spec: &UploadSpec, video
     {
         widgets::inline_error(ui, &error);
     } else if issues.is_empty() {
-        if let Some(result) = app.publish.preflight.as_ref().filter(|_| {
+        if let Some(outcome) = app.publish.preflight.as_ref().filter(|_| {
             video_ready && app.publish.preflight_spec.as_ref() == Some(spec)
         }) {
-            ui.alert(result).title("预检通过").success();
+            if outcome.ok {
+                ui.alert(&outcome.summary).title("预检通过").success();
+            } else {
+                ui.alert(&outcome.summary).title("预检未通过").warning();
+            }
+            if let Some(report) = &outcome.report {
+                let mut lines: Vec<String> = Vec::new();
+                for check in &report.checks {
+                    if check.status != "ok" && !check.message.is_empty() {
+                        lines.push(format!("{} · {}：{}", check.status, check.name, check.message));
+                    }
+                }
+                for warning in &report.warnings {
+                    lines.push(format!("提醒：{warning}"));
+                }
+                if let Some(duplicate) = &report.duplicate {
+                    lines.push(format!("可能重复投稿：{duplicate}"));
+                }
+                if !lines.is_empty() {
+                    widgets::hint(ui, lines.join("\n"));
+                }
+            }
         }
     }
 }

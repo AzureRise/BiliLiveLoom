@@ -51,7 +51,27 @@ pub enum Payload {
     SubscriptionsChecked(Vec<bililiveloom_core::models::SubscriptionCheck>),
     Preview { spec: bililiveloom_core::models::PreviewSpec, path: String },
     UploadCoverThumb { source: String, bitmap: Result<Bitmap, String> },
-    Preflight { spec: bililiveloom_core::models::UploadSpec, text: String },
+    Preflight {
+        spec: bililiveloom_core::models::UploadSpec,
+        outcome: bililiveloom_core::biliup::PreflightOutcome,
+    },
+    /// Read-only listing of the selected account's own submissions.
+    RemoteVideoList {
+        account_id: String,
+        result: Result<Vec<bililiveloom_core::biliup::RemoteVideo>, String>,
+    },
+    /// Read-only category list for the selected account.
+    UploadCategories {
+        account_id: String,
+        result: Result<Vec<bililiveloom_core::biliup::RemoteCategory>, String>,
+    },
+    /// Read-only recommended tags for a title + category.
+    UploadTagSuggestions {
+        account_id: String,
+        title: String,
+        tid: u32,
+        result: Result<Vec<String>, String>,
+    },
     /// A finished room-cover fetch; `bitmap=None` means failed/undecodable.
     Cover { room_id: u32, url: String, bitmap: Option<Bitmap> },
     /// Result of a read-only remote manuscript lookup for append mode.

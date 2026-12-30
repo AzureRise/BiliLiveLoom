@@ -638,13 +638,19 @@ fn synthetic_upload_templates() -> Vec<UploadTemplate> {
             desc: "由 BiliLiveLoom 自动投稿。\n评论区精选合辑".into(),
             tags: "录播,读评论,杂谈".into(), tid: 171, copyright: 1, source: String::new(), submit: "app".into(),
             dynamic: "今晚八点，读评论见。".into(), no_reprint: true, only_self: false, dolby: false, hires: false, up_selection_reply: false, up_close_reply: false, up_close_danmu: false, line: String::new(), limit: 3, created_at: Utc::now(),
-        },
+            no_watermark: false,
+            cover_ratio: 0,
+            cover_fit: 0,
+},
         UploadTemplate {
             id: "tpl-daily-demo".into(), name: "日常录播 · 自制".into(),
             title: "【录播】日常直播回放".into(), desc: "录播原片弹幕版".into(), tags: "录播,弹幕版".into(),
             tid: 171, copyright: 1, source: String::new(), submit: "app".into(),
             dynamic: String::new(), no_reprint: false, only_self: false, dolby: false, hires: false, up_selection_reply: false, up_close_reply: false, up_close_danmu: false, line: String::new(), limit: 3, created_at: Utc::now(),
-        },
+            no_watermark: false,
+            cover_ratio: 0,
+            cover_fit: 0,
+},
     ]
 }
 
@@ -848,9 +854,12 @@ fn synthetic_tasks(records: &Path, outputs: &Path) -> Vec<TaskSnapshot> {
         tags: "录播,电台,弹幕版".into(), tid: 171, copyright: 1, source: String::new(),
         cover: String::new(), account_id: "main".into(), account: String::new(), submit: "app".into(),
         dynamic: String::new(), no_reprint: false, only_self: false, dolby: false, hires: false, up_selection_reply: false, up_close_reply: false, up_close_danmu: false, dtime: 0, append_to: String::new(), append_only: false, line: String::new(), limit: 3,
+        no_watermark: false,
     })));
     tasks.push(t1);
-    let upload = UploadSpec { files: vec![format!("{out}\\周五夜谈_成片.mp4")], title: "【弹幕版】周五夜谈 · 读评论".into(), desc: "由 BiliLiveLoom 自动投稿。".into(), tags: "录播,杂谈".into(), tid: 171, copyright: 1, source: String::new(), cover: String::new(), account_id: "main".into(), account: String::new(), submit: "app".into(), dynamic: String::new(), no_reprint: false, only_self: false, dolby: false, hires: false, up_selection_reply: false, up_close_reply: false, up_close_danmu: false, dtime: 0, append_to: String::new(), append_only: false, line: String::new(), limit: 3 };
+    let upload = UploadSpec { files: vec![format!("{out}\\周五夜谈_成片.mp4")], title: "【弹幕版】周五夜谈 · 读评论".into(), desc: "由 BiliLiveLoom 自动投稿。".into(), tags: "录播,杂谈".into(), tid: 171, copyright: 1, source: String::new(), cover: String::new(), account_id: "main".into(), account: String::new(), submit: "app".into(), dynamic: String::new(), no_reprint: false, only_self: false, dolby: false, hires: false, up_selection_reply: false, up_close_reply: false, up_close_danmu: false, dtime: 0, append_to: String::new(), append_only: false, line: String::new(), limit: 3,
+        no_watermark: false,
+    };
     let mut t2 = add("t-upload-0002", TaskSpec::Upload(upload), TaskStatus::Queued, 0.0, "等待执行", 1, vec!["[排队] 等待可用并发槽位"]);
     t2.automated = true;
     t2.follow_up = None;

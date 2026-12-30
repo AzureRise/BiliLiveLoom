@@ -338,7 +338,7 @@ pub fn plan_action(
                 submit: if settings.default_upload.submit.is_empty() { "app".into() } else { settings.default_upload.submit.clone() },
                 dynamic: String::new(),
                 no_reprint: false,
-                only_self: false, dolby: false, hires: false, up_selection_reply: false, up_close_reply: false, up_close_danmu: false,
+                only_self: false, dolby: false, hires: false, no_watermark: false, up_selection_reply: false, up_close_reply: false, up_close_danmu: false,
                 dtime: 0,
                 append_to: String::new(),
                 append_only: false,

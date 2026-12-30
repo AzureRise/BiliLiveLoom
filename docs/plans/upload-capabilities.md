@@ -38,3 +38,13 @@
 - 归属校验：返回的 UP 主 UID 必须与当前所选账户 UID 一致；缺失 UID、查询失败或选中的账户/目标在查询后发生变化时，追加按钮与提交都会被拒绝，要求重新核对。只读预检不受此限制。
 - `biliup video list` 的后端封装（`Backend::list_remote_videos`）已提供，界面尚未展开列表选择。
 - 解析逻辑对 `biliup video get/list` 的 JSON 形状做了容错（直接字段、`owner.mid`、`pages`/`parts`、`videos` 计数等，兼容单行与多行 envelope）。**真实账户下的返回结构与字段名尚未验证**，需要用授权的只读账号跑通后确认。
+
+## 2026-12-30 2C 收尾核对
+
+- **逐 P 标题**：`upload` / `video append` / `video edit` 均无相应参数；`--extra-fields` 为 `#[serde(flatten)]` 合并进提交 JSON，官方示例仅为水印（`{"watermark":{"state":0}}`），未验证覆盖 `videos` 是否生效。因此界面禁用逐 P 改名并明确提示分 P 标题取上传文件名，不静默丢字段。
+- **水印**：`upload`、`video precheck`、`video publish` 均接受 `--extra-fields`。随包 CLI 干跑与本地预检已验证接受 `{"watermark":{"state":0}}`；线上效果需授权测试稿件确认。已作为「关闭平台自动水印」开关接入，只影响新投稿。
+- **分区与标签查询**：`video categories`、`video recommend-tags` 需要登录态（未登录返回 `AUTH_REQUIRED`）；已接入只读后端与界面按钮，解析器对扁平/嵌套分区、字符串/对象标签做了容错，真实返回结构待授权账号核对。
+- **话题、创作声明、预约**：话题与创作声明无 CLI 参数、`extra_fields` 的字段名与结构均无依据，界面已明确说明未开放；预约由现有 `--dtime` 定时发布承担（app/web 均需 >4 小时）。`--charging-pay`、`--tid-v2` 等仍只在 CLI 可用，未接入界面。
+- **预检**：`video precheck --json` 返回 `data.checks[{name,status,message}]`、`errors`、`warnings`、`valid`、`duplicate`；已解析为结构化报告并在对应字段下显示错误。
+- **上传反馈**：`--json` 只在结束时输出 envelope，无流式字节进度；任务展示总大小、文件数、已运行时间，结束时提取 BV/av 链接，取消时提示可能已部分上传。实时速度无法从当前通道测量，已如实注明。
+- **追加列表与核对**：`video list`（可按状态筛选）与 `video get`（标题/UP 主/分 P/合集等）已在界面接入；`video list` 选择的条目会再经 `video get` 核对归属后才允许追加。
