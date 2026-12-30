@@ -54,6 +54,12 @@ pub enum Payload {
     Preflight { spec: bililiveloom_core::models::UploadSpec, text: String },
     /// A finished room-cover fetch; `bitmap=None` means failed/undecodable.
     Cover { room_id: u32, url: String, bitmap: Option<Bitmap> },
+    /// Result of a read-only remote manuscript lookup for append mode.
+    RemoteVideo {
+        account_id: String,
+        target: String,
+        result: Result<bililiveloom_core::biliup::RemoteVideo, String>,
+    },
 }
 
 pub struct Completed {

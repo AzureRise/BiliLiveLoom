@@ -55,6 +55,13 @@ pub(super) fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                             && app.upload_account_ready(&spec.account_id)
                             && !preflight_pending
                             && app.publish.validated_upload(true).is_ok();
+                        // Appending requires a successful ownership check for
+                        // this exact account and target; preflight stays open.
+                        let append_verified = !spec.append_only
+                            || app
+                                .publish
+                                .remote_video_verified(app.upload_account_uid(&spec.account_id))
+                                .is_ok();
                         if ui
                             .button(if preflight_pending {
                                 "预检中…"
@@ -77,7 +84,7 @@ pub(super) fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                             .button(label)
                             .icon(IconName::Upload)
                             .primary()
-                            .disabled(!ready)
+                            .disabled(!ready || !append_verified)
                             .clicked()
                         {
                             if spec.append_only {
@@ -141,8 +148,81 @@ pub(crate) fn fields(app: &mut DesktopApp, ui: &mut Ui<'_>, cover_video: Option<
             ui.text_input(&mut app.publish.upload_append_to)
                 .w_fill()
                 .placeholder("例如 BV1GJ411x7h7 或 av170001");
-            widgets::hint(ui, "将按列表顺序追加到当前账户稿件的末尾。");
+            widgets::hint(ui, "将按列表顺序追加到当前账户稿件的末尾。追加前必须查询并核对稿件归属。");
         });
+        let lookup_pending = app.async_rt.is_pending("publish.remote_video");
+        let target_ready = !app.publish.upload_append_to.trim().is_empty()
+            && app.upload_account_ready(&app.publish.upload_account);
+        ui.row().w_fill().gap(8).items_center().children(|ui| {
+            if ui
+                .button(if lookup_pending { "查询中…" } else { "核对目标稿件" })
+                .icon(IconName::Search)
+                .outline()
+                .disabled(lookup_pending || !target_ready)
+                .clicked()
+            {
+                app.lookup_remote_video();
+            }
+            widgets::hint(ui, "只读查询原稿标题、UP 主 UID 与当前分 P 数量，不会修改线上稿件。");
+        });
+        if lookup_pending {
+            widgets::hint(ui, "正在查询目标稿件…");
+        } else if let Some((account_id, checked_target, result)) = &app.publish.remote_video {
+            if *account_id != app.publish.upload_account.trim()
+                || *checked_target != app.publish.upload_append_to.trim()
+            {
+                widgets::hint(ui, "账户或目标稿件已变更，请重新点击“核对目标稿件”。");
+            } else {
+                match result {
+                    Ok(video) => {
+                        let title = if video.title.trim().is_empty() { "（无标题）" } else { video.title.trim() };
+                        widgets::hint(
+                            ui,
+                            format!(
+                                "原稿：{title} · UP 主 {}（UID {}）· 当前 {} P",
+                                if video.owner_name.trim().is_empty() { "未知" } else { video.owner_name.trim() },
+                                video.owner_mid,
+                                video.part_count
+                            ),
+                        );
+                        if !video.parts.is_empty() {
+                            let titles: Vec<String> = video
+                                .parts
+                                .iter()
+                                .take(6)
+                                .map(|part| {
+                                    format!(
+                                        "{}: {}",
+                                        part.index,
+                                        if part.title.is_empty() { "（无标题）" } else { part.title.as_str() }
+                                    )
+                                })
+                                .collect();
+                            let more = if video.parts.len() > 6 {
+                                format!(" 等 {} P", video.parts.len())
+                            } else {
+                                String::new()
+                            };
+                            widgets::hint(ui, format!("现有分 P：{}{more}", titles.join(" / ")));
+                        }
+                        match bililiveloom_core::biliup::verify_remote_ownership(
+                            video,
+                            app.upload_account_uid(account_id),
+                        ) {
+                            Ok(()) => widgets::hint(
+                                ui,
+                                format!(
+                                    "归属校验通过：该稿件属于当前所选账户（UID {}）。追加后原有 {} P 的标题与顺序保持不变。",
+                                    video.owner_mid, video.part_count
+                                ),
+                            ),
+                            Err(err) => widgets::inline_error(ui, &err),
+                        }
+                    }
+                    Err(err) => widgets::inline_error(ui, err),
+                }
+            }
+        }
     }
 
     if !app.publish.upload_append_mode {

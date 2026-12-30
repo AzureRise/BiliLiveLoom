@@ -542,6 +542,276 @@ pub fn download_args(spec: &DownloadSpec) -> Result<Vec<String>, String> {
     Ok(args)
 }
 
+// ---------------------------------------------------------------------------
+// Read-only remote manuscript queries (resume / append verification)
+// ---------------------------------------------------------------------------
+
+/// One part (分 P) of an existing remote video.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct RemoteVideoPart {
+    pub index: u32,
+    pub title: String,
+    pub cid: u64,
+}
+
+/// Subset of a remote manuscript's metadata needed before appending parts:
+/// identity, title, owner and current part list. Parsed tolerantly from the
+/// `biliup video list` / `biliup video get` JSON envelopes; missing fields
+/// stay empty/zero instead of failing, and ownership checks require a
+/// non-zero owner mid.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(default)]
+pub struct RemoteVideo {
+    pub bvid: String,
+    pub aid: u64,
+    pub title: String,
+    pub owner_mid: u64,
+    pub owner_name: String,
+    pub part_count: u32,
+    pub parts: Vec<RemoteVideoPart>,
+}
+
+impl RemoteVideo {
+    /// Display label for pickers: `BV… · title（N P）`.
+    pub fn label(&self) -> String {
+        let id = if self.bvid.is_empty() {
+            if self.aid > 0 { format!("av{}", self.aid) } else { "（未知稿件）".into() }
+        } else {
+            self.bvid.clone()
+        };
+        let title = if self.title.trim().is_empty() { "（无标题）" } else { self.title.trim() };
+        let parts = if self.part_count > 0 { format!(" · {} P", self.part_count) } else { String::new() };
+        format!("{id} · {title}{parts}")
+    }
+}
+
+/// Validate and normalise a BV id, av id or Bilibili video link used as the
+/// append target. Rejects empty/whitespace/flag-like input before it can reach
+/// the CLI argument list.
+pub fn normalize_video_target(target: &str) -> Result<String, String> {
+    let target = target.trim();
+    if target.is_empty() {
+        return Err("目标稿件 BV / av 号不能为空".into());
+    }
+    if target.len() > 200 || target.starts_with('-') || target.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("目标稿件 BV / av 号格式无效".into());
+    }
+    let lower = target.to_lowercase();
+    let bv = lower.starts_with("bv") && target.len() > 2 && target[2..].chars().all(|c| c.is_ascii_alphanumeric());
+    let av = lower.starts_with("av") && target.len() > 2 && target[2..].chars().all(|c| c.is_ascii_digit());
+    let link = target.starts_with("https://www.bilibili.com/video/")
+        || target.starts_with("https://m.bilibili.com/video/")
+        || target.starts_with("https://b23.tv/");
+    if bv || av || link {
+        Ok(target.to_string())
+    } else {
+        Err("请输入 BV 号、av 号或 B 站视频链接".into())
+    }
+}
+
+/// Arguments for the read-only "my submissions" listing.
+pub fn list_videos_args(account: &str) -> Vec<String> {
+    let mut args: Vec<String> = vec!["--json".into(), "--no-interactive".into(), "--yes".into()];
+    if !account.trim().is_empty() {
+        args.push("--account".into());
+        args.push(account.trim().to_string());
+    }
+    args.extend(["video".into(), "list".into()]);
+    args
+}
+
+/// Arguments for the read-only single-video detail query.
+pub fn video_detail_args(account: &str, target: &str) -> Result<Vec<String>, String> {
+    let target = normalize_video_target(target)?;
+    let mut args: Vec<String> = vec!["--json".into(), "--no-interactive".into(), "--yes".into()];
+    if !account.trim().is_empty() {
+        args.push("--account".into());
+        args.push(account.trim().to_string());
+    }
+    args.extend(["video".into(), "get".into(), target]);
+    Ok(args)
+}
+
+fn remote_payload(stdout: &str, stderr: &str) -> Result<Value, String> {
+    // biliup prints one-line JSON; also accept a pretty-printed single object
+    // (tests, future CLI formatting) before falling back to line scanning.
+    let envelope = parse_envelope(stdout).or_else(|first| {
+        let trimmed = stdout.trim();
+        if trimmed.starts_with('{')
+            && let Ok(value) = serde_json::from_str::<Value>(trimmed)
+        {
+            if value.get("success").and_then(Value::as_bool) == Some(true) {
+                return Ok(value);
+            }
+            if let Some(message) = value
+                .get("error")
+                .and_then(|error| error.get("message").or(Some(error)))
+                .and_then(Value::as_str)
+            {
+                return Err(message.to_string());
+            }
+        }
+        Err(first)
+    });
+    let envelope = envelope.map_err(|err| {
+        let detail = stderr.lines().rev().find(|line| !line.trim().is_empty()).unwrap_or("");
+        if detail.is_empty() { err } else { format!("{err}：{detail}") }
+    })?;
+    if envelope.get("success").and_then(Value::as_bool) == Some(false) {
+        let message = envelope
+            .get("error")
+            .and_then(|error| error.get("message"))
+            .and_then(Value::as_str)
+            .unwrap_or("biliup 查询失败");
+        return Err(format!("biliup 查询失败：{}", message.trim()));
+    }
+    Ok(envelope.get("data").cloned().unwrap_or(Value::Null))
+}
+
+fn json_u64(value: &Value, keys: &[&str]) -> u64 {
+    keys.iter()
+        .find_map(|key| {
+            value.get(*key).and_then(|field| {
+                field
+                    .as_u64()
+                    .or_else(|| field.as_i64().filter(|n| *n > 0).map(|n| n as u64))
+                    .or_else(|| field.as_str().and_then(|text| text.trim().parse::<u64>().ok()))
+            })
+        })
+        .unwrap_or(0)
+}
+
+fn json_text(value: &Value, keys: &[&str]) -> String {
+    keys.iter()
+        .find_map(|key| value.get(*key).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn json_array<'a>(value: &'a Value, keys: &[&'a str]) -> Option<&'a Vec<Value>> {
+    if let Some(array) = value.as_array() {
+        return Some(array);
+    }
+    keys.iter().find_map(|key| value.get(*key).and_then(Value::as_array))
+}
+
+fn remote_parts(value: &Value) -> Vec<RemoteVideoPart> {
+    let Some(array) = json_array(value, &["pages", "parts", "part_list", "videos"]) else {
+        return Vec::new();
+    };
+    array
+        .iter()
+        .enumerate()
+        .map(|(position, item)| {
+            let index = json_u64(item, &["page", "index", "page_no", "no"]);
+            RemoteVideoPart {
+                index: if index > 0 { index as u32 } else { position as u32 + 1 },
+                // Bilibili uses `part` for the part title; biliup may normalise it to `title`.
+                title: json_text(item, &["title", "part", "name"]),
+                cid: json_u64(item, &["cid", "cid_str"]),
+            }
+        })
+        .collect()
+}
+
+fn remote_video_from(value: &Value) -> RemoteVideo {
+    let owner = value.get("owner").filter(|owner| owner.is_object());
+    let owner_mid = owner.map(|owner| json_u64(owner, &["mid", "uid", "id"])).unwrap_or(0);
+    let owner_mid = if owner_mid > 0 { owner_mid } else { json_u64(value, &["mid", "uid", "owner_mid"]) };
+    let owner_name = owner.map(|owner| json_text(owner, &["name", "uname"])).unwrap_or_default();
+    let owner_name = if owner_name.trim().is_empty() { json_text(value, &["author", "uname", "owner_name"]) } else { owner_name };
+    let mut parts = remote_parts(value);
+    if parts.is_empty() && json_u64(value, &["videos", "part_count", "page_count"]) > 0 {
+        // Only a part count is available (list view); keep it without inventing parts.
+    }
+    let declared = json_u64(value, &["videos", "part_count", "page_count"]);
+    let part_count = if !parts.is_empty() { parts.len() as u32 } else { declared as u32 };
+    if parts.is_empty() {
+        parts = Vec::new();
+    }
+    RemoteVideo {
+        bvid: json_text(value, &["bvid", "bv_id", "bv"]),
+        aid: json_u64(value, &["aid", "avid", "id"]),
+        title: json_text(value, &["title"]),
+        owner_mid,
+        owner_name,
+        part_count,
+        parts,
+    }
+}
+
+/// Parse the JSON envelope of `biliup video list --json` into summaries.
+pub fn parse_remote_video_list(stdout: &str) -> Result<Vec<RemoteVideo>, String> {
+    let data = remote_payload(stdout, "")?;
+    let Some(items) = json_array(&data, &["items", "list", "videos", "archives", "data", "results"]) else {
+        return Ok(Vec::new());
+    };
+    Ok(items
+        .iter()
+        .map(remote_video_from)
+        .filter(|video| !video.bvid.is_empty() || video.aid > 0)
+        .collect())
+}
+
+/// Parse the JSON envelope of `biliup video get <target> --json`.
+pub fn parse_remote_video(stdout: &str) -> Result<RemoteVideo, String> {
+    let data = remote_payload(stdout, "")?;
+    // Some builds wrap the detail under `video`, `archive` or `detail`.
+    let target = ["video", "archive", "detail", "info"]
+        .iter()
+        .find_map(|key| data.get(*key).filter(|inner| inner.is_object()))
+        .unwrap_or(&data);
+    let video = remote_video_from(target);
+    if video.bvid.is_empty() && video.aid == 0 && video.title.is_empty() {
+        return Err("biliup 返回的稿件详情中没有可识别的稿件信息".into());
+    }
+    Ok(video)
+}
+
+/// Confirm the quota target belongs to the selected account. Both the account
+/// UID and the returned owner UID are required; a missing value is never
+/// treated as a match.
+pub fn verify_remote_ownership(video: &RemoteVideo, account_uid: Option<u64>) -> Result<(), String> {
+    let Some(uid) = account_uid.filter(|uid| *uid != 0) else {
+        return Err("所选账户缺少 UID，无法核对目标稿件归属".into());
+    };
+    if video.owner_mid == 0 {
+        return Err("稿件详情没有返回 UP 主 UID，无法核对归属".into());
+    }
+    if video.owner_mid != uid {
+        return Err(format!(
+            "目标稿件属于 UP 主 UID {}，与所选账户 UID {} 不一致，已拒绝追加",
+            video.owner_mid, uid
+        ));
+    }
+    Ok(())
+}
+
+/// Run `biliup video list` for one account (read-only).
+pub fn list_remote_videos(biliup: &Path, account: &str) -> Result<Vec<RemoteVideo>, String> {
+    let mut command = Command::new(biliup);
+    command.args(list_videos_args(account));
+    let (outcome, stdout, stderr) = capture(command)?;
+    if !outcome.success {
+        return Err(format_cli_error(&stderr, &stdout, outcome.code));
+    }
+    remote_payload(&stdout, &stderr).and_then(|_| parse_remote_video_list(&stdout))
+}
+
+/// Run `biliup video get <target>` for one account (read-only).
+pub fn get_remote_video(biliup: &Path, account: &str, target: &str) -> Result<RemoteVideo, String> {
+    let mut command = Command::new(biliup);
+    command.args(video_detail_args(account, target)?);
+    let (outcome, stdout, stderr) = capture(command)?;
+    if !outcome.success {
+        return Err(format_cli_error(&stderr, &stdout, outcome.code));
+    }
+    remote_payload(&stdout, &stderr).and_then(|_| parse_remote_video(&stdout))
+}
+
 pub fn summarize_data(data: &Value) -> String {
     let pick = |keys: &[&str]| -> Option<String> {
         for key in keys {
@@ -860,4 +1130,89 @@ mod tests {
         spec.limit = 17;
         assert!(upload_args(&spec, true).unwrap_err().contains("1–16"));
     }
+    #[test]
+    fn remote_target_normalization_accepts_bv_av_and_links_only() {
+        assert_eq!(normalize_video_target(" BV1GJ411x7h7 ").unwrap(), "BV1GJ411x7h7");
+        assert_eq!(normalize_video_target("av170001").unwrap(), "av170001");
+        assert_eq!(
+            normalize_video_target("https://www.bilibili.com/video/BV1GJ411x7h7").unwrap(),
+            "https://www.bilibili.com/video/BV1GJ411x7h7"
+        );
+        for bad in ["", "   ", "-flag", "BV", "av", "bv12 34", "http://example.com/x", "BV1\n--account"] {
+            assert!(normalize_video_target(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn remote_args_include_account_and_read_only_subcommand() {
+        assert_eq!(
+            list_videos_args("main"),
+            vec!["--json", "--no-interactive", "--yes", "--account", "main", "video", "list"]
+        );
+        assert_eq!(
+            video_detail_args("", "BV1GJ411x7h7").unwrap(),
+            vec!["--json", "--no-interactive", "--yes", "video", "get", "BV1GJ411x7h7"]
+        );
+        assert!(video_detail_args("main", "not a target").is_err());
+    }
+
+    #[test]
+    fn parses_remote_video_get_with_pages_and_owner() {
+        let stdout = r#"{
+            "success": true,
+            "data": {
+                "bvid": "BV1xx411c7mD",
+                "aid": 170001,
+                "title": "测试稿件",
+                "owner": {"mid": 5440, "name": "测试主播"},
+                "pages": [
+                    {"page": 1, "part": "第一 P", "cid": 111},
+                    {"page": 2, "title": "第二 P", "cid": 222}
+                ]
+            }
+        }"#;
+        let video = parse_remote_video(stdout).unwrap();
+        assert_eq!(video.bvid, "BV1xx411c7mD");
+        assert_eq!(video.aid, 170001);
+        assert_eq!(video.title, "测试稿件");
+        assert_eq!(video.owner_mid, 5440);
+        assert_eq!(video.owner_name, "测试主播");
+        assert_eq!(video.part_count, 2);
+        assert_eq!(video.parts[0], RemoteVideoPart { index: 1, title: "第一 P".into(), cid: 111 });
+        assert_eq!(video.parts[1].title, "第二 P");
+        assert!(video.label().contains("BV1xx411c7mD"));
+        assert!(video.label().contains("2 P"));
+        assert!(verify_remote_ownership(&video, Some(5440)).is_ok());
+        let mismatch = verify_remote_ownership(&video, Some(9999)).unwrap_err();
+        assert!(mismatch.contains("5440") && mismatch.contains("9999"), "{mismatch}");
+        assert!(verify_remote_ownership(&video, None).is_err(), "missing account UID never matches");
+    }
+
+    #[test]
+    fn parses_remote_list_items_and_tolerates_missing_fields() {
+        let stdout = r#"{
+            "success": true,
+            "data": {"items": [
+                {"bvid": "BV1aa411c7mD", "aid": 1, "title": "A", "owner": {"mid": 7}, "videos": 3},
+                {"bvid": "BV1bb411c7mD", "title": "B", "author": "作者B", "mid": 8, "pages": [{"page": 1, "part": "唯一"}]},
+                {"title": "没有编号会被忽略"}
+            ]}
+        }"#;
+        let list = parse_remote_video_list(stdout).unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].part_count, 3);
+        assert_eq!(list[0].owner_mid, 7);
+        assert_eq!(list[1].owner_name, "作者B");
+        assert_eq!(list[1].part_count, 1);
+        assert_eq!(list[1].parts[0].title, "唯一");
+    }
+
+    #[test]
+    fn remote_query_errors_surface_envelope_and_non_json_output() {
+        let failed = r#"{"success": false, "error": {"message": "未登录"}}"#;
+        assert!(parse_remote_video(failed).unwrap_err().contains("未登录"));
+        assert!(parse_remote_video("not json").is_err());
+        assert!(parse_remote_video(r#"{"success": true, "data": {}}"#).is_err());
+    }
+
 }

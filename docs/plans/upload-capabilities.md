@@ -31,3 +31,10 @@
 | 模板与预检 | `video upload --template`、`video precheck`、`video categories`、`video recommend-tags`、`--tid-v2`、`--charging-pay`、`--stdin-json` | 可用于分区/标签查询与预检增强；模板语义需实测确认 |
 | 话题、创作声明、预约、水印 | 帮助中均无对应参数 | 需查 `--extra-fields` 或底层接口；未验证前不加入界面 |
 | 提交接口 | `--submit` 支持 `app`、`web`、`b-cut-android` | 现有代码只映射 app/web，第三项未接入 |
+
+## 2026-12-30 续传前稿件核对（2C 第一段）
+
+- `biliup video get <BV/av/链接>` 只读查询已接入：追加模式下可点击「核对目标稿件」，显示原稿标题、UP 主 UID、当前分 P 数与已有分 P 标题。
+- 归属校验：返回的 UP 主 UID 必须与当前所选账户 UID 一致；缺失 UID、查询失败或选中的账户/目标在查询后发生变化时，追加按钮与提交都会被拒绝，要求重新核对。只读预检不受此限制。
+- `biliup video list` 的后端封装（`Backend::list_remote_videos`）已提供，界面尚未展开列表选择。
+- 解析逻辑对 `biliup video get/list` 的 JSON 形状做了容错（直接字段、`owner.mid`、`pages`/`parts`、`videos` 计数等，兼容单行与多行 envelope）。**真实账户下的返回结构与字段名尚未验证**，需要用授权的只读账号跑通后确认。

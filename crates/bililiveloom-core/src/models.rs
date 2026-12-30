@@ -237,6 +237,10 @@ pub fn default_recorder_quality() -> u32 {
     10000
 }
 
+pub fn default_monitor_preview_quality() -> u32 {
+    150
+}
+
 pub fn default_recorder_name_rule() -> String {
     "{owner}/{year}-{month}-{date} {hour}-{min}-{sec}-{title}".into()
 }
@@ -272,6 +276,11 @@ pub struct Settings {
     /// Preferred source quality qn passed to Bilibili play-info (FFmpeg engine).
     #[serde(default = "default_recorder_quality")]
     pub recorder_quality: u32,
+    /// Preferred quality qn for monitor-room preview windows. Kept separate
+    /// from `recorder_quality` so watching a stream never changes what gets
+    /// recorded. Default 150 (高清).
+    #[serde(default = "default_monitor_preview_quality")]
+    pub monitor_preview_quality: u32,
     /// Stream protocol/format preference for the FFmpeg engine.
     #[serde(default)]
     pub recorder_stream_format: RecorderStreamFormat,
@@ -531,6 +540,7 @@ impl Default for Settings {
             danmaku_factory_path: String::new(),
             recorder_engine: RecorderEngine::Ffmpeg,
             recorder_quality: default_recorder_quality(),
+            monitor_preview_quality: default_monitor_preview_quality(),
             recorder_stream_format: RecorderStreamFormat::Auto,
             recorder_stream_codec: RecorderStreamCodec::Auto,
             recorder_output_format: RecorderOutputFormat::Auto,

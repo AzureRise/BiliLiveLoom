@@ -4,13 +4,14 @@ use crate::widgets;
 #[cfg(windows)]
 use bililiveloom_core::ffmpeg_recorder::{fetch_play_info, parse_stream_choice};
 use bililiveloom_core::models::{LiveRoomInfo, RecorderRoom};
+use bililiveloom_core::preview_danmaku::{PreviewDanmakuFeed, PreviewDanmakuSnapshot};
 #[cfg(windows)]
 use bililiveloom_core::models::{RecorderStreamCodec, RecorderStreamFormat};
 use cpui::{IconName, Ui, Waker};
 use layout::{Grid, Layout, Span};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -19,13 +20,32 @@ mod layout;
 mod window;
 
 pub(super) const DIALOG: &str = "live.monitor";
-#[cfg(windows)]
-const PREVIEW_QUALITY: u32 = 150;
+/// Preview quality choices (qn) shown in the monitor sidebar. Preview quality
+/// is independent of the recording quality setting.
+const PREVIEW_QUALITIES: [(u32, &str); 5] = [
+    (80, "流畅"),
+    (150, "高清"),
+    (250, "超清"),
+    (400, "蓝光"),
+    (10000, "原画"),
+];
+
+fn preview_quality_of(app: &DesktopApp) -> u32 {
+    let quality = app.snapshot.settings.monitor_preview_quality;
+    PREVIEW_QUALITIES
+        .iter()
+        .map(|(qn, _)| *qn)
+        .find(|qn| *qn == quality)
+        .unwrap_or(150)
+}
 const MAX_PREVIEWS: usize = 9;
 static MPV: OnceLock<Option<PathBuf>> = OnceLock::new();
 thread_local! {
     static ROOM_SEARCH: RefCell<String> = const { RefCell::new(String::new()) };
     static SELECTED_ROOMS: RefCell<BTreeSet<u32>> = const { RefCell::new(BTreeSet::new()) };
+    /// Viewing-only danmaku feeds for rooms currently shown in the monitor
+    /// window, keyed by room id. Never tied to recording sessions.
+    static DANMAKU_FEEDS: RefCell<BTreeMap<u32, PreviewDanmakuFeed>> = const { RefCell::new(BTreeMap::new()) };
 }
 
 const SAVE_LAYOUT: &str = "live.monitor.save-layout";
@@ -88,6 +108,49 @@ fn effective_preview_muted(room_id: u32, room_muted: bool, all_muted: bool, solo
     all_muted || room_muted || solo.is_some_and(|solo| solo != room_id)
 }
 
+/// Stop every viewing-only danmaku feed (monitor dialog closed).
+fn stop_danmaku_feeds() {
+    DANMAKU_FEEDS.with(|feeds| {
+        let mut feeds = feeds.borrow_mut();
+        for (_, mut feed) in std::mem::take(&mut *feeds) {
+            feed.stop();
+        }
+    });
+}
+
+/// Keep one read-only danmaku feed per room shown in the monitor window:
+/// start missing feeds and stop feeds of rooms that left the window. Feeds are
+/// independent of recording sessions and write nothing to disk.
+fn sync_danmaku_feeds(active: &[ActivePreview], waker: Waker) {
+    let wanted: BTreeSet<u32> = active.iter().map(|tile| tile.preview.room_id).collect();
+    DANMAKU_FEEDS.with(|feeds| {
+        let mut feeds = feeds.borrow_mut();
+        let stale: Vec<u32> = feeds
+            .keys()
+            .copied()
+            .filter(|id| !wanted.contains(id))
+            .collect();
+        for id in stale {
+            if let Some(mut feed) = feeds.remove(&id) {
+                feed.stop();
+            }
+        }
+        for id in wanted {
+            if feeds.contains_key(&id) {
+                continue;
+            }
+            let waker = waker.clone();
+            if let Ok(feed) = PreviewDanmakuFeed::start(id, move || waker.wake()) {
+                feeds.insert(id, feed);
+            }
+        }
+    });
+}
+
+fn danmaku_snapshot(room_id: u32) -> Option<PreviewDanmakuSnapshot> {
+    DANMAKU_FEEDS.with(|feeds| feeds.borrow().get(&room_id).map(|feed| feed.snapshot()))
+}
+
 fn monitor_status() -> MonitorStatus {
     #[cfg(windows)]
     return window::status();
@@ -148,9 +211,10 @@ fn queue_player(app: &mut DesktopApp, path: &Path, preview: Preview, waker: Wake
     let key = request_key(preview.room_id);
     if !app.async_rt.is_pending(&key) {
         let path = path.to_path_buf();
+        let quality = preview_quality_of(app);
         app.async_rt
             .spawn(app.backend.clone(), key, false, None, move |_| {
-                open_player(&path, preview, waker).map(|_| Payload::None)
+                open_player(&path, preview, quality, waker).map(|_| Payload::None)
             });
     }
 }
@@ -162,11 +226,16 @@ pub(super) fn show(
     infos: &[(u32, LiveRoomInfo)],
 ) {
     if !ui.is_dialog_open(DIALOG) {
+        stop_danmaku_feeds();
         return;
     }
     let player = MPV.get_or_init(find_player).as_deref();
     let (grid, active) = active_players();
+    sync_danmaku_feeds(&active, ui.waker());
     let audio_status = monitor_status();
+    let preview_quality = preview_quality_of(app);
+    #[cfg(windows)]
+    window::set_preview_quality(preview_quality);
     let specs: Vec<_> = active.iter().map(|tile| tile.preview).collect();
     let room_for_more = fits_additions(grid, &specs, [Preview::new(0, PreviewFormat::Flv)]);
     let layout_path = (!app.snapshot.data_dir.is_empty())
@@ -205,6 +274,7 @@ pub(super) fn show(
     let mut change_span = None;
     let mut refresh = None;
     let mut batch = false;
+    let mut quality_change: Option<u32> = None;
     let mut audio_change: Option<(u32, Option<u8>, Option<bool>)> = None;
     let mut all_muted_change: Option<bool> = None;
     let mut solo_change: Option<Option<u32>> = None;
@@ -227,7 +297,13 @@ pub(super) fn show(
             ui.scroll().fill().children(|ui| {
                 ui.column().w_fill().gap(12).children(|ui| {
                     widgets::hint(ui, &diagnostic);
-                    ui.row().w_fill().gap(8).children(|ui| {
+                    ui.row().w_fill().gap(8).items_center().children(|ui| {
+                        widgets::hint(ui, "预览画质");
+                        let mut quality = preview_quality;
+                        let options: Vec<(u32, &str)> = PREVIEW_QUALITIES.to_vec();
+                        if ui.select(&mut quality, &options).w(96).small().changed() {
+                            quality_change = Some(quality);
+                        }
                         save = ui
                             .button("保存布局")
                             .outline()
@@ -332,7 +408,7 @@ pub(super) fn show(
                                 maximize_change = Some(None);
                             }
                         });
-                        widgets::hint(ui, "预览默认静音。每路可单独静音、调音量或「只听这路」；音量与静音随布局保存。「全部静音」只影响本次预览。「全屏」把该路铺满预览窗口。");
+                        widgets::hint(ui, "预览默认静音。每路可单独静音、调音量或「只听这路」；音量与静音随布局保存。「全部静音」只影响本次预览。「全屏」把该路铺满预览窗口。预览画面悬停时按 M 可快速切换该路静音（Ctrl+M 暂未启用）。侧栏弹幕与醒目留言为只读预览，不写入录制或历史。");
                     }
                     ui.text_input(&mut search)
                         .w_fill()
@@ -536,6 +612,48 @@ pub(super) fn show(
                                                 Some(if max_here { None } else { Some(id) });
                                         }
                                     });
+                                    if let Some(snapshot) = danmaku_snapshot(id) {
+                                        ui.column().w_fill().gap(2).children(|ui| {
+                                            let mut status_line = format!(
+                                                "{} · 已接收 {} 条",
+                                                snapshot.state_label(),
+                                                snapshot.received
+                                            );
+                                            if snapshot.state != "connected"
+                                                && let Some(err) = &snapshot.last_error
+                                            {
+                                                status_line.push_str(&format!(" · {err}"));
+                                            }
+                                            widgets::hint(ui, status_line);
+                                            if let Some(sc) = snapshot.super_chats.last() {
+                                                ui.text(format!(
+                                                    "醒目留言 ¥{} · {}：{}",
+                                                    sc.price_cny, sc.user, sc.text
+                                                ))
+                                                .text_sm()
+                                                .font_medium()
+                                                .w_fill()
+                                                .truncate();
+                                            }
+                                            let chats: Vec<_> = snapshot
+                                                .items
+                                                .iter()
+                                                .filter(|item| !item.is_super_chat())
+                                                .collect();
+                                            for item in chats.iter().rev().take(2).rev() {
+                                                let line = if item.is_guard() {
+                                                    format!("{} {}", item.user, item.text)
+                                                } else {
+                                                    format!("{}：{}", item.user, item.text)
+                                                };
+                                                ui.text(line)
+                                                    .text_sm()
+                                                    .muted()
+                                                    .w_fill()
+                                                    .truncate();
+                                            }
+                                        });
+                                    }
                                 }
                             });
                         });
@@ -633,10 +751,23 @@ pub(super) fn show(
                 None,
                 move |_| {
                     let layout = layout::load(&path)?;
-                    restore_players(&executable, layout, &room_ids, waker).map(|_| Payload::None)
+                    restore_players(&executable, layout, &room_ids, preview_quality, waker).map(|_| Payload::None)
                 },
             );
         }
+    }
+    if let Some(quality) = quality_change {
+        let mut next = app.snapshot.settings.clone();
+        next.monitor_preview_quality = quality;
+        app.async_rt.spawn(
+            app.backend.clone(),
+            "live.monitor.quality",
+            false,
+            Some("监控室预览画质已更新"),
+            move |b| b.save_settings(next).map(|_| Payload::None),
+        );
+        #[cfg(windows)]
+        window::set_preview_quality(quality);
     }
     if let (Some((id, format)), Some(path)) = (play, player) {
         queue_player(app, path, Preview::new(id, format), ui.waker());
@@ -650,7 +781,7 @@ pub(super) fn show(
         let waker = ui.waker();
         app.async_rt
             .spawn(app.backend.clone(), BATCH_PLAY, false, None, move |_| {
-                open_batch(&path, previews, waker).map(|_| Payload::None)
+                open_batch(&path, previews, preview_quality, waker).map(|_| Payload::None)
             });
         selected.clear();
     }
@@ -662,7 +793,7 @@ pub(super) fn show(
             request_key(tile.preview.room_id),
             false,
             None,
-            move |_| restart_player(tile).map(|_| Payload::None),
+            move |_| restart_player(tile, preview_quality).map(|_| Payload::None),
         );
     }
 }
@@ -709,22 +840,22 @@ fn active_players() -> (Grid, Vec<ActivePreview>) {
 }
 
 #[cfg(not(windows))]
-fn open_player(_executable: &Path, _preview: Preview, _waker: Waker) -> Result<(), String> {
+fn open_player(_executable: &Path, _preview: Preview, _quality: u32, _waker: Waker) -> Result<(), String> {
     Err("当前平台没有启用独立预览播放器。".to_owned())
 }
 
 #[cfg(windows)]
-fn open_player(executable: &Path, preview: Preview, waker: Waker) -> Result<(), String> {
+fn open_player(executable: &Path, preview: Preview, quality: u32, waker: Waker) -> Result<(), String> {
     let generation = window::prepare(waker)?;
     let tiles = window::reserve(executable.to_path_buf(), vec![preview], generation)?;
-    restart_player(tiles[0])
+    restart_player(tiles[0], quality)
 }
 
 #[cfg(windows)]
-fn open_batch(executable: &Path, previews: Vec<Preview>, waker: Waker) -> Result<(), String> {
+fn open_batch(executable: &Path, previews: Vec<Preview>, quality: u32, waker: Waker) -> Result<(), String> {
     let generation = window::prepare(waker)?;
     let tiles = window::reserve(executable.to_path_buf(), previews, generation)?;
-    let waiting = play_reserved(tiles, generation)?;
+    let waiting = play_reserved(tiles, generation, quality)?;
     if waiting.is_empty() {
         Ok(())
     } else {
@@ -736,25 +867,25 @@ fn open_batch(executable: &Path, previews: Vec<Preview>, waker: Waker) -> Result
 }
 
 #[cfg(not(windows))]
-fn open_batch(_executable: &Path, _previews: Vec<Preview>, _waker: Waker) -> Result<(), String> {
+fn open_batch(_executable: &Path, _previews: Vec<Preview>, _quality: u32, _waker: Waker) -> Result<(), String> {
     Err("当前平台没有启用独立预览播放器。".to_owned())
 }
 
 #[cfg(windows)]
-fn restart_player(tile: ActivePreview) -> Result<(), String> {
-    let url = fetch_preview_url(tile.preview)?;
+fn restart_player(tile: ActivePreview, quality: u32) -> Result<(), String> {
+    let url = fetch_preview_url(tile.preview, quality)?;
     window::play(tile.id, url)
 }
 
 #[cfg(windows)]
-fn fetch_preview_url(preview: Preview) -> Result<String, String> {
+fn fetch_preview_url(preview: Preview, quality: u32) -> Result<String, String> {
     let Preview {
         room_id, format, ..
     } = preview;
-    let data = fetch_play_info(room_id, PREVIEW_QUALITY)
+    let data = fetch_play_info(room_id, quality)
         .map_err(|_| format!("无法读取直播间 {room_id} 的公开播放信息，请稍后重试。"))?;
     let choose =
-        |format| parse_stream_choice(&data, PREVIEW_QUALITY, format, RecorderStreamCodec::Avc);
+        |format| parse_stream_choice(&data, quality, format, RecorderStreamCodec::Avc);
     let choice = match format {
         PreviewFormat::Flv => choose(RecorderStreamFormat::FlvOnly),
         PreviewFormat::Hls => choose(RecorderStreamFormat::HlsOnly)
@@ -772,6 +903,7 @@ fn restore_players(
     executable: &Path,
     mut layout: Layout,
     room_ids: &[u32],
+    quality: u32,
     waker: Waker,
 ) -> Result<(), String> {
     let mut removed = Vec::new();
@@ -787,7 +919,7 @@ fn restore_players(
     }
     let generation = window::prepare(waker)?;
     let tiles = window::restore(executable.to_path_buf(), layout, generation)?;
-    let waiting = play_reserved(tiles, generation)?;
+    let waiting = play_reserved(tiles, generation, quality)?;
     let mut notes = Vec::new();
     if !removed.is_empty() {
         notes.push(format!("已从录制池移除的房间：{}", removed.join("、")));
@@ -805,13 +937,13 @@ fn restore_players(
 }
 
 #[cfg(windows)]
-fn play_reserved(tiles: Vec<ActivePreview>, generation: u64) -> Result<Vec<String>, String> {
+fn play_reserved(tiles: Vec<ActivePreview>, generation: u64, quality: u32) -> Result<Vec<String>, String> {
     let mut waiting = Vec::new();
     for tile in tiles {
         if !window::is_current(generation) {
             return Err("监控室窗口已关闭。".to_owned());
         }
-        if restart_player(tile).is_err() {
+        if restart_player(tile, quality).is_err() {
             waiting.push(tile.preview.room_id.to_string());
         }
     }
@@ -823,6 +955,7 @@ fn restore_players(
     _executable: &Path,
     _layout: Layout,
     _room_ids: &[u32],
+    _quality: u32,
     _waker: Waker,
 ) -> Result<(), String> {
     Err("当前平台没有启用独立预览播放器。".to_owned())

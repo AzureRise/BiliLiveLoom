@@ -383,6 +383,7 @@ impl DesktopApp {
                         "accounts.refresh" => "刷新账户失败",
                         "accounts.delete" => "删除账户失败",
                         "publish.preflight" => "上传预检未通过",
+                        "publish.remote_video" => "查询目标稿件失败",
                         "publish.upload" => "加入上传队列失败",
                         "publish.download" => "加入下载队列失败",
                         "publish.sub.add" => "添加订阅失败",
@@ -481,6 +482,16 @@ impl DesktopApp {
                 if self.publish.upload_spec() == spec {
                     self.publish.preflight = Some(text);
                     self.publish.preflight_spec = None;
+                }
+            }
+            ("publish.remote_video", Payload::RemoteVideo { account_id, target, result }) => {
+                // Ignore a finished lookup whose account or target was changed
+                // while biliup was querying; the stale result must never
+                // authorise appending to the new target.
+                if self.publish.upload_account.trim() == account_id
+                    && self.publish.upload_append_to.trim() == target
+                {
+                    self.publish.remote_video = Some((account_id, target, result));
                 }
             }
             ("automation.simulate", Payload::Text(result)) => {
@@ -1095,6 +1106,45 @@ impl DesktopApp {
         }
     }
 
+    pub fn upload_account_uid(&self, account_id: &str) -> Option<u64> {
+        self.snapshot
+            .accounts
+            .accounts
+            .iter()
+            .find(|account| account.id == account_id.trim())
+            .and_then(|account| account.uid)
+    }
+
+    /// Read-only lookup of the append target: original title, owner UID and
+    /// current parts, used to confirm the target belongs to the selected
+    /// account before appending parts.
+    pub fn lookup_remote_video(&mut self) {
+        let account_id = self.publish.upload_account.trim().to_string();
+        let target = self.publish.upload_append_to.trim().to_string();
+        if target.is_empty() {
+            self.toast("无法核对目标稿件", "请先填写目标稿件 BV / av 号", ToastTone::Warning);
+            return;
+        }
+        if account_id.is_empty() {
+            self.toast("无法核对目标稿件", "请先选择上传账户", ToastTone::Warning);
+            return;
+        }
+        if let Err(target_error) = bililiveloom_core::biliup::normalize_video_target(&target) {
+            self.toast("目标稿件格式无效", target_error, ToastTone::Warning);
+            return;
+        }
+        self.publish.remote_video = None;
+        let lookup_target = target.clone();
+        self.async_rt.spawn(self.backend.clone(), "publish.remote_video", false, None, move |b| {
+            let result = b.get_remote_video(&account_id, &lookup_target);
+            Ok(Payload::RemoteVideo {
+                account_id,
+                target: lookup_target,
+                result,
+            })
+        });
+    }
+
     pub fn upload_account_ready(&self, account_id: &str) -> bool {
         self.snapshot.accounts.accounts.iter().any(|account| {
             account.id == account_id.trim() && account.is_usable()
@@ -1141,6 +1191,15 @@ impl DesktopApp {
             }
         };
         let append_mode = spec.append_only || !spec.append_to.trim().is_empty();
+        if append_mode {
+            // Appending mutates an existing video's part list. The target must
+            // have been looked up for this account and confirmed as owned.
+            let uid = self.upload_account_uid(&spec.account_id);
+            if let Err(err) = self.publish.remote_video_verified(uid) {
+                self.toast("追加前需要核对目标稿件", err, ToastTone::Warning);
+                return;
+            }
+        }
         if !self.upload_account_ready(&spec.account_id) {
             self.toast(
                 "上传账户不可用",

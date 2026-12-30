@@ -12,20 +12,77 @@ use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::{BLACK_BRUSH, GetStockObject, InvalidateRect};
+use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{BLACK_BRUSH, GetStockObject, InvalidateRect, ScreenToClient};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_MENU};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
-    IDC_ARROW, IsIconic, IsWindow, LoadCursorW, MSG, MoveWindow, PM_REMOVE, PeekMessageW,
+    CW_USEDEFAULT, CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow,
+    DispatchMessageW, GetClientRect, GetCursorPos, GetForegroundWindow, HHOOK, IDC_ARROW,
+    IsIconic, IsWindow, KBDLLHOOKSTRUCT, LoadCursorW, MSG, MoveWindow, PM_REMOVE, PeekMessageW,
     PostMessageW, RegisterClassW, SW_HIDE, SW_RESTORE, SW_SHOW, SetForegroundWindow,
-    SetWindowTextW, ShowWindow, TranslateMessage, WM_APP, WM_CLOSE, WNDCLASSW, WS_CHILD,
-    WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    SetWindowTextW, SetWindowsHookExW, ShowWindow, TranslateMessage, UnhookWindowsHookEx,
+    WH_KEYBOARD_LL, WM_APP, WM_CLOSE, WM_KEYDOWN, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN,
+    WS_CLIPSIBLINGS, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 
 type Reply<T> = mpsc::Sender<Result<T, String>>;
 const CLOSE_MONITOR: u32 = WM_APP + 1;
+/// Posted by the low-level keyboard hook when M is pressed while hovering a
+/// preview tile; `wparam` carries the room id.
+const TOGGLE_MUTE: u32 = WM_APP + 2;
 const RETRY_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Shared between the monitor window thread and the low-level keyboard hook
+/// callback (which runs on that thread): which window is foreground and the
+/// client-area rectangles of visible preview surfaces.
+struct HookState {
+    window: isize,
+    tiles: Vec<(i32, i32, i32, i32, u32)>,
+}
+
+static HOOK_STATE: Mutex<HookState> = Mutex::new(HookState {
+    window: 0,
+    tiles: Vec::new(),
+});
+
+fn hovered_room(tiles: &[(i32, i32, i32, i32, u32)], x: i32, y: i32) -> Option<u32> {
+    tiles
+        .iter()
+        .find(|(left, top, width, height, _)| {
+            x >= *left && y >= *top && x < left + width && y < top + height
+        })
+        .map(|(_, _, _, _, room)| *room)
+}
+
+/// Low-level keyboard hook: while the monitor window is foreground, pressing
+/// M (without Ctrl/Alt) over a preview tile toggles that room's mute. The key
+/// is swallowed only when it acted on a tile; everything else passes through.
+unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code >= 0
+        && wparam as u32 == WM_KEYDOWN
+        && lparam != 0
+        && let Ok(state) = HOOK_STATE.lock()
+        && state.window != 0
+        && unsafe { GetForegroundWindow() } == state.window as HWND
+    {
+        let event = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
+        let plain_m = event.vkCode == u32::from(b'M');
+        let modified = unsafe { GetAsyncKeyState(i32::from(VK_CONTROL)) } < 0
+            || unsafe { GetAsyncKeyState(i32::from(VK_MENU)) } < 0;
+        if plain_m && !modified {
+            let mut point = POINT::default();
+            if unsafe { GetCursorPos(&mut point) } != 0
+                && unsafe { ScreenToClient(state.window as HWND, &mut point) } != 0
+                && let Some(room) = hovered_room(&state.tiles, point.x, point.y)
+            {
+                unsafe { PostMessageW(state.window as HWND, TOGGLE_MUTE, usize::try_from(room).unwrap_or(0), 0) };
+                return 1;
+            }
+        }
+    }
+    unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) }
+}
 
 enum Request {
     Prepare(Reply<u64>),
@@ -58,6 +115,7 @@ enum Request {
     AllMuted(bool),
     Solo(Option<u32>),
     Maximize(Option<u32>),
+    PreviewQuality(u32),
     Show,
     Close,
 }
@@ -71,6 +129,7 @@ static STATUS: Mutex<MonitorStatus> = Mutex::new(MonitorStatus {
 });
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 static NEXT_PIPE: AtomicU64 = AtomicU64::new(0);
+static LAST_PREVIEW_QUALITY: AtomicU64 = AtomicU64::new(0);
 
 pub(super) fn is_current(generation: u64) -> bool {
     GENERATION.load(Ordering::Acquire) == generation
@@ -214,6 +273,18 @@ pub(super) fn status() -> MonitorStatus {
     STATUS.lock().map(|status| *status).unwrap_or_default()
 }
 
+/// Update the quality used when a preview fetches its play URL (initial
+/// opens, scheduled retries). Unchanged values are not sent again.
+pub(super) fn set_preview_quality(quality: u32) {
+    let quality = quality.max(80) as u64;
+    if LAST_PREVIEW_QUALITY.swap(quality, Ordering::Relaxed) == quality {
+        return;
+    }
+    if let Ok(sender) = sender() {
+        let _ = sender.send(Request::PreviewQuality(quality as u32));
+    }
+}
+
 pub(super) fn show_window() {
     if let Ok(sender) = sender() {
         let _ = sender.send(Request::Show);
@@ -319,6 +390,10 @@ struct Monitor {
     solo: Option<u32>,
     /// Room filling the whole preview window ("全屏"); `None` is the grid.
     maximized: Option<u32>,
+    /// Quality qn used by preview play-URL fetches (including retries).
+    preview_quality: u32,
+    /// Low-level keyboard hook for the hover-M mute shortcut.
+    hook: HHOOK,
     last_size: Option<(i32, i32)>,
 }
 
@@ -350,6 +425,8 @@ impl Monitor {
                 all_muted: false,
                 solo: None,
                 maximized: None,
+                preview_quality: 150,
+                hook: null_mut(),
                 last_size: None,
             })
         }
@@ -364,6 +441,8 @@ impl Monitor {
                 while PeekMessageW(&mut message, null_mut(), 0, 0, PM_REMOVE) != 0 {
                     if message.message == CLOSE_MONITOR && message.hwnd == self.window {
                         self.close();
+                    } else if message.message == TOGGLE_MUTE && message.hwnd == self.window {
+                        self.toggle_mute(message.wParam as u32);
                     } else {
                         TranslateMessage(&message);
                         DispatchMessageW(&message);
@@ -536,6 +615,9 @@ impl Monitor {
                     self.last_size = None;
                 }
             }
+            Request::PreviewQuality(quality) => {
+                self.preview_quality = quality.max(80);
+            }
             Request::Show => self.show(),
             Request::Close => self.close(),
         }
@@ -576,12 +658,48 @@ impl Monitor {
                 if self.window.is_null() {
                     return Err("无法打开 Windows 监控室窗口。".to_owned());
                 }
+                if let Ok(mut state) = HOOK_STATE.lock() {
+                    state.window = self.window as isize;
+                }
+                self.hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook), null_mut(), 0);
                 self.generation += 1;
                 GENERATION.store(self.generation, Ordering::Release);
             }
         }
         self.show();
         Ok(self.generation)
+    }
+
+    /// Hover-M toggle: make the room audible if it was effectively muted
+    /// (clearing master mute / another room's solo as needed), otherwise mute
+    /// the room itself.
+    fn toggle_mute(&mut self, room_id: u32) {
+        let (all_muted, solo) = (self.all_muted, self.solo);
+        let Some(index) = self
+            .previews
+            .iter()
+            .position(|tile| tile.preview.room_id == room_id)
+        else {
+            return;
+        };
+        let was_muted = super::effective_preview_muted(
+            room_id,
+            self.previews[index].preview.muted,
+            all_muted,
+            solo,
+        );
+        if was_muted {
+            if self.all_muted {
+                self.all_muted = false;
+            }
+            if self.solo.is_some_and(|solo| solo != room_id) {
+                self.solo = None;
+            }
+            self.previews[index].preview.muted = false;
+        } else {
+            self.previews[index].preview.muted = true;
+        }
+        self.apply_all_mutes();
     }
 
     fn show(&self) {
@@ -735,10 +853,11 @@ impl Monitor {
                 tile.retry_at = Instant::now() + RETRY_INTERVAL;
                 let id = tile.id;
                 let preview = tile.preview;
+                let quality = self.preview_quality;
                 let _ = std::thread::Builder::new()
                     .name(format!("live-monitor-retry-{}", preview.room_id))
                     .spawn(move || {
-                        if let Ok(url) = fetch_preview_url(preview)
+                        if let Ok(url) = fetch_preview_url(preview, quality)
                             && let Ok(sender) = sender()
                         {
                             let _ = sender.send(Request::Play {
@@ -804,6 +923,14 @@ impl Monitor {
         self.all_muted = false;
         self.solo = None;
         self.maximized = None;
+        if !self.hook.is_null() {
+            unsafe { UnhookWindowsHookEx(self.hook) };
+            self.hook = null_mut();
+        }
+        if let Ok(mut state) = HOOK_STATE.lock() {
+            state.window = 0;
+            state.tiles.clear();
+        }
         unsafe { destroy(self.window) };
         self.window = null_mut();
         self.last_size = None;
@@ -834,6 +961,7 @@ impl Monitor {
                     .iter()
                     .position(|tile| tile.preview.room_id == room)
             });
+            let mut visible: Vec<(i32, i32, i32, i32, u32)> = Vec::new();
             if let Some(index) = maximized {
                 // Single-stream view: the chosen surface fills the whole client
                 // area, every other tile keeps its process/state but is hidden
@@ -843,6 +971,7 @@ impl Monitor {
                     if position == index {
                         ShowWindow(tile.surface, SW_SHOW);
                         MoveWindow(tile.surface, 0, 0, size.0, size.1, 1);
+                        visible.push((0, 0, size.0, size.1, tile.preview.room_id));
                     } else {
                         ShowWindow(tile.surface, SW_HIDE);
                     }
@@ -858,7 +987,11 @@ impl Monitor {
                     ShowWindow(tile.surface, SW_SHOW);
                     MoveWindow(tile.label, x, y, width, label, 1);
                     MoveWindow(tile.surface, x, y + label, width, height - label, 1);
+                    visible.push((x, y + label, width, height - label, tile.preview.room_id));
                 }
+            }
+            if let Ok(mut state) = HOOK_STATE.lock() {
+                state.tiles = visible;
             }
             InvalidateRect(self.window, null(), 1);
         }
@@ -990,6 +1123,18 @@ fn start_mpv(
 mod tests {
     use super::*;
     use windows_sys::Win32::UI::WindowsAndMessaging::{GW_CHILD, GetWindow, GetWindowRect};
+
+    #[test]
+    fn hover_lookup_matches_only_the_tile_under_the_cursor() {
+        let tiles = [(0, 24, 400, 276, 11), (400, 24, 400, 276, 22), (0, 300, 800, 300, 33)];
+        assert_eq!(hovered_room(&tiles, 10, 30), Some(11));
+        assert_eq!(hovered_room(&tiles, 399, 299), Some(11));
+        assert_eq!(hovered_room(&tiles, 400, 100), Some(22));
+        assert_eq!(hovered_room(&tiles, 10, 300), Some(33));
+        assert_eq!(hovered_room(&tiles, 10, 10), None, "label strip above a tile");
+        assert_eq!(hovered_room(&tiles, 900, 100), None);
+        assert_eq!(hovered_room(&[], 0, 0), None);
+    }
 
     #[test]
     fn audio_ipc_commands_are_wellformed_and_pipe_names_are_unique() {

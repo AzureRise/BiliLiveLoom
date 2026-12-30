@@ -26,6 +26,7 @@ pub mod native_engine;
 pub mod notifications;
 pub mod process;
 pub mod preview;
+pub mod preview_danmaku;
 pub mod recording;
 pub mod room_prefs;
 mod recording_credentials;

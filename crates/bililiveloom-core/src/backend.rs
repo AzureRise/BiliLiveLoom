@@ -1356,6 +1356,9 @@ pub fn validate_settings(settings: &Settings) -> Result<(), String> {
     if !(80..=30000).contains(&settings.recorder_quality) {
         return Err("录制画质 qn 不在支持范围（80–30000）".into());
     }
+    if !(80..=10000).contains(&settings.monitor_preview_quality) {
+        return Err("监控室预览画质 qn 不在支持范围（80–10000）".into());
+    }
     if settings.recorder_name_rule.trim().is_empty() || settings.recorder_name_rule.contains('\0') || settings.recorder_name_rule.chars().count() > 240 {
         return Err("录制文件命名规则不能为空、不能含 NUL，且不超过 240 个字符".into());
     }
@@ -8745,6 +8748,26 @@ impl Backend {
             self.set_room_overrides(*id, next.clone())?;
         }
         Ok(plan.len())
+    }
+
+    /// List the selected account's own submissions (read-only `biliup video
+    /// list`). Used before appending parts so the target can be picked from a
+    /// real list.
+    pub fn list_remote_videos(&self, account_id: &str) -> Result<Vec<crate::biliup::RemoteVideo>, String> {
+        let backend_key = self.inner.resolve_account(account_id, "")?;
+        let settings = lock(&self.inner.settings).clone();
+        let binary = tools::resolve(&settings).biliup()?.to_path_buf();
+        crate::biliup::list_remote_videos(&binary, &backend_key)
+    }
+
+    /// Fetch title, owner UID and current part list of one video (read-only
+    /// `biliup video get`). `verify_remote_ownership` then confirms the target
+    /// belongs to the selected account before appending.
+    pub fn get_remote_video(&self, account_id: &str, target: &str) -> Result<crate::biliup::RemoteVideo, String> {
+        let backend_key = self.inner.resolve_account(account_id, "")?;
+        let settings = lock(&self.inner.settings).clone();
+        let binary = tools::resolve(&settings).biliup()?.to_path_buf();
+        crate::biliup::get_remote_video(&binary, &backend_key, target)
     }
 
     pub fn refresh_room(&self, room_id: u32) -> Result<(), String> {

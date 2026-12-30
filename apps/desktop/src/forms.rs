@@ -661,6 +661,13 @@ pub struct PublishForm {
     /// creating a new submission.
     pub upload_append_mode: bool,
     pub upload_append_to: String,
+    /// Last append-target lookup: `(account id, normalised target, result)`.
+    /// Verified before appending; stale when account or target changes.
+    pub remote_video: Option<(
+        String,
+        String,
+        Result<bililiveloom_core::biliup::RemoteVideo, String>,
+    )>,
     pub preflight: Option<String>,
     /// Spec of the currently in-flight read-only preflight; used to discard
     /// stale failures as well as stale successes after the draft changes.
@@ -754,6 +761,7 @@ impl PublishForm {
             upload_local_metadata: UploadLocalMetadata::default(),
             upload_append_mode: false,
             upload_append_to: String::new(),
+            remote_video: None,
             preflight: None,
             preflight_spec: None,
             download_url: String::new(),
@@ -892,6 +900,29 @@ impl PublishForm {
             line: self.upload_line.trim().to_string(),
             limit: self.upload_limit,
         }
+    }
+
+    /// Append-mode ownership gate: a target may only be appended when the
+    /// current account+target lookup succeeded and the returned owner UID
+    /// matches the selected account's UID.
+    pub fn remote_video_verified(
+        &self,
+        account_uid: Option<u64>,
+    ) -> Result<&bililiveloom_core::biliup::RemoteVideo, String> {
+        let account_id = self.upload_account.trim();
+        let target = self.upload_append_to.trim();
+        if target.is_empty() {
+            return Err("请先填写目标稿件 BV / av 号".into());
+        }
+        let Some((checked_account, checked_target, result)) = &self.remote_video else {
+            return Err("追加前请先点击“核对目标稿件”".into());
+        };
+        if checked_account != account_id || checked_target != target {
+            return Err("账户或目标稿件在选择核对后已变更，请重新核对".into());
+        }
+        let video = result.as_ref().map_err(Clone::clone)?;
+        bililiveloom_core::biliup::verify_remote_ownership(video, account_uid)?;
+        Ok(video)
     }
 
     pub fn validated_upload(&self, require_video_files: bool) -> Result<UploadSpec, String> {
@@ -1965,5 +1996,53 @@ mod create_flow_tests {
         assert!(!form.auto_upload);
         assert_eq!(form.encode.encoder, Encoder::Hevc);
         assert_eq!(form.danmaku.font_name, "保留字体");
+    }
+}
+
+#[cfg(test)]
+mod append_verification_tests {
+    use super::*;
+
+    #[test]
+    fn append_requires_verified_ownership_for_current_account_and_target() {
+        let mut form = PublishForm::new(&Settings::default());
+        form.upload_append_mode = true;
+        form.upload_account = "acct".into();
+        form.upload_append_to = "BV1xx411c7mD".into();
+        let video = bililiveloom_core::biliup::RemoteVideo {
+            bvid: "BV1xx411c7mD".into(),
+            title: "测试稿件".into(),
+            owner_mid: 5440,
+            owner_name: "主播".into(),
+            part_count: 2,
+            ..Default::default()
+        };
+
+        // No lookup yet: appending is refused.
+        assert!(form.remote_video_verified(Some(5440)).is_err());
+
+        form.remote_video = Some(("acct".into(), "BV1xx411c7mD".into(), Ok(video)));
+        assert!(form.remote_video_verified(Some(5440)).is_ok());
+        assert!(form.remote_video_verified(Some(9999)).is_err(), "owner mismatch rejected");
+        assert!(form.remote_video_verified(None).is_err(), "missing account UID rejected");
+
+        // Changing the account invalidates the previous lookup.
+        form.upload_account = "other".into();
+        assert!(form.remote_video_verified(Some(5440)).is_err());
+        form.upload_account = "acct".into();
+
+        // Changing the target invalidates the previous lookup.
+        form.upload_append_to = "BV1yy411c7mD".into();
+        assert!(form.remote_video_verified(Some(5440)).is_err());
+        form.upload_append_to = "BV1xx411c7mD".into();
+        assert!(form.remote_video_verified(Some(5440)).is_ok(), "restoring the target restores the match");
+
+        // A failed lookup surfaces its error instead of silently passing.
+        form.remote_video = Some((
+            "acct".into(),
+            "BV1xx411c7mD".into(),
+            Err("目标稿件不存在".into()),
+        ));
+        assert!(form.remote_video_verified(Some(5440)).unwrap_err().contains("目标稿件不存在"));
     }
 }
