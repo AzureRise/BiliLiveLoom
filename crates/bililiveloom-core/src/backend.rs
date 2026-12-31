@@ -2,7 +2,9 @@
 //! recorder supervision and the facade used by the desktop UI.
 
 use crate::accounts;
-use crate::automation::{plan_action, rule_matches, RuleEffect};
+mod settings_io;
+mod flows;
+pub use flows::{FlowView, Definition, RunView};
 use crate::bili_api::{fetch_room_info, parse_room_reference};
 use crate::biliup;
 use crate::embedded_engine;
@@ -35,6 +37,18 @@ use std::sync::{Arc, Mutex};
 use std::sync::Condvar;
 use std::thread;
 use std::time::{Duration, Instant};
+
+mod queue_limits;
+mod task_updates;
+pub use queue_limits::TaskCategory;
+mod recording_space;
+pub use recording_space::recording_available_bytes;
+
+mod live_checks;
+mod account_login;
+pub use account_login::{AccountLogin, LoginPhase};
+mod recording_metrics;
+mod recording_cover;
 
 type Notifier = Arc<dyn Fn() + Send + Sync>;
 
@@ -274,6 +288,7 @@ struct AttemptRoute {
 
 /// A start failure that can be handed to the fallback policy, or a fatal
 /// configuration/storage error that must be reported as-is.
+#[derive(Debug)]
 enum StartAttemptError {
     Fallback(engine_routing::FallbackReason),
     Fatal(String),
@@ -296,8 +311,7 @@ impl StartAttemptError {
 
 /// One in-flight start/fallback preparation for a room. The reservation makes
 /// the room visible to stop/remove/shutdown during blocking live-confirm and
-/// play-info work, before any runtime exists. It also counts toward the
-/// concurrency limit so two concurrent starts cannot both spawn.
+/// play-info work, before any runtime exists. Only this room is reserved.
 struct StartReservation {
     token: u64,
     cancelled: std::sync::Arc<AtomicBool>,
@@ -313,8 +327,7 @@ struct StartReservation {
 enum StartAcquireError {
     /// The room is recording or another start/fallback preparation is in flight.
     Busy,
-    /// The active + reserved recording count has reached the configured limit.
-    Concurrency(usize),
+
 }
 
 /// RAII reservation guard. Dropping it releases the reservation unless the
@@ -433,28 +446,6 @@ impl StartProbe {
     }
 }
 
-/// Processed-event claim for one automation rule. The claim is removed again
-/// if rule processing unwinds (panic), so a crashing action cannot consume the
-/// event silently; `committed` is set once the run record has been stored.
-struct AutomationClaim<'a> {
-    inner: &'a Arc<Inner>,
-    key: String,
-    committed: bool,
-}
-
-impl Drop for AutomationClaim<'_> {
-    fn drop(&mut self) {
-        if self.committed {
-            return;
-        }
-        let mut store = lock(&self.inner.automation);
-        if let Some(position) = store.processed.iter().position(|key| key == &self.key) {
-            store.processed.remove(position);
-            let _ = self.inner.persist_automation(&store);
-        }
-    }
-}
-
 /// Shared backend state. Background workers and the WebHook listener keep a
 /// clone of the outer `Backend`; the server handler uses a `Weak` reference so
 /// closing the last Backend can tear the listener down.
@@ -465,16 +456,19 @@ pub(crate) struct Inner {
     /// files or overwrite the domain store.
     _instance_lock: fs::File,
     revision: AtomicU64,
+    task_updates: task_updates::TaskUpdates,
     notifier: Mutex<Option<Notifier>>,
     pub(crate) settings: Mutex<Settings>,
+    // Serialize configuration commits, including validation against room overrides.
+    pub(crate) settings_write: Mutex<()>,
+    flows: flows::Runtime,
     /// Non-secret account metadata. Credentials remain in the auth provider.
     pub(crate) accounts: Mutex<AccountStore>,
     /// Serializes account-list mutations. Provider CLI calls are slow, and a
     /// concurrent refresh must never resurrect an account deleted meanwhile.
     accounts_op_lock: Mutex<()>,
-    /// Aliases whose login console is still open. Cleared by the child waiter
-    /// and on refresh, so a double click cannot overwrite fresh credentials.
-    pending_account_logins: Mutex<HashSet<String>>,
+    /// Per-alias admission, held only while updating the operation registry.
+    account_activity: Mutex<account_login::AccountActivity>,
     /// True when startup paused new work because legacy account references
     /// could not be resolved. A successful account refresh retries them.
     legacy_account_block: AtomicBool,
@@ -484,9 +478,10 @@ pub(crate) struct Inner {
     /// Full events (including `raw`) are only held in memory for the EventHub
     /// fan-out and are never persisted.
     pub(crate) webhook_ledger: Mutex<WebhookLedger>,
-    pub(crate) automation: Mutex<AutomationStore>,
     pub(crate) inbox: Mutex<InboxStore>,
     pub(crate) subscriptions: Mutex<SubscriptionStore>,
+    subscription_scan: Mutex<()>,
+    scanning_subscriptions: AtomicBool,
     pub(crate) upload_records: Mutex<crate::upload_records::UploadRecordStore>,
     upload_action: Mutex<()>,
     pub(crate) upload_run_info: Mutex<HashMap<String, crate::upload_records::UploadRunInfo>>,
@@ -519,20 +514,18 @@ pub(crate) struct Inner {
     /// or binding for an attempt after Phase 2 of its finish.
     finish_lock: Mutex<()>,
     ffmpeg_active: Mutex<HashMap<u32, FfmpegActive>>,
+    recording_progress: Mutex<HashMap<u32, recording_metrics::Progress>>,
     /// Starts/fallbacks in preparation, before they have an active runtime.
     start_reservations: Mutex<HashMap<u32, StartReservation>>,
     next_start_token: AtomicU64,
     #[cfg(test)]
     test_start_gate: Mutex<Option<std::sync::Arc<StartProbe>>>,
-    /// Test-only gate at the whole-cache snapshot point of the supervisor tick,
-    /// so an auto-record switch can be driven while a tick is in flight.
-    #[cfg(test)]
-    test_tick_gate: Mutex<Option<std::sync::Arc<StartProbe>>>,
     /// Test-only gate before the blocking `ffmpeg_stop_active` wait of
     /// `stop_room_recording`, so an auto-record switch can race the stop.
     #[cfg(test)]
     test_stop_gate: Mutex<Option<std::sync::Arc<StartProbe>>>,
     ffmpeg_manual_stop: Mutex<HashMap<u32, ()>>,
+    stopping_rooms: Mutex<HashSet<u32>>,
     /// Rooms whose auto-record switch was just turned on: automatic start is
     /// refused until a successful poll under the current monitor generation
     /// completes, so a stale cached live observation cannot auto-start.
@@ -540,10 +533,7 @@ pub(crate) struct Inner {
     /// Per-room automatic-retry schedule after a failed attempt while the room
     /// is still live: failure kind, attempt count and next retry time.
     room_retry: Mutex<HashMap<u32, recording::RoomRetryState>>,
-    /// Latest recording opening times per room, used to estimate a completed
-    /// file's span for break-merge (断播归并) decisions when an event carries
-    /// no media duration (DDTV / oneLiveRec).
-    recording_spans: Mutex<crate::break_merge::RecordingSpanTracker>,
+    retry_identity: Mutex<HashMap<u32, recording::AttemptConfigSnapshot>>,
     ffmpeg_tick_lock: Mutex<()>,
     /// Serializes user/API auto-record switch mutations against the start gate
     /// and start commit, so a stale tick can never overwrite a newer switch or
@@ -586,6 +576,8 @@ pub(crate) struct Inner {
     /// routing/fallback can be exercised offline with fake binaries.
     #[cfg(test)]
     test_play_info: Mutex<Option<Value>>,
+    #[cfg(test)]
+    test_play_requests: Mutex<Vec<(u32, Option<u64>)>>,
     /// Last live-status poll per room, used to honor longer per-room monitor
     /// intervals on top of the global supervisor cadence.
     room_last_poll: Mutex<HashMap<u32, Instant>>,
@@ -596,6 +588,8 @@ pub(crate) struct Inner {
     test_room_info: Mutex<Option<HashMap<u32, LiveRoomInfo>>>,
     #[cfg(test)]
     polled_rooms: Mutex<Vec<u32>>,
+    #[cfg(test)]
+    test_poll_gates: Mutex<HashMap<u32, Arc<StartProbe>>>,
     /// Test-only sink for cover-download jobs, so the supervisor's
     /// save_cover decision (from the frozen snapshot) is observable without
     /// touching the network.
@@ -615,8 +609,10 @@ pub(crate) struct Inner {
     webhook: Mutex<Option<WebhookServer>>,
     webhook_stopped: Mutex<WebhookStatus>,
     running: Mutex<HashMap<String, CancelToken>>,
-    schedule_lock: Mutex<()>,
-    live_sync_lock: Mutex<()>,
+    schedule_lock: Mutex<queue_limits::Cursor>,
+    encoding_preview: AtomicBool,
+    recording_space_warnings: Mutex<HashMap<PathBuf, u32>>,
+    live_checks: live_checks::LiveChecks,
     /// Session-only queue pause. Running tasks finish; queued tasks wait.
     queue_paused: AtomicBool,
     state_error: Mutex<Option<String>>,
@@ -802,58 +798,6 @@ fn managed_engine_log_prefix(engine: RecorderEngine) -> &'static str {
         RecorderEngine::BililiveFlv => "bililive-flv-recorder",
         _ => "ffmpeg-recorder",
     }
-}
-
-fn existing_part_files(proc: &FfmpegActive) -> Vec<PathBuf> {
-    if let Some(split) = &proc.split {
-        // Size parts are known exactly from the splitter snapshot; only
-        // published (closed) final files count as existing output.
-        return split
-            .snapshot()
-            .parts
-            .into_iter()
-            .filter(|part| part.outcome.is_closed())
-            .map(|part| part.final_path)
-            .collect();
-    }
-    match proc.engine {
-        RecorderEngine::BililiveFlv => embedded_engine::part_paths(&proc.output),
-        RecorderEngine::Mesio => crate::mesio::existing_segment_outputs(&proc.output),
-        RecorderEngine::Ffmpeg => {
-            ffmpeg_recorder::existing_segment_outputs(&proc.output, proc.output_container)
-        }
-    }
-}
-
-/// Bytes written so far for an active recording, across every final part.
-/// Embedded part paths are final; its progress counter covers bytes that may
-/// not yet be visible in the directory listing, so use the larger value for
-/// started/output-size decisions.
-fn active_output_size(proc: &FfmpegActive) -> Option<u64> {
-    if let Some(split) = &proc.split {
-        // Accepted closed parts plus the FLV bytes of the part being written.
-        // This is the splitter's own progress counter, not a directory scan;
-        // for non-FLV targets it can exceed the sum of published final files
-        // while a part is still pending remux.
-        return Some(split.live_bytes());
-    }
-    let direct = fs::metadata(&proc.output).ok().map(|meta| meta.len());
-    if proc.uses_part_files() {
-        let mut bytes: u64 = existing_part_files(proc)
-            .iter()
-            .filter_map(|part| fs::metadata(part).ok().map(|meta| meta.len()))
-            .sum();
-        if let Some(report) = &proc.native_report {
-            bytes = bytes.max(report.total_output_bytes());
-        }
-        if bytes > 0 {
-            return Some(bytes);
-        }
-    }
-    if direct.unwrap_or(0) > 0 {
-        return direct;
-    }
-    direct
 }
 
 /// How long a stop/cancel waits synchronously for a size-splitter pipeline
@@ -1229,6 +1173,8 @@ fn task_uses_recovery_source(spec: &TaskSpec, source: &Path) -> bool {
     (match spec {
         TaskSpec::Upload(s) => s.files.iter().any(|p| includes(p)),
         TaskSpec::Merge(s) => s.inputs.iter().any(|p| includes(p)),
+        TaskSpec::Sync(s) => includes(&s.source) || s.additional_sources.iter().any(|p| includes(p)),
+        TaskSpec::Webdav(s) => includes(&s.source) || s.additional_sources.iter().any(|p| includes(p)),
         _ => includes(spec.primary_input()),
     }) || spec.output_path().is_some_and(includes)
 }
@@ -1246,6 +1192,7 @@ fn task_has_legacy_account_ref(spec: &TaskSpec) -> bool {
 }
 fn tasks_path(data_dir: &Path) -> PathBuf { data_dir.join("tasks.json") }
 fn presets_path(data_dir: &Path) -> PathBuf { data_dir.join("presets.json") }
+#[cfg(test)]
 fn automation_path(data_dir: &Path) -> PathBuf { data_dir.join("automation.json") }
 fn inbox_path(data_dir: &Path) -> PathBuf { data_dir.join("inbox.json") }
 fn subscriptions_path(data_dir: &Path) -> PathBuf { data_dir.join("subscriptions.json") }
@@ -1295,10 +1242,24 @@ fn task_references_paths(spec: &TaskSpec, lower_paths: &[String]) -> bool {
         }
         TaskSpec::Download(_) => {}
         TaskSpec::Sync(s) => {
+            if std::iter::once(&s.source).chain(&s.additional_sources).any(|source| {
+                lower_paths.iter().any(|path| crate::sync::source_covers_path(Path::new(source), Path::new(path), s.recursive))
+            }) {
+                return true;
+            }
             inputs.push(&s.source);
+            inputs.extend(s.additional_sources.iter().map(String::as_str));
             inputs.push(&s.destination);
         }
-        TaskSpec::Webdav(s) => inputs.push(&s.source),
+        TaskSpec::Webdav(s) => {
+            if std::iter::once(&s.source).chain(&s.additional_sources).any(|source| {
+                lower_paths.iter().any(|path| crate::sync::source_covers_path(Path::new(source), Path::new(path), s.recursive))
+            }) {
+                return true;
+            }
+            inputs.push(&s.source);
+            inputs.extend(s.additional_sources.iter().map(String::as_str));
+        }
     }
     inputs
         .into_iter()
@@ -1307,11 +1268,8 @@ fn task_references_paths(spec: &TaskSpec, lower_paths: &[String]) -> bool {
         .any(|path| lower_paths.iter().any(|wanted| *wanted == path))
 }
 
-fn ffmpeg_rooms_path(data_dir: &Path) -> PathBuf { data_dir.join("ffmpeg-rooms.json") }
-/// Legacy room mirror written by the removed built-in BililiveRecorder v2
-/// engine. Read at startup only to migrate its rooms into the managed room
-/// pool; the file itself is left untouched for downgrade safety.
-fn legacy_v2_rooms_path(data_dir: &Path) -> PathBuf { data_dir.join("v2-rooms.json") }
+/// This runtime mirror has its own name so older rosters stay untouched.
+fn ffmpeg_rooms_path(data_dir: &Path) -> PathBuf { data_dir.join("managed-rooms.json") }
 
 /// Resolve the application data directory.
 ///
@@ -1374,17 +1332,14 @@ pub(crate) fn resolve_recorder_timing(settings: &Settings) -> EffectiveRecorderT
             settings.monitor_interval_secs
         },
         max_concurrent: if settings.bili_recorder_max_concurrent >= 1 {
-            settings.bili_recorder_max_concurrent
+            settings.bili_recorder_max_concurrent.min(settings.recorder_max_concurrent)
         } else {
             settings.recorder_max_concurrent
         },
     }
 }
 
-/// Live pacing delay before/retrying a start. Like the platform timing
-/// overrides, `bili_recorder_wait_ms >= 1` wins over the global value. This is
-/// a scheduling setting and therefore always read live, never frozen in an
-/// attempt's configuration snapshot.
+/// Minimum time between Bilibili status queries. Stream retries are independent.
 fn wait_ms_for(settings: &Settings) -> u64 {
     if settings.bili_recorder_wait_ms >= 1 {
         settings.bili_recorder_wait_ms
@@ -1394,6 +1349,9 @@ fn wait_ms_for(settings: &Settings) -> u64 {
 }
 
 pub fn validate_settings(settings: &Settings) -> Result<(), String> {
+    if !matches!(settings.font_size, 13 | 14 | 16 | 18) {
+        return Err("字号请选择 13、14、16 或 18".into());
+    }
     if settings.notify_task_title_template.chars().count() > 100
         || settings.notify_task_body_template.chars().count() > 1500
     {
@@ -1405,8 +1363,11 @@ pub fn validate_settings(settings: &Settings) -> Result<(), String> {
     {
         return Err("输出、录制和下载目录都不能为空".into());
     }
-    if !(1..=16).contains(&settings.max_concurrent) {
-        return Err("并发任务数需在 1–16 之间".into());
+    crate::models::queue_total_limit(settings.max_concurrent)?;
+    for category in TaskCategory::ALL {
+        if !(1..=16).contains(&category.limit(settings)) {
+            return Err(format!("{}并发需在 1–16 之间", category.label()));
+        }
     }
     if !(1024..=65535).contains(&settings.webhook_port) {
         return Err("本地 WebHook 端口需在 1024–65535 之间".into());
@@ -1418,33 +1379,30 @@ pub fn validate_settings(settings: &Settings) -> Result<(), String> {
         return Err("B站录制监控间隔需在 5–3600 秒之间（0 表示继承全局）".into());
     }
     if settings.bili_recorder_max_concurrent != 0 && !(1..=16).contains(&settings.bili_recorder_max_concurrent) {
-        return Err("B站录制并发数需在 1–16 之间（0 表示继承全局）".into());
+        return Err("B 站同时检查房间数需为 1–16，0 表示跟随全局".into());
     }
     if settings.bili_recorder_wait_ms != 0 && settings.bili_recorder_wait_ms > 10_000 {
-        return Err("B站录制等待时间需在 1–10000 毫秒之间（0 表示继承全局）".into());
+        return Err("B 站检查错峰间隔需为 1–10000 毫秒，0 表示跟随全局".into());
     }
     if !(80..=30000).contains(&settings.recorder_quality) {
         return Err("录制画质 qn 不在支持范围（80–30000）".into());
-    }
-    if !(80..=10000).contains(&settings.monitor_preview_quality) {
-        return Err("监控室预览画质 qn 不在支持范围（80–10000）".into());
     }
     if settings.recorder_name_rule.trim().is_empty() || settings.recorder_name_rule.contains('\0') || settings.recorder_name_rule.chars().count() > 240 {
         return Err("录制文件命名规则不能为空、不能含 NUL，且不超过 240 个字符".into());
     }
     if !(1..=16).contains(&settings.recorder_max_concurrent) {
-        return Err("最大并发录制数需在 1–16 之间".into());
+        return Err("同时检查房间数需为 1–16".into());
     }
     if settings.recorder_wait_ms > 10_000 {
-        return Err("开始录制前等待需在 0–10000 毫秒之间".into());
+        return Err("检查错峰间隔需为 0–10000 毫秒".into());
     }
     if settings.recorder_quality_retry > 10 {
         return Err("流匹配重试次数需在 0–10 之间".into());
     }
-    if settings.recorder_danmaku_account_id.chars().count() > 128
-        || settings.recorder_danmaku_account_id.chars().any(char::is_control)
+    if settings.recording_account_id.chars().count() > 128
+        || settings.recording_account_id.chars().any(char::is_control)
     {
-        return Err("弹幕采集账户引用无效（不能含控制字符且不超过 128 个字符）".into());
+        return Err("录制账户引用无效（不能含控制字符且不超过 128 个字符）".into());
     }
     if !(1..=1440).contains(&settings.recorder_segment_minutes) {
         return Err("录制分段的时长阈值需在 1–1440 分钟之间".into());
@@ -1481,9 +1439,6 @@ pub fn validate_settings(settings: &Settings) -> Result<(), String> {
     }
     if !(1..=1440).contains(&settings.subscription_check_minutes) {
         return Err("订阅自动检查间隔需在 1–1440 分钟之间".into());
-    }
-    if settings.break_merge_minutes > 1440 {
-        return Err("断播归并窗口需在 0–1440 分钟之间（0 表示关闭）".into());
     }
     settings.default_encode.validate()?;
     settings.default_danmaku.validate()?;
@@ -1570,6 +1525,7 @@ fn seeded_presets() -> PresetStore {
             created_at: now(),
         }],
         uploads: Vec::new(),
+        synchronizers: Vec::new(),
     }
 }
 
@@ -1589,7 +1545,13 @@ impl Backend {
                 data_dir.display()
             ));
         }
-        let mut settings: Settings = read_json_or_default(&settings_path(&data_dir));
+        let path = settings_path(&data_dir);
+        let (mut settings, first_launch) = match fs::read(&path) {
+            Ok(bytes) => (serde_json::from_slice::<Settings>(&bytes)
+                .map_err(|e| format!("无法读取设置 {}，已保留原文件。请修复或移走该文件后重试。{e}", path.display()))?, false),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Settings::for_dir(&data_dir), true),
+            Err(e) => return Err(format!("无法打开设置 {}：{e}", path.display())),
+        };
         settings.fill_missing(&data_dir);
         validate_settings(&settings)?;
         for dir in [&settings.output_dir, &settings.records_dir, &settings.downloads_dir] {
@@ -1614,9 +1576,19 @@ impl Backend {
             write_json(&tasks_path(&data_dir), &task_state)
                 .map_err(|e| format!("无法迁移旧版暂停任务：{e}"))?;
         }
-        let _ = write_json(&settings_path(&data_dir), &settings);
+        if first_launch {
+            write_json(&path, &settings).map_err(|e| format!("初始化设置失败：{e}"))?;
+        }
         let mut recovered = false;
         for task in &mut task_state.tasks {
+            // Subscription downloads also carry the automated flag, but are independent.
+            if task.status == TaskStatus::Queued && task.automated && task.flow_run_id.is_none()
+                && !task.origin.as_deref().is_some_and(|origin| origin.starts_with("订阅 · "))
+            {
+                task.needs_confirmation = true;
+                task.stage = "旧规则任务已暂停，需手动确认".into();
+                recovered = true;
+            }
             if task.status == TaskStatus::Running {
                 task.status = TaskStatus::Failed;
                 task.error = Some("应用上次退出时任务仍在运行，已标记为中断；可重新运行。".into());
@@ -1641,8 +1613,6 @@ impl Backend {
             let _ = write_json(&presets_path(&data_dir), &seeds);
             seeds
         };
-        let mut automation: AutomationStore = read_json_or_default(&automation_path(&data_dir));
-        automation.runs.truncate(500);
         let inbox: InboxStore = read_json_or_default(&inbox_path(&data_dir));
         let subscriptions: SubscriptionStore = read_json_or_default(&subscriptions_path(&data_dir));
         let mut upload_records_store: crate::upload_records::UploadRecordStore =
@@ -1653,7 +1623,7 @@ impl Backend {
         for record in &mut upload_records_store.records {
             if record.recycle.status == crate::upload_records::RecycleStatus::Running {
                 record.recycle.status = crate::upload_records::RecycleStatus::Failed;
-                record.recycle.message = "上次回收中断，请在素材库和回收站核对已移动的文件".into();
+                record.recycle.message = "上次回收中断，请在设置的数据与恢复中核对已移动的文件".into();
                 upload_records_recovered = true;
             }
             for step in &mut record.steps {
@@ -1698,35 +1668,6 @@ impl Backend {
             let _ = write_json(&upload_records_path(&data_dir), &upload_records_store);
         }
         let mut ffmpeg_rooms: Vec<FfmpegManagedRoom> = read_json_or_default(&ffmpeg_rooms_path(&data_dir));
-        // Upgrade path: the removed built-in BililiveRecorder v2 engine kept its
-        // rooms in v2-rooms.json. Carry those rows into the shared managed room
-        // pool exactly once so rooms survive the engine removal. The legacy file
-        // is read-only here and never deleted; a marker stops a later restart
-        // from resurrecting rooms the user removed after the upgrade.
-        let legacy_v2_rooms_file = legacy_v2_rooms_path(&data_dir);
-        let v2_rooms_migrated_marker = data_dir.join("v2-rooms.migrated");
-        if legacy_v2_rooms_file.is_file() && !v2_rooms_migrated_marker.exists() {
-            let legacy_v2_rooms = fs::read_to_string(&legacy_v2_rooms_file)
-                .ok()
-                .and_then(|text| serde_json::from_str::<Vec<FfmpegManagedRoom>>(&text).ok());
-            if let Some(legacy_v2_rooms) = legacy_v2_rooms {
-                let mut migrated = false;
-                for legacy in legacy_v2_rooms {
-                    if !ffmpeg_rooms.iter().any(|room| room.room_id == legacy.room_id) {
-                        ffmpeg_rooms.push(legacy);
-                        migrated = true;
-                    }
-                }
-                let persisted = if migrated {
-                    write_json(&ffmpeg_rooms_path(&data_dir), &ffmpeg_rooms).is_ok()
-                } else {
-                    true
-                };
-                if persisted {
-                    let _ = fs::write(&v2_rooms_migrated_marker, b"1");
-                }
-            }
-        }
         let tools_status = tools::probe(&settings);
         let mut accounts: AccountStore = read_json_or_default(&accounts_path(&data_dir));
         let has_legacy_refs = task_state.tasks.iter().any(|task| {
@@ -1735,9 +1676,6 @@ impl Backend {
                     .into_iter()
                     .flatten()
                     .any(task_has_legacy_account_ref)
-        }) || automation.rules.iter().any(|rule| match &rule.action {
-            RuleAction::Upload { account_id, .. } => account_id.trim().is_empty(),
-            _ => false,
         }) || subscriptions
             .subscriptions
             .iter()
@@ -1773,11 +1711,7 @@ impl Backend {
                 Err(err) => account_bootstrap_error = Some(err),
             }
         }
-        let (mut recording_store, recording_startup_error, recording_recovery_note) = match recording::RecordingStore::open(
-            &data_dir,
-            recording::EngineKind::from(settings.recorder_engine),
-            now(),
-        ) {
+        let (recording_store, recording_startup_error, recording_recovery_note) = match recording::RecordingStore::open(&data_dir, now()) {
             Ok(outcome) => {
                 let report = &outcome.recovery;
                 let mut notes = Vec::new();
@@ -1795,54 +1729,21 @@ impl Backend {
                         report.media_files_unresolved
                     ));
                 }
-                if let Some(err) = &outcome.import.error {
-                    notes.push(format!(
-                        "旧录制房间迁移尚未完成，将在下次启动重试：{err}"
-                    ));
-                }
-                notes.extend(outcome.import.warnings.iter().cloned());
                 let error = (!notes.is_empty()).then(|| notes.join(" | "));
                 (Some(outcome.store), error, recovery_note)
             }
-            Err(err) => (None, Some(format!("录制领域存储未加载，旧引擎将继续运行：{err}")), None),
+            Err(err) => (None, Some(format!("录制领域存储未加载，已保留原文件。请检查数据目录或使用新目录：{err}")), None),
         };
 
         // WebHook idempotency ledger: metadata only. A corrupt/unsupported file
         // is backed up beside the original and reported; a missing file is a
         // clean empty ledger. Ledger load problems must never prevent the
         // backend from starting or accepting events.
-        let (mut webhook_ledger, ledger_warning) = WebhookLedger::load(&data_dir, now());
+        let (webhook_ledger, ledger_warning) = WebhookLedger::load(&data_dir, now());
         let mut startup_error = recording_startup_error;
-        let mut legacy_live_notice: Option<String> = None;
         if let Some(warning) = ledger_warning {
             append_startup_note(&mut startup_error, warning);
         }
-        // Upgrade path: import the removed legacy `live.json` history exactly
-        // once. When the domain store itself failed to load there is nowhere
-        // safe to import into, so skip import/archive and retry next startup.
-        if let Some(store) = recording_store.as_mut() {
-            let report = recording::legacy_live::import_legacy_live(
-                store,
-                &mut webhook_ledger,
-                &data_dir,
-                now(),
-            );
-            if let Some(err) = &report.error {
-                append_startup_note(&mut startup_error, format!(
-                    "旧版直播记录迁移尚未完成，将在下次启动重试：{err}"
-                ));
-            }
-            if report.imported_sessions > 0 {
-                legacy_live_notice = Some(format!(
-                    "已将 {} 个旧版直播场次、{} 个视频文件导入录制历史；旧记录已结束并标记为旧版导入，原始引擎未知的尝试按录播姬归类。",
-                    report.imported_sessions, report.imported_media_files
-                ));
-            }
-            for warning in &report.warnings {
-                append_startup_note(&mut startup_error, warning.clone());
-            }
-        }
-
         let initial_default_engine = settings.recorder_engine;
         // Hydrate the managed-room mirror from the authoritative recording
         // store: a room that exists only in `recording/store.json` (lost or
@@ -1868,22 +1769,27 @@ impl Backend {
                 let _ = write_json(&ffmpeg_rooms_path(&data_dir), &ffmpeg_rooms);
             }
         }
+        let (flows,flow_rx)=flows::Runtime::open(&data_dir)?;
         let inner = Arc::new(Inner {
+            flows,
             data_dir: data_dir.clone(),
             _instance_lock: instance_lock,
             revision: AtomicU64::new(1),
+            task_updates: task_updates::TaskUpdates::default(),
             notifier: Mutex::new(None),
             settings: Mutex::new(settings),
+            settings_write: Mutex::new(()),
             accounts: Mutex::new(accounts),
             accounts_op_lock: Mutex::new(()),
-            pending_account_logins: Mutex::new(HashSet::new()),
+            account_activity: Mutex::new(Default::default()),
             legacy_account_block: AtomicBool::new(false),
             tasks: Mutex::new(task_state),
             presets: Mutex::new(presets),
             webhook_ledger: Mutex::new(webhook_ledger),
-            automation: Mutex::new(automation),
             inbox: Mutex::new(inbox),
             subscriptions: Mutex::new(subscriptions),
+            subscription_scan: Mutex::new(()),
+            scanning_subscriptions: AtomicBool::new(false),
             upload_records: Mutex::new(upload_records_store),
             upload_action: Mutex::new(()),
             upload_run_info: Mutex::new(HashMap::new()),
@@ -1899,18 +1805,18 @@ impl Backend {
             pending_finishes: Mutex::new(Vec::new()),
             finish_lock: Mutex::new(()),
             ffmpeg_active: Mutex::new(HashMap::new()),
+            recording_progress: Mutex::new(HashMap::new()),
             start_reservations: Mutex::new(HashMap::new()),
             next_start_token: AtomicU64::new(1),
             #[cfg(test)]
             test_start_gate: Mutex::new(None),
             #[cfg(test)]
-            test_tick_gate: Mutex::new(None),
-            #[cfg(test)]
             test_stop_gate: Mutex::new(None),
             ffmpeg_manual_stop: Mutex::new(HashMap::new()),
+            stopping_rooms: Mutex::new(HashSet::new()),
             auto_start_pending_poll: Mutex::new(HashSet::new()),
             room_retry: Mutex::new(HashMap::new()),
-            recording_spans: Mutex::new(crate::break_merge::RecordingSpanTracker::default()),
+            retry_identity: Mutex::new(HashMap::new()),
             ffmpeg_tick_lock: Mutex::new(()),
             monitor_transition_lock: Mutex::new(()),
             monitor_generation: Mutex::new(HashMap::new()),
@@ -1927,6 +1833,8 @@ impl Backend {
             #[cfg(test)]
             polled_rooms: Mutex::new(Vec::new()),
             #[cfg(test)]
+            test_poll_gates: Mutex::new(HashMap::new()),
+            #[cfg(test)]
             test_cover_jobs: Mutex::new(None),
             #[cfg(test)]
             fail_danmaku_actor_spawn: AtomicBool::new(false),
@@ -1938,29 +1846,20 @@ impl Backend {
             fallback_session: Mutex::new(crate::engine::FallbackTracker::default()),
             #[cfg(test)]
             test_play_info: Mutex::new(None),
+            #[cfg(test)]
+            test_play_requests: Mutex::new(Vec::new()),
             tools: Mutex::new(tools_status),
             webhook: Mutex::new(None),
             webhook_stopped: Mutex::new(WebhookStatus::default()),
             running: Mutex::new(HashMap::new()),
-            schedule_lock: Mutex::new(()),
-            live_sync_lock: Mutex::new(()),
+            schedule_lock: Mutex::default(),
+            encoding_preview: AtomicBool::new(false),
+            recording_space_warnings: Mutex::default(),
+            live_checks: live_checks::LiveChecks::default(),
             queue_paused: AtomicBool::new(false),
             state_error: Mutex::new(None),
         });
         let backend = Self { inner };
-        {
-            let weak = Arc::downgrade(&backend.inner);
-            backend.inner.event_hub.subscribe(move |event| {
-                // `LoomEvent::Danmaku` (terminal XML sidecar) is delivered to
-                // subscribers but never runs automation rules by itself.
-                let LoomEvent::Recording(recording) = event else {
-                    return;
-                };
-                if let Some(inner) = weak.upgrade() {
-                    inner.run_rules_for_event(recording.source, &recording.event);
-                }
-            });
-        }
         if let Some(note) = recording_recovery_note {
             backend.inner.push_notification("录制历史已恢复", &note, "info");
         }
@@ -1968,6 +1867,7 @@ impl Backend {
         let settings = lock(&backend.inner.settings).clone();
         backend.recover_split_intermediates(&settings);
         spawn_recording_maintenance(Arc::downgrade(&backend.inner));
+        flows::start(Arc::downgrade(&backend.inner),flow_rx)?;
         #[cfg(not(test))]
         spawn_upload_audit(Arc::downgrade(&backend.inner));
         let auto_webhook = lock(&backend.inner.settings).auto_start_webhook;
@@ -1991,11 +1891,6 @@ impl Backend {
                 Some(previous) => format!("{previous} | {err}"),
                 None => err,
             });
-        }
-        if let Some(note) = legacy_live_notice {
-            backend
-                .inner
-                .push_notification("旧版直播记录已导入", &note, "info");
         }
         backend.inner.schedule();
         Ok(backend)
@@ -2222,18 +2117,21 @@ impl Backend {
         *lock(&self.inner.notifier) = Some(Arc::new(notifier));
     }
 
+    /// Structural changes. Live task progress and log lines use task_update_revision.
     pub fn revision(&self) -> u64 {
         self.inner.revision.load(Ordering::SeqCst)
     }
 
     pub fn snapshot(&self) -> AppSnapshot {
         let inner = &self.inner;
+        // A change during the copy must still look new on the next refresh.
+        let revision = self.revision();
         let settings = lock(&inner.settings).clone();
         let accounts = lock(&inner.accounts).clone();
         let recording = lock(&inner.recording_store).clone().unwrap_or_default();
-        let tasks = lock(&inner.tasks).tasks.clone();
+        let mut tasks = lock(&inner.tasks).tasks.clone();
+        queue_limits::describe_waits(&mut tasks, &settings, self.queue_paused(), self.encoding_preview_active());
         let presets = lock(&inner.presets).clone();
-        let automation = lock(&inner.automation).clone();
         let inbox = lock(&inner.inbox).clone();
         let subscriptions = lock(&inner.subscriptions).subscriptions.clone();
         let upload_records = lock(&inner.upload_records).records.clone();
@@ -2250,20 +2148,21 @@ impl Backend {
         let state_error = lock(&inner.state_error).clone();
         let stats = compute_stats(&tasks, &recording, &inbox);
         AppSnapshot {
-            revision: inner.revision.load(Ordering::SeqCst),
+            revision,
             data_dir: inner.data_dir.to_string_lossy().into_owned(),
             settings,
             accounts,
             recording,
             tasks,
             presets,
-            automation,
+            automation: Default::default(), // Legacy archive is never opened by the runtime.
             inbox,
             subscriptions,
             upload_records,
             recorder,
             tools,
             webhook: self.webhook_status(),
+            recent_webhook_events: lock(&inner.webhook_ledger).entries.iter().rev().take(500).cloned().collect(),
             stats,
             room_cache,
             state_error,
@@ -2272,15 +2171,34 @@ impl Backend {
 
     // ----- settings and tools -----
 
-    fn effective_recorder_timing(&self) -> EffectiveRecorderTiming {
-        resolve_recorder_timing(&lock(&self.inner.settings))
+    pub fn save_settings(&self, next: Settings) -> Result<(), String> {
+        self.commit_settings(None, next).map(|_| ())
     }
 
-    pub fn save_settings(&self, mut next: Settings) -> Result<(), String> {
+    /// Apply fields edited against a known base. Concurrent changes to unrelated
+    /// fields are retained, and conflicts are reported before mutating anything.
+    pub fn apply_settings(&self, base: &Settings, next: Settings) -> Result<Settings, String> {
+        self.commit_settings(Some(base), next)
+    }
+
+    fn commit_settings(&self, base: Option<&Settings>, mut next: Settings) -> Result<Settings, String> {
+        let writer = lock(&self.inner.settings_write);
+        let previous = lock(&self.inner.settings).clone();
+        if let Some(base) = base {
+            if base != &previous {
+                next = settings_io::merge(base, &previous, &next)?;
+            }
+            // Invalid partial edits must never be silently changed to defaults.
+            validate_settings(&next)?;
+        }
         let root = self.inner.data_dir.clone();
         next.fill_missing(&root);
         validate_settings(&next)?;
-        {
+        if previous == next {
+            return Ok(previous);
+        }
+        let impact = settings_io::impact(&previous, &next)?;
+        if impact.recording {
             let guard = lock(&self.inner.recording_store);
             if let Some(store) = guard.as_ref() {
                 let base = recording::EffectiveConfig::resolve(
@@ -2314,7 +2232,6 @@ impl Backend {
                 }
             }
         }
-        let previous = lock(&self.inner.settings).clone();
         // Recording settings never stop an active recording or restart the
         // supervisor. Scheduling fields, tool paths and fallback allowance are
         // read live; content fields are frozen into the session's attempt
@@ -2322,22 +2239,33 @@ impl Backend {
         // fallback/retry inside the current session keeps the snapshot it
         // started with. The supervisor thread also re-reads its monitor
         // interval each poll instead of capturing it at startup.
-        for dir in [&next.output_dir, &next.records_dir, &next.downloads_dir] {
+        for (old, dir) in [
+            (&previous.output_dir, &next.output_dir),
+            (&previous.records_dir, &next.records_dir),
+            (&previous.downloads_dir, &next.downloads_dir),
+        ] {
+            if old == dir { continue; }
             ensure_dir(Path::new(dir)).map_err(|e| format!("无法创建目录 {dir}：{e}"))?;
         }
+        let mut listener = (next.webhook_port != previous.webhook_port)
+            .then(|| lock(&self.inner.webhook));
+        let replacement = if listener.as_ref().is_some_and(|server| server.is_some()) {
+            let weak = Arc::downgrade(&self.inner);
+            Some(WebhookServer::prepare(next.webhook_port, move |path, payload| {
+                weak.upgrade().ok_or_else(|| "应用正在退出".to_string())?.ingest_webhook(path, payload)
+            })?)
+        } else {
+            None
+        };
         write_json(&settings_path(&root), &next).map_err(|e| format!("保存设置失败：{e}"))?;
-        let webhook_running = lock(&self.inner.webhook).is_some();
-        let webhook_port_changed = next.webhook_port != previous.webhook_port;
-        if webhook_running && webhook_port_changed {
-            self.stop_webhook();
-        }
-        let tools_changed = next.ffmpeg_path != previous.ffmpeg_path
-            || next.ffprobe_path != previous.ffprobe_path
-            || next.danmaku_factory_path != previous.danmaku_factory_path
-            || next.mesio_path != previous.mesio_path
-            || next.biliup_path != previous.biliup_path;
+        let tools_changed = !settings_io::same_tool_paths(&previous, &next);
         *lock(&self.inner.settings) = next.clone();
-        {
+        let retired = if let (Some(server), Some(slot)) = (replacement, listener.as_mut()) {
+            server.activate();
+            slot.replace(server)
+        } else { None };
+        drop(listener);
+        if next.recorder_engine != previous.recorder_engine {
             // `RecorderCached.engine` remains the default/new-work indicator;
             // it is not the source of truth for active rooms.
             let mut rec = lock(&self.inner.recorder);
@@ -2351,17 +2279,20 @@ impl Backend {
         if next.recorder_engine != previous.recorder_engine {
             self.recording_adopt_engine_rooms();
         }
+        drop(writer);
+        if impact.queue { self.inner.schedule(); }
+        self.inner.bump();
+        drop(retired);
         if tools_changed {
             let status = tools::probe(&next);
-            *lock(&self.inner.tools) = status;
-        }
-        if (next.auto_start_webhook || webhook_running) && lock(&self.inner.webhook).is_none() {
-            if let Err(err) = self.start_webhook() {
-                self.inner.note_error(format!("设置已保存，但启动 WebHook 失败：{err}"));
+            let current = lock(&self.inner.settings);
+            if settings_io::same_tool_paths(&current, &next) {
+                *lock(&self.inner.tools) = status;
+                drop(current);
+                self.inner.bump();
             }
         }
-        self.inner.bump();
-        Ok(())
+        Ok(next)
     }
 
     pub fn refresh_tools(&self) -> ToolsStatus {
@@ -2515,6 +2446,111 @@ impl Backend {
             return Err("弹幕预设不存在".into());
         }
         self.inner.persist_presets(&store)?;
+        drop(store);
+        self.inner.bump();
+        Ok(())
+    }
+
+    pub fn synchronizers(&self) -> Vec<SynchronizerPreset> {
+        lock(&self.inner.presets).synchronizers.clone()
+    }
+
+    pub fn create_synchronizer(&self, name: &str, target: SynchronizerTarget) -> Result<SynchronizerPreset, String> {
+        self.save_synchronizer(None, name, target)
+    }
+
+    pub fn save_synchronizer(&self, id: Option<&str>, name: &str, target: SynchronizerTarget) -> Result<SynchronizerPreset, String> {
+        let name = name.trim();
+        if name.is_empty() || name.chars().count() > 40 {
+            return Err("同步器名称需为 1–40 个字符".into());
+        }
+        let mut target = target;
+        match &mut target {
+            SynchronizerTarget::Local { directory, .. } => {
+                *directory = directory.trim().to_owned();
+                if !Path::new(directory).is_absolute() {
+                    return Err("请选择绝对路径作为同步目标目录".into());
+                }
+                if Path::new(directory).exists() && !Path::new(directory).is_dir() {
+                    return Err("同步目标必须是目录".into());
+                }
+            }
+            SynchronizerTarget::WebDav { base_url, username, remote_dir, credential_id, .. } => {
+                *base_url = base_url.trim().trim_end_matches('/').to_owned();
+                *username = username.trim().to_owned();
+                *remote_dir = remote_dir.trim().trim_matches('/').to_owned();
+                if credential_id.is_some() && username.is_empty() {
+                    return Err("请填写 WebDAV 用户名".into());
+                }
+            }
+        }
+        let preset = SynchronizerPreset {
+            id: id.map(str::to_owned).unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
+            name: name.to_owned(),
+            target,
+        };
+        validate_spec(&preset.task(vec!["preview".into()])?)?;
+        let mut store = lock(&self.inner.presets);
+        if store.synchronizers.iter().any(|existing| existing.name == name && existing.id != preset.id) {
+            return Err("已存在同名同步器".into());
+        }
+        let mut next = store.clone();
+        if let Some(id) = id {
+            let existing = next.synchronizers.iter_mut().find(|existing| existing.id == id)
+                .ok_or("同步器不存在")?;
+            *existing = preset.clone();
+        } else {
+            next.synchronizers.push(preset.clone());
+        }
+        self.inner.persist_presets(&next)?;
+        *store = next;
+        drop(store);
+        self.inner.bump();
+        Ok(preset)
+    }
+
+    pub fn save_webdav_synchronizer(
+        &self, id: Option<&str>, name: &str, mut target: SynchronizerTarget, password: &str,
+    ) -> Result<SynchronizerPreset, String> {
+        let SynchronizerTarget::WebDav { base_url, username, credential_id, .. } = &mut target else {
+            return Err("同步方式必须是 WebDAV".into());
+        };
+        if password.is_empty() {
+            if let Some(reference) = credential_id {
+                crate::webdav_credentials::read(reference, base_url, username)?;
+            }
+            return self.save_synchronizer(id, name, target);
+        }
+        let url = base_url.trim().trim_end_matches('/').to_owned();
+        let user = username.trim().to_owned();
+        let reference = uuid::Uuid::new_v4().to_string();
+        *credential_id = Some(reference.clone());
+        let temporary = SynchronizerPreset { id: String::new(), name: name.to_owned(), target: target.clone() };
+        validate_spec(&temporary.task(vec!["preview".into()])?)?;
+        if user.is_empty() {
+            return Err("请填写 WebDAV 用户名".into());
+        }
+        crate::webdav_credentials::store(&reference, &url, &user, password)?;
+        let result = self.save_synchronizer(id, name, target);
+        if result.is_err() {
+            crate::webdav_credentials::remove_failed_save(&reference, &url, &user);
+        }
+        result
+    }
+
+    pub fn delete_synchronizer(&self, id: &str) -> Result<(), String> {
+        if let Some(name) = self.inner.flows.synchronizer_in_use(id) {
+            return Err(format!("流程「{name}」仍在使用此同步器"));
+        }
+        let mut store = lock(&self.inner.presets);
+        let mut next = store.clone();
+        let count = next.synchronizers.len();
+        next.synchronizers.retain(|preset| preset.id != id);
+        if next.synchronizers.len() == count {
+            return Err("同步器不存在".into());
+        }
+        self.inner.persist_presets(&next)?;
+        *store = next;
         drop(store);
         self.inner.bump();
         Ok(())
@@ -2683,48 +2719,9 @@ impl Backend {
         crate::media::scan_directory(ffprobe.as_deref(), Path::new(root), recursive, 500, 2000)
     }
 
-    /// Rename one library file in place. Never overwrites, never moves between
-    /// directories, and never touches already-running tasks or their queued
-    /// input paths (callers must tell the user to re-select/re-add if needed).
-    pub fn rename_library_file(&self, path: &str, new_name: &str) -> Result<String, String> {
-        let source = Path::new(path);
-        let meta = std::fs::metadata(source).map_err(|e| format!("无法读取素材文件 {}：{e}", source.display()))?;
-        if !meta.is_file() {
-            return Err("只能重命名素材文件，不能重命名目录".into());
-        }
-        let new_name = new_name.trim();
-        if new_name.is_empty() {
-            return Err("新文件名不能为空".into());
-        }
-        let mut components = Path::new(new_name).components();
-        let single_normal = matches!(components.next(), Some(std::path::Component::Normal(_))) && components.next().is_none();
-        if !single_normal || new_name.contains(':') || new_name.chars().any(|c| c == '/' || c == '\\' || c == '\0' || c.is_control()) {
-            return Err("新文件名只能是单个文件名，不能包含路径分隔符、盘符前缀或控制字符".into());
-        }
-        let parent = source.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-        let target = parent.join(new_name);
-        if target == source {
-            return Err("新文件名与原文件名相同".into());
-        }
-        // `exists` follows symlinks and misses broken links; use
-        // symlink_metadata so any directory entry at the target blocks rename.
-        let mut same_file = false;
-        if std::fs::symlink_metadata(&target).is_ok() {
-            // On case-insensitive filesystems (NTFS) a case-only rename makes
-            // the target resolve to the source itself; allow exactly that.
-            same_file = std::fs::canonicalize(source).ok().zip(std::fs::canonicalize(&target).ok()).is_some_and(|(a, b)| a == b);
-            if !same_file {
-                return Err(format!("目标文件已存在：{new_name}"));
-            }
-        }
-        let moved = if same_file { std::fs::rename(source, &target).map_err(|e| format!("移动失败：{e}")) } else { move_no_replace(source, &target) };
-        moved.map_err(|e| format!("重命名失败（文件可能被占用、名称无效或目标已存在）：{e}"))?;
-        Ok(target.to_string_lossy().into_owned())
-    }
-
     /// Move one ordinary library file into the application-managed trash
     /// directory (`<data_dir>/library-trash`). Recoverable: bytes are never
-    /// deleted; there is no restore UI yet. Never overwrites a trash entry.
+    /// deleted. Never overwrites a trash entry.
     pub fn trash_library_file(&self, path: &str) -> Result<String, String> {
         // Make the recorded undo/restore path absolute up front. Scanned
         // library roots may be relative; restore intentionally accepts only
@@ -2843,6 +2840,7 @@ impl Backend {
     // ----- WebHook -----
 
     pub fn start_webhook(&self) -> Result<WebhookStatus, String> {
+        let _writer = lock(&self.inner.settings_write);
         if let Some(server) = lock(&self.inner.webhook).as_ref() {
             return Ok(server.status());
         }
@@ -2934,12 +2932,78 @@ impl Backend {
 
     /// Play-info source used by the start path. Unit tests inject a fixed
     /// response so routing and fallback can run offline with fake binaries.
-    fn fetch_play_info_for_start(&self, room_id: u32, quality: u32) -> Result<Value, String> {
+    fn fetch_play_info_for_start(
+        &self,
+        room_id: u32,
+        quality: u32,
+        credential: Option<&crate::recording_credentials::PlayCredential>,
+    ) -> Result<Value, ffmpeg_recorder::PlayInfoError> {
         #[cfg(test)]
         if let Some(value) = lock(&self.inner.test_play_info).clone() {
+            lock(&self.inner.test_play_requests).push((room_id, credential.map(|c| c.uid)));
+            if credential.is_some() && value["test_expired"] == true {
+                return Err(ffmpeg_recorder::PlayInfoError::LoginExpired);
+            }
             return Ok(value);
         }
+        if let Some(credential) = credential {
+            return ffmpeg_recorder::authenticated_play_info(room_id, quality, credential);
+        }
         ffmpeg_recorder::fetch_play_info(room_id, quality)
+            .map_err(ffmpeg_recorder::PlayInfoError::Unavailable)
+    }
+
+    /// Pin the stable ID and UID before any blocking preparation. Reconnects
+    /// retain the original selection, even when it was anonymous.
+    fn pin_recording_identity(
+        &self,
+        room_id: u32,
+        trigger: recording::AttemptTrigger,
+        config: &mut recording::AttemptConfigSnapshot,
+    ) {
+        config.broadcast_started_at = lock(&self.inner.room_cache).get(&room_id)
+            .and_then(|room| room.live_started_at);
+        if trigger == recording::AttemptTrigger::Retry
+            && let Some(previous) = lock(&self.inner.retry_identity).get(&room_id)
+            && (previous.broadcast_started_at.is_none() || config.broadcast_started_at.is_none()
+                || previous.broadcast_started_at == config.broadcast_started_at)
+        {
+            config.inherit_identity(previous);
+            return;
+        }
+        if config.recording_account.is_empty() { return; }
+        if let Some(account) = lock(&self.inner.accounts).accounts.iter()
+            .find(|a| a.id == config.recording_account)
+        {
+            config.recording_uid = account.uid;
+            config.recording_label = Some(account.display_name().to_string());
+        }
+    }
+
+    fn play_credential(
+        &self,
+        config: &mut recording::AttemptConfigSnapshot,
+    ) -> Option<crate::recording_credentials::PlayCredential> {
+        use crate::recording_credentials::{CredentialError, PlayCredential, eligible_for_recording};
+        if config.recording_account.is_empty() || config.recording_degradation.is_some() {
+            return None;
+        }
+        let account = lock(&self.inner.accounts).accounts.iter()
+            .find(|a| a.id == config.recording_account).cloned();
+        let reason = match (account, config.recording_uid) {
+            (None, _) => "录制账户不存在",
+            (Some(a), Some(uid)) if a.uid != Some(uid) => "录制账户 UID 变化",
+            (Some(a), Some(uid)) if eligible_for_recording(&a) => {
+                match PlayCredential::load(&a, uid) {
+                    Ok(credential) => return Some(credential),
+                    Err(CredentialError::UidMismatch) => "录制凭据 UID 不符",
+                    Err(_) => "录制凭据不可用",
+                }
+            }
+            _ => "录制账户失效",
+        };
+        config.recording_degradation = Some(reason.to_string());
+        None
     }
 
     /// Confirm the room is still live before starting a fallback. Uses the
@@ -2953,12 +3017,8 @@ impl Backend {
         if cfg!(test) {
             return cached_live;
         }
-        match fetch_room_info(room_id) {
-            Ok(info) => {
-                let live = info.live_status == 1;
-                lock(&self.inner.room_cache).insert(room_id, info);
-                live
-            }
+        match self.check_room(room_id, true) {
+            Ok(info) => info.live_status == 1,
             Err(_) => cached_live,
         }
     }
@@ -3070,15 +3130,6 @@ impl Backend {
     /// observation. A marker keyed to the same live start applies; an unkeyed
     /// marker, or a live start that is not known on either side, is treated as
     /// applying until a successful poll proves a different live or offline.
-    fn skip_applies_to_cached_live(
-        &self,
-        room_id: u32,
-        marker: &recording::SkippedLive,
-        cache: &HashMap<u32, LiveRoomInfo>,
-    ) -> bool {
-        Self::skip_applies_to_live(marker, cache.get(&room_id).and_then(|info| info.live_started_at))
-    }
-
     fn skip_applies_to_live(
         marker: &recording::SkippedLive,
         current: Option<chrono::DateTime<chrono::Utc>>,
@@ -3358,6 +3409,12 @@ impl Backend {
             }
         }
         {
+            let mut identities = lock(&self.inner.retry_identity);
+            if let Some(config) = identities.remove(&old_id) {
+                identities.entry(new_id).or_insert(config);
+            }
+        }
+        {
             let mut stop = lock(&self.inner.ffmpeg_manual_stop);
             if stop.remove(&old_id).is_some() {
                 stop.entry(new_id).or_insert(());
@@ -3397,6 +3454,8 @@ impl Backend {
         #[cfg(test)]
         {
             lock(&self.inner.polled_rooms).push(room_id);
+            let gate = lock(&self.inner.test_poll_gates).get(&room_id).cloned();
+            if let Some(gate) = gate { gate.block(); }
             if let Some(map) = lock(&self.inner.test_room_info).as_ref() {
                 return map
                     .get(&room_id)
@@ -3410,21 +3469,12 @@ impl Backend {
     /// Room-info source used by add-room (and short→canonical resolution).
     /// Unit tests install the same deterministic map as the poll seam.
     fn fetch_room_info_for_add(&self, room_id: u32) -> Result<LiveRoomInfo, String> {
-        #[cfg(test)]
-        {
-            if let Some(map) = lock(&self.inner.test_room_info).as_ref() {
-                return map
-                    .get(&room_id)
-                    .cloned()
-                    .ok_or_else(|| format!("测试未提供直播间 {room_id} 的信息"));
-            }
-        }
-        fetch_room_info(room_id)
+        self.check_room(room_id, false)
     }
 
     /// Download the room cover next to the output when the recording session's
     /// frozen snapshot (not the current room config) asked for it.
-    fn spawn_cover_download(&self, cover_url: String, cover_path: PathBuf) {
+    fn spawn_cover_download(&self, cover_url: String, cover_path: PathBuf, session: String, attempt: String, root: PathBuf) {
         #[cfg(test)]
         {
             if let Some(jobs) = lock(&self.inner.test_cover_jobs).as_mut() {
@@ -3432,10 +3482,17 @@ impl Backend {
                 return;
             }
         }
+        let weak = Arc::downgrade(&self.inner);
         let _ = thread::Builder::new()
             .name("blt-recorder-cover".into())
             .spawn(move || {
-                let _ = ffmpeg_recorder::download_cover(&cover_url, &cover_path);
+                let result=ffmpeg_recorder::download_cover(&cover_url, &cover_path);
+                if let Some(inner) = weak.upgrade() {
+                    match result.and_then(|(path,digest)|recording_cover::register(&inner,&session,&attempt,&root,&path,digest)) {
+                        Ok(()) => { inner.bump(); inner.flows.signal(); }
+                        Err(e) => inner.note_error(format!("登记直播封面失败：{e}")),
+                    }
+                }
             });
     }
 
@@ -3523,6 +3580,7 @@ impl Backend {
     /// auto-record off, stop, remove, or a confirmed offline poll.
     fn clear_room_retry(&self, room_id: u32) {
         lock(&self.inner.room_retry).remove(&room_id);
+        lock(&self.inner.retry_identity).remove(&room_id);
     }
 
     fn room_retry_due(&self, room_id: u32, at: chrono::DateTime<chrono::Utc>) -> bool {
@@ -5211,8 +5269,7 @@ impl Backend {
         }
         // Reserve the room's slot before the blocking live confirmation and
         // subsequent play-info fetch. Stop/remove/shutdown can now see this
-        // fallback preparation and cancel it; the reservation also counts
-        // toward concurrency.
+        // fallback preparation and cancel it.
         let guard = self
             .begin_start_protected(
                 proc.room_id,
@@ -5301,6 +5358,7 @@ impl Backend {
                 match exit {
                     Exit::Done(success, error) => {
                         if let Some(proc) = active.remove(&id) {
+                            lock(&self.inner.recording_progress).remove(&id);
                             finished.push((id, proc, success, error));
                         }
                     }
@@ -5408,14 +5466,14 @@ impl Backend {
                 // the parent's frozen content snapshot verbatim. Content
                 // settings changed after the session started only apply to the
                 // next new session.
-                let config = proc.config.clone();
+                let mut config = proc.config.clone();
                 if let Err(err) = self.start_fallback_attempt(
                     id,
                     Some(&proc.session_id),
                     proc.requested_engine,
                     &reason.text(),
                     &settings,
-                    &config,
+                    &mut config,
                     proc.http_fallback,
                     &mut guard,
                     None,
@@ -5496,6 +5554,7 @@ impl Backend {
                     && self.room_auto_record(id)
                     && !lock(&self.inner.ffmpeg_manual_stop).contains_key(&id)
                 {
+                    lock(&self.inner.retry_identity).insert(id, proc.config.clone());
                     self.note_room_failure(id, failure_kind, &message, false);
                 } else {
                     self.clear_room_retry(id);
@@ -5513,8 +5572,8 @@ impl Backend {
         for (id, proc) in retry_ids {
             // HTTPS -> HTTP retry keeps the actual engine (FFmpeg) and the
             // original requested-engine/fallback evidence. It creates a new
-            // recording session (session_id None) and therefore resolves a
-            // fresh content snapshot from current settings.
+            // recording session with fresh output settings, but only the same
+            // broadcast may inherit the failed attempt's identity and chat settings.
             let settings = lock(&self.inner.settings).clone();
             let effective = match self.room_effective_config(&settings, id) {
                 Ok(config) => config,
@@ -5523,8 +5582,8 @@ impl Backend {
                     continue;
                 }
             };
-            let snapshot = recording::AttemptConfigSnapshot::from_effective(&effective);
-            let route = AttemptRoute {
+            let mut snapshot = recording::AttemptConfigSnapshot::from_effective(&effective);
+            let mut route = AttemptRoute {
                 engine: RecorderEngine::Ffmpeg,
                 requested_engine: proc.requested_engine,
                 fallback_reason: proc.fallback_reason.clone(),
@@ -5538,7 +5597,9 @@ impl Backend {
             // attempt was running must not start a fresh recording.
             let mut guard = {
                 let _monitor = lock(&self.inner.monitor_transition_lock);
-                if !self.https_retry_auto_gate_allows(id) {
+                if !self.https_retry_auto_gate_allows(id)
+                    || self.http_retry_broadcast_changed(id, &proc.config)
+                {
                     continue;
                 }
                 match self.begin_start(id, false) {
@@ -5551,8 +5612,10 @@ impl Backend {
                     }
                 }
             };
+            snapshot.inherit_identity(&proc.config);
             if let Err(err) =
-                self.start_engine_attempt(id, &settings, &snapshot, &route, true, &mut guard)
+                self.start_engine_attempt(id, &settings, &mut snapshot, &mut route, true, &mut guard)
+                && !matches!(err, StartAttemptError::Cancelled)
             {
                 lock(&self.inner.recorder).cached.error = Some(format!(
                     "HTTPS 直播流失败，HTTP 回退也未成功：直播间 {id}：{}",
@@ -5588,6 +5651,7 @@ impl Backend {
                 // First retry can run right away when "retry immediately" is
                 // enabled; later attempts back off per failure kind, and the
                 // supervisor tick starts them once due.
+                lock(&self.inner.retry_identity).insert(id, attempt_config.clone());
                 let scheduled = self.note_room_failure(
                     id,
                     failure_kind,
@@ -5630,52 +5694,22 @@ impl Backend {
     }
 
     fn ffmpeg_tick(&self) -> Result<(), String> {
+        self.maintain_recordings(true);
+        self.poll_rooms(false, true)
+    }
+
+    fn maintain_recordings(&self, reconcile: bool) {
         let _tick = lock(&self.inner.ffmpeg_tick_lock);
         if self.inner.recorder_stopping.load(Ordering::SeqCst) > 0 {
             // A stop is draining active runtimes. Do not reap/auto-start into
             // that window; the stop path finalizes its own runtimes.
-            return Ok(());
+            return;
         }
-        // Retry any attempt whose finish could not complete earlier (pending
-        // terminal XML records after a store write failure).
         self.retry_pending_finishes();
-        // Monitor generation snapshot for this tick's auto-start decisions.
-        // Any user auto-record switch after this point invalidates them.
-        let mut monitor_generations: HashMap<u32, u64> = lock(&self.inner.ffmpeg_rooms)
-            .iter()
-            .map(|room| (room.room_id, self.monitor_generation(room.room_id)))
-            .collect();
-        let settings = lock(&self.inner.settings).clone();
-        self.ffmpeg_reap_finished();
+        let reaped = self.ffmpeg_reap_finished();
         {
-            let mut active = lock(&self.inner.ffmpeg_active);
-            let mut ready: Vec<(u32, String, std::path::PathBuf, String, std::path::PathBuf, bool)> = Vec::new();
-            for (id, proc) in active.iter_mut() {
-                let started_now = match &proc.runtime {
-                    ActiveRuntime::Embedded(_) => {
-                        proc.native_report
-                            .as_ref()
-                            .is_some_and(|report| report.started())
-                            || active_output_size(proc).unwrap_or(0) > 0
-                    }
-                    _ => active_output_size(proc).unwrap_or(0) > 0,
-                };
-                if !proc.started_emitted && started_now {
-                    proc.started_emitted = true;
-                    ready.push((
-                        *id,
-                        proc.session_id.clone(),
-                        proc.output.clone(),
-                        proc.media_id.clone(),
-                        proc.records_root.clone(),
-                        // save_cover is a content option frozen per recording
-                        // session; it must not follow a mid-session setting change.
-                        proc.config.save_cover,
-                    ));
-                }
-            }
-            drop(active);
-            for (id, session_id, output, media_id, records_root, save_cover) in ready {
+            let ready = self.sample_progress();
+            for (id, session_id, output, media_id, records_root, save_cover, attempt) in ready {
                 if !media_id.is_empty() {
                     self.recording_mark_ffmpeg_writing(&media_id);
                 }
@@ -5683,7 +5717,7 @@ impl Backend {
                 if save_cover {
                     if let Some(cover_url) = lock(&self.inner.room_cache).get(&id).map(|info| info.cover.clone()).filter(|u| !u.trim().is_empty()) {
                         let cover_path = output.with_extension("cover.jpg");
-                        self.spawn_cover_download(cover_url, cover_path);
+                        self.spawn_cover_download(cover_url, cover_path, session_id, attempt, records_root);
                     }
                 }
             }
@@ -5691,288 +5725,13 @@ impl Backend {
         // Surface per-part rows/events while segmented sessions are still
         // running (embedded PartClosed, FFmpeg/mesio segment files appearing
         // or being superseded). This is idempotent with reap/finalize.
-        self.reconcile_active_parts(!self.inner.shutting_down.load(Ordering::SeqCst));
-        if !lock(&self.inner.recorder).cached.running {
-            return Ok(());
+        if reconcile {
+            self.reconcile_active_parts(!self.inner.shutting_down.load(Ordering::SeqCst));
         }
-        let managed = lock(&self.inner.ffmpeg_rooms).clone();
-        let previous = lock(&self.inner.room_cache).clone();
-        #[cfg(test)]
-        if let Some(gate) = lock(&self.inner.test_tick_gate).clone() {
-            gate.block();
+        if reaped > 0 {
+            self.ffmpeg_update_cached();
+            self.inner.bump();
         }
-        let mut fetch_errors = Vec::new();
-        let timing = resolve_recorder_timing(&settings);
-        let poll_started = Instant::now();
-        let previous_polls = lock(&self.inner.room_last_poll).clone();
-        let mut polled_now = Vec::new();
-        // Each successful poll carries the monitor generation it was started
-        // under. A switch mutation during the poll bumps the generation, so
-        // this observation is stale and must not be written under the new
-        // generation.
-        let mut polled_ok: Vec<(u32, u64, LiveRoomInfo)> = Vec::new();
-        // Successful polls accepted under the current generation, keyed by
-        // their canonical room id. Used below for cover persistence and for
-        // clearing a no-longer-applicable current-live skip marker.
-        let mut successful_polls: HashMap<u32, LiveRoomInfo> = HashMap::new();
-        // Every row in the room pool is always polled and notified; only the
-        // auto-record switch decides whether a live room starts recording.
-        for room in &managed {
-            let interval = recording::EffectiveConfig::resolve(
-                &settings,
-                &self.inner.recording_room_overrides(room.room_id),
-            )
-            .map(|config| config.monitor_interval_secs.value)
-            .unwrap_or(timing.interval_secs);
-            if previous_polls.get(&room.room_id).is_some_and(|last| {
-                poll_started.duration_since(*last) < Duration::from_secs(interval)
-            }) {
-                continue;
-            }
-            polled_now.push(room.room_id);
-            let generation = self.monitor_generation(room.room_id);
-            match self.fetch_room_info_for_poll(room.room_id) {
-                Ok(info) => polled_ok.push((room.room_id, generation, info)),
-                Err(err) => fetch_errors.push(format!("直播间 {}：{err}", room.room_id)),
-            }
-        }
-        {
-            let mut last = lock(&self.inner.room_last_poll);
-            last.retain(|room_id, _| {
-                managed.iter().any(|room| room.room_id == *room_id)
-            });
-            for room_id in polled_now {
-                last.insert(room_id, poll_started);
-            }
-        }
-        // Update ONLY the rooms actually polled, under the monitor transition
-        // lock and only when their monitor generation is still the one the poll
-        // started under. A poll of a legacy short-id room whose room info names
-        // a different canonical room id re-keys the room (mirror, store rows,
-        // caches) before the observation is stored under the canonical id. An
-        // active runtime defers the re-key and keeps the observation under the
-        // stored id. Never write a pre-poll snapshot back: a concurrent switch
-        // clears the cache and bumps the generation, and a stale whole-cache
-        // write would restore the pre-switch `live_status == 1` entry under
-        // the new generation.
-        {
-            let _monitor = lock(&self.inner.monitor_transition_lock);
-            for (room_id, generation, info) in polled_ok {
-                if self.monitor_generation(room_id) != generation {
-                    continue;
-                }
-                let canonical = if info.room_id != 0 && info.room_id != room_id {
-                    match self.rekey_room_locked(room_id, info.room_id) {
-                        Ok(true) => {
-                            monitor_generations.insert(
-                                info.room_id,
-                                self.monitor_generation(info.room_id),
-                            );
-                            lock(&self.inner.room_last_poll).insert(info.room_id, poll_started);
-                            info.room_id
-                        }
-                        Ok(false) => room_id,
-                        Err(err) => {
-                            self.inner.note_error(format!(
-                                "直播间 {room_id} 迁移到正式房间号 {} 失败：{err}",
-                                info.room_id
-                            ));
-                            room_id
-                        }
-                    }
-                } else {
-                    room_id
-                };
-                successful_polls.insert(canonical, info.clone());
-                lock(&self.inner.room_cache).insert(canonical, info);
-                // A successful poll under the current generation satisfies the
-                // fresh-poll gate armed by turning auto-record on. A poll whose
-                // generation went stale above returns before reaching here.
-                lock(&self.inner.auto_start_pending_poll).remove(&canonical);
-            }
-        }
-        // Re-read the pool: a poll may have re-keyed a legacy short-id room to
-        // its canonical id above. Every later loop/retention uses the pool as
-        // it is now, so the old id is never auto-started or retained.
-        let managed = lock(&self.inner.ffmpeg_rooms).clone();
-        let cache = lock(&self.inner.room_cache).clone();
-        let mut metadata_changed = false;
-        {
-            let mut rooms = lock(&self.inner.ffmpeg_rooms);
-            for room in rooms.iter_mut() {
-                if let Some(info) = cache.get(&room.room_id) {
-                    if !info.uname.trim().is_empty() && room.name != info.uname { room.name = info.uname.clone(); metadata_changed = true; }
-                    if !info.title.trim().is_empty() && room.title != info.title { room.title = info.title.clone(); metadata_changed = true; }
-                }
-            }
-            if metadata_changed { let _ = write_json(&ffmpeg_rooms_path(&self.inner.data_dir), &*rooms); }
-        }
-        if metadata_changed {
-            self.recording_adopt_engine_rooms();
-        }
-        // Persist the latest non-empty cover into the recording-store Room so
-        // the card can keep showing it even when a later poll has no cover.
-        for (room_id, info) in &successful_polls {
-            if !info.cover.trim().is_empty() {
-                self.recording_update_room_metadata(*room_id, None, None, Some(info.cover.as_str()));
-            }
-        }
-        let mut previous_live = previous;
-        previous_live.retain(|room_id, _| {
-            managed.iter().any(|room| room.room_id == *room_id)
-        });
-        let mut cache_live = cache.clone();
-        cache_live.retain(|room_id, _| {
-            managed.iter().any(|room| room.room_id == *room_id)
-        });
-        let transitions = live_start_transitions(&previous_live, &cache_live);
-        if settings.notify_live_start && !transitions.is_empty() { self.notify_live_start(&transitions, &settings); }
-        // A current-live skip marker only suppresses the live that was stopped.
-        // A successful poll that shows a different live started, or two
-        // consecutive successful non-live polls, clears the marker and the
-        // in-memory stop barrier. A failed poll never reaches this loop, so it
-        // cannot clear either. Guarded by the poll generation so a concurrent
-        // auto-record switch (newer intent) wins.
-        {
-            let _monitor = lock(&self.inner.monitor_transition_lock);
-            for room in &managed {
-                let Some(info) = successful_polls.get(&room.room_id) else { continue; };
-                let Some(generation) = monitor_generations.get(&room.room_id).copied() else { continue; };
-                if self.monitor_generation(room.room_id) != generation { continue; }
-                let Some(marker) = self.room_skip_live(room.room_id) else { continue; };
-                let different_live = info.live_status == 1
-                    && info.live_started_at.is_some()
-                    && marker.live_started_at.is_some()
-                    && info.live_started_at != marker.live_started_at;
-                let confirmed_offline = info.live_status != 1
-                    && previous_live.get(&room.room_id).is_some_and(|prev| prev.live_status != 1);
-                if !different_live && !confirmed_offline { continue; }
-                if let Err(err) = self.persist_room_skip_live(room.room_id, None) {
-                    self.inner.note_error(format!(
-                        "清除直播间 {} 的本场跳过状态失败：{err}",
-                        room.room_id
-                    ));
-                    continue;
-                }
-                lock(&self.inner.ffmpeg_manual_stop).remove(&room.room_id);
-            }
-        }
-        // A confirmed offline poll ends any pending retry chain for an idle room.
-        for (room_id, info) in &successful_polls {
-            if info.live_status != 1 && !lock(&self.inner.ffmpeg_active).contains_key(room_id) {
-                self.clear_room_retry(*room_id);
-            }
-        }
-        let max_concurrent = timing.max_concurrent.max(1) as usize;
-        let mut active_count = {
-            let active = {
-                let active = lock(&self.inner.ffmpeg_active);
-                active.len()
-            };
-            let reserved = {
-                let reservations = lock(&self.inner.start_reservations);
-                reservations.len()
-            };
-            active + reserved
-        };
-        let mut start_errors = Vec::new();
-        for room in &managed {
-            // A room with auto-record off is still polled and notified, but
-            // never auto-starts. Explicit manual starts are unaffected.
-            if !self.room_auto_record(room.room_id) {
-                continue;
-            }
-            let info = cache.get(&room.room_id);
-            if !info.is_some_and(|i| i.live_status == 1) {
-                continue;
-            }
-            if self.auto_start_pending_poll(room.room_id) {
-                continue;
-            }
-            if let Some(marker) = self.room_skip_live(room.room_id) {
-                if self.skip_applies_to_cached_live(room.room_id, &marker, &cache) {
-                    continue;
-                }
-            }
-            if lock(&self.inner.ffmpeg_manual_stop).contains_key(&room.room_id) { continue; }
-            if lock(&self.inner.ffmpeg_active).contains_key(&room.room_id)
-                || self.start_in_flight(room.room_id)
-            {
-                continue;
-            }
-            if active_count >= max_concurrent { start_errors.push(format!("{}：已达到并发录制上限 {max_concurrent}", room.room_id)); continue; }
-            let effective = match recording::EffectiveConfig::resolve(
-                &settings,
-                &self.inner.recording_room_overrides(room.room_id),
-            ) {
-                Ok(config) => config,
-                Err(errors) => {
-                    start_errors.push(format!(
-                        "{}：录制配置无效：{}",
-                        room.room_id,
-                        errors.iter().map(ToString::to_string).collect::<Vec<_>>().join("；")
-                    ));
-                    continue;
-                }
-            };
-            if !ffmpeg_recorder::handling_time_allows(
-                &effective.handle_time_start.value,
-                &effective.handle_time_end.value,
-                chrono::Local::now(),
-            ) {
-                continue;
-            }
-            if let Some(info) = cache.get(&room.room_id) {
-                if ffmpeg_recorder::title_keyword_matches(&effective.title_keywords.value, &info.title) { continue; }
-            }
-            // Backoff after a failure while the room was still live: an attempt
-            // only starts once its scheduled retry time is due.
-            if !self.room_retry_due(room.room_id, now()) {
-                continue;
-            }
-            let trigger = if self.room_retry_attempts(room.room_id) > 0 {
-                recording::AttemptTrigger::Retry
-            } else {
-                recording::AttemptTrigger::Auto
-            };
-            let approved_generation = monitor_generations.get(&room.room_id).copied();
-            self.begin_retry_attempt(room.room_id);
-            match self.ffmpeg_start_recording_checked(
-                room.room_id,
-                trigger,
-                approved_generation,
-            ) {
-                Ok(()) => {
-                    active_count += 1;
-                    if effective.wait_ms.value > 0 {
-                        thread::sleep(Duration::from_millis(effective.wait_ms.value.min(2000)));
-                    }
-                }
-                Err(err) => {
-                    if !recording::is_shared_or_cancelled_start_error(&err) {
-                        let kind = recording::classify_start_error(&err);
-                        self.note_room_failure(room.room_id, kind, &err, false);
-                    }
-                    start_errors.push(format!("{}：{err}", room.room_id));
-                }
-            }
-        }
-        self.ffmpeg_update_cached();
-        {
-            let mut rec = lock(&self.inner.recorder);
-            if !start_errors.is_empty() || !fetch_errors.is_empty() {
-                let mut parts = Vec::new();
-                if !start_errors.is_empty() { parts.push(format!("启动录制失败：{}", start_errors.join("；"))); }
-                if !fetch_errors.is_empty() { parts.push(format!("刷新直播间失败：{}", fetch_errors.join("；"))); }
-                let mut msg = parts.join(" | ");
-                if msg.chars().count() > 500 { msg = msg.chars().take(500).collect(); }
-                rec.cached.error = Some(msg);
-            } else if rec.cached.error.as_deref().is_some_and(|e| e.starts_with("启动录制失败") || e.starts_with("刷新直播间失败") || e.contains("录制引擎退出异常")) {
-                rec.cached.error = None;
-            }
-        }
-        self.inner.bump();
-        Ok(())
     }
 
     fn ffmpeg_start_recording(&self, room_id: u32, trigger: recording::AttemptTrigger) -> Result<(), String> {
@@ -6021,17 +5780,10 @@ impl Backend {
         {
             return Err(StartAcquireError::Busy);
         }
-        let max_concurrent = {
-            let settings = lock(&self.inner.settings).clone();
-            resolve_recorder_timing(&settings).max_concurrent.max(1) as usize
-        };
         let mut reservations = lock(&self.inner.start_reservations);
         let active = lock(&self.inner.ffmpeg_active);
         if active.contains_key(&room_id) || reservations.contains_key(&room_id) {
             return Err(StartAcquireError::Busy);
-        }
-        if active.len() + reservations.len() >= max_concurrent {
-            return Err(StartAcquireError::Concurrency(max_concurrent));
         }
         let token = self.inner.next_start_token.fetch_add(1, Ordering::SeqCst);
         let generation = self.inner.engine_generation.load(Ordering::SeqCst);
@@ -6092,6 +5844,18 @@ impl Backend {
         lock(&self.inner.start_reservations).contains_key(&room_id)
     }
 
+    /// A missing start time cannot establish a change of broadcast.
+    fn http_retry_broadcast_changed(
+        &self,
+        room_id: u32,
+        parent: &recording::AttemptConfigSnapshot,
+    ) -> bool {
+        let Some(started) = parent.broadcast_started_at else { return false };
+        lock(&self.inner.room_cache).get(&room_id)
+            .and_then(|room| room.live_started_at)
+            .is_some_and(|current| current != started)
+    }
+
     /// Gate for an HTTPS→HTTP retry, which creates a NEW LiveSession and is
     /// therefore an automatic start: it requires auto-record to be on right
     /// now, the room to be currently live and no stop barrier. Callers take
@@ -6118,22 +5882,9 @@ impl Backend {
         true
     }
 
-    fn start_concurrency_exceeded(&self, settings: &Settings) -> bool {
-        let max = resolve_recorder_timing(settings).max_concurrent.max(1) as usize;
-        let reserved = {
-            let reservations = lock(&self.inner.start_reservations);
-            reservations.len()
-        };
-        let active = {
-            let active = lock(&self.inner.ffmpeg_active);
-            active.len()
-        };
-        active + reserved > max
-    }
-
     /// Atomically verify a finished preparation and promote its runtime to the
     /// active map. If intent changed while preparing (stop, remove, shutdown,
-    /// generation change, duplicate/concurrency loss), the freshly created
+    /// generation change, duplicate start), the freshly created
     /// runtime is stopped, any finalizable parts are handled, and the domain
     /// attempt is closed instead of being left untracked.
     fn commit_start(&self, guard: &mut StartGuard, active: FfmpegActive) -> Result<(), String> {
@@ -6254,6 +6005,9 @@ impl Backend {
         // Gate + reservation are atomic w.r.t. auto-record switch mutations.
         let mut guard = {
             let _monitor = lock(&self.inner.monitor_transition_lock);
+            if lock(&self.inner.stopping_rooms).contains(&room_id) {
+                return Err("直播间正在停止录制，启动已取消".into());
+            }
             // Only a new manual start is a user intent that overrides a
             // previous stop barrier and current-live skip. Automatic/retry
             // starts must never clear them: a tick that already passed its
@@ -6291,19 +6045,23 @@ impl Backend {
                 // Idempotent: an active recording or another start/fallback
                 // preparation already owns this room.
                 Err(StartAcquireError::Busy) => return Ok(()),
-                Err(StartAcquireError::Concurrency(limit)) => {
-                    return Err(format!("已达到并发录制上限 {limit}"));
-                }
             }
         };
         let settings = lock(&self.inner.settings).clone();
         let effective = self.room_effective_config(&settings, room_id)?;
+        // Refuse before network work or attempt creation. Dropping the start
+        // guard releases the room for the supervisor's normal backoff retry.
+        self.inner.check_recording_space(
+            Path::new(&effective.records_dir.value),
+            settings.recording_space_threshold_gib,
+        )?;
         // Freeze the content configuration for this new recording session.
         // Fallback/HTTPS retry/retry/save_cover decisions of this chain reuse
         // this snapshot; fallback attempts of the same session copy it.
-        let snapshot = recording::AttemptConfigSnapshot::from_effective(&effective);
+        let mut snapshot = recording::AttemptConfigSnapshot::from_effective(&effective);
+        self.pin_recording_identity(room_id, trigger, &mut snapshot);
         let preferred = snapshot.engine;
-        let route = AttemptRoute {
+        let mut route = AttemptRoute {
             engine: preferred,
             requested_engine: preferred,
             fallback_reason: None,
@@ -6311,7 +6069,11 @@ impl Backend {
             trigger,
             prefetched_choice: None,
         };
-        match self.start_engine_attempt(room_id, &settings, &snapshot, &route, http_fallback, &mut guard) {
+        let started = self.start_engine_attempt(room_id, &settings, &mut snapshot, &mut route, http_fallback, &mut guard);
+        if automatic && !guard.is_cancelled() {
+            lock(&self.inner.retry_identity).insert(room_id, snapshot.clone());
+        }
+        match started {
             Ok(()) => Ok(()),
             Err(StartAttemptError::Fatal(message)) => {
                 if preferred == RecorderEngine::Ffmpeg {
@@ -6333,6 +6095,15 @@ impl Backend {
             }
             Err(StartAttemptError::Cancelled) => Err("录制启动已取消".into()),
             Err(StartAttemptError::Fallback(reason)) => {
+                // A different engine cannot fix a failed play-info request.
+                // Preserve its evidence and leave scheduling to room retries.
+                if reason.code == "stream_unavailable" {
+                    self.recording_record_failed_attempt(
+                        room_id, None, preferred, preferred, trigger, None,
+                        &reason.text(), Some(snapshot.clone()),
+                    );
+                    return Err(reason.text());
+                }
                 if preferred == RecorderEngine::Ffmpeg {
                     return Err(reason.text());
                 }
@@ -6350,14 +6121,28 @@ impl Backend {
                 // an unservable request fails plainly instead of burning the
                 // fallback on FFmpeg argument rejection. FLV/MKV/MP4 targets
                 // are handled by their runtime argument builder as before.
-                let mut prefetched = None;
+                let mut prefetched = route.prefetched_choice.take();
                 if matches!(
                     snapshot.output_format,
                     RecorderOutputFormat::Ts | RecorderOutputFormat::Auto
                 ) {
-                    if let Ok(choice) = self.fetch_choice_for_start(room_id, &snapshot, wait_ms_for(&settings)) {
+                    if prefetched.is_none() {
+                        match self.fetch_choice_for_start(room_id, &mut snapshot) {
+                            Ok(choice) => prefetched = Some(choice),
+                            Err(StartAttemptError::Fallback(failure)) => {
+                                self.recording_record_failed_attempt(
+                                    room_id, None, RecorderEngine::Ffmpeg, preferred,
+                                    recording::AttemptTrigger::Fallback, Some(reason.text()),
+                                    &failure.text(), Some(snapshot.clone()),
+                                );
+                                return Err(failure.text());
+                            }
+                            Err(err) => return Err(err.message().to_string()),
+                        }
+                    }
+                    if let Some(choice) = prefetched.as_ref() {
                         if let Err(err) = ffmpeg_recorder::validate_record_request(
-                            &choice,
+                            choice,
                             snapshot.only_audio,
                             snapshot.output_format,
                         ) {
@@ -6366,7 +6151,6 @@ impl Backend {
                                 reason.text()
                             ));
                         }
-                        prefetched = Some(choice);
                     }
                 }
                 let key = format!("room:{room_id}");
@@ -6379,7 +6163,7 @@ impl Backend {
                     preferred,
                     &reason.text(),
                     &settings,
-                    &snapshot,
+                    &mut snapshot,
                     http_fallback,
                     &mut guard,
                     prefetched,
@@ -6402,12 +6186,12 @@ impl Backend {
         requested_engine: RecorderEngine,
         reason: &str,
         settings: &Settings,
-        config: &recording::AttemptConfigSnapshot,
+        config: &mut recording::AttemptConfigSnapshot,
         http_fallback: bool,
         guard: &mut StartGuard,
         prefetched_choice: Option<ffmpeg_recorder::StreamChoice>,
     ) -> Result<(), String> {
-        let route = AttemptRoute {
+        let mut route = AttemptRoute {
             engine: RecorderEngine::Ffmpeg,
             requested_engine,
             fallback_reason: Some(reason.to_string()),
@@ -6415,7 +6199,7 @@ impl Backend {
             trigger: recording::AttemptTrigger::Fallback,
             prefetched_choice,
         };
-        match self.start_engine_attempt(room_id, settings, config, &route, http_fallback, guard) {
+        match self.start_engine_attempt(room_id, settings, config, &mut route, http_fallback, guard) {
             Ok(()) => Ok(()),
             Err(StartAttemptError::Cancelled) => {
                 // The preferred attempt was already closed with the session
@@ -6450,8 +6234,7 @@ impl Backend {
     fn fetch_choice_for_start(
         &self,
         room_id: u32,
-        config: &recording::AttemptConfigSnapshot,
-        wait_ms: u64,
+        config: &mut recording::AttemptConfigSnapshot,
     ) -> Result<ffmpeg_recorder::StreamChoice, StartAttemptError> {
         #[cfg(test)]
         {
@@ -6460,38 +6243,47 @@ impl Backend {
                 gate.block();
             }
         }
+        use ffmpeg_recorder::PlayInfoError;
+        config.actual_recording_uid = None;
+        config.actual_quality = None;
+        let mut credential = self.play_credential(config);
         let retries = config.quality_retry.min(10);
-        let mut choice_result: Result<ffmpeg_recorder::StreamChoice, String> =
-            Err("未尝试获取直播流".into());
+        let mut last_error = String::new();
         for attempt in 0..=retries {
-            choice_result = self
-                .fetch_play_info_for_start(room_id, config.quality)
-                .and_then(|data| {
-                    ffmpeg_recorder::parse_stream_choice(
-                        &data,
-                        config.quality,
-                        config.stream_format,
-                        config.stream_codec,
-                    )
-                });
-            if choice_result.is_ok() {
-                break;
+            let mut result = self.fetch_play_info_for_start(room_id, config.quality, credential.as_ref());
+            if matches!(result, Err(PlayInfoError::LoginExpired)) && credential.is_some() {
+                config.recording_degradation = Some("播放接口报告登录失效".into());
+                credential = None;
+                result = self.fetch_play_info_for_start(room_id, config.quality, None);
             }
-            if attempt < retries {
-                thread::sleep(Duration::from_millis(
-                    wait_ms.clamp(100, 5000),
-                ));
+            let result = result.map_err(|err| match err {
+                PlayInfoError::LoginExpired => "播放接口要求有效登录".to_string(),
+                PlayInfoError::Unavailable(message) => message,
+            }).and_then(|data| ffmpeg_recorder::parse_stream_choice(
+                &data, config.quality, config.stream_format, config.stream_codec,
+            ));
+            match result {
+                Ok(choice) => {
+                    config.actual_quality = Some(choice.qn);
+                    config.actual_recording_uid = credential.as_ref().and(config.recording_uid);
+                    return Ok(choice);
+                }
+                Err(err) => last_error = err,
             }
+            if attempt < retries { thread::sleep(Duration::from_millis(500)); }
         }
-        choice_result.map_err(|err| StartAttemptError::fallback("stream_unavailable", err))
+        if let Some(reason) = &config.recording_degradation {
+            last_error = format!("{reason}，匿名取流也失败：{last_error}");
+        }
+        Err(StartAttemptError::fallback("stream_unavailable", last_error))
     }
 
     fn start_engine_attempt(
         &self,
         room_id: u32,
         settings: &Settings,
-        config: &recording::AttemptConfigSnapshot,
-        route: &AttemptRoute,
+        config: &mut recording::AttemptConfigSnapshot,
+        route: &mut AttemptRoute,
         http_fallback: bool,
         guard: &mut StartGuard,
     ) -> Result<(), StartAttemptError> {
@@ -6501,9 +6293,6 @@ impl Backend {
         let is_embedded = engine == RecorderEngine::BililiveFlv;
         if guard.is_cancelled() {
             return Err(StartAttemptError::Cancelled);
-        }
-        if self.start_concurrency_exceeded(settings) {
-            return Err(StartAttemptError::Fatal("已达到并发录制上限".into()));
         }
         if let Some(reason) =
             engine_routing::capability_reason(engine, config.output_format, config.only_audio)
@@ -6560,7 +6349,11 @@ impl Backend {
         let managed = lock(&self.inner.ffmpeg_rooms).iter().find(|r| r.room_id == room_id).cloned().unwrap_or(FfmpegManagedRoom { room_id, auto_record: false, name: info.uname.clone(), title: info.title.clone(), ..Default::default() });
         let mut choice = match route.prefetched_choice.clone() {
             Some(choice) => choice,
-            None => self.fetch_choice_for_start(room_id, config, wait_ms_for(settings))?,
+            None => {
+                let selected = self.fetch_choice_for_start(room_id, config)?;
+                route.prefetched_choice = Some(selected.clone());
+                selected
+            }
         };
         if let Some(reason) = engine_routing::source_reason(
             engine,
@@ -6615,6 +6408,10 @@ impl Backend {
         };
         if let Some(parent) = output.parent() {
             ensure_dir(parent).map_err(|err| StartAttemptError::Fatal(format!("无法创建录制子目录：{err}")))?;
+            // A routed fallback can use a frozen directory. Check the actual
+            // output volume and latest setting after blocking preparation.
+            let threshold = lock(&self.inner.settings).recording_space_threshold_gib;
+            self.inner.check_recording_space(parent, threshold).map_err(StartAttemptError::Fatal)?;
         }
         let session_id = route
             .session_id
@@ -6630,13 +6427,13 @@ impl Backend {
         let title = if info.title.trim().is_empty() { managed.title.clone() } else { info.title.clone() };
 
         // All blocking preparation (live confirm, play-info retries, argument
-        // building) is done. Re-check intent and capacity immediately before
+        // building) is done. Re-check intent immediately before
         // creating the runtime; the reservation is still visible to stop.
-        if guard.is_cancelled() {
+        // A room poll can observe a new broadcast during play-info lookup.
+        if guard.is_cancelled()
+            || (http_fallback && self.http_retry_broadcast_changed(room_id, config))
+        {
             return Err(StartAttemptError::Cancelled);
-        }
-        if self.start_concurrency_exceeded(settings) {
-            return Err(StartAttemptError::Fatal("已达到并发录制上限".into()));
         }
         let mut split_stdout: Option<std::process::ChildStdout> = None;
         let (runtime, native_report) = if is_embedded {
@@ -6957,6 +6754,7 @@ impl Backend {
     fn ffmpeg_stop_active(&self, only: Option<u32>) -> usize {
         let entries: Vec<(u32, FfmpegActive)> = {
             let mut active = lock(&self.inner.ffmpeg_active);
+            lock(&self.inner.recording_progress).retain(|&id, _| only.is_some_and(|target| target != id));
             match only {
                 Some(id) => active.remove(&id).into_iter().map(|p| (id, p)).collect(),
                 None => active.drain().collect(),
@@ -7049,31 +6847,24 @@ impl Backend {
         self.ffmpeg_update_cached();
         let cached = self.recorder_cached();
         let weak = Arc::downgrade(&self.inner);
-        let _ = thread::Builder::new().name("blt-ffmpeg-recorder".into()).spawn(move || {
+        thread::Builder::new().name("blt-ffmpeg-recorder".into()).spawn(move || {
+            let mut next_reconcile = Instant::now();
             loop {
                 {
                     let Some(inner) = weak.upgrade() else { return; };
-                    if inner.engine_generation.load(Ordering::SeqCst) != engine_generation { return; }
-                    let backend = Backend { inner: inner.clone() };
-                    let _ = backend.ffmpeg_tick();
-                }
-                let started = Instant::now();
-                // Re-read the interval on every poll so monitor-setting changes
-                // apply to the next scheduling decision without restarting the
-                // supervisor or interrupting active recordings.
-                loop {
-                    thread::sleep(Duration::from_millis(240));
-                    let Some(inner) = weak.upgrade() else { return; };
-                    if inner.engine_generation.load(Ordering::SeqCst) != engine_generation { return; }
-                    let backend = Backend { inner: inner.clone() };
-                    let interval =
-                        Duration::from_secs(backend.effective_recorder_timing().interval_secs.max(5));
-                    if started.elapsed() >= interval {
-                        break;
+                    if inner.engine_generation.load(Ordering::SeqCst) != engine_generation
+                        || inner.shutting_down.load(Ordering::SeqCst) { return; }
+                    let backend = Backend { inner };
+                    let _ = backend.poll_rooms(false, false);
+                    let reconcile = Instant::now() >= next_reconcile;
+                    backend.maintain_recordings(reconcile);
+                    if reconcile {
+                        next_reconcile = Instant::now() + Duration::from_secs(5);
                     }
                 }
+                thread::sleep(Duration::from_secs(1));
             }
-        });
+        }).map_err(|err| format!("无法启动录制监督线程：{err}"))?;
         self.inner.bump();
         Ok(cached)
     }
@@ -7097,9 +6888,16 @@ impl Backend {
         let _stopping = RecorderStoppingGuard::new(&self.inner.recorder_stopping);
         // Cancel every start/fallback preparation first; shutdown, settings
         // restart and explicit stop must not race one into a late spawn.
-        self.cancel_all_starts();
-        let generation = self.inner.engine_generation.fetch_add(1, Ordering::SeqCst) + 1;
-        let _ = generation;
+        self.inner.live_checks.cancel();
+        {
+            let _monitor = lock(&self.inner.monitor_transition_lock);
+            self.cancel_all_starts();
+            self.inner.engine_generation.fetch_add(1, Ordering::SeqCst);
+            let rooms = lock(&self.inner.ffmpeg_rooms);
+            for room in rooms.iter() {
+                self.bump_monitor_generation(room.room_id);
+            }
+        }
         *lock(&self.inner.fallback_pre_start) = crate::engine::FallbackTracker::default();
         *lock(&self.inner.fallback_session) = crate::engine::FallbackTracker::default();
         let engine = self.recorder_engine();
@@ -7107,6 +6905,7 @@ impl Backend {
             let _ = self.ffmpeg_stop_active(None);
         } else {
             let mut entries: Vec<FfmpegActive> = { lock(&self.inner.ffmpeg_active).drain().map(|(_, p)| p).collect() };
+            lock(&self.inner.recording_progress).clear();
             // Closing the window must not hang for 5s per room: one shared
             // deadline for all active runtimes, then kill external children or
             // bound-join embedded sessions.
@@ -7135,6 +6934,7 @@ impl Backend {
         }
         let _op = lock(&self.inner.recorder_op_lock);
         lock(&self.inner.room_retry).clear();
+        lock(&self.inner.retry_identity).clear();
         let mut rec = lock(&self.inner.recorder);
         rec.cached.running = false;
         rec.cached.pid = None;
@@ -7236,34 +7036,19 @@ impl Backend {
         let persist_error = {
             let mut guard = lock(&self.inner.recording_store);
             let Some(store) = guard.as_mut() else { return };
-            let mut next = store.clone();
-            let stamp = now();
-            let Some(room) = next.rooms.iter_mut().find(|room| room.room_id == room_id) else {
+            let Some(index) = store.rooms.iter().position(|room| room.room_id == room_id) else {
                 return;
             };
-            let mut changed = false;
-            if let Some(name) = name.filter(|name| !name.trim().is_empty()) {
-                if room.name != name {
-                    room.name = name.to_string();
-                    changed = true;
+            let mut room = store.rooms[index].clone();
+            for (current, new) in [(&mut room.name, name), (&mut room.title, title), (&mut room.cover, cover)] {
+                if let Some(value) = new.filter(|value| !value.trim().is_empty()) {
+                    *current = value.to_string();
                 }
             }
-            if let Some(title) = title.filter(|title| !title.trim().is_empty()) {
-                if room.title != title {
-                    room.title = title.to_string();
-                    changed = true;
-                }
-            }
-            if let Some(cover) = cover.filter(|cover| !cover.trim().is_empty()) {
-                if room.cover != cover {
-                    room.cover = cover.to_string();
-                    changed = true;
-                }
-            }
-            if !changed {
-                return;
-            }
-            room.updated_at = stamp;
+            if room == store.rooms[index] { return; }
+            room.updated_at = now();
+            let mut next = store.clone();
+            next.rooms[index] = room;
             match next.save(&self.inner.data_dir) {
                 Ok(()) => {
                     *store = next;
@@ -7382,95 +7167,114 @@ impl Backend {
         room_id: u32,
         overrides: recording::RoomOverrides,
     ) -> Result<(), String> {
+        self.write_room_changes(&[room_id], None, |_, _| Ok(overrides.clone()))?;
+        Ok(())
+    }
+
+    /// Apply exactly the reviewed room layers. A cleared option inherits again.
+    /// Compare configuration only: new segments and metadata must survive the edit.
+    pub fn apply_room_changes(
+        &self,
+        inherited: &recording::EffectiveConfig,
+        changes: &[(u32, recording::RoomOverrides, recording::RoomOverrides)],
+    ) -> Result<usize, String> {
+        let mut plan = HashMap::new();
+        for (id, before, after) in changes {
+            if plan.insert(*id, (before, after)).is_some() {
+                return Err(format!("重复选择了直播间 {id}"));
+            }
+        }
+        let ids = changes.iter().map(|row| row.0).collect::<Vec<_>>();
+        self.write_room_changes(&ids, Some(inherited), |id, current| {
+            let (before, after) = plan[&id];
+            if before != current {
+                return Err(format!("直播间 {id} 的设置已变化，请重新核对后再提交"));
+            }
+            Ok(after.clone())
+        })
+    }
+
+    fn write_room_changes(
+        &self,
+        ids: &[u32],
+        inherited: Option<&recording::EffectiveConfig>,
+        change: impl Fn(u32, &recording::RoomOverrides) -> Result<recording::RoomOverrides, String>,
+    ) -> Result<usize, String> {
+        if ids.is_empty() {
+            return Err("请先选择直播间".into());
+        }
+        let _writer = lock(&self.inner.settings_write);
         let settings = lock(&self.inner.settings).clone();
-        let previous_engine = self.room_engine(&settings, room_id);
-        let new_override_engine = overrides.engine;
-        recording::EffectiveConfig::resolve(&settings, &overrides).map_err(|errors| {
-            format!(
-                "录制配置无效：{}",
-                errors.iter().map(ToString::to_string).collect::<Vec<_>>().join("；")
-            )
-        })?;
-        if let Some(interval) = overrides.monitor_interval_secs {
-            let base = recording::EffectiveConfig::resolve(
-                &settings,
-                &recording::RoomOverrides::default(),
-            )
-            .map_err(|errors| {
-                format!(
-                    "全局录制设置无效：{}",
-                    errors.iter().map(ToString::to_string).collect::<Vec<_>>().join("；")
-                )
-            })?;
-            if interval < base.monitor_interval_secs.value {
-                return Err(format!(
-                    "房间检查间隔不能短于全局/平台检查间隔 {} 秒；当前调度器按该最小间隔唤醒，较长的房间间隔会按字段生效。",
-                    base.monitor_interval_secs.value
-                ));
-            }
+        let base = recording::EffectiveConfig::resolve(&settings, &Default::default())
+            .map_err(|errors| format!("全局录制设置无效：{}", errors[0]))?;
+        if inherited.is_some_and(|expected| *expected != base) {
+            return Err("全局或平台录制设置已变化，请重新核对后再提交".into());
         }
-        let persist_error = {
+        let mut changed = Vec::new();
+        let mut recover = false;
+        {
             let mut guard = lock(&self.inner.recording_store);
-            let Some(store) = guard.as_mut() else {
-                return Err("录制领域存储未加载，无法保存房间配置".into());
-            };
+            let store = guard.as_mut().ok_or("录制存储未加载，无法保存房间设置")?;
             let mut next = store.clone();
-            let Some(room) = next.rooms.iter_mut().find(|room| room.room_id == room_id) else {
-                return Err(format!("录制房间池中没有直播间 {room_id}"));
-            };
-            room.overrides = overrides;
-            room.updated_at = now();
-            match next.save(&self.inner.data_dir) {
-                Ok(()) => {
-                    *store = next;
-                    None
+            let mut rooms: HashMap<_, _> = next.rooms.iter_mut().map(|r| (r.room_id, r)).collect();
+            for &id in ids {
+                let room = rooms.remove(&id).ok_or_else(|| format!("录制房间池中没有直播间 {id}"))?;
+                let proposed = change(id, &room.overrides)?;
+                let config = recording::EffectiveConfig::resolve(&settings, &proposed)
+                    .map_err(|errors| format!("直播间 {id} 的录制配置无效：{}", errors[0]))?;
+                if config.monitor_interval_secs.value < base.monitor_interval_secs.value {
+                    return Err(format!(
+                        "直播间 {id}：房间检查间隔不能短于全局/平台检查间隔 {} 秒",
+                        base.monitor_interval_secs.value
+                    ));
                 }
-                Err(err) => Some(err.to_string()),
+                if proposed == room.overrides {
+                    continue;
+                }
+                recover |= config.engine.value == RecorderEngine::BililiveFlv
+                    && engine_routing::effective_engine(&settings, &room.overrides) != config.engine.value;
+                room.overrides = proposed;
+                room.updated_at = now();
+                changed.push(id);
             }
-        };
-        if let Some(err) = persist_error {
-            return Err(format!("保存房间配置失败：{err}"));
+            if changed.is_empty() {
+                return Ok(0);
+            }
+            next.save(&self.inner.data_dir).map_err(|err| format!("保存房间设置失败：{err}"))?;
+            *store = next;
         }
-        // The room's config changed: a new fault chain may use its fallback.
-        // Fallback/retry allowance remains a live setting, not part of the
-        // frozen content snapshot.
-        self.clear_pre_start_fallback(room_id);
-        let new_engine = new_override_engine.unwrap_or(settings.recorder_engine);
-        if new_engine != previous_engine {
-            // Engine overrides take effect from the next attempt; active
-            // processes are not killed here. Session-bound danmaku capture is
-            // resolved once at LiveSession start, so a changed room config
-            // applies to the next live session.
-            if new_engine == RecorderEngine::BililiveFlv
-                && lock(&self.inner.recorder).cached.running
-            {
-        self.recover_embedded_parts(&settings);
-            }
+        for &id in &changed {
+            self.clear_pre_start_fallback(id);
+            lock(&self.inner.room_last_poll).remove(&id);
         }
         self.inner.bump();
-        Ok(())
+        drop(_writer);
+        if recover && lock(&self.inner.recorder).cached.running {
+            self.recover_embedded_parts(&settings);
+        }
+        Ok(changed.len())
     }
 
     /// Resolve the room's danmaku account selection from the same layers as
     /// `EffectiveConfig`: an explicit room override wins (including explicit
     /// anonymous), otherwise the global selector is inherited. Used only for a
     /// session-start path that has no `AttemptConfigSnapshot` to freeze from.
-    fn room_danmaku_account_selection(&self, room_id: u32) -> String {
+    fn room_recording_account_selection(&self, room_id: u32) -> String {
         let settings = lock(&self.inner.settings).clone();
         let overrides = self.room_overrides(room_id).unwrap_or_default();
         if let Ok(effective) = recording::EffectiveConfig::resolve(&settings, &overrides) {
-            return effective.danmaku_account.value;
+            return effective.recording_account.value;
         }
         // An invalid room configuration must not silently pick another
         // account: resolve only the selection layer (room override wins,
         // otherwise global). An explicit invalid id still reaches the lease,
         // which fails closed to degraded without reading a file.
-        match &overrides.danmaku_account {
-            Some(recording::DanmakuAccountSelection::Anonymous) => String::new(),
-            Some(recording::DanmakuAccountSelection::Account(account_id)) => {
+        match &overrides.recording_account {
+            Some(recording::RecordingAccountSelection::Anonymous) => String::new(),
+            Some(recording::RecordingAccountSelection::Account(account_id)) => {
                 account_id.trim().to_string()
             }
-            None => settings.recorder_danmaku_account_id.trim().to_string(),
+            None => settings.recording_account_id.trim().to_string(),
         }
     }
 
@@ -7529,24 +7333,35 @@ impl Backend {
         fallback_reason: Option<String>,
         config: Option<recording::AttemptConfigSnapshot>,
     ) -> Result<(String, String), String> {
-        // Session-bound danmaku capture options are frozen at LiveSession start
-        // (R11/R12): resolve the room's effective enable flag and the global
-        // content switches now, before any row is committed.
-        let danmaku_content = crate::danmaku_binding::capture_options_for_room(&self.inner, room_id);
+        // Freeze the same choices as the attempt, even if the room or global
+        // settings changed while preparing the recording.
+        let danmaku_content = match &config {
+            Some(snapshot) => Some(snapshot.danmaku_options),
+            None => crate::danmaku_binding::capture_options_for_room(&self.inner, room_id),
+        }
+        .filter(recording::DanmakuCaptureOptions::has_content);
         // The capture account is frozen with the same session start: prefer the
         // caller's snapshot (the value stored on the attempt), and only for a
         // caller without a snapshot resolve the room's effective selection at
         // this moment. Never fall back from an explicit room selection to the
         // global account.
-        let danmaku_account_id = match &config {
-            Some(snapshot) => snapshot.danmaku_account.trim().to_string(),
-            None => self.room_danmaku_account_selection(room_id),
+        let recording_account_id = match &config {
+            Some(snapshot) => snapshot.recording_account.trim().to_string(),
+            None => self.room_recording_account_selection(room_id),
         };
         // Explicit opt-in credential lease: resolved once per LiveSession,
         // before the recording-store lock, and only when capture is enabled.
         // Empty selection (the default) is anonymous and never reads a file.
-        let danmaku_lease = if danmaku_content.is_some() && !danmaku_account_id.is_empty() {
-            self.danmaku_credential_lease(&danmaku_account_id)
+        let danmaku_lease = if danmaku_content.is_some() && !recording_account_id.is_empty() {
+            let lease = self.danmaku_credential_lease(&recording_account_id);
+            match config.as_ref() {
+                Some(snapshot) if snapshot.recording_degradation.is_some()
+                    || !lease.matches_uid(snapshot.recording_uid) =>
+                    crate::recording_credentials::DanmakuCredentialLease::degraded(
+                        Some(recording_account_id), snapshot.recording_label.clone(),
+                    ),
+                _ => lease,
+            }
         } else {
             crate::recording_credentials::DanmakuCredentialLease::anonymous()
         };
@@ -8656,10 +8471,11 @@ impl Backend {
             {
                 self.recover_embedded_parts(&settings);
             }
+            // A missing or failed metadata reply cannot suppress a durable
+            // room addition. The check pool only publishes successful replies.
+            self.ffmpeg_update_cached();
             if poll {
                 let _ = self.ffmpeg_tick();
-            } else {
-                self.ffmpeg_update_cached();
             }
         } else {
             let rooms = lock(&self.inner.ffmpeg_rooms).clone();
@@ -8701,6 +8517,7 @@ impl Backend {
     fn ffmpeg_remove_room(&self, room_id: u32) -> Result<(), String> {
         // Visible to any start/fallback preparation before the blocking room
         // removal below; its final commit revalidates room membership.
+        let monitor = lock(&self.inner.monitor_transition_lock);
         self.cancel_start(room_id);
         let removed = {
             let mut rooms = lock(&self.inner.ffmpeg_rooms);
@@ -8712,7 +8529,9 @@ impl Backend {
         };
         if !removed { return Err(format!("录制池中没有直播间 {room_id}")); }
         self.clear_pre_start_fallback(room_id);
+        self.bump_monitor_generation(room_id);
         self.recording_remove_room(room_id);
+        drop(monitor);
         let _ = self.ffmpeg_stop_active(Some(room_id));
         lock(&self.inner.ffmpeg_manual_stop).remove(&room_id);
         lock(&self.inner.room_cache).remove(&room_id);
@@ -8914,42 +8733,12 @@ impl Backend {
         if unique.is_empty() {
             return Err("请先选择直播间".into());
         }
-        let settings = lock(&self.inner.settings).clone();
-        let base_interval = recording::EffectiveConfig::resolve(
-            &settings,
-            &recording::RoomOverrides::default(),
-        )
-        .map_err(|errors| {
-            format!(
-                "全局录制设置无效：{}",
-                errors.iter().map(ToString::to_string).collect::<Vec<_>>().join("；")
-            )
-        })?
-        .monitor_interval_secs
-        .value;
-        let mut plan: Vec<(u32, recording::RoomOverrides)> = Vec::new();
-        for id in &unique {
-            let mut next = self.room_overrides(*id).unwrap_or_default();
+        self.write_room_changes(&unique, None, |_, current| {
+            let mut next = current.clone();
             next.overlay(patch)?;
-            if let Some(interval) = next.monitor_interval_secs
-                && interval < base_interval
-            {
-                return Err(format!(
-                    "直播间 {id}：房间检查间隔不能短于全局/平台检查间隔 {base_interval} 秒"
-                ));
-            }
-            recording::EffectiveConfig::resolve(&settings, &next).map_err(|errors| {
-                format!(
-                    "直播间 {id}：{}",
-                    errors.iter().map(ToString::to_string).collect::<Vec<_>>().join("；")
-                )
-            })?;
-            plan.push((*id, next));
-        }
-        for (id, next) in &plan {
-            self.set_room_overrides(*id, next.clone())?;
-        }
-        Ok(plan.len())
+            Ok(next)
+        })?;
+        Ok(unique.len())
     }
 
     // ----- upload records: audit, post-upload steps and safe recycling -----
@@ -9045,8 +8834,15 @@ impl Backend {
             recorded_ended_at: record.recorded_ended_at,
             auto_merge: record.auto_merge,
         };
+        let windows = if record.allowed_windows.is_empty() {
+            record.task_id.as_ref().and_then(|id| lock(&self.inner.tasks).tasks.iter()
+                .find(|task| &task.id == id).map(|task| task.allowed_windows.clone())).unwrap_or_default()
+        } else {
+            record.allowed_windows.clone()
+        };
         self.inner.claim_upload_retry(id, || {
-            self.inner.add_task_spec_with_upload_origin(TaskSpec::Upload(spec), false, Some(origin))
+            self.inner.enqueue_task(TaskSpec::Upload(spec), false, None, None, None, Some(origin), windows)?
+                .ok_or_else(|| "任务未加入队列".to_string())
         })
     }
 
@@ -9064,6 +8860,7 @@ impl Backend {
             return;
         }
         let due = lock(&self.inner.upload_records).records.iter()
+            .filter(|record| record.workflow_run_id.is_none() && record.rule_id.is_none())
             .filter_map(|record| record.next_audit_at().map(|due| (due, record.id.clone())))
             .filter(|(due, _)| *due <= now())
             .min();
@@ -9127,6 +8924,11 @@ impl Backend {
             self.inner.persist_upload_records(&store)?;
             copy
         };
+        if snapshot.workflow_run_id.is_some() || snapshot.rule_id.is_some() {
+            self.inner.bump();
+            audit_result?;
+            return Ok(snapshot);
+        }
         if approved {
             self.inner.bump();
             if !background || (!self.queue_paused() && !self.inner.shutting_down.load(Ordering::SeqCst)) {
@@ -9135,7 +8937,18 @@ impl Backend {
             return self.upload_record_clone(id);
         }
         self.inner.bump();
-        audit_result?;
+        let audit = audit_result?;
+        if audit.state == crate::upload_records::AuditState::Pending
+            && snapshot.plan.recycle_after_submit && !snapshot.plan.recycle_source
+            && snapshot.recycle.status == crate::upload_records::RecycleStatus::Pending
+            && snapshot.parts.len() == snapshot.files.len()
+            && audit.parts.len() == snapshot.files.len()
+            && !self.queue_paused() && !self.inner.shutting_down.load(Ordering::SeqCst)
+            && self.recycle_reference_blockers(&snapshot).is_empty()
+        {
+            let _ = self.recycle_upload_sources_inner(id, false);
+            return self.upload_record_clone(id);
+        }
         Ok(snapshot)
     }
 
@@ -9240,7 +9053,9 @@ impl Backend {
                 })
         };
         if recycle_pending {
-            let _ = self.recycle_upload_sources_inner(id, false);
+            if self.upload_record_clone(id).is_ok_and(|record| self.recycle_reference_blockers(&record).is_empty()) {
+                let _ = self.recycle_upload_sources_inner(id, false);
+            }
         }
     }
 
@@ -9471,7 +9286,7 @@ impl Backend {
         match move_error {
             None => {
                 current.recycle.status = crate::upload_records::RecycleStatus::Done;
-                current.recycle.message = "源文件已移至应用回收站（可从素材库回收站还原）".into();
+                current.recycle.message = "源文件已移至应用回收站（可从设置中的数据与恢复还原）".into();
             }
             Some(err) => {
                 current.recycle.status = crate::upload_records::RecycleStatus::Failed;
@@ -9513,7 +9328,7 @@ impl Backend {
                 if record.task_id.as_deref() == Some(task.id.as_str()) {
                     continue;
                 }
-                let terminal_safe = task.status == TaskStatus::Failed || task.status == TaskStatus::Cancelled;
+                let terminal_safe = task.status.is_terminal();
                 if terminal_safe && !matches!(task.spec, TaskSpec::Upload(_)) {
                     continue;
                 }
@@ -9526,6 +9341,9 @@ impl Backend {
                     blockers.push(format!("任务「{}」", task.title));
                 }
             }
+        }
+        if record.workflow_run_id.is_some() {
+            blockers.push("旧流程已停用，无法核对回收条件".into());
         }
         blockers
     }
@@ -9551,50 +9369,7 @@ impl Backend {
     }
 
     pub fn refresh_room(&self, room_id: u32) -> Result<(), String> {
-        let generation_before_fetch = self.monitor_generation(room_id);
-        let info = self.fetch_room_info_for_add(room_id)?;
-        // A short-id refresh may reveal the canonical room id of a legacy room.
-        // Re-key it (unless an active runtime owns it) and apply the fresh
-        // metadata under the canonical id.
-        let room_id = {
-            let _monitor = lock(&self.inner.monitor_transition_lock);
-            let (room_id, rekeyed) = if info.room_id != 0 && info.room_id != room_id && self.room_row_exists(room_id) {
-                match self.rekey_room_locked(room_id, info.room_id) {
-                    Ok(true) => (info.room_id, true),
-                    Ok(false) => (room_id, false),
-                    Err(err) => {
-                        self.inner.note_error(format!(
-                            "直播间 {room_id} 迁移到正式房间号 {} 失败：{err}",
-                            info.room_id
-                        ));
-                        (room_id, false)
-                    }
-                }
-            } else if info.room_id != 0 && info.room_id != room_id {
-                (info.room_id, false)
-            } else {
-                (room_id, false)
-            };
-            lock(&self.inner.room_cache).insert(room_id, info.clone());
-            // A manual refresh is a successful poll too: it satisfies the
-            // fresh-poll gate armed by turning auto-record on, as long as no
-            // monitor switch mutated the room while the fetch was in flight.
-            if !rekeyed && self.monitor_generation(room_id) == generation_before_fetch {
-                lock(&self.inner.auto_start_pending_poll).remove(&room_id);
-            }
-            room_id
-        };
-        if lock(&self.inner.ffmpeg_rooms).iter().any(|room| room.room_id == room_id) {
-            self.recording_update_room_metadata(
-                room_id,
-                (!info.uname.trim().is_empty()).then_some(info.uname.as_str()),
-                (!info.title.trim().is_empty()).then_some(info.title.as_str()),
-                (!info.cover.trim().is_empty()).then_some(info.cover.as_str()),
-            );
-        }
-        self.ffmpeg_update_cached();
-        self.inner.bump();
-        Ok(())
+        self.check_room(room_id, true).map(|_| ())
     }
 
     pub fn start_room_recording(&self, room_id: u32) -> Result<(), String> {
@@ -9647,17 +9422,23 @@ impl Backend {
         // session drains; without this ordering the background tick could pass
         // its "not manually stopped" check and start a fresh recording during
         // the wait, defeating the user's stop.
-        let had_manual_stop = lock(&self.inner.ffmpeg_manual_stop).contains_key(&room_id);
-        lock(&self.inner.ffmpeg_manual_stop).insert(room_id, ());
-        let cancelled_pending = self.cancel_start(room_id);
-        let monitor_generation_before_stop = self.monitor_generation(room_id);
-        let auto_record_before_stop = self.room_auto_record(room_id);
+        let (had_manual_stop, cancelled_pending, monitor_generation_before_stop, auto_record_before_stop) = {
+            let _monitor = lock(&self.inner.monitor_transition_lock);
+            if !lock(&self.inner.stopping_rooms).insert(room_id) {
+                return Err(format!("直播间 {room_id} 正在停止录制"));
+            }
+            let had_marker = lock(&self.inner.ffmpeg_manual_stop).insert(room_id, ()).is_some();
+            self.bump_monitor_generation(room_id);
+            (had_marker, self.cancel_start(room_id), self.monitor_generation(room_id), self.room_auto_record(room_id))
+        };
         #[cfg(test)]
         if let Some(gate) = lock(&self.inner.test_stop_gate).clone() {
             gate.block();
         }
         let stopped_active = self.ffmpeg_stop_active(Some(room_id));
         if stopped_active == 0 && !cancelled_pending {
+            let _monitor = lock(&self.inner.monitor_transition_lock);
+            lock(&self.inner.stopping_rooms).remove(&room_id);
             if !had_manual_stop {
                 lock(&self.inner.ffmpeg_manual_stop).remove(&room_id);
             }
@@ -9674,6 +9455,7 @@ impl Backend {
         // confirmed offline poll clears it.
         let skip_error = {
             let _monitor = lock(&self.inner.monitor_transition_lock);
+            lock(&self.inner.stopping_rooms).remove(&room_id);
             if self.monitor_generation(room_id) != monitor_generation_before_stop {
                 self.inner.note_error(format!(
                     "直播间 {room_id} 已停止录制；期间自动录制开关已变化，未写入本场跳过状态"
@@ -9707,8 +9489,7 @@ impl Backend {
     /// Refresh recorder state and public Bilibili room metadata for every
     /// monitored room. Designed for a background worker, not the render thread.
     pub fn sync_live(&self) -> Result<String, String> {
-        let _sync_guard = lock(&self.inner.live_sync_lock);
-        self.ffmpeg_tick()?;
+        self.poll_rooms(true, true)?;
         let cached = self.recorder_cached();
         if !cached.running { return Ok("录制引擎尚未就绪".into()); }
         return if let Some(err) = cached.error { Err(err) } else { Ok(format!("已检查 {} 个直播间", cached.rooms.len())) };
@@ -9805,75 +9586,6 @@ impl Backend {
         }
     }
 
-    // ----- automation rules and inbox -----
-
-    pub fn save_rule(&self, mut rule: AutomationRule) -> Result<AutomationRule, String> {
-        if let RuleAction::Upload { account, account_id, .. } = &mut rule.action {
-            self.inner.normalize_account_ref(account_id, account, false)?;
-        }
-        validate_rule(&rule)?;
-        if rule.name.trim().is_empty() {
-            rule.name = "未命名规则".into();
-        }
-        let mut store = lock(&self.inner.automation);
-        if rule.id.trim().is_empty() {
-            rule.id = uuid::Uuid::new_v4().to_string();
-            rule.created_at = now();
-            store.rules.push(rule.clone());
-        } else if let Some(existing) = store.rules.iter_mut().find(|r| r.id == rule.id) {
-            rule.created_at = existing.created_at;
-            *existing = rule.clone();
-        } else {
-            store.rules.push(rule.clone());
-        }
-        self.inner.persist_automation(&store)?;
-        drop(store);
-        self.inner.bump();
-        Ok(rule)
-    }
-
-    pub fn delete_rule(&self, id: &str) -> Result<(), String> {
-        let mut store = lock(&self.inner.automation);
-        let before = store.rules.len();
-        store.rules.retain(|r| r.id != id);
-        if store.rules.len() == before {
-            return Err("规则不存在".into());
-        }
-        self.inner.persist_automation(&store)?;
-        drop(store);
-        self.inner.bump();
-        Ok(())
-    }
-
-    pub fn move_rule(&self, id: &str, up: bool) -> Result<(), String> {
-        let mut store = lock(&self.inner.automation);
-        let index = store.rules.iter().position(|rule| rule.id == id)
-            .ok_or_else(|| "规则不存在".to_string())?;
-        let to = if up { index.checked_sub(1) } else { Some(index + 1) };
-        let Some(to) = to.filter(|&target| target < store.rules.len()) else {
-            return Ok(());
-        };
-        let mut next = store.clone();
-        next.rules.swap(index, to);
-        self.inner.persist_automation(&next)?;
-        *store = next;
-        drop(store);
-        self.inner.bump();
-        Ok(())
-    }
-
-    pub fn set_rule_enabled(&self, id: &str, enabled: bool) -> Result<(), String> {
-        let mut store = lock(&self.inner.automation);
-        let Some(rule) = store.rules.iter_mut().find(|r| r.id == id) else {
-            return Err("规则不存在".into());
-        };
-        rule.enabled = enabled;
-        self.inner.persist_automation(&store)?;
-        drop(store);
-        self.inner.bump();
-        Ok(())
-    }
-
     pub fn mark_notifications_read(&self) {
         let mut inbox = lock(&self.inner.inbox);
         for item in &mut inbox.items {
@@ -9884,6 +9596,16 @@ impl Backend {
         self.inner.bump();
     }
 
+    pub fn mark_notification_read(&self, id: &str) {
+        let mut inbox = lock(&self.inner.inbox);
+        if let Some(item) = inbox.items.iter_mut().find(|item| item.id == id && !item.read) {
+            item.read = true;
+            self.inner.persist_inbox(&inbox);
+            drop(inbox);
+            self.inner.bump();
+        }
+    }
+
     pub fn clear_read_notifications(&self) {
         let mut inbox = lock(&self.inner.inbox);
         inbox.items.retain(|n| !n.read);
@@ -9891,88 +9613,6 @@ impl Backend {
         self.inner.persist_inbox(&inbox);
         drop(inbox);
         self.inner.bump();
-    }
-
-    pub fn clear_automation_runs(&self) {
-        let mut store = lock(&self.inner.automation);
-        store.runs.retain(|run| run.retry_in_flight);
-        let _ = self.inner.persist_automation(&store);
-        drop(store);
-        self.inner.bump();
-    }
-
-    /// Retry exactly the failed action of one rule run using the rule/event
-    /// snapshot saved with it. Runs that already produced a task or a
-    /// notification are refused so retries can never duplicate either.
-    pub fn retry_rule_run(&self, run_id: &str) -> Result<RuleRun, String> {
-        let existing = {
-            let store = lock(&self.inner.automation);
-            store
-                .runs
-                .iter()
-                .find(|run| run.id == run_id)
-                .cloned()
-                .ok_or_else(|| "运行记录不存在".to_string())?
-        };
-        if existing.status != "failed" {
-            return Err("只能重试失败的运行记录".into());
-        }
-        if existing.task_id.is_some() || existing.notification_id.is_some() {
-            return Err("该运行已创建任务或通知，不能重复执行".into());
-        }
-        let rule = existing
-            .rule
-            .clone()
-            .ok_or_else(|| "该运行记录未保存规则快照，无法重试".to_string())?;
-        let event = existing
-            .event
-            .clone()
-            .ok_or_else(|| "该运行记录未保存事件快照，无法重试".to_string())?;
-        let settings = lock(&self.inner.settings).clone();
-        let records_dir = PathBuf::from(&settings.records_dir);
-        {
-            let mut store = lock(&self.inner.automation);
-            let run = store.runs.iter_mut().find(|run| run.id == run_id)
-                .ok_or("运行记录已被清除")?;
-            if run.retry_in_flight || run.status != "failed" || run.task_id.is_some() || run.notification_id.is_some() {
-                return Err("本次重试已开始或已经产生结果，请先检查关联任务和通知".into());
-            }
-            run.retry_in_flight = true;
-            if let Err(error) = self.inner.persist_automation(&store) {
-                if let Some(run) = store.runs.iter_mut().find(|run| run.id == run_id) {
-                    run.retry_in_flight = false;
-                }
-                return Err(error);
-            }
-        }
-        let span = existing.recording_span.or_else(|| crate::break_merge::span_from_event(&event));
-        let (status, message, task_id, notification_id) =
-            self.inner.execute_rule_action(&rule, &event, &settings, &records_dir, span, &existing.event_source);
-        let updated = {
-            let mut store = lock(&self.inner.automation);
-            let run = store
-                .runs
-                .iter_mut()
-                .find(|run| run.id == run_id)
-                .ok_or_else(|| "运行记录已被清除".to_string())?;
-            run.status = status;
-            run.message = message;
-            run.task_id = task_id;
-            run.notification_id = notification_id;
-            run.retry_in_flight = false;
-            run.retry_count = run.retry_count.saturating_add(1);
-            run.updated_at = Some(now());
-            let copy = run.clone();
-            if let Err(error) = self.inner.persist_automation(&store) {
-                if let Some(run) = store.runs.iter_mut().find(|run| run.id == run_id) {
-                    run.retry_in_flight = true;
-                }
-                return Err(error);
-            }
-            copy
-        };
-        self.inner.bump();
-        Ok(updated)
     }
 
     // ----- biliup helpers -----
@@ -10018,7 +9658,6 @@ impl Backend {
         use crate::models::{UploadSpec, DownloadSpec};
 
         let provider_default = self.inner.legacy_provider_default_account_key();
-        let rule_default = self.inner.legacy_rule_default_account_key();
         let account_store_empty = lock(&self.inner.accounts).accounts.is_empty();
         let mut warnings: Vec<String> = Vec::new();
         let mut blocked = false;
@@ -10094,59 +9733,6 @@ impl Backend {
         };
         let _ = tasks_changed;
 
-        let automation_changed = {
-            let mut store = lock(&self.inner.automation);
-            let mut changed = false;
-            for rule in store.rules.iter_mut() {
-                let RuleAction::Upload { account, account_id, .. } = &mut rule.action else {
-                    continue;
-                };
-                let before = (account_id.clone(), account.clone());
-                if account_id.trim().is_empty() && account.trim().is_empty() {
-                    if let Some(key) = &rule_default {
-                        *account = key.clone();
-                    }
-                }
-                if account_id.trim().is_empty() || account.trim().is_empty() {
-                    if let Some(key) = &rule_default {
-                        if account.trim().is_empty() {
-                            *account = key.clone();
-                        }
-                    }
-                }
-                if account_id.trim().is_empty() && account.trim().is_empty() {
-                    if rule.enabled {
-                        rule.enabled = false;
-                        warnings.push(format!(
-                            "规则「{}」没有旧版默认账户，已停用；请编辑规则重新选择上传账户",
-                            rule.name
-                        ));
-                        changed = true;
-                    }
-                    continue;
-                }
-                match self.inner.normalize_account_ref(account_id, account, false) {
-                    Ok(()) => {
-                        if (account_id.clone(), account.clone()) != before {
-                            changed = true;
-                        }
-                    }
-                    Err(err) => {
-                        if rule.enabled {
-                            rule.enabled = false;
-                            warnings.push(format!("规则「{}」的上传账户无法解析，已停用：{err}", rule.name));
-                            changed = true;
-                        }
-                    }
-                }
-            }
-            if changed {
-                let _ = self.inner.persist_automation(&store);
-            }
-            changed
-        };
-        let _ = automation_changed;
-
         let subscriptions_changed = {
             let mut store = lock(&self.inner.subscriptions);
             let mut changed = false;
@@ -10198,38 +9784,6 @@ impl Backend {
         (blocked, warnings)
     }
 
-    /// Open biliup's interactive QR login in a separate console for a named
-    /// account. biliup 1.5.1 has no machine-readable login session API, so the
-    /// caller returns to the account page and refreshes after the console ends.
-    pub fn launch_account_login(&self, account: &str) -> Result<String, String> {
-        let account = biliup::validate_account_name(account)?;
-        let _account_op = lock(&self.inner.accounts_op_lock);
-        if lock(&self.inner.accounts)
-            .accounts
-            .iter()
-            .any(|existing| existing.backend_key == account)
-        {
-            return Err(format!("账户别名 {account} 已存在，请换一个别名。"));
-        }
-        if lock(&self.inner.pending_account_logins).contains(&account) {
-            return Err(format!("账户别名 {account} 的登录终端尚未关闭，请先完成或关闭它，再刷新账户。"));
-        }
-        let binary = self.resolved_tools().biliup()?.to_path_buf();
-        let mut child = tools::launch_login_console(&binary, &account)?;
-        lock(&self.inner.pending_account_logins).insert(account.clone());
-        let inner = self.inner.clone();
-        let pending_name = account.clone();
-        thread::Builder::new()
-            .name("blt-account-login-wait".into())
-            .spawn(move || {
-                let _ = child.wait();
-                lock(&inner.pending_account_logins).remove(&pending_name);
-                inner.bump();
-            })
-            .map_err(|err| format!("无法跟踪登录终端状态：{err}"))?;
-        Ok(account)
-    }
-
     /// Delete one account through biliup, then remove its application metadata.
     pub fn delete_account(&self, id: &str) -> Result<(), String> {
         let _account_op = lock(&self.inner.accounts_op_lock);
@@ -10240,7 +9794,11 @@ impl Backend {
             .cloned()
             .ok_or_else(|| "账户不存在或已被删除".to_string())?;
         let binary = self.resolved_tools().biliup()?.to_path_buf();
-        biliup::logout_account(&binary, &account.backend_key)?;
+        let _exclusive = self.inner.reserve_account_use(&account.backend_key, true)?;
+        self.inner.verify_provider_uid(&binary, id, &account.backend_key, false)?;
+        biliup::logout_account(&binary, &account.backend_key)
+            .map_err(|_| "biliup 无法删除该账户，请刷新后再试。".to_string())?;
+        self.dismiss_account_login(&account.backend_key);
         let mut next = lock(&self.inner.accounts).clone();
         next.accounts.retain(|item| item.id != id);
         // The provider logout already succeeded. Never keep advertising the
@@ -10262,7 +9820,12 @@ impl Backend {
         self.inner
             .normalize_account_ref(&mut resolved.account_id, &mut resolved.account, false)?;
         let binary = self.resolved_tools().biliup()?.to_path_buf();
-        crate::tasks::preflight_upload(&binary, &resolved)
+        let _lease = self.inner.reserve_account_use(&resolved.account, false)?;
+        let uid = {
+            let _op = lock(&self.inner.accounts_op_lock);
+            self.inner.verify_provider_uid(&binary, &resolved.account_id, &resolved.account, true)?
+        };
+        crate::tasks::preflight_upload_for_uid(&binary, &resolved, Some(uid))
     }
 
     /// Read-only submission category list for the selected account.
@@ -10495,6 +10058,11 @@ impl Backend {
     /// returned as `Ok(SubscriptionCheck { error: Some(..), .. })`; only a
     /// missing/deleted subscription is an `Err`.
     pub fn check_subscription(&self, id: &str) -> Result<SubscriptionCheck, String> {
+        let _scan = lock(&self.inner.subscription_scan);
+        self.scan_subscription(id)
+    }
+
+    fn scan_subscription(&self, id: &str) -> Result<SubscriptionCheck, String> {
         let initial = lock(&self.inner.subscriptions)
             .subscriptions
             .iter()
@@ -10645,7 +10213,7 @@ impl Backend {
                             pages: String::new(),
                         });
                         let origin = format!("订阅 · {}", current.name);
-                        match self.inner.enqueue_task(spec, true, None, Some(origin), Some((id, &item.bvid)), None) {
+                        match self.inner.enqueue_task(spec, true, None, Some(origin), Some((id, &item.bvid)), None, Vec::new()) {
                             Ok(Some(task)) => {
                                 queued_task_ids.push(task.id);
                                 queued_bvids.push(item.bvid.clone());
@@ -10710,7 +10278,12 @@ impl Backend {
 
     /// Check enabled subscriptions that are due under
     /// `settings.subscription_check_minutes` (or every enabled one with `force`).
+    pub fn checking_subscriptions(&self) -> bool {
+        self.inner.scanning_subscriptions.load(Ordering::Acquire)
+    }
+
     pub fn check_due_subscriptions(&self, force: bool) -> Vec<SubscriptionCheck> {
+        let _scan = lock(&self.inner.subscription_scan);
         // Never hold `settings` while acquiring `subscriptions`: the check
         // apply path holds `subscriptions` and enqueues tasks, whose scheduler
         // locks `settings`. Both locks must always be acquired in one order or
@@ -10726,7 +10299,8 @@ impl Backend {
             if !force && !crate::subscription::is_due(&sub, minutes, now) {
                 continue;
             }
-            match self.check_subscription(&sub.id) {
+            if self.inner.shutting_down.load(Ordering::Acquire) { break; }
+            match self.scan_subscription(&sub.id) {
                 Ok(check) => out.push(check),
                 Err(err) => out.push(SubscriptionCheck {
                     subscription_id: sub.id.clone(),
@@ -10756,6 +10330,7 @@ impl Backend {
             token.cancel();
         }
         let started = Instant::now();
+        self.stop_account_logins();
         while started.elapsed() < Duration::from_millis(1200) && !lock(&self.inner.running).is_empty() {
             thread::sleep(Duration::from_millis(40));
         }
@@ -10767,6 +10342,7 @@ impl Backend {
 /// Rooms that were known in the previous poll (not first-seen) and changed
 /// from not-live to live. First observation is deliberately a baseline so
 /// starting the app while a stream is already live does not spam a "start".
+#[cfg(test)]
 fn live_start_transitions(
     previous: &HashMap<u32, LiveRoomInfo>,
     current: &HashMap<u32, LiveRoomInfo>,
@@ -10843,67 +10419,6 @@ fn compute_stats(
     stats
 }
 
-pub fn validate_rule(rule: &AutomationRule) -> Result<(), String> {
-    if rule.name.chars().count() > 60 {
-        return Err("规则名称不能超过 60 个字符".into());
-    }
-    if rule.title_contains.chars().count() > 100 {
-        return Err("标题关键词不能超过 100 个字符".into());
-    }
-    match &rule.action {
-        RuleAction::Transcode { encode } => encode.validate()?,
-        RuleAction::Burn { danmaku, encode } => {
-            danmaku.validate()?;
-            encode.validate()?;
-        }
-        RuleAction::Sync { destination, .. } => {
-            if destination.trim().is_empty() {
-                return Err("同步动作需要填写目标目录".into());
-            }
-        }
-        RuleAction::Upload {
-            title_template,
-            tid,
-            copyright,
-            source,
-            account,
-            account_id,
-            ..
-        } => {
-            if title_template.chars().count() > 120 {
-                return Err("上传标题模板过长".into());
-            }
-            if *tid == 0 {
-                return Err("上传分区不能为 0".into());
-            }
-            if *copyright != 1 && *copyright != 2 {
-                return Err("上传类型只能是自制或转载".into());
-            }
-            if *copyright == 2 && source.trim().is_empty() {
-                return Err("转载上传规则需填写来源".into());
-            }
-            if account_id.trim().is_empty() {
-                if account.trim().is_empty() {
-                    return Err("上传动作需要选择 B 站账户".into());
-                }
-                return Err("上传规则未绑定稳定账户 ID，请重新选择账户".into());
-            }
-            if account_id.trim() == ANONYMOUS_ACCOUNT_ID {
-                return Err("上传动作不能使用匿名下载账户".into());
-            }
-            if account.trim().is_empty() {
-                return Err("上传动作需要选择 B 站账户".into());
-            }
-        }
-        RuleAction::Notify { title_template, body_template } => {
-            if title_template.trim().is_empty() && body_template.trim().is_empty() {
-                return Err("通知的标题和正文模板不能同时为空".into());
-            }
-        }
-    }
-    Ok(())
-}
-
 /// Result of pushing one normalized WebHook event through the shared
 /// per-event pipeline (blacklist checks happen before this, duplicates and
 /// blacklisted records are reported instead of treated as errors).
@@ -10929,7 +10444,13 @@ impl Inner {
     pub(crate) fn refresh_accounts_from_provider(&self) -> Result<Vec<Account>, String> {
         let _account_op = lock(&self.accounts_op_lock);
         let binary = tools::resolve(&lock(&self.settings)).biliup()?.to_path_buf();
-        let listing = biliup::list_accounts(&binary)?;
+        let listing = biliup::list_accounts(&binary)
+            .map_err(|_| "无法读取 biliup 账户列表，已保留上次结果。".to_string())?;
+        self.save_account_listing(listing)
+    }
+
+    /// Caller holds accounts_op_lock across listing, verification and save.
+    fn save_account_listing(&self, listing: biliup::BiliupAccountListing) -> Result<Vec<Account>, String> {
         let next = {
             let store = lock(&self.accounts);
             accounts::merge_listed_accounts(
@@ -10959,18 +10480,12 @@ impl Inner {
             .map(|account| account.backend_key.clone())
     }
 
-    /// Upload rules used settings.biliup_account first and the provider active
-    /// account when it was blank.
-    fn legacy_rule_default_account_key(&self) -> Option<String> {
-        let explicit = lock(&self.settings).biliup_account.trim().to_string();
-        if !explicit.is_empty() {
-            return Some(explicit);
-        }
-        self.legacy_provider_default_account_key()
-    }
-
     pub(crate) fn bump(&self) {
         self.revision.fetch_add(1, Ordering::SeqCst);
+        self.wake_ui();
+    }
+
+    fn wake_ui(&self) {
         let notifier = lock(&self.notifier).clone();
         if let Some(notify) = notifier {
             notify();
@@ -11117,10 +10632,6 @@ impl Inner {
         write_json(&presets_path(&self.data_dir), presets).map_err(|e| format!("保存预设失败：{e}"))
     }
 
-    fn persist_automation(&self, store: &AutomationStore) -> Result<(), String> {
-        write_json(&automation_path(&self.data_dir), store).map_err(|e| format!("保存自动化规则失败：{e}"))
-    }
-
     fn persist_inbox(&self, inbox: &InboxStore) {
         if let Err(err) = write_json(&inbox_path(&self.data_dir), inbox) {
             *lock(&self.state_error) = Some(format!("保存通知失败：{err}"));
@@ -11155,6 +10666,9 @@ impl Inner {
             &account_id,
             now(),
         );
+        record.allowed_windows = snapshot.allowed_windows.clone();
+        record.workflow_run_id = snapshot.origin.as_deref().and_then(|origin| origin.strip_prefix("流程 · "))
+            .and_then(|origin| origin.split('/').next()).map(str::to_owned);
         if let Some(origin) = origin {
             record.apply_origin(origin);
         }
@@ -11240,16 +10754,6 @@ impl Inner {
         self.add_task_spec_with_origin(spec, automated, None)
     }
 
-    fn add_task_spec_with_upload_origin(
-        self: &Arc<Self>,
-        spec: TaskSpec,
-        automated: bool,
-        upload_origin: Option<crate::upload_records::UploadOrigin>,
-    ) -> Result<TaskSnapshot, String> {
-        self.enqueue_task(spec, automated, None, None, None, upload_origin)?
-            .ok_or_else(|| "任务未加入队列".to_string())
-    }
-
     /// Add a task whose source must survive scheduling (used for subscription
     /// tasks so the subscription gate can be enforced independently of the
     /// generic automation gate).
@@ -11278,11 +10782,24 @@ impl Inner {
         follow_up: Option<TaskSpec>,
         origin: Option<String>,
     ) -> Result<TaskSnapshot, String> {
-        self.enqueue_task(spec, automated, follow_up, origin, None, None)?
+        self.enqueue_task(spec, automated, follow_up, origin, None, None, Vec::new())?
             .ok_or_else(|| "任务未加入队列".to_string())
     }
 
     fn enqueue_task(
+        self: &Arc<Self>,
+        spec: TaskSpec,
+        automated: bool,
+        follow_up: Option<TaskSpec>,
+        origin: Option<String>,
+        subscription_item: Option<(&str, &str)>,
+        upload_origin: Option<crate::upload_records::UploadOrigin>,
+        allowed_windows: Vec<DailyWindow>,
+    ) -> Result<Option<TaskSnapshot>, String> {
+        self.enqueue_tracked(spec, automated, follow_up, origin, subscription_item, upload_origin, allowed_windows, None)
+    }
+
+    fn enqueue_tracked(
         self: &Arc<Self>,
         mut spec: TaskSpec,
         automated: bool,
@@ -11290,6 +10807,8 @@ impl Inner {
         origin: Option<String>,
         subscription_item: Option<(&str, &str)>,
         upload_origin: Option<crate::upload_records::UploadOrigin>,
+        allowed_windows: Vec<DailyWindow>,
+        flow: Option<(&str, &str)>,
     ) -> Result<Option<TaskSnapshot>, String> {
         self.normalize_task_account(&mut spec)?;
         validate_spec(&spec)?;
@@ -11300,10 +10819,31 @@ impl Inner {
             validate_io_targets(next)?;
         }
         let mut snapshot = TaskSnapshot::new(spec, automated);
+        if let Some((run, ticket)) = flow {
+            snapshot.id = ticket.to_owned();
+            snapshot.flow_run_id = Some(run.to_owned());
+        }
         snapshot.origin = origin;
+        snapshot.allowed_windows = allowed_windows;
+        let local_now = chrono::Local::now();
+        if !crate::queue_windows::window_allows(&snapshot.allowed_windows, crate::queue_windows::local_minute(&local_now)) {
+            let label = if matches!(snapshot.spec, TaskSpec::Upload(_)) { "等待上传时段" } else { "等待处理时段" };
+            snapshot.stage = crate::queue_windows::next_allowed_local(&snapshot.allowed_windows, local_now)
+                .map_or_else(|| label.to_owned(), |time| format!("{label} · {}", time.format("%m-%d %H:%M")));
+        }
         snapshot.follow_up = follow_up.map(Box::new);
         {
             let mut state = lock(&self.tasks);
+        if flow.is_some() {
+            if let Some(task) = state.tasks.iter().find(|t| t.id == snapshot.id) {
+                return Ok(Some(task.clone()));
+            }
+            if let Some(target) = snapshot.spec.output_path() {
+                if state.tasks.iter().any(|t| !t.status.is_terminal() && t.spec.output_path().is_some_and(|p| p.eq_ignore_ascii_case(target))) {
+                    return Err(format!("另一项任务正在使用输出文件 {target}"));
+                }
+            }
+        }
             if let Some((subscription_id, bvid)) = subscription_item {
                 if state.pending_subscription_downloads.get(subscription_id)
                     .is_some_and(|items| items.contains(bvid))
@@ -11329,7 +10869,8 @@ impl Inner {
             let mut next = state.clone();
             // Keep history bounded: drop the oldest terminal tasks when over the cap.
             while next.tasks.len() >= 300 {
-                if let Some(pos) = next.tasks.iter().position(|t| t.status.is_terminal()) {
+                if let Some(pos) = next.tasks.iter().position(|t| t.status.is_terminal() && !self.flows.pinned(t))
+                {
                     next.tasks.remove(pos);
                 } else {
                     return Err("任务队列已满（300 个进行中/排队任务），请先处理现有任务".into());
@@ -11367,57 +10908,74 @@ impl Inner {
     }
 
     pub(crate) fn schedule(self: &Arc<Self>) {
-        let _guard = lock(&self.schedule_lock);
+        let mut cursor = lock(&self.schedule_lock);
         loop {
-            if self.queue_paused.load(Ordering::SeqCst) {
+            if self.queue_paused.load(Ordering::SeqCst) || self.shutting_down.load(Ordering::SeqCst) {
                 break;
             }
-            let max = lock(&self.settings).max_concurrent.clamp(1, 16);
-            let chosen = {
+            let limits = queue_limits::Limits::new(&lock(&self.settings))
+                .with_preview(self.encoding_preview.load(Ordering::SeqCst));
+            let minute = crate::queue_windows::local_minute(&chrono::Local::now());
+            let (id, spec, token) = {
                 let mut state = lock(&self.tasks);
-                if lock(&self.running).len() >= max {
-                    None
-                } else {
-                    let picked_index = state.tasks.iter().position(|task| {
-                        task.status == TaskStatus::Queued && !task.needs_confirmation
-                    });
-                    picked_index.map(|idx| {
-                        let task = &mut state.tasks[idx];
-                        task.status = TaskStatus::Running;
-                        task.started_at = Some(now());
-                        task.stage = "准备中".into();
-                        task.progress = 0.0;
-                        let picked = (task.id.clone(), task.spec.clone());
-                        self.persist_tasks(&state);
-                        picked
-                    })
+                let Some(idx) = cursor.pick(&state.tasks, &limits, minute) else { break };
+                let task = &mut state.tasks[idx];
+                let previous = task.clone();
+                task.status = TaskStatus::Running;
+                task.started_at = Some(now());
+                task.stage = "准备中".into();
+                task.progress = 0.0;
+                if let Err(error) = write_json(&tasks_path(&self.data_dir), &*state) {
+                    state.tasks[idx] = previous;
+                    self.queue_paused.store(true, Ordering::SeqCst);
+                    drop(state);
+                    self.note_error(format!("任务启动状态保存失败，队列已暂停，未启动任务：{error}"));
+                    break;
                 }
+                cursor.advance(&previous);
+                // Publish the token before a concurrent cancel can see Running.
+                let token = CancelToken::new();
+                lock(&self.running).insert(previous.id.clone(), token.clone());
+                (previous.id, previous.spec, token)
             };
-            let Some((id, spec)) = chosen else { break };
-            let token = CancelToken::new();
-            lock(&self.running).insert(id.clone(), token.clone());
             self.bump();
             let inner = self.clone();
             let worker_id = id.clone();
-            let worker_spec = spec.clone();
-            let worker_token = token.clone();
-            let thread_name = format!("blt-task-{}", &id[..id.len().min(8)]);
+            let thread_name = format!("blt-task-{}", id.chars().take(8).collect::<String>());
             let spawned = thread::Builder::new().name(thread_name).spawn(move || {
-                let result = run_task(&inner, &worker_id, &worker_spec, &worker_token);
-                finish_task(&inner, &worker_id, result, &worker_token);
+                let result = run_task(&inner, &worker_id, &spec, &token);
+                finish_task(&inner, &worker_id, result);
+                inner.schedule();
             });
             if let Err(err) = spawned {
                 let result = TaskRunResult::failed(format!("无法启动任务线程：{err}"));
-                finish_task(self, &id, result, &token);
+                // This caller already owns schedule_lock. Continue the loop
+                // instead of re-entering the scheduler on the same thread.
+                finish_task(self, &id, result);
             }
         }
     }
 
+    pub(crate) fn record_synced_single_source(&self, id: &str) {
+        let mut state = lock(&self.tasks);
+        if let Some(task) = state.tasks.iter_mut().find(|task| task.id == id) {
+            task.synced_single_source = true;
+            self.persist_tasks(&state);
+        }
+    }
+
+    pub(crate) fn record_sync_completed_sources(&self, id: &str, sources: Vec<String>) {
+        let mut state = lock(&self.tasks);
+        if let Some(task) = state.tasks.iter_mut().find(|task| task.id == id) {
+            task.sync_completed_sources = sources;
+            self.persist_tasks(&state);
+        }
+    }
+
     pub(crate) fn progress_task(&self, id: &str, fraction: f64, stage: &str) {
-        let mut should_bump = false;
-        {
+        let wake = {
             let mut state = lock(&self.tasks);
-            let Some(task) = state.tasks.iter_mut().find(|t| t.id == id) else { return };
+            let Some((index, task)) = state.tasks.iter_mut().enumerate().find(|(_, t)| t.id == id) else { return };
             if task.status != TaskStatus::Running {
                 return;
             }
@@ -11426,16 +10984,14 @@ impl Inner {
             let stage_changed = task.stage != stage;
             task.progress = new.max(old.min(1.0));
             if stage_changed {
-                task.stage = stage.to_string();
+                stage.clone_into(&mut task.stage);
+            } else if task.progress == old {
+                return;
             }
-            let bucket_changed = ((old * 20.0).floor() as i32) != ((new * 20.0).floor() as i32);
-            if stage_changed || bucket_changed {
-                self.persist_tasks(&state);
-                should_bump = true;
-            }
-        }
-        if should_bump {
-            self.bump();
+            self.task_updates.mark(index, task_updates::Field::Progress)
+        };
+        if wake {
+            self.wake_ui();
         }
     }
 
@@ -11444,15 +11000,19 @@ impl Inner {
         if cleaned.is_empty() {
             return;
         }
-        {
+        let wake = {
             let mut state = lock(&self.tasks);
-            let Some(task) = state.tasks.iter_mut().find(|t| t.id == id) else { return };
+            let Some((index, task)) = state.tasks.iter_mut().enumerate().find(|(_, t)| t.id == id) else { return };
             if task.logs.len() >= 160 {
                 task.logs.drain(0..20);
             }
             task.logs.push(cleaned);
+            // A follow-up creation message can arrive after the last active UI tick.
+            self.task_updates.mark(index, task_updates::Field::Logs) || task.status.is_terminal()
+        };
+        if wake {
+            self.wake_ui();
         }
-        self.bump();
     }
 
     fn cancel_task(&self, id: &str) -> Result<(), String> {
@@ -11485,6 +11045,7 @@ impl Inner {
             token.cancel();
         }
         if queued_cancelled {
+            self.flows.signal();
             self.record_upload_queued_cancel(id);
             self.bump();
         }
@@ -11522,29 +11083,49 @@ impl Inner {
     }
 
     fn retry_task(self: &Arc<Self>, id: &str) -> Result<TaskSnapshot, String> {
-        let (spec, automated, follow_up, origin) = {
+        let (spec, automated, follow_up, origin, windows) = {
             let state = lock(&self.tasks);
             let task = state.tasks.iter().find(|t| t.id == id).ok_or_else(|| "任务不存在".to_string())?;
+            if task.flow_run_id.is_some() {
+                return Err("请在自动化的运行记录中重试失败步骤".into());
+            }
+            if task.origin.as_deref().is_some_and(|origin| origin.starts_with("流程 · ")) {
+                return Err("旧流程已停用，请使用对应工具手动创建任务".into());
+            }
             if !task.status.is_terminal() {
                 return Err("只能重新运行已结束的任务".into());
             }
             let follow_up = task.follow_up.as_deref()
                 .filter(|next| !matches!(next, TaskSpec::Upload(_)))
                 .cloned();
-            (task.spec.clone(), task.automated, follow_up, task.origin.clone())
+            let mut spec = task.spec.clone();
+            if task.status != TaskStatus::Succeeded {
+                let skip = match &mut spec {
+                    TaskSpec::Sync(spec) => Some(&mut spec.retry_skip_sources),
+                    TaskSpec::Webdav(spec) => Some(&mut spec.retry_skip_sources),
+                    _ => None,
+                };
+                if let Some(skip) = skip {
+                    skip.extend(task.sync_completed_sources.iter().cloned());
+                    skip.sort();
+                    skip.dedup();
+                }
+            }
+            (spec, task.automated, follow_up, task.origin.clone(), task.allowed_windows.clone())
         };
-        if matches!(spec, TaskSpec::Upload(_)) {
+        let is_upload = matches!(spec, TaskSpec::Upload(_));
+        let enqueue = || self.enqueue_task(spec, automated, follow_up, origin, None, None, windows)
+            .and_then(|task| task.ok_or_else(|| "任务未加入队列".to_string()));
+        if is_upload {
             let _guard = self.upload_action.try_lock()
                 .map_err(|_| "正在处理投稿记录，请稍后再试".to_string())?;
             let record_id = lock(&self.upload_records).records.iter()
                 .find(|r| r.task_id.as_deref() == Some(id))
                 .map(|r| r.id.clone()).ok_or("缺少投稿记录，请先核对稿件")?;
-            return self.claim_upload_retry(&record_id, || {
-                self.add_task_spec_with_follow_up_origin(spec, automated, follow_up, origin)
-            });
+            return self.claim_upload_retry(&record_id, enqueue);
         }
         // A generic media retry cannot repeat a previously authorized publication.
-        self.add_task_spec_with_follow_up_origin(spec, automated, follow_up, origin)
+        enqueue()
     }
 
     fn remove_task(&self, id: &str) -> Result<(), String> {
@@ -11552,6 +11133,9 @@ impl Inner {
         let Some(pos) = state.tasks.iter().position(|t| t.id == id) else {
             return Err("任务不存在".into());
         };
+        if self.flows.pinned(&state.tasks[pos]) {
+            return Err("自动化正在接收任务结果，请稍后再试".into());
+        }
         if !state.tasks[pos].status.is_terminal() {
             return Err("进行中或排队中的任务不能移除，请先取消".into());
         }
@@ -11589,7 +11173,7 @@ impl Inner {
     fn clear_finished_tasks(&self) -> Result<usize, String> {
         let mut state = lock(&self.tasks);
         let before = state.tasks.len();
-        state.tasks.retain(|t| !t.status.is_terminal());
+        state.tasks.retain(|t| !t.status.is_terminal() || self.flows.pinned(t));
         let removed = before - state.tasks.len();
         self.persist_tasks(&state);
         drop(state);
@@ -11734,12 +11318,6 @@ impl Inner {
     /// a failed save cannot duplicate rows. The other providers (DDTV,
     /// oneLiveRec, blrec, custom) never touch the domain store and are
     /// unaffected.
-    ///
-    /// Automation is an EventHub subscriber (`run_rules_for_event`) and keeps
-    /// applies each enabled rule, so DDTV/oneLiveRec events follow the
-    /// same gates as blrec/custom events. Each event of a synthesized pair is
-    /// processed separately, so each one has its own idempotency check and
-    /// publish.
     fn ingest_normalized_webhook(
         self: &Arc<Self>,
         source: EventSource,
@@ -11814,6 +11392,9 @@ impl Inner {
                 return Err(err);
             }
         }
+        // Record matching runs first. If this write fails, an ingress retry
+        // must still be accepted by the public duplicate filter.
+        self.flows.receive(source,&event,settings)?;
         // Re-check and record acceptance under one lock: the WebHook thread and
         // in-process FFmpeg event emitters can race on the same id. The whole
         // ledger is persisted while the lock is held so a slower writer can
@@ -11855,237 +11436,11 @@ impl Inner {
                 .map(|message| format!("；首个异常：{message}"))
                 .unwrap_or_default();
             self.note_error(format!(
-                "事件 {}（{}）分发时有 {} 个订阅者异常（成功 {} / {}），请查看任务与自动化状态{detail}",
+                "事件 {}（{}）分发时有 {} 个订阅者异常（成功 {} / {}），请检查事件接收状态{detail}",
                 event.id, event.event_type, publish.failed, publish.delivered, publish.attempted,
             ));
         }
         Ok(WebhookIngestOutcome::Accepted)
-    }
-
-    fn break_merge_target(
-        &self,
-        account_id: &str,
-        started_at: chrono::DateTime<chrono::Utc>,
-        origin: &crate::upload_records::UploadOrigin,
-        window_minutes: u64,
-    ) -> Option<String> {
-        let current = crate::break_merge::BreakMergeRecord {
-            id: String::new(),
-            room_id: origin.room_id,
-            account_id: account_id.to_string(),
-            rule_id: origin.rule_id.clone(),
-            started_at: Some(started_at),
-            ended_at: origin.recorded_ended_at,
-            created_at: None,
-            append_target: None,
-        };
-        if origin.event_source.is_empty() { return None; }
-        let records = lock(&self.upload_records);
-        let candidates: Vec<crate::break_merge::BreakMergeRecord> = records
-            .records
-            .iter()
-            .filter(|record| record.event_source == origin.event_source)
-            .map(|record| crate::break_merge::BreakMergeRecord {
-                id: record.id.clone(),
-                room_id: record.room_id,
-                account_id: record.account_id.clone(),
-                rule_id: record.rule_id.clone(),
-                started_at: record.recorded_started_at,
-                ended_at: record.recorded_ended_at,
-                created_at: Some(record.created_at),
-                append_target: record.break_merge_target(),
-            })
-            .collect();
-        crate::break_merge::previous_append_target(&candidates, &current, window_minutes)
-    }
-
-    /// Execute one rule action once; returns `(status, message, task_id,
-    /// notification_id)`. Shared by live event delivery and manual retry of a
-    /// failed run, so both paths create exactly the same task/notification.
-    fn execute_rule_action(
-        self: &Arc<Self>,
-        rule: &AutomationRule,
-        event: &WebhookEvent,
-        settings: &Settings,
-        records_dir: &Path,
-        span: Option<crate::break_merge::RecordingSpan>,
-        event_source: &str,
-    ) -> (String, String, Option<String>, Option<String>) {
-        match plan_action(rule, event, settings, records_dir) {
-            Ok(RuleEffect::Task(mut spec)) => {
-                let mut merged_target: Option<String> = None;
-                let mut upload_origin: Option<crate::upload_records::UploadOrigin> = None;
-                if matches!(&spec, TaskSpec::Upload(u) if !u.append_only && u.append_to.trim().is_empty()) {
-                    if let Some((started_at, ended_at)) = span {
-                        let mut normalized = spec.clone();
-                        if self.normalize_task_account(&mut normalized).is_ok() {
-                            if let TaskSpec::Upload(probe) = &normalized {
-                                let mut origin = crate::upload_records::UploadOrigin {
-                                    event_source: event_source.to_owned(),
-                                    room_id: event.room_id,
-                                    rule_id: Some(rule.id.clone()),
-                                    recorded_started_at: Some(started_at),
-                                    recorded_ended_at: Some(ended_at),
-                                    auto_merge: false,
-                                };
-                                if settings.break_merge_minutes > 0 {
-                                    if let Some(target) = self.break_merge_target(
-                                        &probe.account_id,
-                                        started_at,
-                                        &origin,
-                                        settings.break_merge_minutes,
-                                    ) {
-                                        if let TaskSpec::Upload(upload) = &mut spec {
-                                            upload.append_to = target.clone();
-                                            upload.append_only = true;
-                                            upload.post = crate::models::UploadPost::default();
-                                            origin.auto_merge = true;
-                                            merged_target = Some(target);
-                                        }
-                                    }
-                                }
-                                upload_origin = Some(origin);
-                            }
-                        }
-                    }
-                }
-                match self.add_task_spec_with_upload_origin(spec, true, upload_origin) {
-                    Ok(task) => {
-                        let message = if let Some(target) = merged_target {
-                            format!("已创建断播归并任务：追加到 {target}（{}）", task.title)
-                        } else {
-                            format!("已创建任务：{}", task.title)
-                        };
-                        ("success".to_string(), message, Some(task.id), None)
-                    }
-                    Err(err) => ("failed".to_string(), format!("无法创建任务：{err}"), None, None),
-                }
-            }
-            Ok(RuleEffect::Notify { title, body }) => {
-                let notification_id = uuid::Uuid::new_v4().to_string();
-                let notification = Notification {
-                    id: notification_id.clone(),
-                    title: title.clone(),
-                    body: body.clone(),
-                    tone: "info".into(),
-                    created_at: now(),
-                    read: false,
-                };
-                let mut inbox = lock(&self.inbox);
-                inbox.items.push(notification);
-                if inbox.items.len() > 200 {
-                    let cut = inbox.items.len() - 200;
-                    inbox.items.drain(0..cut);
-                }
-                self.persist_inbox(&inbox);
-                drop(inbox);
-                let legacy = settings.notify_webhook_url.trim().to_string();
-                let channels = settings.notification_channels.clone();
-                let has_targets = !legacy.is_empty() || channels.iter().any(|c| c.enabled);
-                let message = if has_targets {
-                    let inner = self.clone();
-                    let title_for_thread = title.clone();
-                    thread::spawn(move || {
-                        if let Err(err) = notifications::send_all(&legacy, &channels, &title_for_thread, &body) {
-                            inner.push_notification(
-                                "自动化通知未送达",
-                                &format!("{title_for_thread}：{err}"),
-                                "warning",
-                            );
-                            inner.bump();
-                        }
-                    });
-                    format!("通知已写入收件箱：{title}（外部渠道后台发送）")
-                } else {
-                    format!("通知已写入收件箱：{title}")
-                };
-                ("success".to_string(), message, None, Some(notification_id))
-            }
-            Err(err) => ("failed".to_string(), err, None, None),
-        }
-    }
-
-    fn run_rules_for_event(self: &Arc<Self>, source: crate::events::EventSource, event: &WebhookEvent) {
-        // Track recording spans for every event, even when no rule matches:
-        // DDTV/oneLiveRec `FileClosed` events carry no duration and rely on
-        // the preceding synthesized `FileOpening`.
-        let span = lock(&self.recording_spans).observe(source, event);
-        let rules = lock(&self.automation).rules.clone();
-        if rules.is_empty() {
-            return;
-        }
-        let settings = lock(&self.settings).clone();
-        let records_dir = PathBuf::from(&settings.records_dir);
-        for rule in rules {
-            if !rule_matches(&rule, event) {
-                continue;
-            }
-            let key = format!("{}:{}", rule.id, event.id);
-            let first_time = {
-                let mut store = lock(&self.automation);
-                if store.processed.iter().any(|k| k == &key) {
-                    false
-                } else {
-                    store.processed.push(key.clone());
-                    if store.processed.len() > 3000 {
-                        let cut = store.processed.len() - 3000;
-                        store.processed.drain(0..cut);
-                    }
-                    if let Err(error) = self.persist_automation(&store) {
-                        store.processed.retain(|stored| stored != &key);
-                        self.note_error(error);
-                        false
-                    } else {
-                        true
-                    }
-                }
-            };
-            if !first_time {
-                continue;
-            }
-            // Keep the claim released if any part of planning/execution
-            // panics; the EventHub still reports the failure, but the event is
-            // not silently marked as handled.
-            let mut claim = AutomationClaim {
-                inner: self,
-                key: key.clone(),
-                committed: false,
-            };
-            let (status, message, task_id, notification_id) =
-                self.execute_rule_action(&rule, event, &settings, &records_dir, span, source.as_str());
-            {
-                let mut store = lock(&self.automation);
-                store.runs.push(RuleRun {
-                    id: uuid::Uuid::new_v4().to_string(),
-                    rule_id: rule.id.clone(),
-                    rule_name: rule.name.clone(),
-                    event_id: event.id.clone(),
-                    event_source: source.as_str().to_owned(),
-                    recording_span: span,
-                    retry_in_flight: false,
-                    status,
-                    message,
-                    task_id,
-                    created_at: now(),
-                    notification_id,
-                    event_type: event.event_type.clone(),
-                    room_id: event.room_id,
-                    event_title: event.title.clone(),
-                    relative_path: event.relative_path.clone(),
-                    event: Some(event.clone()),
-                    rule: Some(rule.clone()),
-                    retry_count: 0,
-                    updated_at: None,
-                });
-                while store.runs.len() > 500 {
-                    let Some(index) = store.runs.iter().position(|run| !run.retry_in_flight) else { break };
-                    store.runs.remove(index);
-                }
-                let _ = self.persist_automation(&store);
-            }
-            claim.committed = true;
-            self.bump();
-        }
     }
 
     fn push_notification(&self, title: &str, body: &str, tone: &str) {
@@ -12139,6 +11494,14 @@ fn spawn_recording_maintenance_with_interval(
             if inner.shutting_down.load(Ordering::SeqCst) {
                 return;
             }
+            let has_timed_tasks = lock(&inner.tasks).tasks.iter()
+                .any(|task| task.status == TaskStatus::Queued && !task.allowed_windows.is_empty());
+            if has_timed_tasks {
+                inner.schedule();
+            }
+            inner.monitor_recording_space();
+            #[cfg(not(test))]
+            settings_io::wake_subscriptions(&inner);
             {
                 let backend = Backend { inner: inner.clone() };
                 if let Err(err) = backend.recording_expire_external_sessions() {
@@ -12158,7 +11521,7 @@ fn spawn_recording_maintenance_with_interval(
         });
 }
 
-fn finish_task(inner: &Arc<Inner>, id: &str, result: TaskRunResult, _token: &CancelToken) {
+fn finish_task(inner: &Arc<Inner>, id: &str, result: TaskRunResult) {
     let finished = {
         let mut state = lock(&inner.tasks);
         let Some(task) = state.tasks.iter_mut().find(|t| t.id == id) else {
@@ -12209,10 +11572,10 @@ fn finish_task(inner: &Arc<Inner>, id: &str, result: TaskRunResult, _token: &Can
             follow_up,
             task.automated,
         );
+        lock(&inner.running).remove(id);
         inner.persist_tasks(&state);
         info
     };
-    lock(&inner.running).remove(id);
     inner.finish_upload_record(
         id,
         result.status,
@@ -12221,6 +11584,7 @@ fn finish_task(inner: &Arc<Inner>, id: &str, result: TaskRunResult, _token: &Can
     );
     inner.bump();
 
+    inner.flows.signal();
     if finished.3 {
         let (title, status, error, _, kind, _, _) = &finished;
         let settings = lock(&inner.settings).clone();
@@ -12298,7 +11662,6 @@ fn finish_task(inner: &Arc<Inner>, id: &str, result: TaskRunResult, _token: &Can
             }
         }
     }
-    inner.schedule();
 }
 
 /// Remove ANSI control sequences and collapse overly long tool output.
@@ -12339,6 +11702,9 @@ pub fn clean_log_line(line: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod limits;
+    mod recording_ingress;
+    mod account_identity;
 
     fn backend() -> (Backend, PathBuf) {
         let dir = std::env::temp_dir().join(format!("blt-backend-{}", uuid::Uuid::new_v4()));
@@ -12388,7 +11754,7 @@ mod tests {
     }
 
     /// Register a usable biliup-backed Bilibili account with a known UID.
-    fn add_danmaku_account(
+    fn add_recording_account(
         b: &Backend,
         id: &str,
         backend_key: &str,
@@ -12414,7 +11780,7 @@ mod tests {
 
     /// Write a throwaway biliup managed-account credential file under
     /// `<config>/accounts/<backend_key>.json` (fixture cookies only).
-    fn write_danmaku_account_file(
+    fn write_recording_account_file(
         config_dir: &Path,
         backend_key: &str,
         uid: u64,
@@ -12738,32 +12104,6 @@ mod tests {
     }
 
     #[test]
-    fn rule_upload_uses_account_id_and_persists_the_resolved_provider_key() {
-        let (b, dir) = backend();
-        add_test_account(&b, "main");
-        let rule = AutomationRule {
-            id: String::new(), name: "账户规则".into(), enabled: true, event_type: "FileClosed".into(),
-            room_id: None, title_contains: String::new(), created_at: now(),
-            action: RuleAction::Upload {
-                title_template: "{title}".into(), tid: 171, tags: "录播".into(), copyright: 1,
-                source: String::new(), account: String::new(), account_id: "test-main".into(),
-            },
-        };
-        let saved = b.save_rule(rule).unwrap();
-        let RuleAction::Upload { account, account_id, .. } = saved.action else { panic!("upload rule") };
-        assert_eq!((account_id.as_str(), account.as_str()), ("test-main", "main"));
-        assert!(b.save_rule(AutomationRule {
-            id: String::new(), name: "缺少账户".into(), enabled: true, event_type: "FileClosed".into(),
-            room_id: None, title_contains: String::new(), created_at: now(),
-            action: RuleAction::Upload {
-                title_template: "{title}".into(), tid: 171, tags: "录播".into(), copyright: 1,
-                source: String::new(), account: String::new(), account_id: String::new(),
-            },
-        }).is_err());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn account_provider_failures_preserve_metadata_and_missing_biliup_is_reported() {
         let (b, dir) = backend();
         add_test_account(&b, "main");
@@ -12823,6 +12163,8 @@ mod tests {
         write_json(&subscriptions_path(&dir), &subscriptions).unwrap();
         let automation = AutomationStore {
             rules: vec![AutomationRule {
+                timing: Default::default(),
+                event_source_filter: String::new(),
                 id: "legacy-rule".into(), name: "旧上传规则".into(), enabled: true,
                 event_type: "FileClosed".into(), room_id: None, title_contains: String::new(),
                 action: RuleAction::Upload {
@@ -12853,9 +12195,7 @@ mod tests {
         assert_eq!((sub.account_id.as_str(), sub.account.as_str()), ("stable-main", "main"));
         assert!(sub.enabled);
         assert_eq!(sub.seen, vec!["BVold".to_string()]);
-        let RuleAction::Upload { account, account_id, .. } = &snap.automation.rules[0].action else { panic!("upload rule") };
-        assert_eq!((account_id.as_str(), account.as_str()), ("stable-main", "main"));
-        assert!(snap.automation.rules[0].enabled);
+        assert!(snap.automation.rules.is_empty());
         b.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -12888,6 +12228,8 @@ mod tests {
         }).unwrap();
         write_json(&automation_path(&dir), &AutomationStore {
             rules: vec![AutomationRule {
+                timing: Default::default(),
+                event_source_filter: String::new(),
                 id: "legacy-rule".into(), name: "旧上传规则".into(), enabled: true,
                 event_type: "FileClosed".into(), room_id: None, title_contains: String::new(),
                 action: RuleAction::Upload {
@@ -12905,7 +12247,7 @@ mod tests {
         assert_eq!(snap.tasks[0].status, TaskStatus::Queued);
         let TaskSpec::Upload(spec) = &snap.tasks[0].spec else { panic!("upload task") };
         assert!(spec.account_id.is_empty() && spec.account.is_empty());
-        assert!(!snap.automation.rules[0].enabled, "unresolved upload rule must not consume events");
+        assert!(snap.automation.rules.is_empty());
         assert!(!snap.subscriptions[0].enabled, "unresolved legacy subscription must pause");
         assert!(snap.subscriptions[0].last_error.as_deref().unwrap_or("").contains("升级迁移"));
         assert!(snap.automation.processed.is_empty());
@@ -12915,7 +12257,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_downloads_follow_provider_active_while_rules_follow_settings_default() {
+    fn legacy_downloads_follow_provider_active_and_rules_stay_archived() {
         let dir = std::env::temp_dir().join(format!("blt-legacy-different-defaults-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut settings = Settings::for_dir(&dir);
@@ -12964,6 +12306,8 @@ mod tests {
         }).unwrap();
         write_json(&automation_path(&dir), &AutomationStore {
             rules: vec![AutomationRule {
+                timing: Default::default(),
+                event_source_filter: String::new(),
                 id: "legacy-rule".into(), name: "旧上传规则".into(), enabled: true,
                 event_type: "FileClosed".into(), room_id: None, title_contains: String::new(),
                 action: RuleAction::Upload {
@@ -12986,8 +12330,7 @@ mod tests {
             assert_eq!((id, key), ("id-provider", "provider-active"), "legacy downloads used provider active, not upload settings");
         }
         assert_eq!(snap.subscriptions[0].account_id, "id-provider");
-        let RuleAction::Upload { account_id, account, .. } = &snap.automation.rules[0].action else { panic!("upload rule") };
-        assert_eq!((account_id.as_str(), account.as_str()), ("id-upload", "upload-default"));
+        assert!(snap.automation.rules.is_empty());
         b.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -13016,7 +12359,7 @@ mod tests {
     #[test]
     fn pending_login_alias_rejects_a_second_console_launch() {
         let (b, dir) = backend();
-        lock(&b.inner.pending_account_logins).insert("main".into());
+        b.reserve_account_login("main", false).unwrap();
         let err = b.launch_account_login("main").unwrap_err();
         assert!(err.contains("尚未关闭"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
@@ -13661,39 +13004,6 @@ mod tests {
     }
 
     #[test]
-    fn automation_claim_is_released_when_rule_processing_panics() {
-        let (b, dir) = backend();
-        let key = "rule-1:event-1".to_string();
-        lock(&b.inner.automation).processed.push(key.clone());
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _claim = AutomationClaim {
-                inner: &b.inner,
-                key: key.clone(),
-                committed: false,
-            };
-            panic!("rule processing panic");
-        }));
-        assert!(result.is_err());
-        assert!(
-            !lock(&b.inner.automation).processed.contains(&key),
-            "unwinding must release the processed-event claim so the event is not silently consumed"
-        );
-        // A claim marked committed after a recorded run stays stored.
-        lock(&b.inner.automation).processed.push(key.clone());
-        {
-            let mut claim = AutomationClaim {
-                inner: &b.inner,
-                key: key.clone(),
-                committed: false,
-            };
-            claim.committed = true;
-        }
-        assert!(lock(&b.inner.automation).processed.contains(&key));
-        b.shutdown();
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn panicking_event_subscriber_surfaces_the_event_id_in_state_error() {
         let (b, dir) = backend();
         let _subscription = b.subscribe_events(|_| panic!("subscriber boom"));
@@ -13888,7 +13198,7 @@ mod tests {
     }
 
     #[test]
-    fn in_flight_start_reservations_block_duplicates_and_count_toward_concurrency() {
+    fn in_flight_start_reservations_block_only_the_same_room() {
         let (b, dir) = backend();
         let mut settings = b.snapshot().settings;
         settings.recorder_max_concurrent = 1;
@@ -13897,13 +13207,9 @@ mod tests {
         let first = b.begin_start(7605, false).unwrap();
         assert!(b.start_in_flight(7605));
         assert_eq!(b.begin_start(7605, false).err(), Some(StartAcquireError::Busy));
-        assert_eq!(
-            b.begin_start(7606, false).err(),
-            Some(StartAcquireError::Concurrency(1))
-        );
+        let second = b.begin_start(7606, true).unwrap();
         drop(first);
         assert!(!b.start_in_flight(7605));
-        let second = b.begin_start(7606, false).unwrap();
         assert!(b.start_in_flight(7606));
         drop(second);
         b.shutdown();
@@ -14033,6 +13339,7 @@ mod tests {
         // the start path: the automatic trigger must not clear the barrier and
         // must not create a second active runtime.
         let _ = b.ffmpeg_start_recording(room, recording::AttemptTrigger::Auto);
+        assert!(b.start_room_recording(room).unwrap_err().contains("正在停止"));
         assert!(
             !lock(&b.inner.ffmpeg_active).contains_key(&room),
             "an automatic start replaced the runtime while the user stop was draining it"
@@ -14425,7 +13732,7 @@ mod tests {
             stop_incomplete: false,
             split: None,
         };
-        assert_eq!(active_output_size(&proc), Some(80));
+        assert_eq!(recording_metrics::test_attempt_bytes(&proc.part_context()), Some(80));
         let summary = b.finalize_recording_parts(&proc, true);
         assert_eq!(summary.valid_count, 2);
         assert_eq!(summary.total_bytes, 80);
@@ -15232,11 +14539,6 @@ mod tests {
             .event
             .clone();
         assert_eq!(event.records_root.as_deref(), Some(room_root.to_string_lossy().as_ref()));
-        let global = PathBuf::from(&b.snapshot().settings.records_dir);
-        assert_eq!(
-            crate::automation::event_file_path(&event, &global),
-            Some(room_root.join("5440").join("a.flv"))
-        );
         // A public webhook with the same reserved key must not gain the
         // trusted root and falls back to the global records directory.
         let mut external = payload;
@@ -15254,10 +14556,6 @@ mod tests {
             .event
             .clone();
         assert_eq!(external_event.records_root, None);
-        assert_eq!(
-            crate::automation::event_file_path(&external_event, &global),
-            Some(global.join("5440").join("a.flv"))
-        );
         b.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -15317,7 +14615,7 @@ mod tests {
         let (b, dir) = backend();
         let exported = b.export_settings().unwrap();
         let parsed = b.import_settings(&exported).unwrap();
-        assert_eq!(parsed.max_concurrent, 2);
+        assert_eq!(parsed.max_concurrent, -1);
         assert!(b.import_settings("{\"schema\":\"other\",\"settings\":{}}").is_err());
         assert!(b.import_settings("{not json").is_err());
         assert!(b.import_settings("{}").is_err());
@@ -15327,8 +14625,13 @@ mod tests {
             assert!(b.import_settings(&backup.to_string()).is_err());
         }
         backup["version"] = json!(1);
-        assert_eq!(b.import_settings(&backup.to_string()).unwrap().max_concurrent, 2);
-        assert_eq!(b.import_settings(&backup["settings"].to_string()).unwrap().max_concurrent, 2);
+        assert_eq!(backup["settings"]["max_concurrent"], -1);
+        assert_eq!(b.import_settings(&backup.to_string()).unwrap().max_concurrent, -1);
+        assert_eq!(b.import_settings(&backup["settings"].to_string()).unwrap().max_concurrent, -1);
+        for invalid in [json!(0), json!(-2), json!(17), json!("1"), json!(1.5)] {
+            backup["settings"]["max_concurrent"] = invalid;
+            assert!(b.import_settings(&backup.to_string()).unwrap_err().contains("max_concurrent"));
+        }
         let _ = std::fs::remove_dir_all(&dir);
         let _ = b;
     }
@@ -15378,6 +14681,41 @@ mod tests {
     }
 
     #[test]
+    fn local_synchronizer_persists_its_target_and_uses_the_callers_source() {
+        let (backend, dir) = backend();
+        let target = SynchronizerTarget::Local {
+            directory: dir.join("同步目标").to_string_lossy().into_owned(),
+            recursive: false,
+            conflict: SyncConflict::Rename,
+        };
+        let original = backend.create_synchronizer("录播备份", target.clone()).unwrap();
+        assert!(backend.create_synchronizer(" 录播备份 ", target).is_err());
+        drop(backend);
+        let reopened = Backend::open(&dir).unwrap();
+        let presets = reopened.snapshot().presets;
+        assert_eq!(presets.synchronizers, vec![original.clone()]);
+        let TaskSpec::Sync(first) = original.task(vec!["first.mp4".into()]).unwrap() else { panic!("expected local sync") };
+        let TaskSpec::Sync(second) = original.task(vec!["second.mp4".into()]).unwrap() else { panic!("expected local sync") };
+        assert_eq!(first.source, "first.mp4");
+        assert_eq!(second.source, "second.mp4");
+        assert_eq!(first.destination, second.destination);
+        assert_eq!(second.conflict, SyncConflict::Rename);
+        assert!(!second.recursive);
+        let edited = reopened.save_synchronizer(
+            Some(&original.id),
+            "改名后的同步器",
+            SynchronizerTarget::Local {
+                directory: dir.join("新目录").to_string_lossy().into_owned(),
+                recursive: true,
+                conflict: SyncConflict::Skip,
+            },
+        ).unwrap();
+        assert_eq!(edited.id, original.id);
+        assert_eq!(reopened.snapshot().presets.synchronizers, vec![edited]);
+        assert_eq!(first.destination, dir.join("同步目标").to_string_lossy().as_ref());
+    }
+
+    #[test]
     fn subscription_receipt_survives_restart_and_queue_history_removal() {
         use crate::subscription::ArchiveItem;
         let (backend, dir) = backend();
@@ -15410,7 +14748,7 @@ mod tests {
             subtitle_only: false,
             subtitle_lang: String::new(),
             pages: String::new(),
-        }), true, None, Some("订阅 · 原名".into()), Some((&sub.id, bvid)), None).unwrap().unwrap();
+        }), true, None, Some("订阅 · 原名".into()), Some((&sub.id, bvid)), None, Vec::new()).unwrap().unwrap();
         backend.cancel_task(&task.id).unwrap();
         backend.remove_task(&task.id).unwrap();
         drop(backend);
@@ -15434,34 +14772,7 @@ mod tests {
     }
 
     #[test]
-    fn moving_rules_preserves_identity_and_order_after_reopen() {
-        let (backend, dir) = backend();
-        let add = |name: &str| backend.save_rule(AutomationRule {
-            id: String::new(),
-            name: name.into(),
-            enabled: false,
-            event_type: "FileClosed".into(),
-            room_id: None,
-            title_contains: String::new(),
-            created_at: now(),
-            action: RuleAction::Notify { title_template: name.into(), body_template: "{title}".into() },
-        }).unwrap();
-        let first = add("甲");
-        let second = add("乙");
-        backend.move_rule(&second.id, true).unwrap();
-        backend.move_rule(&second.id, true).unwrap();
-        drop(backend);
-        let reopened = Backend::open(&dir).unwrap();
-        let rules = reopened.snapshot().automation.rules;
-        assert_eq!(rules[0].id, second.id);
-        assert_eq!(rules[1].id, first.id);
-        assert!(!rules[0].enabled && !rules[1].enabled);
-        reopened.shutdown();
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn validation_catches_bad_tasks_and_rules() {
+    fn validation_catches_bad_tasks() {
         let (b, dir) = backend();
         let bad_audio = TaskSpec::AudioExtract(AudioExtractSpec {
             input: "a.mp4".into(), output: "b.mp3".into(), format: AudioFormat::Flac, bitrate_kbps: Some(128), overwrite: false,
@@ -15477,12 +14788,6 @@ mod tests {
             post: Default::default(),
         });
         assert!(b.add_task(bad_upload).is_err());
-        let rule = AutomationRule {
-            id: String::new(), name: "x".into(), enabled: true, event_type: "FileClosed".into(), room_id: None,
-            title_contains: String::new(), created_at: now(),
-            action: RuleAction::Sync { destination: String::new(), recursive: true, conflict: SyncConflict::Skip },
-        };
-        assert!(b.save_rule(rule).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -15510,7 +14815,7 @@ mod tests {
             lock(&backend.inner.tasks).tasks.iter_mut().find(|t| t.id == task.id).unwrap().status = TaskStatus::Running;
             let other_file = outputs[0].ends_with("other.mp4");
             let result = TaskRunResult::succeeded(outputs, "已完成");
-            finish_task(&backend.inner, &task.id, result, &CancelToken::new());
+            finish_task(&backend.inner, &task.id, result);
             assert_eq!(
                 backend.snapshot().tasks.iter().filter(|t| matches!(t.spec, TaskSpec::Upload(_))).count(),
                 usize::from(!other_file)
@@ -15541,7 +14846,10 @@ mod tests {
             color: "#ffffff".into(), fill_color: "#333333".into(), overwrite: false,
         });
         let next = TaskSpec::Sync(SyncSpec {
-            source: input.to_string_lossy().into(), destination: sync_dest.to_string_lossy().into(),
+            source: input.to_string_lossy().into(),
+            additional_sources: Vec::new(),
+            retry_skip_sources: Vec::new(),
+            directory_target: false, destination: sync_dest.to_string_lossy().into(),
             recursive: false, conflict: SyncConflict::Overwrite,
         });
         let _created = b.add_task_with_follow_up(first, Some(next)).unwrap();
@@ -15630,6 +14938,7 @@ mod tests {
     fn live_start_transition_ignores_baseline_and_already_live_rooms() {
         let room = |id: u32, live_status: u8| LiveRoomInfo {
             room_id: id, short_id: 0, uid: 100 + id as u64, uname: format!("主播{id}"),
+            avatar: String::new(),
             title: format!("标题{id}"), area: "电台".into(), live_status, online: 1, cover: String::new(),
             live_started_at: None,
         };
@@ -15690,16 +14999,14 @@ mod tests {
             }"#,
         )
         .expect("old settings with removed v2 fields must still load");
-        // The four `recorder_danmaku_*` content switches were reintroduced for
-        // the session-bound capture, so old JSON values now load instead of
-        // being ignored. Missing fields default to full content capture.
+        // Explicit kinds survive deserialization. Missing kinds stay off.
         assert!(old.recorder_danmaku_gift);
         assert!(!old.recorder_danmaku_guard);
         assert!(!old.recorder_danmaku_superchat);
         assert!(old.recorder_danmaku_raw);
-        assert!(old.recorder_danmaku_room_change, "new switch defaults on");
+        assert!(!old.recorder_danmaku_room_change);
         assert!(old.recorder_danmaku_server_timestamp, "new switch defaults on");
-        assert!(!old.recorder_danmaku, "master enable stays off unless set");
+        assert!(!old.recorder_danmaku_chat);
         assert_eq!(old.recorder_engine, RecorderEngine::Ffmpeg, "old 'bililive' engine must map to FFmpeg");
         assert_eq!(old.recorder_engine.label(), "FFmpeg 内置录制器");
         assert_eq!(Settings::default().recorder_engine, RecorderEngine::Ffmpeg);
@@ -15707,51 +15014,6 @@ mod tests {
         // The legacy engine family still tags external BililiveRecorder
         // attempts and historical domain records.
         assert_eq!(crate::recording::EngineKind::from(RecorderEngine::Ffmpeg), crate::recording::EngineKind::Ffmpeg);
-    }
-
-    #[test]
-    fn legacy_bililive_v2_room_mirror_is_migrated_into_the_managed_pool() {
-        let dir = std::env::temp_dir().join(format!("blt-v2-room-migration-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let mut settings = Settings::for_dir(&dir);
-        settings.auto_start_webhook = false;
-        write_json(&settings_path(&dir), &settings).unwrap();
-        write_json(
-            &legacy_v2_rooms_path(&dir),
-            &vec![FfmpegManagedRoom {
-                room_id: 5440,
-                auto_record: true,
-                name: "旧版录播姬房间".into(),
-                title: "标题".into(),
-                ..Default::default()
-            }],
-        )
-        .unwrap();
-        let b = Backend::open(&dir).unwrap();
-        let snap = b.snapshot();
-        assert_eq!(snap.settings.recorder_engine, RecorderEngine::Ffmpeg);
-        assert!(
-            snap.recording.rooms.iter().any(|room| room.room_id == 5440 && room.auto_record),
-            "legacy v2 rooms must survive the engine removal"
-        );
-        let migrated: Vec<FfmpegManagedRoom> = read_json_or_default(&ffmpeg_rooms_path(&dir));
-        assert!(migrated.iter().any(|room| room.room_id == 5440 && room.auto_record));
-        assert!(legacy_v2_rooms_path(&dir).is_file(), "the legacy file must not be deleted on upgrade");
-        // Removing a migrated room must stick: the untouched legacy file must
-        // not be re-imported on the next launch.
-        b.remove_room(5440).unwrap();
-        b.shutdown();
-        drop(b);
-        let reopened = Backend::open(&dir).unwrap();
-        assert!(
-            reopened.snapshot().recording.rooms.iter().all(|room| room.room_id != 5440),
-            "a removed migrated room must not be resurrected from the legacy mirror"
-        );
-        let migrated: Vec<FfmpegManagedRoom> = read_json_or_default(&ffmpeg_rooms_path(&dir));
-        assert!(migrated.iter().all(|room| room.room_id != 5440));
-        assert!(legacy_v2_rooms_path(&dir).is_file(), "the legacy file must not be deleted on upgrade");
-        reopened.shutdown();
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -15885,81 +15147,61 @@ mod tests {
     }
 
     #[test]
-    fn automation_notify_external_send_is_background_and_failure_becomes_inbox_warning() {
-        use std::io::{Read, Write};
+    fn queue_stays_paused_when_running_state_cannot_be_saved() {
         let (b, dir) = backend();
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let receiver = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
-            // Read the complete request (headers + content-length body) before
-            // replying; dropping the socket with unread request bytes can turn
-            // the response into a connection reset on Windows and flake.
-            let mut data = Vec::new();
-            let mut chunk = [0u8; 1024];
-            loop {
-                let n = stream.read(&mut chunk).unwrap_or(0);
-                if n == 0 {
-                    break;
-                }
-                data.extend_from_slice(&chunk[..n]);
-                if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
-                    let headers = String::from_utf8_lossy(&data[..pos]);
-                    let content_length = headers.lines().find_map(|line| {
-                        line.to_ascii_lowercase().strip_prefix("content-length:").and_then(|v| v.trim().parse::<usize>().ok())
-                    }).unwrap_or(0);
-                    if data.len() >= pos + 4 + content_length {
-                        break;
-                    }
-                }
-            }
-            // Keep the request in flight longer than the test's immediate
-            // post-ingest assertions to prove ingestion does not wait for it.
-            thread::sleep(Duration::from_millis(450));
-            let body = "{\"ok\":false}";
-            let _ = write!(stream, "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
-            let _ = stream.flush();
-            let _ = stream.shutdown(std::net::Shutdown::Write);
-        });
-        let mut settings = b.snapshot().settings;
-        settings.notify_webhook_url.clear();
-        settings.notification_channels = vec![NotificationChannel::create(
-            NotificationChannelKind::Wecom, "自动化失败渠道", &format!("http://{addr}/fail"), "", "",
-        )];
-        b.save_settings(settings).unwrap();
-        let rule = AutomationRule {
-            id: String::new(), name: "通知规则".into(), enabled: true, event_type: "FileClosed".into(),
-            room_id: None, title_contains: String::new(), created_at: now(),
-            action: RuleAction::Notify { title_template: "规则通知".into(), body_template: "{title}".into() },
+        b.set_queue_paused(true);
+        let source = dir.join("media.mp4");
+        let target = dir.join("destination");
+        fs::write(&source, b"test").unwrap();
+        let spec = SyncSpec {
+            source: source.to_string_lossy().into_owned(),
+            destination: target.to_string_lossy().into_owned(),
+            conflict: SyncConflict::Rename, recursive: true, directory_target: true,
+            additional_sources: vec![dir.join("extra").to_string_lossy().into_owned()],
+            retry_skip_sources: vec![],
         };
-        b.save_rule(rule).unwrap();
-        let started = std::time::Instant::now();
-        let result = b.inner.ingest_webhook("/webhook/biloliverecorder", json!({
-            "version":3, "id":"evt-auto-notify-1", "type":"recording.output.closed",
-            "occurredAt":"2026-12-26T12:00:00Z",
-            "room":{"number":5440,"name":"主播","title":"标题"},
-            "data":{"RelativePath":"5440/a.flv"}
-        }));
-        assert!(result.is_ok(), "webhook ingest failed: {result:?}");
-        let elapsed = started.elapsed();
-        assert!(elapsed < Duration::from_millis(350), "ingest blocked on slow external channel: {elapsed:?}");
-        let immediate = b.snapshot();
-        assert!(immediate.inbox.items.iter().any(|n| n.title == "规则通知"), "inbox notification missing: {:?}", immediate.inbox.items.iter().map(|n| &n.title).collect::<Vec<_>>());
-        assert!(!immediate.inbox.items.iter().any(|n| n.title == "自动化通知未送达"), "failure warning must arrive asynchronously");
-        let started = std::time::Instant::now();
-        loop {
-            if let Some(warning) = b.snapshot().inbox.items.into_iter().find(|n| n.title == "自动化通知未送达") {
-                assert_eq!(warning.tone, "warning");
-                assert!(warning.body.contains("规则通知") && warning.body.contains("自动化失败渠道") && warning.body.contains("HTTP 500"), "warning body: {}", warning.body);
-                break;
-            }
-            assert!(started.elapsed() < Duration::from_secs(4), "automation failure warning did not appear");
-            thread::sleep(Duration::from_millis(30));
+        fs::create_dir(dir.join("extra")).unwrap();
+        assert!(task_uses_recovery_source(&TaskSpec::Sync(spec.clone()), &dir.join("extra/media.flv")));
+        b.add_task(TaskSpec::Sync(spec)).unwrap();
+        let path = tasks_path(&dir);
+        fs::rename(&path, dir.join("queued.json")).unwrap();
+        fs::create_dir(&path).unwrap();
+        b.set_queue_paused(false);
+        assert!(b.queue_paused());
+        assert_eq!(b.snapshot().tasks[0].status, TaskStatus::Queued);
+        assert!(lock(&b.inner.running).is_empty());
+        assert!(!target.exists());
+        fs::rename(&path, dir.join("empty")).unwrap();
+        fs::rename(dir.join("queued.json"), &path).unwrap();
+        b.set_queue_paused(false);
+        for _ in 0..200 {
+            if b.snapshot().tasks[0].status.is_terminal() { break; }
+            thread::sleep(Duration::from_millis(20));
         }
-        receiver.join().unwrap();
+        assert_eq!(b.snapshot().tasks[0].status, TaskStatus::Succeeded);
+        assert_eq!(fs::read(target.join("media.mp4")).unwrap(), b"test");
         b.shutdown();
-        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn retired_rules_stay_archived_and_queued_actions_are_held() {
+        let dir = std::env::temp_dir().join(format!("blt-archive-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let archive = br#"{"rules":[{"enabled":true}],"future_field":42}"#;
+        fs::write(automation_path(&dir), archive).unwrap();
+        let task = TaskSnapshot::new(TaskSpec::Repair(RepairSpec {
+            input: "old.flv".into(), output: "repaired.flv".into(), ..Default::default()
+        }), true);
+        write_json(&tasks_path(&dir), &TasksFile {
+            execution_gates_migrated: true, tasks: vec![task], ..Default::default()
+        }).unwrap();
+        let b = Backend::open(&dir).unwrap();
+        let s = b.snapshot();
+        assert_eq!(s.tasks[0].status, TaskStatus::Queued);
+        assert!(s.tasks[0].needs_confirmation);
+        assert!(s.automation.rules.is_empty());
+        assert_eq!(fs::read(automation_path(&dir)).unwrap(), archive);
+        b.shutdown();
     }
 
     #[test]
@@ -16005,8 +15247,15 @@ mod tests {
         assert!(tasks.execution_gates_migrated);
         assert_eq!(tasks.tasks.iter().filter(|task| task.needs_confirmation).count(), 3);
         assert!(tasks.tasks.iter().any(|task| task.id == old_ids[0] && !task.needs_confirmation));
+        // Opening the app and confirming queued tasks must not rewrite settings.
+        let unchanged: serde_json::Value = read_json_or_default(&settings_path(&dir));
+        assert_eq!(unchanged, settings_json);
+        let mut edited = backend.snapshot().settings;
+        edited.font_size = 16;
+        backend.save_settings(edited).unwrap();
         let persisted: serde_json::Value = read_json_or_default(&settings_path(&dir));
         assert!(persisted.get("execution").is_none());
+        assert_eq!(persisted["font_size"], 16);
         backend.shutdown();
         drop(backend);
         let _ = fs::remove_dir_all(&dir);
@@ -16079,39 +15328,6 @@ mod tests {
         assert_eq!(unchanged.quality, "best", "failed persist must roll back quality");
         assert_eq!(unchanged.download_dir, old_dir.to_string_lossy(), "failed persist must roll back download_dir");
         let _ = std::fs::remove_dir(&path);
-        b.shutdown();
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn library_rename_moves_one_file_and_never_overwrites_or_escapes_directory() {
-        let (b, dir) = backend();
-        let first = dir.join("clip.mp4");
-        let second = dir.join("other.mp4");
-        std::fs::write(&first, b"first").unwrap();
-        std::fs::write(&second, b"second").unwrap();
-        let renamed = b.rename_library_file(&first.to_string_lossy(), " 新 名字.mp4 ").unwrap();
-        assert_eq!(PathBuf::from(&renamed), dir.join("新 名字.mp4"));
-        assert!(!first.exists() && std::fs::read(dir.join("新 名字.mp4")).unwrap() == b"first");
-        assert!(b.rename_library_file(&renamed, "other.mp4").unwrap_err().contains("存在"));
-        assert_eq!(std::fs::read(&second).unwrap(), b"second", "collision must leave both files intact");
-        for bad in ["", "  ", "..", "sub/evil.mp4", "sub\\evil.mp4", "bad\nname.mp4", "C:escaped.mp4", "c:..\\x.mp4", "foo:stream.mp4"] {
-            assert!(b.rename_library_file(&second.to_string_lossy(), bad).is_err(), "invalid name accepted: {bad:?}");
-        }
-        assert!(b.rename_library_file(&second.to_string_lossy(), "other.mp4").unwrap_err().contains("相同"));
-        assert!(b.rename_library_file(&dir.to_string_lossy(), "newdir").is_err(), "directories must not be renamed");
-        assert!(b.rename_library_file(&dir.join("missing.mp4").to_string_lossy(), "x.mp4").is_err());
-        assert!(second.is_file() && std::fs::read(&second).unwrap() == b"second");
-        // Extension changes are allowed because this is a plain file rename.
-        let converted = b.rename_library_file(&second.to_string_lossy(), "renamed.flv").unwrap();
-        assert_eq!(PathBuf::from(converted), dir.join("renamed.flv"));
-        assert!(!second.exists());
-        #[cfg(windows)]
-        {
-            let cased = b.rename_library_file(&dir.join("renamed.flv").to_string_lossy(), "RENAMED.FLV").unwrap();
-            assert_eq!(PathBuf::from(&cased), dir.join("RENAMED.FLV"));
-            assert!(dir.join("RENAMED.FLV").is_file());
-        }
         b.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -16285,21 +15501,9 @@ mod tests {
     }
 
     #[test]
-    fn ddtv_webhook_ingests_synthesized_pair_once_with_disabled_rule() {
+    fn ddtv_webhook_ingests_synthesized_pair_once_without_rules() {
         let (b, dir) = backend();
         let seen = capture_events(&b);
-        b.save_rule(AutomationRule {
-            id: String::new(),
-            name: "DDTV 暂停期规则".into(),
-            enabled: false,
-            event_type: "FileClosed".into(),
-            room_id: None,
-            title_contains: String::new(),
-            created_at: now(),
-            action: RuleAction::Notify { title_template: "DDTV 暂停期通知".into(), body_template: "{title}".into() },
-        })
-        .unwrap();
-
         let video = dir.join("ddtv-recordings").join("room 5440").join("2026-12-26_12-00-00_original_fix.mp4");
         std::fs::create_dir_all(video.parent().unwrap()).unwrap();
         std::fs::write(&video, b"ddtv-media").unwrap();
@@ -16660,7 +15864,7 @@ mod tests {
 
     fn enable_danmaku(b: &Backend, edit: impl FnOnce(&mut Settings)) {
         let mut settings = b.snapshot().settings;
-        settings.recorder_danmaku = true;
+        settings.recorder_danmaku_chat = true;
         settings.auto_start_webhook = false;
         edit(&mut settings);
         b.save_settings(settings).unwrap();
@@ -17016,7 +16220,10 @@ mod tests {
         let live = snap.recording.sessions.iter().find(|s| s.id == "dm-session-1").unwrap();
         let danmaku_id = live.danmaku_session.clone().expect("danmaku session row");
         let danmaku = snap.recording.danmaku_sessions.iter().find(|d| d.id == danmaku_id).unwrap();
-        assert_eq!(danmaku.options, recording::DanmakuCaptureOptions::default(), "full-content defaults frozen");
+        assert_eq!(
+            danmaku.options,
+            recording::DanmakuCaptureOptions { chat: true, ..Default::default() }
+        );
         assert!(crate::danmaku_binding::active_session_ids(&b.inner).contains(&"dm-session-1".to_string()));
 
         let events: Arc<Mutex<Vec<crate::events::DanmakuFileClosed>>> = Arc::new(Mutex::new(Vec::new()));
@@ -17305,9 +16512,10 @@ mod tests {
         // Change settings mid-session: the frozen session keeps its options and
         // the XML root flags of the current segment come from the frozen copy.
         let mut settings = b.snapshot().settings;
-        settings.recorder_danmaku_gift = true;
-        settings.recorder_danmaku_room_change = true;
-        settings.recorder_danmaku = false;
+        settings.recorder_danmaku_guard = false;
+        settings.recorder_danmaku_chat = false;
+        settings.recorder_danmaku_server_timestamp = true;
+        settings.recorder_danmaku_raw = true;
         b.save_settings(settings).unwrap();
         crate::danmaku_binding::open_binding_for_video(
             &b.inner,
@@ -17317,6 +16525,9 @@ mod tests {
         );
         crate::danmaku_binding::close_binding_for_video(&b.inner, &media_id, true);
         let text = std::fs::read_to_string(video.with_extension("xml")).unwrap();
+        assert!(text.contains(" chat=\"1\""), "frozen chat flag: {text}");
+        assert!(text.contains(" guard=\"1\""), "frozen guard flag: {text}");
+        assert!(text.contains(" raw=\"0\""), "frozen raw flag: {text}");
         assert!(text.contains("gift=\"0\""), "frozen gift flag: {text}");
         assert!(text.contains("room_change=\"0\""), "frozen room_change flag: {text}");
         assert!(text.contains("server_timestamp=\"0\""), "frozen server_timestamp flag: {text}");
@@ -17374,6 +16585,7 @@ mod tests {
         let snap = b.snapshot();
         let danmaku = danmaku_row_for(&snap, "dm-room-overrides");
         let options = recording::DanmakuCaptureOptions {
+            chat: true,
             gift: false,
             super_chat: false,
             guard: false,
@@ -17419,6 +16631,7 @@ mod tests {
         assert_eq!(
             next.options,
             recording::DanmakuCaptureOptions {
+                chat: true,
                 gift: true,
                 super_chat: true,
                 guard: true,
@@ -17433,7 +16646,7 @@ mod tests {
     }
 
     #[test]
-    fn explicit_danmaku_account_leases_the_named_biliup_file_once_per_session() {
+    fn explicit_recording_account_leases_the_named_biliup_file_once_per_session() {
         let _env_lock = BILIUP_CONFIG_DIR_ENV_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -17484,7 +16697,7 @@ mod tests {
             last_synced_at: None,
         });
         enable_danmaku(&b, |settings| {
-            settings.recorder_danmaku_account_id = "acct-dm".into();
+            settings.recording_account_id = "acct-dm".into();
             // Upload default is unrelated and must not influence danmaku auth.
             settings.biliup_account = "upload-only".into();
         });
@@ -17514,11 +16727,11 @@ mod tests {
         }
         // Upload default stays untouched and is not reused as the selection.
         assert_eq!(snap.settings.biliup_account, "upload-only");
-        assert_eq!(snap.settings.recorder_danmaku_account_id, "acct-dm");
+        assert_eq!(snap.settings.recording_account_id, "acct-dm");
         // Mid-session settings changes apply to the next LiveSession only; the
         // current row keeps the auth snapshot it started with.
         let mut changed = snap.settings.clone();
-        changed.recorder_danmaku_account_id.clear();
+        changed.recording_account_id.clear();
         b.save_settings(changed).unwrap();
         let snap = b.snapshot();
         let row_after = snap.recording.danmaku_sessions.first().unwrap();
@@ -17534,7 +16747,7 @@ mod tests {
     }
 
     #[test]
-    fn selected_danmaku_account_load_failure_starts_anonymous_degraded() {
+    fn selected_recording_account_load_failure_starts_anonymous_degraded() {
         let _env_lock = BILIUP_CONFIG_DIR_ENV_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -17559,7 +16772,7 @@ mod tests {
             last_synced_at: None,
         });
         enable_danmaku(&b, |settings| {
-            settings.recorder_danmaku_account_id = "acct-missing".into();
+            settings.recording_account_id = "acct-missing".into();
             settings.biliup_account = "main".into();
         });
         let (_attempt, _media, _video, _records) =
@@ -17585,22 +16798,20 @@ mod tests {
     }
 
     #[test]
-    fn per_room_danmaku_enabled_overrides_the_global_enable_source() {
+    fn per_room_gift_only_capture_starts_but_metadata_alone_does_not() {
         let (b, dir) = backend();
         enable_danmaku(&b, |_| {});
         add_live_room(&b, 5501, Some(RecorderEngine::Ffmpeg), false);
         add_live_room(&b, 5502, Some(RecorderEngine::Ffmpeg), false);
-        // Room 5501 explicitly disables danmaku; room 5502 explicitly enables
-        // it even though the global flag is turned off afterwards.
+        // Both rooms suppress inherited chat. Only the second records gifts.
         let mut off = b.room_overrides(5501).unwrap();
-        off.danmaku_enabled = Some(false);
+        off.danmaku_chat = Some(false);
+        off.danmaku_raw = Some(true);
         b.set_room_overrides(5501, off).unwrap();
         let mut on = b.room_overrides(5502).unwrap();
-        on.danmaku_enabled = Some(true);
+        on.danmaku_chat = Some(false);
+        on.danmaku_gift = Some(true);
         b.set_room_overrides(5502, on).unwrap();
-        let mut settings = b.snapshot().settings;
-        settings.recorder_danmaku = false;
-        b.save_settings(settings).unwrap();
         let records = dir.join("records");
         for (room, session) in [(5501u32, "dm-room-off"), (5502u32, "dm-room-on")] {
             std::fs::create_dir_all(records.join(room.to_string())).unwrap();
@@ -17616,8 +16827,12 @@ mod tests {
         let snap = b.snapshot();
         let off_session = snap.recording.sessions.iter().find(|s| s.id == "dm-room-off").unwrap();
         let on_session = snap.recording.sessions.iter().find(|s| s.id == "dm-room-on").unwrap();
-        assert!(off_session.danmaku_session.is_none(), "per-room danmaku_enabled=false suppresses capture");
-        assert!(on_session.danmaku_session.is_some(), "per-room danmaku_enabled=true enables capture");
+        assert!(off_session.danmaku_session.is_none(), "timestamp and raw do not start capture");
+        assert!(on_session.danmaku_session.is_some(), "gifts alone start capture");
+        assert_eq!(
+            danmaku_row_for(&snap, "dm-room-on").options,
+            recording::DanmakuCaptureOptions { gift: true, ..Default::default() }
+        );
         assert_eq!(snap.recording.danmaku_sessions.len(), 1);
         // Exactly one session-bound runtime; no legacy independent capture.
         assert_eq!(crate::danmaku_binding::active_session_ids(&b.inner), vec!["dm-room-on".to_string()]);
@@ -17626,7 +16841,7 @@ mod tests {
     }
 
     #[test]
-    fn per_room_danmaku_account_selection_honors_anonymous_account_and_inherit() {
+    fn per_room_recording_account_selection_honors_anonymous_account_and_inherit() {
         let _env_lock = BILIUP_CONFIG_DIR_ENV_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -17636,29 +16851,29 @@ mod tests {
         const SESS_ALT: &str = "FIXTURE_DM_ALT_SESSDATA_SECRET_c3d4";
         let (b, dir) = backend();
         let config = dir.join("biliup-config");
-        write_danmaku_account_file(&config, "main", UID_MAIN, SESS_MAIN);
-        write_danmaku_account_file(&config, "alt", UID_ALT, SESS_ALT);
+        write_recording_account_file(&config, "main", UID_MAIN, SESS_MAIN);
+        write_recording_account_file(&config, "alt", UID_ALT, SESS_ALT);
         let _env = BiliupConfigDirGuard::set(&config);
-        add_danmaku_account(&b, "acct-main", "main", UID_MAIN, "主弹幕号");
-        add_danmaku_account(&b, "acct-alt", "alt", UID_ALT, "备用弹幕号");
+        add_recording_account(&b, "acct-main", "main", UID_MAIN, "主弹幕号");
+        add_recording_account(&b, "acct-alt", "alt", UID_ALT, "备用弹幕号");
         enable_danmaku(&b, |settings| {
-            settings.recorder_danmaku_account_id = "acct-main".into();
+            settings.recording_account_id = "acct-main".into();
             settings.biliup_account = "upload-only".into();
         });
         for room in [5601u32, 5602, 5603, 5604, 5605] {
             add_live_room(&b, room, Some(RecorderEngine::Ffmpeg), false);
         }
         let mut explicit_anonymous = b.room_overrides(5601).unwrap();
-        explicit_anonymous.danmaku_account =
-            Some(recording::DanmakuAccountSelection::Anonymous);
+        explicit_anonymous.recording_account =
+            Some(recording::RecordingAccountSelection::Anonymous);
         b.set_room_overrides(5601, explicit_anonymous).unwrap();
         let mut explicit_account = b.room_overrides(5602).unwrap();
-        explicit_account.danmaku_account =
-            Some(recording::DanmakuAccountSelection::Account("acct-alt".into()));
+        explicit_account.recording_account =
+            Some(recording::RecordingAccountSelection::Account("acct-alt".into()));
         b.set_room_overrides(5602, explicit_account).unwrap();
         let mut unknown_account = b.room_overrides(5603).unwrap();
-        unknown_account.danmaku_account =
-            Some(recording::DanmakuAccountSelection::Account("acct-unknown".into()));
+        unknown_account.recording_account =
+            Some(recording::RecordingAccountSelection::Account("acct-unknown".into()));
         b.set_room_overrides(5603, unknown_account).unwrap();
 
         for (room, session) in [
@@ -17695,11 +16910,11 @@ mod tests {
         // With the global selection cleared, an explicit room account still
         // wins while an inheriting room is anonymous.
         let mut settings = snap.settings.clone();
-        settings.recorder_danmaku_account_id.clear();
+        settings.recording_account_id.clear();
         b.save_settings(settings).unwrap();
         let mut room_account = b.room_overrides(5604).unwrap();
-        room_account.danmaku_account =
-            Some(recording::DanmakuAccountSelection::Account("acct-main".into()));
+        room_account.recording_account =
+            Some(recording::RecordingAccountSelection::Account("acct-main".into()));
         b.set_room_overrides(5604, room_account).unwrap();
         for (room, session) in [
             (5604u32, "dm-room-explicit-main"),
@@ -17744,7 +16959,7 @@ mod tests {
     }
 
     #[test]
-    fn danmaku_account_selection_is_frozen_for_the_live_session_and_applies_to_the_next_one() {
+    fn recording_account_selection_is_frozen_for_the_live_session_and_applies_to_the_next_one() {
         let _env_lock = BILIUP_CONFIG_DIR_ENV_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -17752,23 +16967,23 @@ mod tests {
         const UID_ALT: u64 = 44_444_444;
         let (b, dir) = backend();
         let config = dir.join("biliup-config");
-        write_danmaku_account_file(
+        write_recording_account_file(
             &config,
             "main",
             UID_MAIN,
             "FIXTURE_DM_FREEZE_MAIN_SECRET_1111",
         );
-        write_danmaku_account_file(
+        write_recording_account_file(
             &config,
             "alt",
             UID_ALT,
             "FIXTURE_DM_FREEZE_ALT_SECRET_2222",
         );
         let _env = BiliupConfigDirGuard::set(&config);
-        add_danmaku_account(&b, "acct-main", "main", UID_MAIN, "主弹幕号");
-        add_danmaku_account(&b, "acct-alt", "alt", UID_ALT, "备用弹幕号");
+        add_recording_account(&b, "acct-main", "main", UID_MAIN, "主弹幕号");
+        add_recording_account(&b, "acct-alt", "alt", UID_ALT, "备用弹幕号");
         enable_danmaku(&b, |settings| {
-            settings.recorder_danmaku_account_id = "acct-main".into();
+            settings.recording_account_id = "acct-main".into();
         });
         add_live_room(&b, 5610, Some(RecorderEngine::Ffmpeg), false);
 
@@ -17783,10 +16998,10 @@ mod tests {
         // Mid-session changes (global -> acct-alt, room -> explicit anonymous)
         // must not alter the current session's lease or persisted auth status.
         let mut settings = snap.settings.clone();
-        settings.recorder_danmaku_account_id = "acct-alt".into();
+        settings.recording_account_id = "acct-alt".into();
         b.save_settings(settings).unwrap();
         let mut room_anonymous = b.room_overrides(5610).unwrap();
-        room_anonymous.danmaku_account = Some(recording::DanmakuAccountSelection::Anonymous);
+        room_anonymous.recording_account = Some(recording::RecordingAccountSelection::Anonymous);
         b.set_room_overrides(5610, room_anonymous).unwrap();
         let snap = b.snapshot();
         let first_after = danmaku_row_for(&snap, "dm-freeze-1");
@@ -17833,15 +17048,15 @@ mod tests {
 
         // Session 3: a room account overrides a different global account.
         let mut room_main = b.room_overrides(5610).unwrap();
-        room_main.danmaku_account =
-            Some(recording::DanmakuAccountSelection::Account("acct-main".into()));
+        room_main.recording_account =
+            Some(recording::RecordingAccountSelection::Account("acct-main".into()));
         b.set_room_overrides(5610, room_main).unwrap();
         begin_danmaku_attempt(&b, &dir, 5610, "dm-freeze-3", RecorderEngine::Ffmpeg);
         let snap = b.snapshot();
         let third = danmaku_row_for(&snap, "dm-freeze-3");
         assert_eq!(third.auth, recording::DanmakuAuthMode::Authenticated);
         assert_eq!(third.auth_account_id.as_deref(), Some("acct-main"));
-        assert_eq!(snap.settings.recorder_danmaku_account_id, "acct-alt");
+        assert_eq!(snap.settings.recording_account_id, "acct-alt");
         b.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -17855,34 +17070,39 @@ mod tests {
         const UID_ALT: u64 = 66_666_666;
         let (b, dir) = backend();
         let config = dir.join("biliup-config");
-        write_danmaku_account_file(
+        write_recording_account_file(
             &config,
             "main",
             UID_MAIN,
             "FIXTURE_DM_SNAPSHOT_MAIN_SECRET_3333",
         );
-        write_danmaku_account_file(
+        write_recording_account_file(
             &config,
             "alt",
             UID_ALT,
             "FIXTURE_DM_SNAPSHOT_ALT_SECRET_4444",
         );
         let _env = BiliupConfigDirGuard::set(&config);
-        add_danmaku_account(&b, "acct-main", "main", UID_MAIN, "主弹幕号");
-        add_danmaku_account(&b, "acct-alt", "alt", UID_ALT, "备用弹幕号");
+        add_recording_account(&b, "acct-main", "main", UID_MAIN, "主弹幕号");
+        add_recording_account(&b, "acct-alt", "alt", UID_ALT, "备用弹幕号");
         enable_danmaku(&b, |settings| {
-            settings.recorder_danmaku_account_id = "acct-main".into();
+            settings.recording_account_id = "acct-main".into();
         });
         add_live_room(&b, 5620, Some(RecorderEngine::Ffmpeg), false);
         // Live room config explicitly selects anonymous, but the session is
         // started with a frozen snapshot that names acct-alt.
         let mut anonymous = b.room_overrides(5620).unwrap();
-        anonymous.danmaku_account = Some(recording::DanmakuAccountSelection::Anonymous);
+        anonymous.recording_account = Some(recording::RecordingAccountSelection::Anonymous);
         b.set_room_overrides(5620, anonymous).unwrap();
 
         let mut snapshot = recording::AttemptConfigSnapshot::default();
-        snapshot.danmaku_enabled = true;
-        snapshot.danmaku_account = "acct-alt".into();
+        snapshot.danmaku_options.gift = true;
+        snapshot.danmaku_enabled = snapshot.danmaku_options.has_content();
+        snapshot.recording_account = "acct-alt".into();
+        install_play_info_seam(&b);
+        b.pin_recording_identity(5620, recording::AttemptTrigger::Manual, &mut snapshot);
+        b.fetch_choice_for_start(5620, &mut snapshot).unwrap();
+        assert_eq!(snapshot.actual_recording_uid, Some(UID_ALT));
         let records = dir.join("records");
         let room_dir = records.join("5620");
         std::fs::create_dir_all(&room_dir).unwrap();
@@ -17922,8 +17142,10 @@ mod tests {
             .config
             .as_ref()
             .expect("attempt stores the frozen snapshot");
-        assert_eq!(stored.danmaku_account, "acct-alt");
+        assert_eq!(stored.recording_account, "acct-alt");
         assert!(stored.danmaku_enabled);
+        assert!(row.options.gift && !row.options.chat);
+        assert_eq!(stored.danmaku_options, row.options);
         assert!(!media_id.is_empty());
         b.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
@@ -17938,28 +17160,28 @@ mod tests {
         const UID_ALT: u64 = 88_888_888;
         let (b, dir) = backend();
         let config = dir.join("biliup-config");
-        write_danmaku_account_file(
+        write_recording_account_file(
             &config,
             "main",
             UID_MAIN,
             "FIXTURE_DM_EXPIRY_MAIN_SECRET_5555",
         );
-        write_danmaku_account_file(
+        write_recording_account_file(
             &config,
             "alt",
             UID_ALT,
             "FIXTURE_DM_EXPIRY_ALT_SECRET_6666",
         );
         let _env = BiliupConfigDirGuard::set(&config);
-        add_danmaku_account(&b, "acct-main", "main", UID_MAIN, "主弹幕号");
-        add_danmaku_account(&b, "acct-alt", "alt", UID_ALT, "备用弹幕号");
+        add_recording_account(&b, "acct-main", "main", UID_MAIN, "主弹幕号");
+        add_recording_account(&b, "acct-alt", "alt", UID_ALT, "备用弹幕号");
         enable_danmaku(&b, |settings| {
-            settings.recorder_danmaku_account_id = "acct-main".into();
+            settings.recording_account_id = "acct-main".into();
         });
         add_live_room(&b, 5611, Some(RecorderEngine::Ffmpeg), false);
         let mut room_account = b.room_overrides(5611).unwrap();
-        room_account.danmaku_account =
-            Some(recording::DanmakuAccountSelection::Account("acct-alt".into()));
+        room_account.recording_account =
+            Some(recording::RecordingAccountSelection::Account("acct-alt".into()));
         b.set_room_overrides(5611, room_account).unwrap();
 
         let (attempt1, media1, video1, records1) =
@@ -18041,18 +17263,18 @@ mod tests {
             deleted.auth_degraded_reason.as_deref(),
             Some(recording::DANMAKU_AUTH_DEGRADED_CREDENTIAL_UNAVAILABLE)
         );
-        assert_eq!(snap.settings.recorder_danmaku_account_id, "acct-main");
+        assert_eq!(snap.settings.recording_account_id, "acct-main");
         b.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn set_room_overrides_rejects_invalid_danmaku_account_ids() {
+    fn set_room_overrides_rejects_invalid_recording_account_ids() {
         let (b, dir) = backend();
         add_live_room(&b, 5630, Some(RecorderEngine::Ffmpeg), false);
         let mut valid = b.room_overrides(5630).unwrap();
-        valid.danmaku_account =
-            Some(recording::DanmakuAccountSelection::Account("acct-room".into()));
+        valid.recording_account =
+            Some(recording::RecordingAccountSelection::Account("acct-room".into()));
         b.set_room_overrides(5630, valid.clone()).unwrap();
         let invalid_ids = [
             String::new(),
@@ -18062,11 +17284,11 @@ mod tests {
         ];
         for invalid in invalid_ids {
             let mut candidate = valid.clone();
-            candidate.danmaku_account =
-                Some(recording::DanmakuAccountSelection::Account(invalid.clone()));
+            candidate.recording_account =
+                Some(recording::RecordingAccountSelection::Account(invalid.clone()));
             let err = b.set_room_overrides(5630, candidate).unwrap_err();
             assert!(
-                err.contains("danmaku_account") || err.contains("弹幕采集账户"),
+                err.contains("recording_account") || err.contains("录制账户"),
                 "{err}"
             );
             assert_eq!(
@@ -18077,7 +17299,7 @@ mod tests {
         }
         // Explicit anonymous is a valid override and persists.
         let mut anonymous = valid;
-        anonymous.danmaku_account = Some(recording::DanmakuAccountSelection::Anonymous);
+        anonymous.recording_account = Some(recording::RecordingAccountSelection::Anonymous);
         b.set_room_overrides(5630, anonymous.clone()).unwrap();
         assert_eq!(b.room_overrides(5630), Some(anonymous));
         b.shutdown();
@@ -18677,7 +17899,7 @@ mod tests {
         settings.recorder_engine = RecorderEngine::BililiveFlv;
         settings.records_dir = records.to_string_lossy().into_owned();
         settings.recorder_segment_mode = RecorderSegmentMode::Off;
-        settings.recorder_danmaku = true;
+        settings.recorder_danmaku_chat = true;
         settings.recorder_danmaku_gift = true;
         b.save_settings(settings).unwrap();
         lock(&b.inner.ffmpeg_rooms).push(FfmpegManagedRoom {
@@ -18824,175 +18046,6 @@ mod tests {
             .unwrap();
         assert!(again.contains("重复"), "{again}");
         assert_eq!(emitted.lock().unwrap().len(), 1);
-        b.shutdown();
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn legacy_live_history_is_imported_once_and_old_ids_seed_the_ledger() {
-        let dir = std::env::temp_dir().join(format!("blt-legacy-backend-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let mut settings = Settings::for_dir(&dir);
-        settings.auto_start_webhook = false;
-        write_json(&settings_path(&dir), &settings).unwrap();
-        let fixture = include_str!("../tests/fixtures/legacy-live.json");
-        std::fs::write(dir.join("live.json"), fixture).unwrap();
-
-        let b = Backend::open(&dir).unwrap();
-        let snap = b.snapshot();
-        assert!(!dir.join("live.json").exists(), "live.json is archived after a successful import");
-        let archives = std::fs::read_dir(&dir)
-            .unwrap()
-            .filter_map(Result::ok)
-            .filter(|entry| entry.file_name().to_string_lossy().starts_with("live.legacy-"))
-            .count();
-        assert_eq!(archives, 1);
-        assert!(snap.recording.legacy_live_imported);
-        let legacy_sessions: Vec<_> = snap
-            .recording
-            .sessions
-            .iter()
-            .filter(|session| session.id.starts_with("legacy-live:"))
-            .collect();
-        assert_eq!(
-            legacy_sessions.len(),
-            8,
-            "every fixture session that adds new media is imported (all-duplicate rows are dropped)"
-        );
-        assert!(legacy_sessions.iter().all(|session| {
-            session.state == recording::LiveSessionState::Ended
-                && session.end_reason == Some(recording::LiveEndReason::LegacyImport)
-        }));
-        assert!(snap.recording.rooms.is_empty(), "the import is history only and never upserts rooms");
-        assert!(
-            snap.inbox.items.iter().any(|item| item.title == "旧版直播记录已导入"),
-            "a successful import is announced in the inbox"
-        );
-        let startup = snap.state_error.clone().unwrap_or_default();
-        assert!(!startup.contains("尚未完成"), "the fixture must import cleanly: {startup}");
-        assert!(!startup.contains("无法解析"), "{startup}");
-        assert!(
-            startup.contains("直播间号为 0"),
-            "skipped legacy rows are surfaced as backend warnings: {startup}"
-        );
-
-        // Old raw event ids (migrated as source "legacy") dedupe from any provider.
-        let emitted = capture_events(&b);
-        let records_dir = std::path::PathBuf::from(&snap.settings.records_dir);
-        let old_path = records_dir.join("custom").join("old.flv");
-        std::fs::create_dir_all(old_path.parent().unwrap()).unwrap();
-        std::fs::write(&old_path, b"old").unwrap();
-        let replay = b
-            .inner
-            .clone()
-            .ingest_webhook(
-                crate::webhook::CUSTOM_WEBHOOK_PATH,
-                json!({
-                    "id": "old-event-closed", "event": "FileClosed",
-                    "filePath": old_path.to_string_lossy(), "roomId": "5440",
-                    "time": "2026-12-28T12:00:00Z", "title": "旧事件重投", "username": "主播"
-                }),
-            )
-            .unwrap();
-        assert!(replay.contains("重复"), "an old live.json event id must dedupe: {replay}");
-        assert!(emitted.lock().unwrap().is_empty(), "an old migrated id must not be republished");
-
-        // A genuinely new BililiveRecorder event is accepted, recorded in the
-        // ledger, mapped into the domain store and published to EventHub.
-        let message = b
-            .inner
-            .clone()
-            .ingest_webhook(
-                crate::webhook::WEBHOOK_PATH,
-                json!({
-                    "version": 3, "id": "evt-new-after-upgrade", "type": "recording.output.closed",
-                    "occurredAt": "2026-12-28T12:00:00Z",
-                    "room": {"number": 5440, "name": "主播", "title": "升级后的直播"},
-                    "data": {"SessionId": "post-upgrade-session", "RelativePath": "5440/after.flv", "FileSize": 10, "MediaDurationSeconds": 2.0}
-                }),
-            )
-            .unwrap();
-        assert_eq!(message, "事件已接收");
-        {
-            let seen = emitted.lock().unwrap();
-            assert_eq!(seen.len(), 1, "the new event is published once");
-            assert_eq!(seen[0].event.id, "evt-new-after-upgrade");
-            assert_eq!(seen[0].source, EventSource::BililiveRecorder);
-        }
-        assert!(lock(&b.inner.webhook_ledger).is_seen("bililive_recorder", "evt-new-after-upgrade"));
-        let snap = b.snapshot();
-        let media = snap
-            .recording
-            .media_files
-            .iter()
-            .find(|media| media.relative_path == "5440/after.flv")
-            .expect("the new BililiveRecorder event still maps into the domain store");
-        assert_eq!(media.kind, recording::MediaFileKind::Video);
-        assert_eq!(media.state, recording::MediaFileState::Closed);
-        assert_eq!(media.size_bytes, 10);
-        b.shutdown();
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn failed_domain_store_load_skips_legacy_live_import_and_retries_later() {
-        let dir = std::env::temp_dir().join(format!("blt-legacy-no-store-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(dir.join("recording")).unwrap();
-        let mut settings = Settings::for_dir(&dir);
-        settings.auto_start_webhook = false;
-        write_json(&settings_path(&dir), &settings).unwrap();
-        let fixture = include_str!("../tests/fixtures/legacy-live.json");
-        std::fs::write(dir.join("live.json"), fixture).unwrap();
-        let store_path = dir.join("recording").join("store.json");
-        std::fs::write(&store_path, b"{ broken store").unwrap();
-
-        let b = Backend::open(&dir).unwrap();
-        let snap = b.snapshot();
-        assert!(snap.recording.sessions.is_empty(), "the domain store failed to load");
-        assert!(dir.join("live.json").is_file(), "live.json must stay untouched without a domain store");
-        assert_eq!(
-            std::fs::read(&store_path).unwrap(),
-            b"{ broken store",
-            "an unreadable domain store is never overwritten by the import"
-        );
-        let archives = std::fs::read_dir(&dir)
-            .unwrap()
-            .filter_map(Result::ok)
-            .filter(|entry| entry.file_name().to_string_lossy().starts_with("live.legacy-"))
-            .count();
-        assert_eq!(archives, 0, "no archive while the domain store is unavailable");
-        assert!(
-            lock(&b.inner.webhook_ledger).entries.is_empty(),
-            "ledger seeding is skipped together with the domain import"
-        );
-        assert!(!dir.join(crate::webhook_ledger::LEDGER_FILE).exists());
-        assert!(
-            snap.state_error
-                .as_deref()
-                .unwrap_or("")
-                .contains("录制领域存储未加载"),
-            "unexpected state_error: {:?}",
-            snap.state_error
-        );
-        b.shutdown();
-        drop(b);
-
-        // Once the domain store can be created again, the next startup imports
-        // the still-untouched legacy file.
-        std::fs::remove_file(&store_path).unwrap();
-        let b = Backend::open(&dir).unwrap();
-        let snap = b.snapshot();
-        assert!(snap.recording.legacy_live_imported);
-        assert!(snap
-            .recording
-            .sessions
-            .iter()
-            .any(|session| session.id == "legacy-live:ended-session"));
-        assert!(!dir.join("live.json").exists());
-        assert!(lock(&b.inner.webhook_ledger)
-            .entries
-            .iter()
-            .any(|entry| entry.source == "legacy" && entry.id == "old-event-closed"));
         b.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -19716,7 +18769,11 @@ mod tests {
             &attempt_id, "dm-off-late", 6712, &records, &video, &media_id,
             RecorderEngine::Ffmpeg, RecorderSegmentMode::Off, started, None,
         );
-        b.recording_finish_ffmpeg_attempt(&proc, false, true);
+        assert!(
+            b.recording_finish_ffmpeg_attempt(&proc, false, true),
+            "recording did not finish: {:?}",
+            lock(&b.inner.state_error)
+        );
         let text = std::fs::read_to_string(video.with_extension("xml")).unwrap();
         assert!(
             text.contains(&format!("recording_start_time_ms=\"{created_ms}\"")),
@@ -20457,9 +19514,27 @@ mod tests {
 
     // ---- Per-room auto-record switch, canonical room ids and config snapshots ----
 
+    include!("backend/live_checks_tests.rs");
+
     fn install_poll_seam(b: &Backend, rooms: Vec<LiveRoomInfo>) {
         *lock(&b.inner.test_room_info) =
             Some(rooms.into_iter().map(|info| (info.room_id, info)).collect());
+    }
+
+    #[test]
+    fn adding_room_publishes_committed_row_even_if_metadata_is_offline() {
+        let (b, _) = backend();
+        install_poll_seam(&b, vec![]);
+        lock(&b.inner.recorder).cached.running = true;
+        let room = b.add_room("5440", true).expect("offline room addition");
+        assert_eq!(room.room_id, 5440);
+        assert!(room.auto_record);
+        b.set_room_auto_record(5440, false).unwrap();
+        let current = b.recorder_cached();
+        assert_eq!(current.rooms.len(), 1);
+        assert!(!current.rooms[0].auto_record);
+        assert!(b.snapshot().recording.rooms.iter().any(|r| r.room_id == 5440 && !r.auto_record));
+        b.shutdown();
     }
 
     fn live_poll_info(room_id: u32, live_started_at: Option<chrono::DateTime<chrono::Utc>>) -> LiveRoomInfo {
@@ -21235,6 +20310,29 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn http_retry_only_rejects_two_known_different_broadcast_starts() {
+        let (b, dir) = backend();
+        let start = now();
+        let later = start + chrono::Duration::minutes(1);
+        for (previous, current, changed) in [
+            (Some(start), Some(later), true),
+            (Some(start), Some(start), false),
+            (Some(start), None, false),
+            (None, Some(later), false),
+            (None, None, false),
+        ] {
+            let config = recording::AttemptConfigSnapshot {
+                broadcast_started_at: previous,
+                ..Default::default()
+            };
+            lock(&b.inner.room_cache).insert(7762, live_poll_info(7762, current));
+            assert_eq!(b.http_retry_broadcast_changed(7762, &config), changed);
+        }
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The HTTPS→HTTP retry creates a new LiveSession, so it must capture a
     /// fresh AttemptConfigSnapshot from the settings effective at retry time.
     /// The failed parent attempt keeps its own frozen snapshot. The Auto/live/
@@ -21260,9 +20358,15 @@ mod tests {
         // Negative gate scenario: same TLS failure, but the room is switched to
         // Manual before its finish is reaped.
         add_live_room(&b, 7761, Some(RecorderEngine::Ffmpeg), true);
+        add_live_room(&b, 7762, Some(RecorderEngine::Ffmpeg), true);
+        let start = now() - chrono::Duration::minutes(1);
+        for id in [7760, 7762] {
+            lock(&b.inner.room_cache).insert(id, live_poll_info(id, Some(start)));
+        }
         install_play_info_seam(&b);
         b.ffmpeg_start_recording(7760, recording::AttemptTrigger::Auto).unwrap();
         b.ffmpeg_start_recording(7761, recording::AttemptTrigger::Auto).unwrap();
+        b.ffmpeg_start_recording(7762, recording::AttemptTrigger::Auto).unwrap();
         let (parent_config, parent_session) = {
             let active = lock(&b.inner.ffmpeg_active);
             let proc = active.get(&7760).expect("primary FFmpeg attempt active");
@@ -21274,10 +20378,11 @@ mod tests {
         };
         wait_until_child_exited(&b, 7760);
         wait_until_child_exited(&b, 7761);
+        wait_until_child_exited(&b, 7762);
         // The fake recorder writes no media and exits non-zero. The HTTPS→HTTP
         // retry is triggered by a zero-byte FFmpeg quick failure whose log tail
         // mentions a TLS/SSL credential failure; write exactly that evidence.
-        for room_id in [7760u32, 7761] {
+        for room_id in [7760u32, 7761, 7762] {
             let log = dir.join("logs").join(format!("ffmpeg-recorder-{room_id}.log"));
             std::fs::write(&log, "Unable to acquire security credentials: tls handshake failed")
                 .unwrap();
@@ -21294,9 +20399,14 @@ mod tests {
         changed.records_dir = new_dir.to_string_lossy().into_owned();
         b.save_settings(changed).unwrap();
         b.set_room_auto_record(7761, false).unwrap();
+        // The new broadcast must wait for a fresh automatic start.
+        lock(&b.inner.room_cache).insert(7762, live_poll_info(7762, Some(now())));
 
         b.ffmpeg_reap_finished();
         let snap = b.snapshot();
+        assert_eq!(snap.recording.attempts.iter().filter(|a| a.room_id == 7762).count(), 1);
+        assert!(!lock(&b.inner.ffmpeg_active).contains_key(&7762));
+        assert_eq!(lock(&b.inner.test_play_requests).iter().filter(|(id, _)| *id == 7762).count(), 1);
         let attempts: Vec<_> = snap.recording.attempts.iter().filter(|a| a.room_id == 7760).collect();
         assert_eq!(
             attempts.len(),
@@ -23055,6 +22165,49 @@ mod tests {
     }
 
     #[test]
+    fn reviewed_room_changes_are_atomic_and_check_every_target() {
+        let (b, dir) = backend();
+        for id in 7741..=7760 {
+            let engine = if id % 2 == 0 { RecorderEngine::Mesio } else { RecorderEngine::Ffmpeg };
+            add_live_room(&b, id, Some(engine), false);
+        }
+        let mut base = recording::EffectiveConfig::resolve(&b.snapshot().settings, &Default::default()).unwrap();
+        let mut changes = (7741..=7760)
+            .map(|id| (id, b.room_overrides(id).unwrap(), recording::RoomOverrides::default()))
+            .collect::<Vec<_>>();
+        let original = changes.clone();
+        changes[1].2.quality = Some(1);
+        assert!(b.apply_room_changes(&base, &changes).is_err());
+        changes[1].2 = Default::default();
+        changes[1].0 = 9988;
+        assert!(b.apply_room_changes(&base, &changes).is_err());
+        changes[1].0 = 7742;
+        changes[1].1.save_cover = Some(false);
+        assert!(b.apply_room_changes(&base, &changes).is_err());
+        base.save_cover.value = !base.save_cover.value;
+        assert!(b.apply_room_changes(&base, &original).is_err());
+        base.save_cover.value = !base.save_cover.value;
+        for (id, before, _) in &original {
+            assert_eq!(b.room_overrides(*id).as_ref(), Some(before));
+        }
+        b.set_room_auto_record(7741, true).unwrap();
+        assert_eq!(b.apply_room_changes(&base, &original).unwrap(), 20);
+        assert!(b.room_auto_record(7741));
+        assert_eq!(b.room_overrides(7742), Some(Default::default()));
+        assert!(b.apply_room_changes(&base, &original).is_err());
+        let path = recording::store::store_path(&dir);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let undo = original.into_iter().map(|(id, before, after)| (id, after, before)).collect::<Vec<_>>();
+        assert!(b.apply_room_changes(&base, &undo).is_err());
+        for (id, before, _) in &undo {
+            assert_eq!(b.room_overrides(*id).as_ref(), Some(before));
+        }
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn batch_auto_record_and_override_merge_touch_only_listed_rooms() {
         let (b, dir) = backend();
         add_live_room(&b, 7740, Some(RecorderEngine::Ffmpeg), false);
@@ -23299,12 +22452,18 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn runtime_fallback_uses_the_parent_session_snapshot_after_content_changes() {
+        let _lock = BILIUP_CONFIG_DIR_ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let (b, dir) = backend();
+        let config = dir.join("named-account-fixture");
+        let _env = BiliupConfigDirGuard::set(&config);
+        add_recording_account(&b, "acct-main", "main", 321, "主录制");
+        write_recording_account_file(&config, "main", 321, "FIXTURE_FALLBACK_SECRET");
         let old_dir = dir.join("snapshot-old");
         let new_dir = dir.join("snapshot-new");
         let mut settings = b.snapshot().settings;
         settings.ffmpeg_path = fake_recorder_binary().to_string_lossy().into_owned();
         settings.mesio_path = fake_recorder_binary().to_string_lossy().into_owned();
+        settings.recording_account_id = "acct-main".into();
         settings.recorder_record_retry_immediately = false;
         settings.records_dir = old_dir.to_string_lossy().into_owned();
         b.save_settings(settings).unwrap();
@@ -23350,6 +22509,7 @@ mod tests {
         // The records dir is global-only; change the global setting.
         let mut next_settings = b.snapshot().settings.clone();
         next_settings.records_dir = new_dir.to_string_lossy().into_owned();
+        next_settings.recording_account_id.clear();
         b.save_settings(next_settings).unwrap();
 
         b.ffmpeg_reap_finished();
@@ -23360,6 +22520,9 @@ mod tests {
         let fallback = attempts.iter().find(|a| a.trigger == recording::AttemptTrigger::Fallback).unwrap();
         assert_eq!(primary.config, Some(old_snapshot.clone()));
         assert_eq!(fallback.config, primary.config, "fallback copies parent snapshot verbatim");
+        assert_eq!(old_snapshot.actual_recording_uid, Some(321));
+        assert_eq!(*lock(&b.inner.test_play_requests), [(7730, Some(321)), (7730, Some(321))]);
+        assert!(!serde_json::to_string(&snap).unwrap().contains("FIXTURE_FALLBACK_SECRET"));
         {
             let active = lock(&b.inner.ffmpeg_active);
             let proc = active.get(&7730).expect("FFmpeg fallback active");
@@ -23653,7 +22816,7 @@ mod tests {
         let mirror: Vec<FfmpegManagedRoom> = read_json_or_default(&ffmpeg_rooms_path(dir));
         assert_eq!(mirror.len(), 1, "{mirror:?}");
         assert_eq!(mirror[0].room_id, REAL_ROOM, "mirror row must be re-keyed");
-        let persisted = recording::RecordingStore::load(dir, recording::EngineKind::Ffmpeg)
+        let persisted = recording::RecordingStore::load(dir)
             .unwrap()
             .store;
         assert!(persisted.rooms.iter().any(|r| r.room_id == REAL_ROOM));
@@ -24020,222 +23183,6 @@ mod tests {
     }
 
     #[test]
-    fn break_merge_appends_next_auto_upload_within_window_and_starts_new_after_gap() {
-        let (b, dir) = backend();
-        b.set_queue_paused(true);
-        add_test_account(&b, "main");
-        let mut settings = b.snapshot().settings;
-        let records_dir = PathBuf::from(&settings.records_dir);
-        std::fs::create_dir_all(records_dir.join("5440")).unwrap();
-        for name in ["first.flv", "second.flv", "third.flv"] {
-            std::fs::write(records_dir.join("5440").join(name), b"flv").unwrap();
-        }
-        settings.break_merge_minutes = 30;
-        b.save_settings(settings).unwrap();
-
-        let rule = b
-            .save_rule(AutomationRule {
-                id: String::new(),
-                name: "录制完成自动投稿".into(),
-                enabled: true,
-                event_type: "FileClosed".into(),
-                room_id: Some(5440),
-                title_contains: String::new(),
-                action: RuleAction::Upload {
-                    title_template: "{title}".into(),
-                    tid: 171,
-                    tags: "录播".into(),
-                    copyright: 1,
-                    source: String::new(),
-                    account: "main".into(),
-                    account_id: "test-main".into(),
-                },
-                created_at: now(),
-            })
-            .unwrap();
-
-        let base = chrono::TimeZone::with_ymd_and_hms(&chrono::Utc, 2026, 12, 30, 10, 0, 0).unwrap();
-        let send = |id: &str,
-                    kind: &str,
-                    path: Option<&str>,
-                    at: chrono::DateTime<chrono::Utc>,
-                    duration: Option<f64>,
-                    session: &str| {
-            let mut data = serde_json::Map::new();
-            data.insert("SessionId".into(), serde_json::json!(session));
-            if let Some(path) = path {
-                data.insert("RelativePath".into(), serde_json::json!(path));
-                data.insert("FileSize".into(), serde_json::json!(128));
-            }
-            if let Some(duration) = duration {
-                data.insert("Duration".into(), serde_json::json!(duration));
-            }
-            let payload = serde_json::json!({
-                "version": 3,
-                "type": kind,
-                "id": id,
-                "occurredAt": at.to_rfc3339(),
-                "room": {"number": 5440, "name": "主播", "title": "直播标题"},
-                "data": Value::Object(data),
-                "_loomRecordsRoot": records_dir.to_string_lossy(),
-            });
-            b.inner
-                .clone()
-                .ingest_webhook("/webhook/internal-ffmpeg", payload)
-                .unwrap();
-        };
-
-        // First recording: 10:01 - 10:11.
-        send(
-            "evt-open-1",
-            "FileOpening",
-            Some("5440/first.flv"),
-            base,
-            None,
-            "s1",
-        );
-        send(
-            "evt-close-1",
-            "FileClosed",
-            Some("5440/first.flv"),
-            base + chrono::Duration::minutes(11),
-            Some(600.0),
-            "s1",
-        );
-        let records = b.snapshot().upload_records;
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0].room_id, Some(5440));
-        assert_eq!(records[0].rule_id.as_deref(), Some(rule.id.as_str()));
-        assert_eq!(records[0].kind, "new");
-        assert!(!records[0].auto_merge);
-        assert_eq!(
-            records[0].recorded_started_at,
-            Some(base + chrono::Duration::minutes(1))
-        );
-        assert_eq!(
-            records[0].recorded_ended_at,
-            Some(base + chrono::Duration::minutes(11))
-        );
-        let first_spec = b
-            .snapshot()
-            .tasks
-            .iter()
-            .find_map(|task| match &task.spec {
-                TaskSpec::Upload(spec) => Some(spec.clone()),
-                _ => None,
-            })
-            .expect("first upload task");
-        assert!(first_spec.append_to.is_empty() && !first_spec.append_only);
-
-        // Simulate the first upload being submitted and returning a BV id.
-        {
-            let mut store = lock(&b.inner.upload_records);
-            store.records[0].status = crate::upload_records::UploadRecordStatus::Submitted;
-            store.records[0].bvid = Some("BV1GJ411x7h7".into());
-            b.inner.persist_upload_records(&store).unwrap();
-        }
-
-        // Second recording starts 5 minutes after the first ended (within 30).
-        send(
-            "evt-open-2",
-            "FileOpening",
-            Some("5440/second.flv"),
-            base + chrono::Duration::minutes(16),
-            None,
-            "s2",
-        );
-        // No Duration: the tracker's FileOpening time is the start (as for
-        // DDTV / oneLiveRec events).
-        send(
-            "evt-close-2",
-            "FileClosed",
-            Some("5440/second.flv"),
-            base + chrono::Duration::minutes(26),
-            None,
-            "s2",
-        );
-        let snap = b.snapshot();
-        assert_eq!(snap.upload_records.len(), 2);
-        let appended = snap
-            .upload_records
-            .iter()
-            .find(|record| record.kind == "append")
-            .expect("second recording appended");
-        assert!(appended.auto_merge);
-        assert_eq!(appended.bvid.as_deref(), Some("BV1GJ411x7h7"));
-        assert_eq!(appended.room_id, Some(5440));
-        assert_eq!(
-            appended.recorded_started_at,
-            Some(base + chrono::Duration::minutes(16))
-        );
-        let second_spec = snap
-            .tasks
-            .iter()
-            .find_map(|task| match &task.spec {
-                TaskSpec::Upload(spec) if spec.files.iter().any(|file| file.ends_with("second.flv")) => {
-                    Some(spec.clone())
-                }
-                _ => None,
-            })
-            .expect("second upload task");
-        assert_eq!(second_spec.append_to, "BV1GJ411x7h7");
-        assert!(second_spec.append_only);
-        assert_eq!(second_spec.post, crate::models::UploadPost::default());
-        let runs = lock(&b.inner.automation).runs.clone();
-        let last = runs
-            .iter()
-            .max_by_key(|run| run.created_at)
-            .expect("rule run recorded");
-        assert!(last.message.contains("断播归并"), "{}", last.message);
-
-        // The appended upload is submitted; the next one starts 44 minutes after
-        // it ended (outside 30): it must create a new submission, not append.
-        {
-            let mut store = lock(&b.inner.upload_records);
-            let record = store.records.iter_mut().find(|record| record.kind == "append").unwrap();
-            record.status = crate::upload_records::UploadRecordStatus::Submitted;
-            b.inner.persist_upload_records(&store).unwrap();
-        }
-        send(
-            "evt-open-3",
-            "FileOpening",
-            Some("5440/third.flv"),
-            base + chrono::Duration::minutes(70),
-            None,
-            "s3",
-        );
-        send(
-            "evt-close-3",
-            "FileClosed",
-            Some("5440/third.flv"),
-            base + chrono::Duration::minutes(80),
-            Some(600.0),
-            "s3",
-        );
-        let snap = b.snapshot();
-        let third = snap
-            .upload_records
-            .iter()
-            .find(|record| record.files.iter().any(|file| file.path.ends_with("third.flv")))
-            .expect("third record");
-        assert_eq!(third.kind, "new");
-        assert!(!third.auto_merge);
-        let third_spec = snap
-            .tasks
-            .iter()
-            .find_map(|task| match &task.spec {
-                TaskSpec::Upload(spec) if spec.files.iter().any(|file| file.ends_with("third.flv")) => {
-                    Some(spec.clone())
-                }
-                _ => None,
-            })
-            .unwrap();
-        assert!(third_spec.append_to.is_empty() && !third_spec.append_only);
-        b.shutdown();
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn upload_record_recovers_unknown_after_interrupted_process() {
         let dir = std::env::temp_dir().join(format!("blt-upload-recover-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -24316,93 +23263,6 @@ mod tests {
         assert!(!source.exists(), "source moved out of the recordings folder");
         assert!(std::path::Path::new(&updated.recycle.receipts[0].trashed_path).is_file());
         assert_eq!(b.list_library_trash().len(), 1);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn rule_run_retry_creates_task_or_notification_exactly_once() {
-        let (b, dir) = backend();
-        let rule = AutomationRule {
-            id: "rule-notify".into(),
-            name: "完成后通知".into(),
-            enabled: true,
-            event_type: "FileClosed".into(),
-            room_id: None,
-            title_contains: String::new(),
-            action: RuleAction::Notify {
-                title_template: "录播完成".into(),
-                body_template: "{title}".into(),
-            },
-            created_at: now(),
-        };
-        let saved = b.save_rule(rule).unwrap();
-        let event = WebhookEvent {
-            id: "evt-retry-1".into(),
-            event_type: "FileClosed".into(),
-            raw_type: "FileClosed".into(),
-            occurred_at: Some(now()),
-            received_at: now(),
-            room_id: Some(42),
-            room_name: "主播".into(),
-            title: "场次".into(),
-            session_id: None,
-            relative_path: Some("rel.flv".into()),
-            records_root: None,
-            absolute_path: None,
-            file_size: None,
-            duration_seconds: None,
-            raw: serde_json::json!({}),
-        };
-        {
-            let mut store = lock(&b.inner.automation);
-            store.runs.push(RuleRun {
-                id: "run-fail".into(),
-                event_source: String::new(),
-                recording_span: None,
-                retry_in_flight: false,
-                rule_id: saved.id.clone(),
-                rule_name: saved.name.clone(),
-                event_id: event.id.clone(),
-                status: "failed".into(),
-                message: "模拟失败".into(),
-                task_id: None,
-                created_at: now(),
-                notification_id: None,
-                event_type: event.event_type.clone(),
-                room_id: event.room_id,
-                event_title: event.title.clone(),
-                relative_path: event.relative_path.clone(),
-                event: Some(event),
-                rule: Some(saved),
-                retry_count: 0,
-                updated_at: None,
-            });
-            b.inner.persist_automation(&store).unwrap();
-        }
-        let inbox_before = lock(&b.inner.inbox).items.len();
-        {
-            let mut store = lock(&b.inner.automation);
-            store.runs.iter_mut().find(|run| run.id == "run-fail").unwrap().retry_in_flight = true;
-            b.inner.persist_automation(&store).unwrap();
-        }
-        assert!(b.retry_rule_run("run-fail").unwrap_err().contains("已开始"));
-        assert_eq!(lock(&b.inner.inbox).items.len(), inbox_before);
-        {
-            let mut store = lock(&b.inner.automation);
-            store.runs.iter_mut().find(|run| run.id == "run-fail").unwrap().retry_in_flight = false;
-            b.inner.persist_automation(&store).unwrap();
-        }
-        let updated = b.retry_rule_run("run-fail").unwrap();
-        assert_eq!(updated.status, "success");
-        assert_eq!(updated.retry_count, 1);
-        let notification_id = updated.notification_id.clone().expect("notification id recorded");
-        assert!(lock(&b.inner.inbox).items.iter().any(|item| item.id == notification_id));
-        assert_eq!(lock(&b.inner.inbox).items.len(), inbox_before + 1);
-        // A second retry is refused: the run is no longer failed and already
-        // produced its notification, so nothing is duplicated.
-        let err = b.retry_rule_run("run-fail").unwrap_err();
-        assert!(err.contains("只能重试失败"), "{err}");
-        assert_eq!(lock(&b.inner.inbox).items.len(), inbox_before + 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

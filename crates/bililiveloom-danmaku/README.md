@@ -151,6 +151,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         5440,
         "live-session-id",
         DanmakuCaptureOptions {
+            chat: true,
             gift: true,
             ..DanmakuCaptureOptions::default()
         },
@@ -199,7 +200,7 @@ platform send time is never used for placement (only as the flagged auxiliary
 | `DanmakuSegmentCoordinator` | Deterministic core behind the actor; same operations without a background thread. |
 | `SegmentOpen` / `SegmentMediaProbe` | Open command (binding id, seq, ordinal, reserved final video path, anchor ticks, `has_media`) and mandatory accept probe (`MediaPresent` / `NoMedia`). |
 | `SegmentOpened` / `SegmentXmlRecord` | Open receipt (assigned ordinal/seq/anchor) and exactly-once terminal record (`Sealed`/`Failed`, rows, bytes, paths, temp-retention/cleanup). |
-| `DanmakuCaptureOptions` | Frozen content switches: `gift`, `super_chat`, `guard`, `room_changes`, `server_timestamp`, `raw`; `raw_retention()`. |
+| `DanmakuCaptureOptions` | Frozen content switches: `chat`, `gift`, `super_chat`, `guard`, `room_changes`, `server_timestamp`, `raw`; `raw_retention()`. |
 | `DanmakuIdentity` / `DanmakuCredentials` / `LiveCredentialRefresher` | Optional caller-supplied token identity, in-memory account cookie and per-attempt credential refresh callback; all redacted from `Debug` (`<callback>` for the refresher). |
 | `parse_notification` / `DanmakuEvent` | Full-content parser and normalized event with host receive tick/wall time, epoch/seq and optional bounded raw JSON. |
 | `XmlHeader` / `XmlRow` / `render_document` | Deterministic row and document rendering with root/row flags. |
@@ -216,8 +217,8 @@ produces no final `.xml` (its temp is removed and rows counted as dropped).
 <?xml version="1.0" encoding="UTF-8"?>
 <i recording_start_time_ms="1700000000000" room_id="6"
    session_id="live-session-id" segment_id="binding-id"
-   loom_version="1" gift="1" super_chat="1" guard="1"
-   room_change="1" server_timestamp="1">
+   loom_version="1" chat="1" gift="1" super_chat="1" guard="1"
+   room_change="1" server_timestamp="1" raw="0">
   <d p="0.123,1,25,16777215,1700000000123,0,12345,0" user="name" ts_src="server">hello</d>
   <gift ts="1.234" uid="12345" user="name" giftname="辣条" giftcount="1" />
 </i>
@@ -388,9 +389,8 @@ smoke test was removed with the standalone recorder.
 * One WebSocket per session; reconnects only on transport failure, never on a
   segment switch, attempt retry or engine fallback. After retry exhaustion no
   further socket opens for that session.
-* `SEND_GIFT_V2`/protobuf gift decoding, logged-in account lease wiring,
-  DanmakuFactory-specific extension validation beyond the documented design,
-  and per-kind/per-room overrides beyond `danmaku_enabled` are follow-ups.
+* `SEND_GIFT_V2`/protobuf gift decoding and DanmakuFactory-specific
+  extension validation beyond the documented design are follow-ups.
 * Transport stop is prompt during backoff/socket read, but an in-progress TCP
   connect or token HTTP request waits for its configured timeout and OS DNS is
   not interruptible.
@@ -428,7 +428,7 @@ parser, segment writer and recovery used by that wiring.
 ### Implemented in core
 
 - One `DanmakuLiveSession` transport and one `DanmakuSegmentActor` per
-  recording `LiveSession` while the effective `danmaku_enabled` flag is on.
+  recording `LiveSession` with at least one enabled content kind.
   Transport connects are anonymous by default; an explicit opt-in biliup
   managed-account lease can supply credentials for one LiveSession (Phase 1),
   with anonymous fallback. Since Phase 2b an authenticated lease also gets a
@@ -508,16 +508,13 @@ parser, segment writer and recovery used by that wiring.
   media-row dedupe by a case-folded path key (on Windows) while storing the
   on-disk spelling. Duplicate `PartClosed`/case-variant reports are counted
   once.
-- Global settings: `recorder_danmaku` is the enable source inherited by the
-  per-room `danmaku_enabled` override (inherit/enable/disable in the desktop
-  room config sheet). The global `recorder_danmaku_account_id` is the account
-  source inherited by the per-room `danmaku_account` override
-  (inherit/anonymous/explicit account; invalid ids rejected; resolved into the
-  attempt snapshot and frozen for the session). `recorder_danmaku_gift/superchat/guard/room_change/
-  server_timestamp` all default on and `recorder_danmaku_raw` defaults off;
-  these content switches are global and frozen at LiveSession start, so changes
-  apply to the next session. The desktop settings card and room sheet expose
-  these controls.
+- Global settings `recorder_danmaku_chat`, `recorder_danmaku_gift`,
+  `recorder_danmaku_superchat`, `recorder_danmaku_guard` and
+  `recorder_danmaku_room_change` are independently opt-in. Rooms can
+  inherit, enable or disable each kind. Server timestamps default on and
+  raw payloads default off. Neither option starts capture on its own.
+  The attempt snapshot freezes all seven choices and the resolved recording
+  account for the session.
 
 ### Remaining / not done here
 

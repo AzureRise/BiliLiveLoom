@@ -84,6 +84,7 @@ impl PreviewDanmakuFeed {
         on_update: impl Fn() + Send + Sync + 'static,
     ) -> Result<Self, String> {
         let content = DanmakuCaptureOptions {
+            chat: true,
             gift: false,
             super_chat: true,
             guard: true,

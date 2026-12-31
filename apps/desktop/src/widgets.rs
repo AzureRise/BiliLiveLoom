@@ -59,6 +59,20 @@ pub fn hint(ui: &mut Ui<'_>, text: impl std::fmt::Display) {
     ui.text(text).text_sm().muted();
 }
 
+/// For templates with multiple possible destinations, describe each token
+/// without presenting it as an insertion button for one particular field.
+pub fn template_variables<'a>(
+    ui: &mut Ui<'_>,
+    variables: impl IntoIterator<Item = (&'a str, &'a str)>,
+) {
+    ui.flow().w_fill().gap(8).items_center().children(|ui| {
+        ui.text("可用变量").text_sm().muted();
+        for (token, meaning) in variables {
+            ui.text(token).text_sm().muted().tooltip(meaning);
+        }
+    });
+}
+
 pub fn page_header(
     ui: &mut Ui<'_>,
     title: &str,
@@ -68,7 +82,7 @@ pub fn page_header(
     ui.row().w_fill().items_end().gap(16).children(|ui| {
         ui.column().w_fill().gap(4).children(|ui| {
             ui.text(title).text_size(22.0).font_semibold();
-            ui.text(subtitle).muted();
+            if !subtitle.trim().is_empty() { ui.text(subtitle).muted(); }
         });
         ui.row().gap(8).items_center().children(right);
     });
@@ -254,61 +268,129 @@ pub fn path_picker(
     ui: &mut Ui<'_>,
     value: &mut String,
     placeholder: &str,
-    key: &'static str,
+    key: &str,
     dialog: FileDialog,
     tooltip: &str,
 ) {
+    path_editor(ui, value, placeholder, key, dialog, tooltip);
+}
+
+/// True while a path is being typed. Settings directories must not be created
+/// from a partial edit, even when the user pauses in the middle of a path.
+pub fn path_editor(
+    ui: &mut Ui<'_>,
+    value: &mut String,
+    placeholder: &str,
+    key: &str,
+    dialog: FileDialog,
+    tooltip: &str,
+) -> bool {
+    let mut editing = false;
     ui.row().w_fill().gap(6).items_center().children(|ui| {
-        ui.text_input(value).placeholder(placeholder).w_fill();
+        let response = ui.text_input(value).placeholder(placeholder).w_fill().response();
+        editing = response.focused() && !response.submitted();
         if ui.button(tooltip).icon(IconName::FolderOpen).outline().icon_only().tooltip(tooltip).clicked() {
             ui.show_file_dialog(key, dialog);
         }
     });
+    editing
 }
 
 /// Shared dashed file drop zone used by the workbench, media processing/tools
 /// and publish upload. Clicking it opens the supplied file dialog; dragging files
 /// onto the window is handled by the application shell.
+const FILE_PREVIEW_ROW: f32 = 36.0;
+const FILE_PREVIEW_GAP: f32 = 6.0;
+const FILE_PREVIEW_VIEWPORT: f32 = 4.0 * FILE_PREVIEW_ROW + 3.0 * FILE_PREVIEW_GAP;
+
+pub fn file_preview_frame<'a>(
+    ui: &mut Ui<'a>,
+    count: usize,
+    children: impl FnOnce(&mut Ui<'a>),
+) -> cpui::Response {
+    let t = ui.theme();
+    ui.container(
+        Style::column().w_fill().h(FILE_PREVIEW_VIEWPORT + 26.0).p(12)
+            .bg(theme::inset_bg(&t)).border_dashed().border(1, t.border_strong)
+            .rounded(t.radius_lg),
+    ).children_with_response(|ui| {
+        if count > 4 {
+            ui.scroll().w_fill().h(FILE_PREVIEW_VIEWPORT).scrollbar(cpui::Scrollbar::Auto).scrollbar_gutter().children(|ui| {
+                ui.column().w_fill().gap(FILE_PREVIEW_GAP).children(children);
+            });
+        } else {
+            let style = Style::column().w_fill().h(FILE_PREVIEW_VIEWPORT).gap(FILE_PREVIEW_GAP);
+            let style = if count == 0 { style.items_center().justify_center() } else { style };
+            ui.container(style).children(children);
+        }
+    }).1
+}
+
+pub fn file_preview_row(ui: &Ui<'_>) -> Style {
+    let t = ui.theme();
+    Style::row().w_fill().h(FILE_PREVIEW_ROW).gap(8).px(8)
+        .items_center().border(1, t.border_strong).rounded(t.radius_sm)
+}
+
+pub enum FileRowAction {
+    Remove(usize),
+    Move(usize, usize),
+}
+
 pub fn file_drop_zone(
     ui: &mut Ui<'_>,
     title: &str,
     description: &str,
-    chips: &[String],
-    dialog_key: &'static str,
+    files: &[(String, String)],
+    reorder: bool,
+    dialog_key: &str,
     dialog: FileDialog,
-) {
-    let t = ui.theme();
-    let (_, response) = ui
-        .container(
-            Style::column()
-                .w_fill()
-                .p(22)
-                .gap(8)
-                .items_center()
-                .bg(theme::inset_bg(&t))
-                .border_dashed()
-                .border(1, t.border_strong)
-                .rounded(t.radius_lg),
-        )
-        .hover(|s| s.border(1, t.accent))
-        .children_with_response(|ui| {
-            ui.icon(IconName::Upload).size(22.0).text_color(t.accent);
+) -> Option<FileRowAction> {
+    let mut action = None;
+    let response = file_preview_frame(ui, files.len(), |ui| {
+        if files.is_empty() {
+            let accent = ui.theme().accent;
+            ui.icon(IconName::Upload).size(22.0).text_color(accent);
             ui.text(title).font_semibold();
             hint(ui, description);
-            if !chips.is_empty() {
-                ui.row().w_fill().justify_center().gap(8).items_center().children(|ui| {
-                    for chip in chips {
-                        badge(ui, chip, Tone::Accent);
+        } else {
+            for (index, (name, path)) in files.iter().enumerate() {
+                ui.container(file_preview_row(ui)).children(|ui| {
+                    ui.text((index + 1).to_string()).text_sm().muted().w(32);
+                    let (_, label) = ui.container(Style::row().w_fill()).children_with_response(|ui| {
+                        ui.text(name).text_sm().w_fill().truncate();
+                    });
+                    if label.hovered() {
+                        ui.tooltip(&label, path);
+                    }
+                    if reorder {
+                        for (label, icon, target) in [
+                            ("上移", IconName::ArrowUp, index.checked_sub(1)),
+                            ("下移", IconName::ArrowDown, (index + 1 < files.len()).then_some(index + 1)),
+                        ] {
+                            if ui.button(label).icon(icon).icon_only().ghost().small().tooltip(label)
+                                .disabled(target.is_none()).clicked()
+                            {
+                                action = target.map(|target| FileRowAction::Move(index, target));
+                            }
+                        }
+                    }
+                    if ui.button("移除").icon(IconName::Close).icon_only().ghost().small()
+                        .tooltip("从列表移除").aria_label(format!("移除 {name}")).clicked()
+                    {
+                        action = Some(FileRowAction::Remove(index));
                     }
                 });
             }
-        });
+        }
+    });
     if response.hovered() {
         ui.set_cursor(cpui::CursorIcon::Pointer);
     }
-    if response.clicked() {
+    if action.is_none() && response.clicked() {
         ui.show_file_dialog(dialog_key, dialog);
     }
+    action
 }
 
 pub fn validation_message(ui: &mut Ui<'_>, result: &Result<(), String>) {
@@ -433,7 +515,7 @@ pub fn encode_fields(ui: &mut Ui<'_>, encode: &mut EncodeOptions, allow_copy: bo
         fix_encoder_transition(encode);
     }
     let t = ui.theme();
-    ui.row().w_fill().gap(18).items_center().children(|ui| {
+    ui.flow().w_fill().gap(12).items_center().children(|ui| {
         let mut use_res = encode.resolution.is_some();
         if ui.switch(&mut use_res, "限制输出分辨率（保持比例，留黑边填充）").changed() {
             encode.resolution = if use_res { Some([1920, 1080]) } else { None };

@@ -17,7 +17,7 @@ use crate::fsutil::{
 use crate::media::{probe_duration, probe_media, MediaInfo};
 use crate::models::*;
 use crate::process::{run_streaming, CancelToken};
-use crate::sync::{execute_plan, plan_sync};
+use crate::sync::{execute_tracked, plan_guarded};
 use crate::tools;
 use serde_json::Value;
 use std::cmp::Ordering;
@@ -488,17 +488,42 @@ fn resolve_danmaku_xml_input(input: &Path) -> Result<PathBuf, String> {
     ))
 }
 
-/// Reject an XML that has no `<d p="...">` danmaku rows (empty file, header
-/// only, or a recording where no danmaku was received) before invoking
-/// DanmakuFactory. DanmakuFactory otherwise fails with an obscure error, and
-/// the task would surface a missing-output error instead.
+/// DanmakuFactory 2.1.2 renders chat, gifts, guards and Super Chats. It exits
+/// successfully without producing ASS for an empty or room-change-only XML.
+/// Inspect actual rows, since root flags only say which kinds were enabled.
 fn ensure_xml_has_danmaku_rows(path: &Path) -> Result<(), String> {
-    let text = fs::read_to_string(path)
+    use quick_xml::{Reader, events::Event};
+
+    let file = fs::File::open(path)
         .map_err(|e| format!("无法读取弹幕 XML {}：{e}", path.display()))?;
-    if text.contains("<d p=") {
-        Ok(())
+    let mut reader = Reader::from_reader(BufReader::new(file));
+    let mut buf = Vec::new();
+    let mut room_changes = false;
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(tag) | Event::Empty(tag)) => {
+                let has = |key: &str| tag.try_get_attribute(key).is_ok_and(|v| v.is_some());
+                match tag.name().as_ref() {
+                    b"d" if has("p") => return Ok(()),
+                    b"gift" if has("user") && has("giftname") => return Ok(()),
+                    b"guard" | b"sc" if has("user") => return Ok(()),
+                    b"roomchange" => room_changes = true,
+                    b"d" | b"gift" | b"guard" | b"sc" => {
+                        return Err("XML 中的弹幕或互动记录缺少必要属性，无法转换或压制".into());
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(e) => return Err(format!("无法解析弹幕 XML {}：{e}", path.display())),
+            _ => {}
+        }
+        buf.clear();
+    }
+    if room_changes {
+        Err("XML 中只有房间变化记录，DanmakuFactory 不支持将房间变化转换为字幕。请选择含普通弹幕、礼物、醒目留言或舰长记录的 XML。".into())
     } else {
-        Err("XML 中没有弹幕记录（录制期间未收到弹幕），无法转换/压制".into())
+        Err("XML 中没有弹幕记录或互动记录，无法转换或压制".into())
     }
 }
 
@@ -1468,6 +1493,10 @@ fn run_hot_progress(inner: &Arc<Inner>, id: &str, spec: &HotProgressSpec, cancel
 /// per-field report) so the UI can point at the offending fields; only
 /// infrastructure failures return `Err`.
 pub fn preflight_upload(biliup: &Path, spec: &UploadSpec) -> Result<biliup::PreflightOutcome, String> {
+    preflight_upload_for_uid(biliup, spec, None)
+}
+
+pub(crate) fn preflight_upload_for_uid(biliup: &Path, spec: &UploadSpec, uid: Option<u64>) -> Result<biliup::PreflightOutcome, String> {
     validate_spec(&TaskSpec::Upload(spec.clone()))?;
     for file in &spec.files {
         let path = Path::new(file);
@@ -1477,6 +1506,9 @@ pub fn preflight_upload(biliup: &Path, spec: &UploadSpec) -> Result<biliup::Pref
         check_source(Path::new(spec.cover.trim()), "封面图片")?;
     }
     let auth = biliup::check_auth(biliup, &spec.account)?;
+    if uid.is_some() && uid != auth.uid {
+        return Err("预检账户 UID 不一致，请刷新后重新选择账户。".into());
+    }
     if !auth.logged_in {
         let account = if spec.account.trim().is_empty() {
             "默认账号".to_string()
@@ -1484,7 +1516,7 @@ pub fn preflight_upload(biliup: &Path, spec: &UploadSpec) -> Result<biliup::Pref
             format!("账号“{}”", spec.account.trim())
         };
         return Err(format!(
-            "未检测到 biliup 登录凭据（{account}）。请先在发布中心打开登录终端，完成扫码后再预检。"
+            "未检测到 biliup 登录凭据（{account}）。请先在“账户”页添加账户或重新登录，完成扫码后再预检。"
         ));
     }
     let args = if spec.part_titles.is_empty() {
@@ -1555,8 +1587,18 @@ fn run_upload_stage(binary: &Path, args: Vec<String>, cancel: &CancelToken) -> R
     Ok(envelope.get("data").cloned().unwrap_or(Value::Null))
 }
 
+fn check_upload_uid(binary: &Path, alias: &str, uid: u64, cancel: &CancelToken) -> Result<(), ExecError> {
+    if cancel.is_cancelled() { return Err(cancelled()); }
+    let auth = biliup::check_auth(binary, alias).map_err(|_| ExecError::Failed("无法验证投稿账户身份，已停止执行。".into()))?;
+    if !auth.logged_in || auth.uid != Some(uid) {
+        return Err(ExecError::Failed("投稿账户登录失效或 UID 变化，已停止执行。".into()));
+    }
+    if cancel.is_cancelled() { return Err(cancelled()); }
+    Ok(())
+}
+
 fn prepare_titled_upload(
-    inner: &Arc<Inner>, id: &str, binary: &Path, spec: &UploadSpec, cancel: &CancelToken,
+    inner: &Arc<Inner>, id: &str, binary: &Path, spec: &UploadSpec, uid: u64, cancel: &CancelToken,
 ) -> Result<(Vec<String>, UploadManifest), ExecError> {
     let path = inner.data_dir.join(format!("upload-manifest-{}.json", uuid::Uuid::new_v4()));
     let manifest = UploadManifest(path);
@@ -1567,6 +1609,7 @@ fn prepare_titled_upload(
         inner.progress_task(id, 0.05 + 0.8 * index as f64 / spec.files.len() as f64,
             &format!("上传 P{} / {}", index + 1, spec.files.len()));
         let args = biliup::upload_parts_args(&part, &manifest.0).map_err(ExecError::Failed)?;
+        check_upload_uid(binary, &spec.account, uid, cancel)?;
         run_upload_stage(binary, args, cancel)?;
         let content = std::fs::read(&manifest.0).map_err(|e| ExecError::Failed(format!("读取上传清单失败：{e}")))?;
         let value = serde_json::from_slice(&content).map_err(|e| ExecError::Failed(format!("上传清单无效：{e}")))?;
@@ -1583,6 +1626,7 @@ fn prepare_titled_upload(
     if !spec.cover.is_empty() {
         let mut args = biliup::video_stage_args(spec, "upload-cover");
         args.push(spec.cover.clone());
+        check_upload_uid(binary, &spec.account, uid, cancel)?;
         let cover = run_upload_stage(binary, args, cancel)?;
         let raw = cover.as_str().or_else(|| ["url", "cover", "cover_url"].into_iter()
             .find_map(|key| cover.get(key).and_then(Value::as_str)))
@@ -1616,11 +1660,13 @@ fn run_upload(inner: &Arc<Inner>, id: &str, spec: &UploadSpec, cancel: &CancelTo
     }
     let settings = inner.settings.lock().unwrap_or_else(|p| p.into_inner()).clone();
     let binary = tools::resolve(&settings).biliup().map_err(|e| ExecError::Failed(e))?.to_path_buf();
+    let _lease = inner.reserve_account_use(&spec.account, false)?;
+    let uid = inner.verify_provider_uid(&binary, &spec.account_id, &spec.account, true)?;
     if append_mode {
         // The draft check can be stale by the time a queued task runs.
         let auth = biliup::check_auth(&binary, &spec.account).map_err(ExecError::Failed)?;
-        if !auth.logged_in {
-            return Err(ExecError::Failed("追加前验证失败，投稿账户未登录".into()));
+        if !auth.logged_in || auth.uid != Some(uid) {
+            return Err(ExecError::Failed("追加前验证失败，投稿账户未登录或 UID 不一致".into()));
         }
         let target = biliup::get_remote_video(&binary, &spec.account, &spec.append_to)
             .map_err(ExecError::Failed)?;
@@ -1637,7 +1683,7 @@ fn run_upload(inner: &Arc<Inner>, id: &str, spec: &UploadSpec, cancel: &CancelTo
     let (args, _manifest) = if spec.part_titles.is_empty() {
         (biliup::upload_args(spec, false)?, None)
     } else {
-        let (args, manifest) = prepare_titled_upload(inner, id, &binary, spec, cancel)?;
+        let (args, manifest) = prepare_titled_upload(inner, id, &binary, spec, uid, cancel)?;
         (args, Some(manifest))
     };
     inner.progress_task(id, if spec.part_titles.is_empty() { 0.03 } else { 0.9 }, if append_mode { "调用 biliup 向已有稿件追加分 P" } else { "调用 biliup 上传到 B 站" });
@@ -1663,6 +1709,12 @@ fn run_upload(inner: &Arc<Inner>, id: &str, spec: &UploadSpec, cancel: &CancelTo
     let mut stdout_buf = String::new();
     let mut stderr_tail: VecDeque<String> = VecDeque::new();
     let mut last_stage = Instant::now();
+    // External tools can still replace a provider alias between CLI stages.
+    // Recheck both the provider registry and actual credentials before publish.
+    if !spec.part_titles.is_empty() {
+        inner.verify_provider_uid(&binary, &spec.account_id, &spec.account, true)?;
+    }
+    check_upload_uid(&binary, &spec.account, uid, cancel)?;
     // From this point even a transport error may follow a successful submission.
     inner.set_upload_run_info(id, crate::upload_records::UploadRunInfo::default());
     let outcome = run_streaming(cmd, cancel, |line, is_err| {
@@ -1909,6 +1961,9 @@ fn run_webdav(inner: &Arc<Inner>, id: &str, spec: &WebDavSpec, cancel: &CancelTo
     if total_files == 0 {
         inner.progress_task(id, 0.9, "来源目录没有可上传的文件");
     }
+    let file_by_target: std::collections::HashMap<_, _> = files.iter().filter(|file| !file.skip_in_batch)
+        .map(|file| (file.relative.as_str(), &file.local)).collect();
+    let mut copied_sources = Vec::new();
     let upload_result = crate::webdav::upload_all_report(spec, cancel, &mut |event| match event {
         crate::webdav::UploadEvent::FileStart { index, total, relative, size } => {
             let base = 0.03 + 0.9 * (index as f64 / total.max(1) as f64);
@@ -1920,8 +1975,12 @@ fn run_webdav(inner: &Arc<Inner>, id: &str, spec: &WebDavSpec, cancel: &CancelTo
         }
         crate::webdav::UploadEvent::FileUploaded { relative, url } => {
             inner.log_task(id, &format!("[完成] {relative} → {url}"));
+            if let Some(path) = file_by_target.get(relative.as_str()) {
+                copied_sources.push(path.to_string_lossy().into_owned());
+            }
         }
     });
+    inner.record_sync_completed_sources(id, copied_sources);
     match upload_result {
         Ok(report) => {
             let outputs = report.outputs;
@@ -1931,6 +1990,9 @@ fn run_webdav(inner: &Arc<Inner>, id: &str, spec: &WebDavSpec, cancel: &CancelTo
                     format!("WebDAV 上传部分失败（已上传 {} 个文件，其余可重试）：{failure}", outputs.len()),
                     outputs,
                 ));
+            }
+            if outputs.len() == 1 && spec.additional_sources.is_empty() && Path::new(&spec.source).is_file() {
+                inner.record_synced_single_source(id);
             }
             let stage = if total_files == 0 {
                 "WebDAV 同步完成（没有可上传的文件）".to_string()
@@ -1954,7 +2016,9 @@ fn run_sync(inner: &Arc<Inner>, id: &str, spec: &SyncSpec, cancel: &CancelToken)
         return Err(ExecError::Failed(format!("同步源不存在：{}", src.display())));
     }
     inner.progress_task(id, 0.02, "扫描同步源并生成计划");
-    let plan = plan_sync(spec, 50_000)?;
+    let guards = inner.task_sync_guards(id)?;
+    let automated = guards.is_some();
+    let plan = plan_guarded(spec, 50_000, guards.unwrap_or_default())?;
     inner.log_task(id, &format!(
         "[计划] 共 {} 项：复制 {} 项（{}），跳过 {} 项",
         plan.items.len(), plan.copy_count, human_size(plan.bytes_to_copy()), plan.skip_count
@@ -1964,7 +2028,8 @@ fn run_sync(inner: &Arc<Inner>, id: &str, spec: &SyncSpec, cancel: &CancelToken)
         return Ok((vec![output_text(dst)], "已完成（无可同步文件）".into()));
     }
     let bytes_to_copy = plan.bytes_to_copy().max(1);
-    let outcome = execute_plan(
+    let mut copied_sources = Vec::new();
+    let outcome = execute_tracked(
         &plan,
         bytes_to_copy,
         cancel,
@@ -1973,9 +2038,21 @@ fn run_sync(inner: &Arc<Inner>, id: &str, spec: &SyncSpec, cancel: &CancelToken)
             inner.progress_task(id, adjusted, stage);
         },
         |line| inner.log_task(id, &line),
+        |item| {
+            if automated { inner.checkpoint_sync(id,item)?; }
+            else { copied_sources.push(item.source.to_string_lossy().into_owned()); }
+            Ok(())
+        },
     );
+    if !automated { inner.record_sync_completed_sources(id, copied_sources); }
     match outcome {
         Ok(result) => {
+            if automated && result.skipped > 0 {
+                return Err(ExecError::Failed(format!("已复制 {} 项，跳过 {} 项，请核对目标", result.copied, result.skipped)));
+            }
+            if result.copied == 1 && spec.additional_sources.is_empty() && src.is_file() {
+                inner.record_synced_single_source(id);
+            }
             inner.log_task(id, &format!("[同步完成] 复制 {} 个，跳过 {} 个，共 {} 字节", result.copied, result.skipped, result.copied_bytes));
             Ok((vec![output_text(dst)], format!("同步完成 · 复制 {} 项 · 跳过 {} 项", result.copied, result.skipped)))
         }
@@ -2505,6 +2582,30 @@ mod tests {
     }
 
     #[test]
+    fn xml_conversion_accepts_each_supported_kind_without_ordinary_chat() {
+        let path = std::env::temp_dir().join(format!("blt-dm-kinds-{}.xml", uuid::Uuid::new_v4()));
+        let change = r#"<roomchange ts="1.0" title="new" area="a" parent_area="b" />"#;
+        for row in [
+            r#"<gift ts="1.2" uid="1" user="alice" giftname="rose" giftcount="1" />"#,
+            r#"<guard ts="2" uid="1" user="alice" level="3" count="1" />"#,
+            r#"<sc ts="3.5" uid="1" user="alice" price="30" time="60">hello</sc>"#,
+            r#"<d user="alice" p="1,1,25,0,0,0,0,0">hello</d>"#,
+        ] {
+            for prefix in ["", change] {
+                fs::write(&path, format!("<i>{prefix}{row}</i>")).unwrap();
+                ensure_xml_has_danmaku_rows(&path).unwrap();
+            }
+        }
+        fs::write(&path, format!("<i>{change}</i>")).unwrap();
+        let err = ensure_xml_has_danmaku_rows(&path).unwrap_err();
+        assert!(err.contains("只有房间变化") && err.contains("DanmakuFactory"), "{err}");
+        assert!(!err.contains("未收到弹幕"), "{err}");
+        fs::write(&path, r#"<i><gift ts="1"/></i>"#).unwrap();
+        assert!(ensure_xml_has_danmaku_rows(&path).unwrap_err().contains("缺少必要属性"));
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn empty_or_header_only_xml_is_rejected_before_danmaku_factory() {
         let dir = std::env::temp_dir().join(format!("blt-dm-empty-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
@@ -2513,6 +2614,8 @@ mod tests {
             ("whitespace.xml", "  \n\t \n"),
             ("header.xml", "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<i></i>\n"),
             ("header-open.xml", "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<i>\n</i>\n"),
+            ("flags.xml", r#"<i chat="1" gift="1" guard="1" super_chat="1" room_change="1"/>"#),
+            ("comment.xml", r#"<i><!-- <d p="1">not a row</d> --><![CDATA[<sc user="a"/>]]></i>"#),
         ] {
             let path = dir.join(name);
             fs::write(&path, body).unwrap();

@@ -5,7 +5,6 @@ use bililiveloom_core::models::*;
 use bililiveloom_core::recording::RoomOverrides;
 use bililiveloom_core::sync::SyncPlan;
 use bililiveloom_core::Backend;
-use bililiveloom_core::MediaInfo;
 use cpui::Bitmap;
 use std::collections::HashMap;
 use std::path::Path;
@@ -34,6 +33,34 @@ pub struct UploadRecordingContext {
     /// Optional per-file scene overrides. Files not listed here fall back to
     /// the batch-level fields above.
     pub file_scenes: HashMap<String, UploadFileScene>,
+}
+
+impl UploadRecordingContext {
+    /// Files added separately may come from unrelated streams. Only bind
+    /// metadata to the exact file, including a workbench's future output.
+    pub fn bind(slot: &mut Option<Self>, file: &str, scene: UploadFileScene) {
+        let context = slot.get_or_insert_with(|| Self {
+            title: scene.title.clone(),
+            user: scene.user.clone(),
+            room_id: scene.room_id,
+            started_at: scene.started_at,
+            cover: scene.cover.clone(),
+            use_cover: true,
+            files_with_danmaku: HashMap::new(),
+            file_scenes: HashMap::new(),
+        });
+        context.file_scenes.insert(file.trim().to_owned(), scene);
+    }
+
+    pub fn forget(slot: &mut Option<Self>, file: &str) {
+        if let Some(context) = slot {
+            context.files_with_danmaku.remove(file.trim());
+            context.file_scenes.remove(file.trim());
+            if context.files_with_danmaku.is_empty() && context.file_scenes.is_empty() {
+                *slot = None;
+            }
+        }
+    }
 }
 
 /// Resolved scene/time/danmaku information for one upload part.
@@ -68,12 +95,8 @@ pub struct UploadPartPreview {
     pub index: usize,
     pub file: String,
     pub name: String,
-    pub exists: bool,
-    pub bytes: u64,
     pub scene: Option<UploadSceneView>,
-    /// Title template rendered with this part's variables (the submission
-    /// itself uses the first part; shown per part so `{{index}}`/`{{filename}}`
-    /// templates can be reviewed across all parts).
+    /// Effective title for this part, including the implicit filename default.
     pub rendered_title: String,
     pub title_missing: Vec<&'static str>,
 }
@@ -83,51 +106,9 @@ pub struct UploadTextPreview {
     pub missing: Vec<&'static str>,
 }
 
-#[derive(Default)]
-pub struct UploadLocalMetadata {
-    pub title: String,
-    pub user: String,
-    pub room: String,
-    pub date: String,
-}
-
-impl UploadLocalMetadata {
-    pub fn room_id(&self) -> Result<Option<u32>, &'static str> {
-        let room = self.room.trim();
-        if room.is_empty() {
-            return Ok(None);
-        }
-        room.parse::<u32>()
-            .ok()
-            .filter(|id| *id > 0)
-            .map(Some)
-            .ok_or("房间号应为大于 0 的整数。")
-    }
-
-    pub fn date_time(&self) -> Result<Option<chrono::DateTime<chrono::Local>>, &'static str> {
-        use chrono::{Local, NaiveDate, NaiveDateTime, TimeZone};
-        let text = self.date.trim();
-        if text.is_empty() {
-            return Ok(None);
-        }
-        let local = NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M")
-            .or_else(|_| NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S"))
-            .or_else(|_| {
-                NaiveDate::parse_from_str(text, "%Y-%m-%d")
-                    .map(|date| date.and_hms_opt(0, 0, 0).expect("midnight is a valid time"))
-            })
-            .map_err(|_| "日期格式应为 YYYY-MM-DD 或 YYYY-MM-DD HH:MM。")?;
-        Local
-            .from_local_datetime(&local)
-            .single()
-            .map(Some)
-            .ok_or("该本地时间不存在或有歧义，请填写其他时间。")
-    }
-}
-
 struct UploadTemplateVariables<'a> {
     file: Option<(&'a Path, usize)>,
-    time: Option<chrono::DateTime<chrono::Local>>,
+    time: chrono::DateTime<chrono::Local>,
     title: &'a str,
     user: &'a str,
     room_id: Option<u32>,
@@ -137,7 +118,7 @@ struct UploadTemplateVariables<'a> {
 /// Single-pass rendering keeps variable-looking text in the source metadata literal.
 fn render_upload_template_vars(template: &str, vars: UploadTemplateVariables<'_>) -> UploadTextPreview {
     let file = vars.file.map(|(path, _)| path);
-    let time = |format| vars.time.map(|time| time.format(format).to_string());
+    let time = |format| Some(vars.time.format(format).to_string());
     let non_empty = |text: &str| {
         let text = text.trim();
         (!text.is_empty()).then(|| text.to_owned())
@@ -200,6 +181,9 @@ pub enum CreateTab {
 }
 
 pub struct CreateForm {
+    /// Cache both hits and misses. Reading recording sidecars is not a frame operation.
+    pub upload_scene: Option<(String, u64, Option<UploadFileScene>)>,
+    matched_cover: Option<(String, String)>,
     pub batch_sources: Vec<String>,
     pub video: String,
     pub subtitle: String,
@@ -219,10 +203,7 @@ pub struct CreateForm {
     pub burn_hot_progress_color: String,
     pub burn_hot_progress_fill_color: String,
     pub tab: CreateTab,
-    pub encode_preset_id: String,
-    pub danmaku_preset_id: String,
-    pub encode_preset_name: String,
-    pub danmaku_preset_name: String,
+    pub presets: bililiveloom_core::flows::StepPresets,
     pub auto_upload: bool,
     pub upload_output: bool,
     pub preview_time: f64,
@@ -237,10 +218,9 @@ pub struct CreateForm {
 
 impl CreateForm {
     pub fn new(settings: &Settings) -> Self {
-        let mut danmaku_preset_id = String::new();
-        let mut encode_preset_id = String::new();
-        let _ = (&mut danmaku_preset_id, &mut encode_preset_id);
         Self {
+            upload_scene: None,
+            matched_cover: None,
             batch_sources: Vec::new(),
             video: String::new(),
             subtitle: String::new(),
@@ -260,10 +240,7 @@ impl CreateForm {
             burn_hot_progress_color: "#F9F5F3".into(),
             burn_hot_progress_fill_color: "#333333".into(),
             tab: CreateTab::Basic,
-            encode_preset_id: String::new(),
-            danmaku_preset_id: String::new(),
-            encode_preset_name: String::new(),
-            danmaku_preset_name: String::new(),
+            presets: Default::default(),
             auto_upload: false,
             upload_output: false,
             preview_time: 5.0,
@@ -304,6 +281,8 @@ impl CreateForm {
     }
 
     pub fn clear_media(&mut self) {
+        self.upload_scene = None;
+        self.matched_cover = None;
         self.video.clear();
         self.subtitle.clear();
         self.output.clear();
@@ -424,7 +403,7 @@ pub struct CreateSubmission {
     pub spec: TaskSpec,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub enum ToolsTab {
     Transcode,
     Audio,
@@ -436,8 +415,16 @@ pub enum ToolsTab {
 }
 
 impl ToolsTab {
+    pub fn accepts_batch(self) -> bool {
+        matches!(self, Self::Transcode | Self::Repair | Self::Audio | Self::Danmaku | Self::HotProgress)
+    }
+
+    pub fn request_key(self, action: &str) -> String {
+        format!("tools.{self:?}.{action}")
+    }
+
     pub const ALL: [(ToolsTab, &'static str, &'static str); 7] = [
-        (ToolsTab::Clip, "切片", "快切复制码流，或精确重编码一个片段"),
+        (ToolsTab::Clip, "切片", "单段快切、多段导出和 LosslessCut 工程"),
         (ToolsTab::Transcode, "转码", "换编码、压体积或调整分辨率"),
         (ToolsTab::Merge, "视频合并", "按列表顺序拼接多段同参数视频"),
         (ToolsTab::Repair, "FLV修复", "用内嵌录播姬库或 mesio CLI --fix 修复损坏的 FLV"),
@@ -460,7 +447,6 @@ pub struct ToolsForm {
     pub preview_frame: Option<(String, f64, Option<EncodeOptions>, cpui::Bitmap)>,
     pub preview_encoded: bool,
     pub tab: ToolsTab,
-    pub last_tab: ToolsTab,
     pub input: String,
     pub output: String,
     pub output_edited: bool,
@@ -468,12 +454,13 @@ pub struct ToolsForm {
     pub repair_engine: RepairEngine,
     pub encode: EncodeOptions,
     pub audio_format: AudioFormat,
-    pub audio_bitrate: u32,
+    pub audio_bitrate: Option<u32>,
     pub danmaku: DanmakuOptions,
-    pub encode_preset_id: String,
-    pub danmaku_preset_id: String,
-    pub encode_preset_name: String,
-    pub danmaku_preset_name: String,
+    pub presets: bililiveloom_core::flows::StepPresets,
+    pub clip_preset: Option<bililiveloom_core::flows::AppliedPreset<EncodeOptions>>,
+    pub merge_preset: Option<bililiveloom_core::flows::AppliedPreset<EncodeOptions>>,
+    pub trim_start: f64,
+    pub trim_duration: Option<f64>,
     pub hot_width: u32,
     pub hot_height: u32,
     pub hot_interval: f64,
@@ -481,11 +468,13 @@ pub struct ToolsForm {
     pub hot_color: String,
     pub hot_fill: String,
     pub clip_start: f64,
+    pub clip_editor: crate::pages::tools::clip::Editor,
     pub clip_duration: f64,
     pub clip_use_duration: bool,
     pub clip_reencode: bool,
     pub clip_encode: EncodeOptions,
     pub merge_inputs: Vec<String>,
+    pub merge_groups: Vec<Vec<String>>,
     pub merge_reencode: bool,
     pub merge_encode: EncodeOptions,
 }
@@ -499,7 +488,6 @@ impl ToolsForm {
             preview_frame: None,
             preview_encoded: false,
             tab: ToolsTab::Transcode,
-            last_tab: ToolsTab::Transcode,
             input: String::new(),
             output: String::new(),
             output_edited: false,
@@ -507,12 +495,13 @@ impl ToolsForm {
             repair_engine: RepairEngine::default(),
             encode: settings.default_encode.clone(),
             audio_format: AudioFormat::Mp3,
-            audio_bitrate: 192,
+            audio_bitrate: None,
             danmaku: settings.default_danmaku.clone(),
-            encode_preset_id: String::new(),
-            danmaku_preset_id: String::new(),
-            encode_preset_name: String::new(),
-            danmaku_preset_name: String::new(),
+            presets: Default::default(),
+            clip_preset: None,
+            merge_preset: None,
+            trim_start: 0.,
+            trim_duration: None,
             hot_width: 1280,
             hot_height: 60,
             hot_interval: 30.0,
@@ -520,28 +509,16 @@ impl ToolsForm {
             hot_color: "#F9F5F3".into(),
             hot_fill: "#333333".into(),
             clip_start: 0.0,
+            clip_editor: Default::default(),
             clip_duration: 30.0,
             clip_use_duration: true,
-            clip_reencode: true,
+            clip_reencode: false,
             clip_encode: EncodeOptions::default(),
             merge_inputs: Vec::new(),
+            merge_groups: Vec::new(),
             merge_reencode: false,
             merge_encode: EncodeOptions::default(),
         }
-    }
-
-    pub fn switch_tab(&mut self, backend: &Backend, tab: ToolsTab) {
-        self.tab = tab;
-        self.last_tab = tab;
-        self.input.clear();
-        self.output.clear();
-        self.output_edited = false;
-        self.overwrite = false;
-        self.merge_inputs.clear();
-        if tab == ToolsTab::Repair {
-            self.output = String::new();
-        }
-        let _ = backend;
     }
 
     /// Restore task-specific choices after a task's "reuse the same input"
@@ -569,6 +546,22 @@ impl ToolsForm {
         if input.is_empty() {
             return;
         }
+        self.output = self.suggest_output(backend, input);
+    }
+
+    pub fn set_inputs(&mut self, backend: &Backend, mut inputs: Vec<String>) {
+        if inputs.is_empty() {
+            return;
+        }
+        let mut seen = std::collections::HashSet::new();
+        inputs.retain(|path| seen.insert(crate::pages::media_batch::path_key(path)));
+        self.input = inputs[0].clone();
+        self.batch_inputs = if inputs.len() > 1 { inputs } else { Vec::new() };
+        self.output_edited = false;
+        self.sync_output(backend);
+    }
+
+    pub fn suggest_output(&self, backend: &Backend, input: &str) -> String {
         let (suffix, ext): (&str, &str) = match self.tab {
             ToolsTab::Transcode => ("-转码", "mp4"),
             ToolsTab::Audio => ("-音频", self.audio_format.extension()),
@@ -578,33 +571,35 @@ impl ToolsForm {
             ToolsTab::Merge => ("-合并", "mp4"),
             ToolsTab::Repair => ("-修复", "flv"),
         };
-        self.output = backend.suggest_output(input, suffix, ext);
+        backend.suggest_output(input, suffix, ext)
     }
 
     pub fn build(&self) -> Result<TaskSpec, String> {
-        let input = self.input.trim().to_string();
-        let output = self.output.trim().to_string();
+        self.build_for_input(self.input.trim().into(), self.output.trim().into(), self.overwrite)
+    }
+
+    pub fn build_for_input(&self, input: String, output: String, overwrite: bool) -> Result<TaskSpec, String> {
         let spec = match self.tab {
             ToolsTab::Transcode => TaskSpec::Transcode(TranscodeSpec {
                 input,
                 output,
                 encode: self.encode.clone(),
-                trim_start: 0.0,
-                trim_duration: None,
-                overwrite: self.overwrite,
+                trim_start: self.trim_start,
+                trim_duration: self.trim_duration,
+                overwrite,
             }),
             ToolsTab::Audio => TaskSpec::AudioExtract(AudioExtractSpec {
                 input,
                 output,
                 format: self.audio_format,
-                bitrate_kbps: if self.audio_format == AudioFormat::Flac { None } else { Some(self.audio_bitrate) },
-                overwrite: self.overwrite,
+                bitrate_kbps: if self.audio_format == AudioFormat::Flac { None } else { self.audio_bitrate },
+                overwrite,
             }),
             ToolsTab::Danmaku => TaskSpec::DanmakuConvert(DanmakuConvertSpec {
                 input,
                 output,
                 options: self.danmaku.clone(),
-                overwrite: self.overwrite,
+                overwrite,
             }),
             ToolsTab::HotProgress => TaskSpec::HotProgress(HotProgressSpec {
                 input,
@@ -615,7 +610,7 @@ impl ToolsForm {
                 duration_seconds: self.hot_duration,
                 color: self.hot_color.clone(),
                 fill_color: self.hot_fill.clone(),
-                overwrite: self.overwrite,
+                overwrite,
             }),
             ToolsTab::Clip => TaskSpec::Clip(ClipSpec {
                 input,
@@ -623,18 +618,18 @@ impl ToolsForm {
                 start_seconds: self.clip_start,
                 duration_seconds: if self.clip_use_duration { Some(self.clip_duration) } else { None },
                 encode: if self.clip_reencode { Some(self.clip_encode.clone()) } else { None },
-                overwrite: self.overwrite,
+                overwrite,
             }),
             ToolsTab::Merge => TaskSpec::Merge(MergeSpec {
                 inputs: self.merge_inputs.iter().map(|s| s.trim().to_string()).collect(),
                 output,
                 encode: if self.merge_reencode { Some(self.merge_encode.clone()) } else { None },
-                overwrite: self.overwrite,
+                overwrite,
             }),
             ToolsTab::Repair => TaskSpec::Repair(RepairSpec {
                 input,
                 output,
-                overwrite: self.overwrite,
+                overwrite,
                 engine: self.repair_engine,
             }),
         };
@@ -759,25 +754,49 @@ pub enum PublishTab {
     Download,
     Sync,
     Subscribe,
-    Webdav,
-    Records,
 }
 
 impl PublishTab {
-    pub const ALL: [(PublishTab, &'static str); 6] = [
+    pub const ALL: [(PublishTab, &'static str); 4] = [
         (PublishTab::Upload, "B站投稿"),
         (PublishTab::Download, "视频下载"),
         (PublishTab::Sync, "文件同步"),
         (PublishTab::Subscribe, "视频订阅"),
-        (PublishTab::Webdav, "WebDAV 同步"),
-        (PublishTab::Records, "投稿记录"),
     ];
     pub fn label(self) -> &'static str {
         Self::ALL.iter().find(|(t, _)| *t == self).map(|(_, l)| *l).unwrap_or("发布中心")
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UploadView {
+    #[default]
+    Edit,
+    Records,
+}
+
+pub struct UploadPlan {
+    pub spec: UploadSpec,
+    pub parts: Vec<UploadPartPreview>,
+}
+
+impl UploadPlan {
+    pub fn from_spec(spec: UploadSpec) -> Self {
+        let parts = spec.files.iter().enumerate().map(|(i,file)| UploadPartPreview {
+            index: i + 1 + spec.append_expected_parts.unwrap_or(0),
+            file: file.clone(),
+            name: path_file_name(file),
+            scene: None,
+            rendered_title: spec.part_titles.get(i).cloned().unwrap_or_else(|| upload_file_stem(file)),
+            title_missing: Vec::new(),
+        }).collect();
+        Self { spec, parts }
+    }
+}
+
 pub struct PublishForm {
+    pub upload_view: UploadView,
+    pub upload_status: crate::pages::publish::upload::Status,
     pub upload_record_task_filter: Option<String>,
     pub tab: PublishTab,
     pub upload_files: Vec<String>,
@@ -822,7 +841,6 @@ pub struct PublishForm {
     /// Keep rendered dates stable while the user previews, preflights or confirms a draft.
     upload_template_time: chrono::DateTime<chrono::Local>,
     pub upload_recording: Option<UploadRecordingContext>,
-    pub upload_local_metadata: UploadLocalMetadata,
     /// Append current files as new parts to an existing video instead of
     /// creating a new submission.
     pub upload_append_mode: bool,
@@ -872,19 +890,31 @@ pub struct PublishForm {
     pub sub_edit_dir: String,
     pub sub_edit_account: String,
     pub sub_edit_error: Option<String>,
-    pub webdav_source: String,
-    pub webdav_url: String,
-    pub webdav_username: String,
-    pub webdav_password: String,
-    pub webdav_remote_dir: String,
-    pub webdav_recursive: bool,
-    pub webdav_skip_existing: bool,
-    pub sync_source: String,
-    pub sync_destination: String,
-    pub sync_recursive: bool,
-    pub sync_conflict: SyncConflict,
+    pub sync_sources: Vec<String>,
+    pub sync_editor: Option<SyncEditor>,
+    pub flow_sync_editor: Option<(String, SyncEditor)>,
+    pub sync_delete: Option<(String, String)>,
+    pub sync_preset_id: String,
+    pub sync_preset: Option<SynchronizerPreset>,
     pub sync_preview: Option<SyncPlan>,
-    pub sync_preview_note: String,
+    pub webdav_preview: Option<Vec<bililiveloom_core::webdav::RemoteFile>>,
+}
+
+#[derive(Default)]
+pub struct SyncEditor {
+    pub id: Option<String>,
+    pub name: String,
+    pub directory: String,
+    pub webdav: bool,
+    pub base_url: String,
+    pub username: String,
+    pub password: String,
+    pub remote_dir: String,
+    pub overwrite: bool,
+    pub credential_id: Option<String>,
+    pub recursive: bool,
+    pub conflict: SyncConflict,
+    pub error: Option<String>,
 }
 
 pub const DOWNLOAD_QUALITIES: [&str; 6] = ["best", "4k", "1080p", "720p", "480p", "audio"];
@@ -911,6 +941,8 @@ impl PublishForm {
         let submit_pref = if settings.default_upload.submit == "web" { 1 } else { 0 };
         Self {
             tab: PublishTab::Upload,
+            upload_view: UploadView::Edit,
+            upload_status: Default::default(),
             upload_record_task_filter: None,
             upload_files: Vec::new(),
             upload_title: String::new(),
@@ -947,7 +979,6 @@ impl PublishForm {
             upload_template_name: String::new(),
             upload_template_time: chrono::Local::now(),
             upload_recording: None,
-            upload_local_metadata: UploadLocalMetadata::default(),
             upload_append_mode: false,
             upload_append_to: String::new(),
             remote_video: None,
@@ -975,19 +1006,14 @@ impl PublishForm {
             sub_edit_dir: String::new(),
             sub_edit_account: String::new(),
             sub_edit_error: None,
-            webdav_source: settings.records_dir.clone(),
-            webdav_url: String::new(),
-            webdav_username: String::new(),
-            webdav_password: String::new(),
-            webdav_remote_dir: "BiliLiveLoom".into(),
-            webdav_recursive: true,
-            webdav_skip_existing: true,
-            sync_source: settings.records_dir.clone(),
-            sync_destination: String::new(),
-            sync_recursive: true,
-            sync_conflict: SyncConflict::Skip,
+            sync_sources: Vec::new(),
+            sync_editor: None,
+            flow_sync_editor: None,
+            sync_delete: None,
+            sync_preset_id: String::new(),
+            sync_preset: None,
             sync_preview: None,
-            sync_preview_note: String::new(),
+            webdav_preview: None,
         }
     }
 
@@ -995,45 +1021,21 @@ impl PublishForm {
         self.upload_files.iter().map(|file| file.trim()).find(|file| !file.is_empty())
     }
 
-    fn upload_recording_for_file(&self, file: &str) -> Option<(&UploadRecordingContext, bool)> {
-        let context = self.upload_recording.as_ref()?;
-        let has_danmaku = *context.files_with_danmaku.get(file)?;
-        Some((context, has_danmaku))
-    }
-
-    fn first_upload_recording(&self) -> Option<(&UploadRecordingContext, bool)> {
-        self.upload_recording_for_file(self.first_upload_file()?)
-    }
-
-    pub fn has_local_upload_files(&self) -> bool {
-        self.upload_files.iter().map(|file| file.trim())
-            .any(|file| !file.is_empty() && self.upload_recording_for_file(file).is_none())
-    }
-
-    pub fn validate_upload_local_metadata(&self) -> Result<(), &'static str> {
-        if !self.upload_append_mode && self.first_upload_file().is_some()
-            && self.first_upload_recording().is_none()
-        {
-            self.upload_local_metadata.room_id()?;
-            self.upload_local_metadata.date_time()?;
-        }
-        Ok(())
-    }
-
-    /// Cover attached to the first file: its per-file scene cover wins, then
-    /// the batch recording cover. The returned path must outlive `self`.
+    /// A file with a known scene never borrows a different session's cover.
     pub fn recording_cover(&self) -> Option<&str> {
         let file = self.first_upload_file()?;
         let context = self.upload_recording.as_ref()?;
-        if context.files_with_danmaku.contains_key(file) || context.file_scenes.contains_key(file) {
-            if let Some(scene) = context.file_scenes.get(file) {
-                if scene.cover.as_deref().is_some_and(|cover| !cover.trim().is_empty()) {
-                    return scene.cover.as_deref();
-                }
-            }
+        if let Some(scene) = context.file_scenes.get(file) {
+            return scene.cover.as_deref().filter(|s| !s.trim().is_empty());
+        }
+        if context.files_with_danmaku.contains_key(file) {
             return context.cover.as_deref();
         }
         None
+    }
+
+    pub(crate) fn swap_workbench_cover_cache(&mut self, create: &mut CreateForm) {
+        std::mem::swap(&mut self.matched_cover, &mut create.matched_cover);
     }
 
     pub fn refresh_upload_cover(&mut self) {
@@ -1067,13 +1069,17 @@ impl PublishForm {
             .map(|(_, cover)| cover.as_str()).unwrap_or_default()
     }
 
-    pub fn part_title(&self, file: &str, index: usize) -> String {
+    fn part_preview(&self, file: &str, index: usize) -> UploadTextPreview {
         let template = self.upload_part_titles.get(file).map(String::as_str)
             .filter(|text| !text.trim().is_empty()).unwrap_or(&self.upload_part_title);
-        if template.trim().is_empty() {
-            return upload_file_stem(file);
+        if self.upload_append_mode || template.trim().is_empty() {
+            return UploadTextPreview { text: upload_file_stem(file), missing: Vec::new() };
         }
-        self.preview_upload_file_text(template, Some(file), index).text.trim().to_owned()
+        self.preview_upload_file_text(template, Some(file), index)
+    }
+
+    pub fn part_title(&self, file: &str, index: usize) -> String {
+        self.part_preview(file, index).text.trim().to_owned()
     }
 
     pub fn upload_part_offset(&self) -> usize {
@@ -1103,8 +1109,7 @@ impl PublishForm {
 
     /// Resolve the scene/time/danmaku metadata for one file: a per-file scene
     /// override wins, otherwise the batch recording context (for files that
-    /// belong to it) applies. `None` means the file uses the manual local
-    /// metadata fields.
+    /// belong to it) applies. Unmatched files have no recording variables.
     pub fn upload_scene_for_file(&self, file: &str) -> Option<UploadSceneView> {
         let file = file.trim();
         let context = self.upload_recording.as_ref()?;
@@ -1136,71 +1141,43 @@ impl PublishForm {
         let vars = if let Some(scene) = resolved.as_ref() {
             UploadTemplateVariables {
                 file: path,
-                time: Some(scene.started_at.with_timezone(&chrono::Local)),
+                time: scene.started_at.with_timezone(&chrono::Local),
                 title: &scene.title,
                 user: &scene.user,
                 room_id: scene.room_id,
                 has_danmaku: scene.has_danmaku,
             }
         } else {
-            let metadata = &self.upload_local_metadata;
             UploadTemplateVariables {
                 file: path,
-                time: metadata.date_time().ok().map(|time| time.unwrap_or(self.upload_template_time)),
-                title: &metadata.title,
-                user: &metadata.user,
-                room_id: metadata.room_id().ok().flatten(),
+                time: self.upload_template_time,
+                title: "",
+                user: "",
+                room_id: None,
                 has_danmaku: None,
             }
         };
         render_upload_template_vars(template, vars)
     }
 
-    /// Batch preview for every part: file identity, resolved scene/time/danmaku
-    /// and the title template rendered with each part's own variables. Uses
-    /// the same file ordering and variable rendering as `upload_spec`.
-    pub fn upload_part_previews(&self) -> Vec<UploadPartPreview> {
-        self.upload_files
-            .iter()
-            .map(|file| file.trim())
-            .filter(|file| !file.is_empty())
-            .enumerate()
-            .map(|(position, file)| {
-                let metadata = std::fs::metadata(file).ok();
-                let rendered = self.preview_upload_file_text(&self.upload_title, Some(file), position + 1);
-                UploadPartPreview {
-                    index: position + 1,
-                    file: file.to_string(),
-                    name: path_file_name(file),
-                    exists: metadata.as_ref().is_some_and(|meta| meta.is_file() && meta.len() > 0),
-                    bytes: metadata.filter(|meta| meta.is_file()).map(|meta| meta.len()).unwrap_or(0),
-                    scene: self.upload_scene_for_file(file),
-                    rendered_title: rendered.text.trim().to_string(),
-                    title_missing: rendered.missing,
-                }
-            })
-            .collect()
-    }
-
-    pub fn upload_spec(&self) -> UploadSpec {
+    pub fn upload_plan(&self) -> UploadPlan {
         let append_mode = self.upload_append_mode;
-        UploadSpec {
-            append_expected_parts: self.upload_append_mode.then(|| self.upload_part_offset()).filter(|count| *count > 0),
-            part_titles: {
-                let files = self.upload_files.iter().filter(|file| !file.trim().is_empty());
-                let titles: Vec<_> = files.clone().enumerate()
-                    .map(|(i, file)| self.part_title(file, i + 1 + self.upload_part_offset())).collect();
-                if files.zip(&titles).any(|(file, title)| upload_file_stem(file) != *title) {
-                    titles
-                } else {
-                    Vec::new()
-                }
-            },
-            files: self.upload_files.iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
-            title: self.preview_upload_text(&self.upload_title).text.trim().to_string(),
-            desc: self.preview_upload_text(&self.upload_desc).text,
-            tags: upload_tag_values(&self.preview_upload_text(&self.upload_tags).text)
-                .collect::<Vec<_>>().join(","),
+        let files: Vec<_> = self.upload_files.iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+        let mut missing = Vec::with_capacity(files.len());
+        let titles: Vec<_> = files.iter().enumerate().map(|(i,file)| {
+            let part = self.part_preview(file, i + 1);
+            missing.push(part.missing);
+            part.text.trim().to_owned()
+        }).collect();
+        let customized = files.iter().zip(&titles).any(|(file, title)| upload_file_stem(file) != *title);
+        let spec = UploadSpec {
+            append_expected_parts: append_mode.then(|| self.upload_part_offset()).filter(|count| *count > 0),
+            part_titles: if customized { titles } else { Vec::new() },
+            files,
+            title: if append_mode { String::new() } else { self.preview_upload_text(&self.upload_title).text.trim().to_string() },
+            desc: if append_mode { String::new() } else { self.preview_upload_text(&self.upload_desc).text },
+            tags: if append_mode { String::new() } else { upload_tag_values(&self.preview_upload_text(&self.upload_tags).text)
+                .collect::<Vec<_>>().join(",") },
             tid: self.upload_tid,
             copyright: self.upload_copyright,
             source: self.upload_source.trim().to_string(),
@@ -1208,7 +1185,7 @@ impl PublishForm {
             account_id: self.upload_account.trim().to_string(),
             account: String::new(),
             submit: submit_pref_label(self.upload_submit_pref).into(),
-            dynamic: if append_mode { String::new() } else { self.upload_dynamic.trim().to_string() },
+            dynamic: if append_mode { String::new() } else { self.preview_upload_text(&self.upload_dynamic).text.trim().to_owned() },
             no_reprint: !append_mode && self.upload_no_reprint && self.upload_copyright == 1,
             only_self: !append_mode && self.upload_only_self,
             dolby: !append_mode && self.upload_dolby,
@@ -1223,7 +1200,17 @@ impl PublishForm {
             append_only: append_mode,
             line: self.upload_line.trim().to_string(),
             limit: self.upload_limit,
+        };
+        let mut plan = UploadPlan::from_spec(spec);
+        for (part,missing) in plan.parts.iter_mut().zip(missing) {
+            part.title_missing = missing;
+            part.scene = self.upload_scene_for_file(&part.file);
         }
+        plan
+    }
+
+    pub fn upload_spec(&self) -> UploadSpec {
+        self.upload_plan().spec
     }
 
     /// Append-mode ownership gate: a target may only be appended when the
@@ -1249,10 +1236,34 @@ impl PublishForm {
         Ok(video)
     }
 
+    pub fn validate_upload_variables(&self, plan: &UploadPlan) -> Result<(), String> {
+        if plan.spec.append_only {
+            return Ok(());
+        }
+        for part in &plan.parts {
+            if !part.title_missing.is_empty() {
+                return Err(format!("P{} 标题缺少变量值：{}", part.index, part.title_missing.join("、")));
+            }
+        }
+        for (label, text) in [
+            ("标题", &self.upload_title),
+            ("简介", &self.upload_desc),
+            ("标签", &self.upload_tags),
+            ("空间动态", &self.upload_dynamic),
+        ] {
+            let preview = self.preview_upload_text(text);
+            if !preview.missing.is_empty() {
+                return Err(format!("{label}缺少变量值：{}", preview.missing.join("、")));
+            }
+        }
+        Ok(())
+    }
+
     pub fn validated_upload(&self, require_video_files: bool) -> Result<UploadSpec, String> {
-        self.validate_upload_local_metadata()?;
         self.validate_part_titles()?;
-        let spec = self.upload_spec();
+        let plan = self.upload_plan();
+        self.validate_upload_variables(&plan)?;
+        let spec = plan.spec;
         validate_spec(&TaskSpec::Upload(spec.clone()))?;
         if let Some(issue) = upload_source_issues(&spec, require_video_files).into_iter().next() {
             return Err(issue);
@@ -1414,24 +1425,76 @@ impl PublishForm {
         SUB_QUALITIES.get(self.sub_quality).map(|(q, _)| *q).unwrap_or("best")
     }
 
-    pub fn webdav_spec(&self) -> WebDavSpec {
-        WebDavSpec {
-            source: self.webdav_source.trim().to_string(),
-            base_url: self.webdav_url.trim().trim_end_matches('/').to_string(),
-            username: self.webdav_username.trim().to_string(),
-            password: self.webdav_password.clone(),
-            remote_dir: self.webdav_remote_dir.trim().trim_matches('/').to_string(),
-            recursive: self.webdav_recursive,
-            skip_existing: self.webdav_skip_existing,
+    pub fn sync_task(&self) -> Result<TaskSpec, String> {
+        self.sync_preset.as_ref().filter(|p| p.id == self.sync_preset_id && !p.id.is_empty())
+            .ok_or("请选择同步器")?.task(self.sync_sources.clone())
+    }
+
+    pub fn check_sync_target<'a>(
+        selected: &SynchronizerPreset, presets: &'a [SynchronizerPreset],
+    ) -> Result<&'a SynchronizerPreset, String> {
+        let current = presets.iter().find(|p| !p.id.is_empty() && p.id == selected.id)
+            .ok_or("同步器已失效，请重新选择同步器")?;
+        if current.target != selected.target {
+            return Err("同步器配置已变化，请确认新目标".into());
+        }
+        Ok(current)
+    }
+
+    pub fn recheck_synchronizer<'a>(&mut self, presets: &'a [SynchronizerPreset]) -> Result<&'a SynchronizerPreset, String> {
+        let current = match &self.sync_preset {
+            Some(p) if p.id == self.sync_preset_id => Self::check_sync_target(p, presets),
+            _ if self.sync_preset_id.is_empty() => Err("请选择同步器".into()),
+            _ if presets.iter().any(|p| p.id == self.sync_preset_id) =>
+                Err("同步器配置已变化，请确认新目标".into()),
+            _ => Err("同步器已失效，请重新选择同步器".into()),
+        };
+        match current {
+            Ok(preset) => {
+                if self.sync_preset.as_ref() != Some(preset) {
+                    self.sync_preset = Some(preset.clone());
+                }
+                Ok(preset)
+            }
+            Err(error) => {
+                self.sync_preset = None;
+                self.clear_sync_preview();
+                Err(error)
+            }
         }
     }
 
-    pub fn sync_spec(&self) -> SyncSpec {
-        SyncSpec {
-            source: self.sync_source.trim().to_string(),
-            destination: self.sync_destination.trim().to_string(),
-            recursive: self.sync_recursive,
-            conflict: self.sync_conflict,
+    pub fn checked_sync_task(&mut self, presets: &[SynchronizerPreset]) -> Result<(SynchronizerPreset, TaskSpec), String> {
+        let preset = self.recheck_synchronizer(presets)?;
+        let spec = self.sync_task()?;
+        validate_spec(&spec)?;
+        Ok((preset.clone(), spec))
+    }
+
+    pub fn select_synchronizer(&mut self, preset: &SynchronizerPreset) {
+        self.sync_preset_id = preset.id.clone();
+        self.sync_preset = Some(preset.clone());
+        self.clear_sync_preview();
+    }
+
+    pub fn clear_sync_preview(&mut self) {
+        self.sync_preview = None;
+        self.webdav_preview = None;
+    }
+
+    pub fn add_sync_sources(&mut self, paths: impl IntoIterator<Item = std::path::PathBuf>) {
+        let mut paths = paths.into_iter().peekable();
+        if paths.peek().is_none() {
+            return;
+        }
+        let mut keys: std::collections::HashSet<_> = self.sync_sources.iter()
+            .map(|path| crate::pages::media_batch::path_key(path)).collect();
+        for path in paths {
+            let path = path.to_string_lossy().into_owned();
+            if keys.insert(crate::pages::media_batch::path_key(&path)) {
+                self.sync_sources.push(path);
+                self.clear_sync_preview();
+            }
         }
     }
 }
@@ -1492,15 +1555,8 @@ pub struct LiveForm {
     pub room_config_id: Option<u32>,
     pub room_overrides: RoomOverrides,
     pub room_config_error: Option<String>,
-    /// Live cover thumbnails keyed by room id: `(last requested/successful
-    /// cover_url, bitmap)`. A loaded bitmap is sticky: an empty or changed
-    /// snapshot URL, or a later loader failure, never blanks it; only a
-    /// successful load of a new URL replaces it. A missing/None bitmap means
-    /// no cover has loaded yet; cards show a flat placeholder and never block.
-    pub covers: std::collections::HashMap<u32, (String, Option<Bitmap>)>,
-    /// Last cover URL requested for a room, so a failed/empty cover is not
-    /// re-downloaded every frame until the room's cover URL changes.
-    pub cover_requested: std::collections::HashMap<u32, String>,
+    pub covers: crate::covers::RoomCovers,
+    pub avatars: crate::covers::RoomCovers,
     /// Rooms page: `None` = all groups, `Some("")` = ungrouped, `Some(name)` =
     /// that group. View mode, pins, groups and manual order live in the
     /// persisted `room-prefs.json`.
@@ -1510,12 +1566,13 @@ pub struct LiveForm {
     /// Batch operation mode on the rooms page.
     pub batch_mode: bool,
     pub batch_selection: std::collections::BTreeSet<u32>,
-    /// Batch configuration sheet: only fields whose override switch is on are
-    /// written to the selected rooms.
     pub batch_config_open: bool,
-    pub batch_overrides: RoomOverrides,
-    /// Room config sheet: hide fields that are not overridden.
-    pub room_config_only_modified: bool,
+    pub room_editor: crate::pages::live::RoomEditor,
+    pub room_detail: Option<u32>,
+    pub show_rate: bool,
+    pub show_size: bool,
+    pub metrics: std::collections::HashMap<u32, (u64, Option<f64>)>,
+    pub metrics_at: Option<std::time::Instant>,
 }
 
 impl LiveForm {
@@ -1539,255 +1596,43 @@ impl LiveForm {
             room_config_id: None,
             room_overrides: RoomOverrides::default(),
             room_config_error: None,
-            covers: std::collections::HashMap::new(),
-            cover_requested: std::collections::HashMap::new(),
+            covers: Default::default(),
+            avatars: crate::covers::RoomCovers::profiles(),
             room_group_filter: None,
             new_group_open: false,
             new_group_name: String::new(),
             batch_mode: false,
             batch_selection: std::collections::BTreeSet::new(),
             batch_config_open: false,
-            batch_overrides: RoomOverrides::default(),
-            room_config_only_modified: false,
+            room_editor: Default::default(),
+            room_detail: None,
+            show_rate: true,
+            show_size: true,
+            metrics: Default::default(),
+            metrics_at: None,
         }
     }
 
     pub fn cover_bitmap(&self, room_id: u32) -> Option<&Bitmap> {
-        self.covers.get(&room_id).and_then(|(_, bitmap)| bitmap.as_ref())
+        self.covers.bitmap(room_id)
     }
 
+    // Used by screenshot fixtures, which supply their own bitmaps.
+    #[allow(dead_code)]
     pub fn set_cover(&mut self, room_id: u32, url: String, bitmap: Option<Bitmap>) {
-        match bitmap {
-            Some(bitmap) => {
-                self.covers.insert(room_id, (url, Some(bitmap)));
-            }
-            // A failed/empty load must not blank an already-loaded cover.
-            None if self.covers.get(&room_id).is_some_and(|(_, bitmap)| bitmap.is_some()) => {}
-            None => {
-                self.covers.insert(room_id, (url, None));
-            }
-        }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum AutomationTab {
-    Rules,
-    Events,
-    Runs,
-    Inbox,
-}
-
-impl AutomationTab {
-    pub const ALL: [(AutomationTab, &'static str); 4] = [
-        (AutomationTab::Rules, "自动化规则"),
-        (AutomationTab::Events, "WebHook 事件"),
-        (AutomationTab::Runs, "运行记录"),
-        (AutomationTab::Inbox, "通知收件箱"),
-    ];
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum RuleActionKind {
-    Transcode,
-    Burn,
-    Sync,
-    Upload,
-    Notify,
-}
-
-impl RuleActionKind {
-    pub const ALL: [(RuleActionKind, &'static str); 5] = [
-        (RuleActionKind::Transcode, "转码为 MP4"),
-        (RuleActionKind::Burn, "压制弹幕 / 字幕"),
-        (RuleActionKind::Sync, "同步录制目录"),
-        (RuleActionKind::Upload, "自动投稿到 B 站"),
-        (RuleActionKind::Notify, "写入通知 / 外部 WebHook"),
-    ];
-    pub fn from_action(action: &RuleAction) -> Self {
-        match action {
-            RuleAction::Transcode { .. } => RuleActionKind::Transcode,
-            RuleAction::Burn { .. } => RuleActionKind::Burn,
-            RuleAction::Sync { .. } => RuleActionKind::Sync,
-            RuleAction::Upload { .. } => RuleActionKind::Upload,
-            RuleAction::Notify { .. } => RuleActionKind::Notify,
-        }
-    }
-}
-
-#[derive(Clone)]
-pub struct RuleDraft {
-    pub name: String,
-    pub enabled: bool,
-    pub event_type: String,
-    pub room_id: String,
-    pub title_contains: String,
-    pub action_kind: RuleActionKind,
-    pub encode: EncodeOptions,
-    pub burn_encode: EncodeOptions,
-    pub burn_danmaku: DanmakuOptions,
-    pub sync_destination: String,
-    pub sync_recursive: bool,
-    pub sync_conflict: SyncConflict,
-    pub upload_title_template: String,
-    pub upload_tid: u32,
-    pub upload_tags: String,
-    pub upload_copyright: u8,
-    pub upload_source: String,
-    pub upload_account: String,
-    pub notify_title_template: String,
-    pub notify_body_template: String,
-}
-
-impl RuleDraft {
-    pub fn new(settings: &Settings) -> Self {
-        Self {
-            name: String::new(),
-            enabled: true,
-            event_type: "FileClosed".into(),
-            room_id: String::new(),
-            title_contains: String::new(),
-            action_kind: RuleActionKind::Transcode,
-            encode: settings.default_encode.clone(),
-            burn_encode: {
-                let mut e = settings.default_encode.clone();
-                if e.encoder.is_copy() {
-                    e = EncodeOptions::default();
-                }
-                e
-            },
-            burn_danmaku: settings.default_danmaku.clone(),
-            sync_destination: String::new(),
-            sync_recursive: true,
-            sync_conflict: SyncConflict::Skip,
-            upload_title_template: "{title}".into(),
-            upload_tid: settings.default_upload.tid,
-            upload_tags: settings.default_upload.tags.clone(),
-            upload_copyright: 1,
-            upload_source: String::new(),
-            upload_account: settings.biliup_account.clone(),
-            notify_title_template: "录播文件已完成".into(),
-            notify_body_template: "{room_name} · {title} · {file_name}".into(),
-        }
-    }
-
-    pub fn from_rule(rule: &AutomationRule) -> Self {
-        let mut draft = Self::new(&Settings::default());
-        draft.name = rule.name.clone();
-        draft.enabled = rule.enabled;
-        draft.event_type = rule.event_type.clone();
-        draft.room_id = rule.room_id.map(|r| r.to_string()).unwrap_or_default();
-        draft.title_contains = rule.title_contains.clone();
-        draft.action_kind = RuleActionKind::from_action(&rule.action);
-        match &rule.action {
-            RuleAction::Transcode { encode } => draft.encode = encode.clone(),
-            RuleAction::Burn { danmaku, encode } => {
-                draft.burn_danmaku = danmaku.clone();
-                draft.burn_encode = encode.clone();
-            }
-            RuleAction::Sync { destination, recursive, conflict } => {
-                draft.sync_destination = destination.clone();
-                draft.sync_recursive = *recursive;
-                draft.sync_conflict = *conflict;
-            }
-            RuleAction::Upload { title_template, tid, tags, copyright, source, account, account_id } => {
-                draft.upload_title_template = title_template.clone();
-                draft.upload_tid = *tid;
-                draft.upload_tags = tags.clone();
-                draft.upload_copyright = *copyright;
-                draft.upload_source = source.clone();
-                draft.upload_account = if account_id.is_empty() { account.clone() } else { account_id.clone() };
-            }
-            RuleAction::Notify { title_template, body_template } => {
-                draft.notify_title_template = title_template.clone();
-                draft.notify_body_template = body_template.clone();
-            }
-        }
-        draft
-    }
-
-    pub fn to_rule(&self, id: String) -> Result<AutomationRule, String> {
-        if self.name.trim().is_empty() {
-            return Err("请填写规则名称".into());
-        }
-        let room_id = if self.room_id.trim().is_empty() {
-            None
-        } else {
-            let value: u32 = self.room_id.trim().parse().map_err(|_| "限定直播间需为数字，留空表示全部直播间".to_string())?;
-            if value == 0 {
-                return Err("限定直播间号必须大于 0".into());
-            }
-            Some(value)
-        };
-        let action = match self.action_kind {
-            RuleActionKind::Transcode => RuleAction::Transcode { encode: self.encode.clone() },
-            RuleActionKind::Burn => RuleAction::Burn { danmaku: self.burn_danmaku.clone(), encode: self.burn_encode.clone() },
-            RuleActionKind::Sync => RuleAction::Sync {
-                destination: self.sync_destination.trim().to_string(),
-                recursive: self.sync_recursive,
-                conflict: self.sync_conflict,
-            },
-            RuleActionKind::Upload => RuleAction::Upload {
-                title_template: self.upload_title_template.trim().to_string(),
-                tid: self.upload_tid,
-                tags: self.upload_tags.trim().to_string(),
-                copyright: self.upload_copyright,
-                source: self.upload_source.trim().to_string(),
-                account_id: self.upload_account.trim().to_string(),
-                account: String::new(),
-            },
-            RuleActionKind::Notify => RuleAction::Notify {
-                title_template: self.notify_title_template.trim().to_string(),
-                body_template: self.notify_body_template.trim().to_string(),
-            },
-        };
-        Ok(AutomationRule {
-            id,
-            name: self.name.trim().to_string(),
-            enabled: self.enabled,
-            event_type: self.event_type.clone(),
-            room_id,
-            title_contains: self.title_contains.trim().to_string(),
-            action,
-            created_at: now(),
-        })
-    }
-}
-
-pub struct AutomationForm {
-    pub inbox_notification_filter: Option<String>,
-    pub tab: AutomationTab,
-    pub draft: RuleDraft,
-    pub editing_id: Option<String>,
-    pub simulation: RuleSimulationForm,
-}
-
-#[derive(Default)]
-pub struct RuleSimulationForm {
-    pub stream_ended: bool,
-    pub room: String,
-    pub title: String,
-    pub relative_path: String,
-}
-
-impl AutomationForm {
-    pub fn new(settings: &Settings) -> Self {
-        Self {
-            tab: AutomationTab::Rules,
-            inbox_notification_filter: None,
-            draft: RuleDraft::new(settings),
-            editing_id: None,
-            simulation: RuleSimulationForm::default(),
-        }
+        self.covers.complete(url.clone(), self.covers.request_version().0, bitmap);
+        self.covers.needs_request(room_id, &url);
     }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
     General,
+    Appearance,
     Performance,
     Recorder,
     Tools,
+    Webhook,
     Notifications,
     Backup,
 }
@@ -1795,7 +1640,12 @@ pub enum SettingsTab {
 pub struct SettingsForm {
     pub tab: SettingsTab,
     pub recorder_tab: usize,
+    pub(crate) queue_total: crate::pages::settings::QueueTotalEditor,
+    pub(crate) last_space_threshold_gib: u32,
+    pub(crate) notify_tasks_open: bool,
+    pub(crate) notify_channels_open: bool,
     pub draft: Settings,
+    pub(crate) save: crate::pages::settings::save::AutoSave,
     pub backup_message: String,
     pub autostart_enabled: bool,
     pub autostart_notice: Option<String>,
@@ -1813,7 +1663,12 @@ impl SettingsForm {
         Self {
             tab: SettingsTab::General,
             recorder_tab: 0,
+            queue_total: Default::default(),
+            last_space_threshold_gib: 5,
+            notify_tasks_open: false,
+            notify_channels_open: false,
             draft: settings.clone(),
+            save: crate::pages::settings::save::AutoSave::new(settings),
             backup_message: String::new(),
             autostart_enabled: false,
             autostart_notice: None,
@@ -1827,6 +1682,9 @@ impl SettingsForm {
     }
     pub fn load(&mut self, settings: &Settings) {
         self.draft = settings.clone();
+        self.queue_total = Default::default();
+        self.last_space_threshold_gib = 5;
+        self.save = crate::pages::settings::save::AutoSave::new(settings);
         self.backup_message.clear();
     }
 }
@@ -1885,91 +1743,12 @@ impl TasksForm {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum LibKindFilter {
-    All,
-    Video,
-    Audio,
-    Danmaku,
-    Subtitle,
-    Image,
+#[derive(Default)]
+pub struct RecoveryForm {
+    pub entries: Option<Vec<TrashEntry>>,
+    pub error: Option<String>,
 }
 
-impl LibKindFilter {
-    pub const ALL: [(LibKindFilter, &'static str); 6] = [
-        (LibKindFilter::All, "全部"),
-        (LibKindFilter::Video, "视频"),
-        (LibKindFilter::Audio, "音频"),
-        (LibKindFilter::Danmaku, "弹幕"),
-        (LibKindFilter::Subtitle, "字幕"),
-        (LibKindFilter::Image, "图片"),
-    ];
-    pub fn accepts(self, kind: &str) -> bool {
-        match self {
-            LibKindFilter::All => true,
-            LibKindFilter::Video => kind == "video",
-            LibKindFilter::Audio => kind == "audio",
-            LibKindFilter::Danmaku => kind == "danmaku",
-            LibKindFilter::Subtitle => kind == "subtitle",
-            LibKindFilter::Image => kind == "image",
-        }
-    }
-}
-
-#[derive(Clone)]
-pub struct TrashUndo {
-    pub original: String,
-    pub trashed: String,
-}
-
-pub struct LibraryForm {
-    pub root: String,
-    pub recursive: bool,
-    pub query: String,
-    pub filter: LibKindFilter,
-    pub files: Vec<MediaInfo>,
-    pub notes: String,
-    pub loaded: bool,
-    pub selected_path: Option<String>,
-    /// Which selection the rename draft was initialized from.
-    pub rename_for: Option<String>,
-    pub rename_to: String,
-    pub rename_error: Option<String>,
-    pub rescan_pending: bool,
-    pub trash_pending: bool,
-    /// Most recent successful trash move in this session, offered as a
-    /// one-click restore banner until dismissed or restored.
-    pub last_trash: Option<TrashUndo>,
-    pub trash_list_open: bool,
-    pub trash_entries: Vec<TrashEntry>,
-    pub trash_error: Option<String>,
-}
-
-impl LibraryForm {
-    pub fn new(settings: &Settings) -> Self {
-        Self {
-            root: settings.output_dir.clone(),
-            recursive: true,
-            query: String::new(),
-            filter: LibKindFilter::All,
-            files: Vec::new(),
-            notes: String::new(),
-            loaded: false,
-            selected_path: None,
-            rename_for: None,
-            rename_to: String::new(),
-            rename_error: None,
-            rescan_pending: false,
-            trash_pending: false,
-            last_trash: None,
-            trash_list_open: false,
-            trash_entries: Vec::new(),
-            trash_error: None,
-        }
-    }
-}
-
-/// Shared helper for building a folder path picker key.
 pub fn path_file_name(path: &str) -> String {
     Path::new(path)
         .file_name()
@@ -1989,7 +1768,7 @@ mod upload_template_tests {
         let file = Path::new("C:/rec/录播 {{now}}.mp4");
         let local_vars = |file| UploadTemplateVariables {
             file,
-            time: Some(now),
+            time: now,
             title: "",
             user: "",
             room_id: None,
@@ -2009,39 +1788,31 @@ mod upload_template_tests {
     }
 
     #[test]
-    fn local_metadata_renders_submission_preview_without_entering_the_preset() {
+    fn local_upload_uses_draft_time_and_requires_a_scene_for_live_variables() {
         let mut form = PublishForm::new(&Settings::default());
+        form.upload_template_time = chrono::Local.with_ymd_and_hms(2024, 1, 24, 8, 5, 6).unwrap();
         form.upload_files = vec!["local.mp4".into()];
-        form.upload_title = "{{user}} · {{title}} · {{now}} · {{stem}}".into();
-        form.upload_desc = "房间 {{roomId}} · {{HH}}:{{mm}}:{{ss}} · {{hasDanmaStr}}".into();
-        form.upload_tags = "直播，{{user}}, ,录播".into();
-        form.upload_local_metadata = UploadLocalMetadata {
-            title: "回放 {{filename}}".into(),
-            user: " 主播 ".into(),
-            room: "12345".into(),
-            date: "2024-01-24 08:05:06".into(),
-        };
-        assert_eq!(form.validate_upload_local_metadata(), Ok(()));
-        let spec = form.upload_spec();
-        assert_eq!(spec.title, "主播 · 回放 {{filename}} · 2024.01.24 · local");
-        assert_eq!(spec.title, form.preview_upload_text(&form.upload_title).text);
-        assert_eq!(spec.desc, "房间 12345 · 08:05:06 · {{hasDanmaStr}}");
-        assert_eq!(spec.desc, form.preview_upload_text(&form.upload_desc).text);
-        assert_eq!(spec.tags, "直播,主播,录播");
+        form.upload_title = "{{now}} · {{stem}}".into();
+        form.upload_desc = "{{HH}}:{{mm}}:{{ss}}".into();
+        form.upload_tags = "直播，{{stem}}, ,录播".into();
+        let plan = form.upload_plan();
+        assert_eq!(form.validate_upload_variables(&plan), Ok(()));
+        assert_eq!(plan.spec.title, "2024.01.24 · local");
+        assert_eq!(plan.spec.desc, "08:05:06");
+        assert_eq!(plan.spec.tags, "直播,local,录播");
         assert_eq!(form.upload_template().title, form.upload_title);
         assert_eq!(form.upload_template().tags, form.upload_tags);
 
-        form.upload_local_metadata.date = "2024-01-25".into();
-        let time = form.upload_local_metadata.date_time().unwrap().unwrap();
-        assert_eq!(time.format("%Y-%m-%d %H:%M").to_string(), "2024-01-25 00:00");
-        form.upload_local_metadata.date = "2024-02-31".into();
-        assert!(form.validate_upload_local_metadata().is_err());
-        assert!(form.preview_upload_text(&form.upload_title).missing.contains(&"{{now}}"));
-        form.upload_local_metadata.date.clear();
-        form.upload_local_metadata.room = "0".into();
-        assert!(form.validate_upload_local_metadata().is_err());
+        form.upload_tags = "{{user}}".into();
+        assert!(form.validated_upload(false).unwrap_err().contains("{{user}}"));
+        form.upload_desc = "{{roomId}}".into();
+        assert!(form.validated_upload(false).unwrap_err().contains("{{roomId}}"));
+        form.upload_title = "{{title}}".into();
+        assert!(form.validated_upload(false).unwrap_err().contains("{{title}}"));
+        form.upload_part_title = "{{hasDanmaStr}}".into();
+        assert!(form.validated_upload(false).unwrap_err().contains("{{hasDanmaStr}}"));
         form.upload_append_mode = true;
-        assert_eq!(form.validate_upload_local_metadata(), Ok(()));
+        assert_eq!(form.validate_upload_variables(&form.upload_plan()), Ok(()));
     }
 
     #[test]
@@ -2134,13 +1905,9 @@ mod upload_template_tests {
         assert_eq!(preview.missing, ["{{user}}", "{{roomId}}", "{{hasDanmaStr}}"]);
         assert_eq!(form.upload_spec().desc, preview.text);
 
-        form.upload_local_metadata.title = "本地录播".into();
-        form.upload_local_metadata.user = "本地主播".into();
-        form.upload_local_metadata.room = "12345".into();
-        form.upload_local_metadata.date = "2024-01-24".into();
-        assert_eq!(form.upload_spec().title, "本地录播 - local");
-        assert_eq!(form.upload_spec().desc, "本地主播|12345|2024.01.24|{{hasDanmaStr}}");
+        assert!(form.validate_upload_variables(&form.upload_plan()).is_err());
         form.upload_files.swap(0, 1);
+        assert_eq!(form.validate_upload_variables(&form.upload_plan()), Ok(()));
         assert_eq!(form.upload_spec().title, "直播 {{filename}} - first");
         assert_eq!(form.upload_spec().desc, format!("主播|42|{date}|有弹幕"));
     }
@@ -2244,8 +2011,8 @@ mod live_form_tests {
         );
         assert!(form.cover_bitmap(1).is_some());
         assert_eq!(
-            form.covers.get(&1).map(|(url, _)| url.as_str()),
-            Some("https://example.invalid/c.jpg"),
+            form.cover_bitmap(1).map(|bitmap| bitmap.rgba()),
+            Some([0, 0, 255, 255].as_slice()),
             "the successfully loaded URL replaced the cached one"
         );
 
@@ -2419,10 +2186,37 @@ mod two_c_publish_tests {
     }
 
     #[test]
+    fn bound_output_scene_follows_the_part_and_never_lends_its_cover_to_another_room() {
+        let mut form = PublishForm::new(&Settings::default());
+        let mut first = scene("电台", "甲", 111, 8, true);
+        first.cover = Some("first.cover.jpg".into());
+        UploadRecordingContext::bind(&mut form.upload_recording, "output.mp4", first);
+        UploadRecordingContext::bind(&mut form.upload_recording, "second.mp4", scene("夜话", "乙", 222, 9, false));
+        form.upload_files = vec!["output.mp4".into(), "second.mp4".into()];
+        form.upload_dynamic = "{{user}} · {{title}} · {{stem}}".into();
+        form.upload_part_title = "{{index}} {{user}}".into();
+        let plan = form.upload_plan();
+        assert_eq!(plan.spec.dynamic, "甲 · 电台 · output");
+        assert_eq!(plan.spec.part_titles, ["1 甲", "2 乙"]);
+        assert_eq!(plan.spec.cover, "first.cover.jpg");
+        assert_eq!(form.upload_template().dynamic, form.upload_dynamic);
+        assert!(form.validate_upload_variables(&plan).is_ok());
+        form.upload_files.swap(0, 1);
+        assert_eq!(form.upload_spec().dynamic, "乙 · 夜话 · second");
+        assert_eq!(form.effective_upload_cover(), "");
+        UploadRecordingContext::forget(&mut form.upload_recording, "second.mp4");
+        form.upload_part_title.clear();
+        assert!(form.validate_upload_variables(&form.upload_plan()).unwrap_err().contains("空间动态"));
+        UploadRecordingContext::forget(&mut form.upload_recording, "output.mp4");
+        assert!(form.upload_recording.is_none());
+    }
+
+    #[test]
     fn per_file_scenes_drive_part_preview_variables_and_danmaku() {
         let mut form = PublishForm::new(&Settings::default());
         form.upload_files = vec!["a.mp4".into(), "b.mp4".into(), "local.mp4".into()];
         form.upload_title = "{{index}} {{stem}} {{user}} {{hasDanmaStr}}".into();
+        form.upload_part_title = form.upload_title.clone();
         let mut scenes = HashMap::new();
         scenes.insert("a.mp4".into(), scene("场次A", "主播甲", 11, 8, true));
         scenes.insert("b.mp4".into(), scene("场次B", "主播乙", 22, 9, false));
@@ -2436,16 +2230,17 @@ mod two_c_publish_tests {
             files_with_danmaku: HashMap::from([("a.mp4".into(), true), ("b.mp4".into(), false)]),
             file_scenes: scenes,
         });
-        let previews = form.upload_part_previews();
+        let previews = form.upload_plan().parts;
         assert_eq!(previews.len(), 3);
         assert_eq!(previews[0].rendered_title, "1 a 主播甲 有弹幕");
         assert_eq!(previews[1].rendered_title, "2 b 主播乙");
         assert_eq!(previews[1].scene.as_ref().unwrap().user, "主播乙");
         assert_eq!(previews[1].scene.as_ref().unwrap().room_id, Some(22));
-        assert!(previews[2].scene.is_none(), "manual local file keeps local metadata");
+        assert!(previews[2].scene.is_none());
+        assert_eq!(previews[2].title_missing, ["{{user}}", "{{hasDanmaStr}}"]);
         // Per-file variables also follow the first-file resolution when reordered.
         form.upload_files.swap(0, 1);
-        let previews = form.upload_part_previews();
+        let previews = form.upload_plan().parts;
         assert_eq!(previews[0].rendered_title, "1 b 主播乙");
         assert!(form.preview_upload_text(&form.upload_title).text.contains("主播乙"));
     }

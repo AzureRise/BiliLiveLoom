@@ -272,6 +272,7 @@ fn room_change_json(title: &str) -> String {
 
 fn all_content(raw: bool) -> DanmakuCaptureOptions {
     DanmakuCaptureOptions {
+        chat: true,
         gift: true,
         super_chat: true,
         guard: true,
@@ -510,7 +511,7 @@ fn same_base_naming_temp_lifecycle_and_sealed_record() {
     assert!(temp_xml.contains(&format!("session_id=\"{SESSION_ID}\"")));
     assert!(temp_xml.contains("segment_id=\"binding-1\""));
     assert!(temp_xml.contains("loom_version=\"1\""));
-    assert!(temp_xml.contains("gift=\"1\" super_chat=\"1\" guard=\"1\" room_change=\"1\" server_timestamp=\"1\" raw=\"0\""));
+    assert!(temp_xml.contains("chat=\"1\" gift=\"1\" super_chat=\"1\" guard=\"1\" room_change=\"1\" server_timestamp=\"1\" raw=\"0\""));
     assert!(!temp_xml.contains("</i>"));
 
     let report = coordinator.on_event(chat("after open", 12, 1_767_000_001_000, 1_500));
@@ -1135,9 +1136,46 @@ fn preopen_fifo_overflow_drops_oldest_by_rows_and_bytes_and_keeps_newest() {
 }
 
 #[test]
+fn gift_only_capture_excludes_chat_from_xml_and_uid_stats() {
+    let dir = tempfile::tempdir().unwrap();
+    let content = DanmakuCaptureOptions {
+        gift: true,
+        raw: true,
+        ..Default::default()
+    };
+    let coordinator = new_coordinator(SessionCaptureOptions::new(ROOM_ID, SESSION_ID, content));
+    open(&coordinator, "gifts", 1, 0, &video(&dir, "gifts.mp4"), 1_000, true);
+    let chat_report = coordinator.on_event(chat("excluded", 41, 1_767_000_000_000, 1_100));
+    assert_eq!(chat_report.disposition, EventDisposition::FilteredDisabledKind);
+    let gift_report = coordinator.on_event(plain(
+        &gift_json(Some("g1"), 42, "gift", 1, 1_767_000_005),
+        1_200,
+    ));
+    assert_eq!(
+        gift_report.disposition,
+        EventDisposition::Assigned { segment_seq: 1, event_seq: 1 }
+    );
+    let record = accept_record(&coordinator, 1, 1_600, SegmentMediaProbe::MediaPresent);
+    assert!(record.is_sealed());
+    let xml = fs::read_to_string(&record.xml_path).unwrap();
+    assert!(xml.contains(" chat=\"0\" gift=\"1\""));
+    assert!(xml.contains("<gift "));
+    assert!(!xml.contains("<d ") && !xml.contains("excluded"));
+    assert_eq!(parse_rows_from_file(&record.xml_path).len(), 1);
+    let stats = coordinator.session_end(1_700).stats;
+    assert_eq!(stats.events_received, 2);
+    assert_eq!(stats.filtered_disabled_kind, 1);
+    assert_eq!(stats.accepted, 1);
+    assert_eq!((stats.by_kind.chat, stats.by_kind.gift), (0, 1));
+    assert_eq!((stats.unique_uids.chat, stats.unique_uids.gift), (0, 1));
+    assert_balanced(&stats);
+}
+
+#[test]
 fn disabled_kinds_and_non_recordable_events_are_filtered_before_dedup_and_uid_stats() {
     let dir = tempfile::tempdir().unwrap();
     let content = DanmakuCaptureOptions {
+        chat: true,
         gift: false,
         super_chat: true,
         guard: true,
@@ -1206,7 +1244,7 @@ fn disabled_kinds_and_non_recordable_events_are_filtered_before_dedup_and_uid_st
     assert_eq!(rows[0].text, "kept");
     let xml = fs::read_to_string(&record.xml_path).unwrap();
     // Root flags reflect the frozen options, and the disabled kinds are absent.
-    assert!(xml.contains("gift=\"0\" super_chat=\"1\" guard=\"1\" room_change=\"0\""));
+    assert!(xml.contains("chat=\"1\" gift=\"0\" super_chat=\"1\" guard=\"1\" room_change=\"0\""));
     assert!(!xml.contains("<gift"));
     assert!(!xml.contains("<roomchange"));
     // The options value is frozen for the session; mutating a returned clone
@@ -1614,7 +1652,7 @@ fn raw_flags_and_row_attributes_follow_the_one_frozen_options_value() {
     }
     let record = accept_record(&coordinator, 1, 2_000, SegmentMediaProbe::MediaPresent);
     let xml = fs::read_to_string(&record.xml_path).unwrap();
-    assert!(xml.contains("gift=\"1\" super_chat=\"1\" guard=\"1\" room_change=\"1\" server_timestamp=\"1\" raw=\"1\""));
+    assert!(xml.contains("chat=\"1\" gift=\"1\" super_chat=\"1\" guard=\"1\" room_change=\"1\" server_timestamp=\"1\" raw=\"1\""));
     let rows = parse_rows_from_file(&record.xml_path);
     assert_eq!(rows.len(), 4);
     assert!(rows.iter().all(|row| row.has("raw")));
@@ -3157,7 +3195,7 @@ fn quarantine_and_diagnostic_selection_never_replace_existing_files() {
     // An existing `.failed` diagnostic name is preserved; diagnostic salvage
     // takes the next free `.failed.N` name and still never publishes the final.
     let header = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<i recording_start_time_ms=\"1\" room_id=\"5440\" session_id=\"{SESSION_ID}\" segment_id=\"diag\" loom_version=\"1\" gift=\"1\" super_chat=\"1\" guard=\"1\" room_change=\"1\" server_timestamp=\"1\" raw=\"0\">\n"
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<i recording_start_time_ms=\"1\" room_id=\"5440\" session_id=\"{SESSION_ID}\" segment_id=\"diag\" loom_version=\"1\" chat=\"1\" gift=\"1\" super_chat=\"1\" guard=\"1\" room_change=\"1\" server_timestamp=\"1\" raw=\"0\">\n"
     );
     let row = "  <d p=\"0.000,1,25,16777215,0,0,1,0\" user=\"u\">diag row</d>\n";
     let diag_temp = temp_dir.join("diag.xml.tmp");
@@ -3198,7 +3236,7 @@ fn recovery_bounds_row_reads_and_discards_the_overlong_tail() {
     let temp = dir.path().join("overlong.xml.tmp");
     let final_path = dir.path().join("overlong.xml");
     let header = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<i recording_start_time_ms=\"1\" room_id=\"5440\" session_id=\"{SESSION_ID}\" segment_id=\"overlong\" loom_version=\"1\" gift=\"1\" super_chat=\"1\" guard=\"1\" room_change=\"1\" server_timestamp=\"1\" raw=\"0\">\n"
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<i recording_start_time_ms=\"1\" room_id=\"5440\" session_id=\"{SESSION_ID}\" segment_id=\"overlong\" loom_version=\"1\" chat=\"1\" gift=\"1\" super_chat=\"1\" guard=\"1\" room_change=\"1\" server_timestamp=\"1\" raw=\"0\">\n"
     );
     let good_row = "  <d p=\"0.000,1,25,16777215,0,0,1,0\" user=\"u\">kept</d>\n";
     let mut overlong_line = String::with_capacity(MAX_RECOVERY_ROW_LINE_BYTES + 80);

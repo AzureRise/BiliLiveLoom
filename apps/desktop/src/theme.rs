@@ -115,6 +115,62 @@ pub fn themes() -> (Theme, Theme) {
     (light, dark)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Preferences {
+    accent: bililiveloom_core::models::AccentPref,
+    density: bililiveloom_core::models::DensityPref,
+    font_size: u8,
+    reduce_motion: bool,
+    high_contrast: bool,
+}
+
+impl From<&bililiveloom_core::models::Settings> for Preferences {
+    fn from(s: &bililiveloom_core::models::Settings) -> Self {
+        Self {
+            accent: s.accent, density: s.density, font_size: s.font_size,
+            reduce_motion: s.reduce_motion, high_contrast: s.high_contrast,
+        }
+    }
+}
+
+impl Preferences {
+    pub(crate) fn themes(self) -> (Theme, Theme) {
+        use bililiveloom_core::models::{AccentPref, DensityPref};
+        let (light, dark) = themes();
+        let apply = |mut t: Theme| {
+            let dark = t.is_dark();
+            let color = match self.accent {
+                AccentPref::Blue => None,
+                AccentPref::Jade => Some(if dark { 0x59DEBB } else { 0x00715F }),
+                AccentPref::Violet => Some(if dark { 0xBCACFF } else { 0x6545C0 }),
+            };
+            if let Some(color) = color {
+                t = t.with_accent(Color::hex(color));
+            }
+            if self.high_contrast {
+                t.muted_foreground = t.muted_foreground.mix(t.foreground, 0.68);
+                t.border = t.border.mix(t.foreground, 0.38);
+                t.ring = t.accent;
+            }
+            let extra = match self.density {
+                DensityPref::Compact => -3.0,
+                DensityPref::Normal => 0.0,
+                DensityPref::Spacious => 5.0,
+            };
+            t.control_height_sm += extra;
+            t.control_height += extra;
+            t.control_height_lg += extra;
+            t.row_height += extra;
+            t.spacing += extra * 0.5;
+            if self.reduce_motion {
+                t.motion_effects = cpui::MotionEffects { scroll: false, reorder: false, popup: false, feedback: false };
+            }
+            t.with_text_scale(self.font_size as f32 / 14.0)
+        };
+        (apply(light), apply(dark))
+    }
+}
+
 /// Left navigation rail: a cool, slightly darker slab than the content canvas.
 pub fn sidebar_bg(theme: &Theme) -> Color {
     if theme.is_dark() {

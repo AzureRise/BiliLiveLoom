@@ -249,10 +249,33 @@ fn default_recorder_wait_ms() -> u64 { 500 }
 fn default_segment_minutes() -> u32 { 90 }
 fn default_segment_size_mb() -> u64 { 2048 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AccentPref {
+    #[default]
+    Blue,
+    Jade,
+    Violet,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DensityPref {
+    Compact,
+    #[default]
+    Normal,
+    Spacious,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Settings {
     pub appearance: AppearancePref,
+    pub accent: AccentPref,
+    pub density: DensityPref,
+    pub font_size: u8,
+    pub reduce_motion: bool,
+    pub high_contrast: bool,
+    pub show_room_covers: bool,
+    pub compact_room_cards: bool,
     /// Keep recording/tray alive without showing the main window when launched
     /// from the Windows sign-in autostart entry.
     #[serde(default)]
@@ -265,6 +288,8 @@ pub struct Settings {
     pub output_dir: String,
     /// Recorder workspace; the recording engines write their output here.
     pub records_dir: String,
+    /// Warn and defer new recordings below this many GiB. Zero disables the check.
+    pub recording_space_threshold_gib: u32,
     pub downloads_dir: String,
     pub ffmpeg_path: String,
     pub ffprobe_path: String,
@@ -314,38 +339,31 @@ pub struct Settings {
     pub recorder_quality_retry: u32,
     #[serde(default = "default_true")]
     pub recorder_record_retry_immediately: bool,
-    /// Capture danmaku XML alongside this room's live video session. This is
-    /// the global enable source for the session-bound capture (the effective
-    /// per-room flag is `EffectiveConfig.danmaku_enabled`, which inherits this
-    /// value unless the room overrides it). It no longer starts an independent
-    /// standalone capture.
+    /// Independent session-bound XML content switches. Each is opt-in and
+    /// can be overridden by a room. Only a selected kind starts capture.
     #[serde(default)]
-    pub recorder_danmaku: bool,
-    /// Session-bound danmaku content switches (R12/R15). Resolved once per
-    /// LiveSession at start; global only (the per-room danmaku overrides are
-    /// `danmaku_enabled` and the separate account selection). Defaults capture
-    /// full content except raw JSON, which stays opt-in.
-    #[serde(default = "default_true")]
+    pub recorder_danmaku_chat: bool,
+    #[serde(default)]
     pub recorder_danmaku_gift: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub recorder_danmaku_superchat: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub recorder_danmaku_guard: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub recorder_danmaku_room_change: bool,
     #[serde(default = "default_true")]
     pub recorder_danmaku_server_timestamp: bool,
     #[serde(default)]
     pub recorder_danmaku_raw: bool,
-    /// Explicit global danmaku capture account, stored as an application-side
+    /// Explicit global recording account, stored as an application-side
     /// `Account.id` (never an alias, cookie, `biliup_account` or biliup's active
     /// account). Empty means anonymous capture, the default. A room can
     /// inherit this value, choose anonymous explicitly, or name its own
-    /// account via `RoomOverrides.danmaku_account`; the resolved selection is
+    /// account via `RoomOverrides.recording_account`; the resolved selection is
     /// frozen once at `LiveSession` start. An unusable selection falls back to
     /// anonymous and marks the session degraded, never to another account.
     #[serde(default)]
-    pub recorder_danmaku_account_id: String,
+    pub recording_account_id: String,
     #[serde(default)]
     pub recorder_only_audio: bool,
     #[serde(default)]
@@ -367,7 +385,14 @@ pub struct Settings {
     pub mesio_path: String,
     pub biliup_path: String,
     pub biliup_account: String,
-    pub max_concurrent: usize,
+    /// -1 removes the aggregate cap. Category caps always apply.
+    #[serde(deserialize_with = "deserialize_queue_total")]
+    pub max_concurrent: i32,
+    pub max_concurrent_encode: usize,
+    pub max_concurrent_sync: usize,
+    pub max_concurrent_upload: usize,
+    pub max_concurrent_download: usize,
+    pub max_concurrent_other: usize,
     pub webhook_port: u16,
     pub auto_start_webhook: bool,
     /// Allow custom/blrec WebHook events to reference absolute files outside
@@ -452,6 +477,23 @@ impl Default for UploadDefaults {
     }
 }
 
+/// Convert the signed setting at the boundary. Only -1 means unlimited.
+pub fn queue_total_limit(value: i32) -> Result<Option<usize>, &'static str> {
+    match value {
+        -1 => Ok(None),
+        1..=16 => Ok(Some(value as usize)),
+        _ => Err("队列总并发（max_concurrent）请填 -1 或 1–16"),
+    }
+}
+
+fn deserialize_queue_total<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<i32, D::Error> {
+    use serde::de::Error;
+    let value = i32::deserialize(deserializer)
+        .map_err(|e| D::Error::custom(format!("队列总并发（max_concurrent）：{e}")))?;
+    queue_total_limit(value).map_err(D::Error::custom)?;
+    Ok(value)
+}
+
 impl Settings {
     pub fn for_dir(root: &Path) -> Self {
         Self {
@@ -468,7 +510,7 @@ impl Settings {
         // (resolution trims the selector), so normalize the stored value too:
         // whitespace-padded ids then work consistently in settings, snapshots
         // and the UI badges instead of only on the resolution path.
-        self.recorder_danmaku_account_id = self.recorder_danmaku_account_id.trim().to_string();
+        self.recording_account_id = self.recording_account_id.trim().to_string();
         let defaults = Self::for_dir(root);
         if self.output_dir.trim().is_empty() {
             self.output_dir = defaults.output_dir;
@@ -478,9 +520,6 @@ impl Settings {
         }
         if self.downloads_dir.trim().is_empty() {
             self.downloads_dir = defaults.downloads_dir;
-        }
-        if self.max_concurrent == 0 {
-            self.max_concurrent = 2;
         }
         if self.webhook_port < 1024 {
             self.webhook_port = 23572;
@@ -500,9 +539,7 @@ impl Settings {
         if self.recorder_max_concurrent == 0 {
             self.recorder_max_concurrent = default_recorder_max_concurrent();
         }
-        if self.recorder_wait_ms == 0 {
-            self.recorder_wait_ms = default_recorder_wait_ms();
-        }
+        // A zero stagger explicitly permits concurrent checks without a delay.
         // `bili_*` overrides default to 0 (inherit global settings) via serde
         // `#[serde(default)]`; leave any configured value untouched.
     }
@@ -536,6 +573,13 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             appearance: AppearancePref::System,
+            accent: AccentPref::Blue,
+            density: DensityPref::Normal,
+            font_size: 14,
+            reduce_motion: false,
+            high_contrast: false,
+            show_room_covers: true,
+            compact_room_cards: false,
             autostart_silent: false,
             close_behavior: CloseBehavior::Exit,
             minimize_behavior: MinimizeBehavior::Minimize,
@@ -560,14 +604,14 @@ impl Default for Settings {
             recorder_save_cover: false,
             recorder_quality_retry: 0,
             recorder_record_retry_immediately: true,
-            recorder_danmaku: false,
-            recorder_danmaku_gift: true,
-            recorder_danmaku_superchat: true,
-            recorder_danmaku_guard: true,
-            recorder_danmaku_room_change: true,
+            recorder_danmaku_chat: false,
+            recorder_danmaku_gift: false,
+            recorder_danmaku_superchat: false,
+            recorder_danmaku_guard: false,
+            recorder_danmaku_room_change: false,
             recorder_danmaku_server_timestamp: true,
             recorder_danmaku_raw: false,
-            recorder_danmaku_account_id: String::new(),
+            recording_account_id: String::new(),
             recorder_only_audio: false,
             recorder_custom_host: String::new(),
             recorder_title_keywords: String::new(),
@@ -578,7 +622,13 @@ impl Default for Settings {
             mesio_path: String::new(),
             biliup_path: String::new(),
             biliup_account: String::new(),
-            max_concurrent: 2,
+            recording_space_threshold_gib: 0,
+            max_concurrent: -1,
+            max_concurrent_encode: 1,
+            max_concurrent_sync: 1,
+            max_concurrent_upload: 1,
+            max_concurrent_download: 2,
+            max_concurrent_other: 2,
             webhook_port: 23572,
             auto_start_webhook: true,
             webhook_allow_external_files: false,
@@ -1612,6 +1662,7 @@ pub struct UploadPost {
     pub comment: String,
     pub pin_comment: bool,
     pub recycle_source: bool,
+    pub recycle_after_submit: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1873,9 +1924,10 @@ pub struct SubscriptionCheck {
     pub error: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SyncConflict {
+    #[default]
     Skip,
     Overwrite,
     Rename,
@@ -1895,6 +1947,12 @@ impl SyncConflict {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SyncSpec {
     pub source: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_sources: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retry_skip_sources: Vec<String>,
+    #[serde(default)]
+    pub directory_target: bool,
     pub destination: String,
     #[serde(default = "default_true")]
     pub recursive: bool,
@@ -1911,6 +1969,13 @@ fn default_conflict() -> SyncConflict { SyncConflict::Skip }
 #[serde(default)]
 pub struct WebDavSpec {
     pub source: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub additional_sources: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub retry_skip_sources: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub credential_id: Option<String>,
+    pub use_environment_password: bool,
     /// Base collection URL, e.g. https://dav.example.com/dav/backup
     pub base_url: String,
     pub username: String,
@@ -1927,6 +1992,10 @@ impl Default for WebDavSpec {
     fn default() -> Self {
         Self {
             source: String::new(),
+            additional_sources: Vec::new(),
+            retry_skip_sources: Vec::new(),
+            credential_id: None,
+            use_environment_password: true,
             base_url: String::new(),
             username: String::new(),
             password: String::new(),
@@ -2092,6 +2161,7 @@ mod redaction_tests {
             remote_dir: "backup".into(),
             recursive: true,
             skip_existing: true,
+            ..Default::default()
         };
         let mut task = TaskSnapshot::new(TaskSpec::Webdav(spec.clone()), false);
         task.follow_up = Some(Box::new(TaskSpec::Webdav(spec)));
@@ -2539,9 +2609,20 @@ pub fn validate_spec(spec: &TaskSpec) -> Result<(), String> {
         TaskSpec::Sync(s) => {
             non_empty("同步源", &s.source)?;
             non_empty("同步目标", &s.destination)?;
+            for source in &s.additional_sources {
+                non_empty("同步源", source)?;
+            }
         }
         TaskSpec::Webdav(s) => {
             non_empty("WebDAV 同步源", &s.source)?;
+            for source in &s.additional_sources {
+                non_empty("WebDAV 同步源", source)?;
+            }
+            if let Some(id) = &s.credential_id {
+                if uuid::Uuid::parse_str(id).is_err() || !s.password.is_empty() {
+                    return Err("WebDAV 凭据引用无效".into());
+                }
+            }
             non_empty("WebDAV 地址", &s.base_url)?;
             let base = s.base_url.trim();
             let lower = base.to_ascii_lowercase();
@@ -2552,6 +2633,9 @@ pub fn validate_spec(spec: &TaskSpec) -> Result<(), String> {
                 return Err("WebDAV 地址不能包含空格、查询参数或片段；请填写集合目录的 URL".into());
             }
             let parsed = url::Url::parse(base).map_err(|_| "WebDAV 地址格式无效".to_string())?;
+            if s.credential_id.is_some() && parsed.scheme() != "https" {
+                return Err("保存的 WebDAV 凭据只能用于 HTTPS".into());
+            }
             if parsed.host_str().is_none() || !parsed.username().is_empty() || parsed.password().is_some() {
                 return Err("请在独立字段填写 WebDAV 用户名和密码".into());
             }
@@ -2682,6 +2766,9 @@ impl TaskStatus {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskSnapshot {
+    /// Stable reference for a task admitted from a published flow revision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow_run_id: Option<String>,
     pub id: String,
     pub spec: TaskSpec,
     pub title: String,
@@ -2708,6 +2795,14 @@ pub struct TaskSnapshot {
     /// This task was stopped by a feature switch in an older release.
     #[serde(default, skip_serializing_if = "is_false")]
     pub needs_confirmation: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_windows: Vec<DailyWindow>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub synced_single_source: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sync_completed_sources: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sync_completed_targets: Vec<String>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -2717,6 +2812,7 @@ fn is_false(value: &bool) -> bool {
 impl TaskSnapshot {
     pub fn new(spec: TaskSpec, automated: bool) -> Self {
         Self {
+            flow_run_id: None,
             id: uuid::Uuid::new_v4().to_string(),
             title: spec.title(),
             spec,
@@ -2733,6 +2829,10 @@ impl TaskSnapshot {
             origin: None,
             follow_up: None,
             needs_confirmation: false,
+            allowed_windows: Vec::new(),
+            synced_single_source: false,
+            sync_completed_sources: Vec::new(),
+            sync_completed_targets: Vec::new(),
         }
     }
 
@@ -2792,6 +2892,50 @@ pub struct PresetStore {
     /// Reusable upload metadata templates (no files, no credentials).
     #[serde(default)]
     pub uploads: Vec<UploadTemplate>,
+    #[serde(default)]
+    pub synchronizers: Vec<SynchronizerPreset>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SynchronizerPreset {
+    pub id: String,
+    pub name: String,
+    pub target: SynchronizerTarget,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SynchronizerTarget {
+    Local { directory: String, recursive: bool, conflict: SyncConflict },
+    WebDav {
+        base_url: String,
+        username: String,
+        remote_dir: String,
+        recursive: bool,
+        skip_existing: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        credential_id: Option<String>,
+    },
+}
+
+impl SynchronizerPreset {
+    pub fn task(&self, mut sources: Vec<String>) -> Result<TaskSpec, String> {
+        if sources.is_empty() {
+            return Err("请选择要同步的文件或目录".into());
+        }
+        let source = sources.remove(0);
+        Ok(match &self.target {
+            SynchronizerTarget::Local { directory, recursive, conflict } => TaskSpec::Sync(SyncSpec {
+                source, additional_sources: sources, retry_skip_sources: Vec::new(), directory_target: true,
+                destination: directory.clone(), recursive: *recursive, conflict: *conflict,
+            }),
+            SynchronizerTarget::WebDav { base_url, username, remote_dir, recursive, skip_existing, credential_id } => TaskSpec::Webdav(WebDavSpec {
+                source, additional_sources: sources, base_url: base_url.clone(), username: username.clone(),
+                remote_dir: remote_dir.clone(), recursive: *recursive, skip_existing: *skip_existing,
+                credential_id: credential_id.clone(), use_environment_password: false, ..WebDavSpec::default()
+            }),
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -2994,6 +3138,7 @@ pub struct LiveRoomInfo {
     pub short_id: u32,
     pub uid: u64,
     pub uname: String,
+    pub avatar: String,
     pub title: String,
     pub area: String,
     /// 0 offline, 1 live, 2 replay/round-play.
@@ -3089,6 +3234,14 @@ pub enum RuleAction {
         #[serde(default = "default_conflict")]
         conflict: SyncConflict,
     },
+    SyncPreset {
+        preset: SynchronizerPreset,
+        #[serde(default)]
+        recording_directory: bool,
+    },
+    Workflow {
+        workflow: crate::workflow::Workflow,
+    },
     Upload {
         #[serde(default = "default_upload_title")]
         title_template: String,
@@ -3124,6 +3277,8 @@ impl RuleAction {
             RuleAction::Transcode { .. } => "转码为 MP4",
             RuleAction::Burn { .. } => "压制弹幕 / 字幕",
             RuleAction::Sync { .. } => "同步录制目录",
+            RuleAction::SyncPreset { .. } => "调用同步器",
+            RuleAction::Workflow { .. } => "多步骤流程",
             RuleAction::Upload { .. } => "自动投稿到 B 站",
             RuleAction::Notify { .. } => "写入通知",
         }
@@ -3145,7 +3300,24 @@ pub struct AutomationRule {
     #[serde(default)]
     pub title_contains: String,
     pub action: RuleAction,
+    #[serde(default)]
+    pub timing: AutomationTiming,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub event_source_filter: String,
     pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct AutomationTiming {
+    pub processing: Vec<DailyWindow>,
+    pub uploading: Vec<DailyWindow>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DailyWindow {
+    pub start: u16,
+    pub end: u16,
 }
 
 fn default_rule_event() -> String { "FileClosed".into() }
@@ -3189,6 +3361,12 @@ pub struct RuleRun {
     pub retry_count: u32,
     #[serde(default)]
     pub updated_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub workflow_steps: std::collections::BTreeMap<String, crate::workflow::StepState>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub workflow_candidates: std::collections::BTreeMap<String, crate::upload_records::UploadFileFingerprint>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workflow_cleanup: Vec<(crate::upload_records::UploadFileFingerprint, crate::workflow::CleanupState)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -3296,6 +3474,7 @@ pub struct AppSnapshot {
     pub recorder: RecorderCached,
     pub tools: ToolsStatus,
     pub webhook: WebhookStatus,
+    pub recent_webhook_events: Vec<crate::webhook_ledger::WebhookLedgerEntry>,
     pub stats: DashboardStats,
     pub room_cache: Vec<(u32, LiveRoomInfo)>,
     #[serde(default)]

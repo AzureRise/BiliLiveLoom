@@ -19,6 +19,7 @@ pub struct RemoteFile {
     /// Slash-separated path relative to the source root.
     pub relative: String,
     pub size: u64,
+    pub skip_in_batch: bool,
 }
 
 #[derive(Debug)]
@@ -53,7 +54,13 @@ pub fn encode_segment(segment: &str) -> String {
 
 fn auth_header(spec: &WebDavSpec) -> Result<Option<String>, String> {
     let username = spec.username.trim();
-    let password = if spec.password.is_empty() {
+    let password = if let Some(id) = &spec.credential_id {
+        let base = url::Url::parse(&spec.base_url).map_err(|_| "WebDAV 地址无效")?;
+        if base.scheme() != "https" || !base.username().is_empty() || base.password().is_some() {
+            return Err("保存的 WebDAV 凭据只能用于 HTTPS 集合地址".into());
+        }
+        crate::webdav_credentials::read(id, &spec.base_url, username)?
+    } else if spec.password.is_empty() && spec.use_environment_password {
         std::env::var("BLT_WEBDAV_PASSWORD").unwrap_or_default()
     } else {
         spec.password.clone()
@@ -63,6 +70,30 @@ fn auth_header(spec: &WebDavSpec) -> Result<Option<String>, String> {
     }
     let token = format!("{username}:{password}");
     Ok(Some(format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(token.as_bytes()))))
+}
+
+pub fn check_saved_credential(spec: &WebDavSpec) -> Result<(), String> {
+    if spec.credential_id.is_some() {
+        auth_header(spec)?;
+    }
+    Ok(())
+}
+
+/// Check the base collection without creating a remote directory.
+pub fn probe_connection(spec: &WebDavSpec) -> Result<(), String> {
+    crate::models::validate_spec(&crate::models::TaskSpec::Webdav(spec.clone()))?;
+    if !spec.password.is_empty()
+        && url::Url::parse(&spec.base_url).ok().is_none_or(|url| url.scheme() != "https")
+    {
+        return Err("带密码的连接测试需要 HTTPS".into());
+    }
+    let auth = auth_header(spec)?;
+    match remote_exists(&agent(), &auth, &base_url(spec)) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err("找不到 WebDAV 集合，请检查服务地址".into()),
+        Err(WebDavError::Failed(message)) => Err(message),
+        Err(WebDavError::Cancelled) => Err("连接测试已取消".into()),
+    }
 }
 
 fn agent() -> ureq::Agent {
@@ -221,7 +252,44 @@ fn put_file(agent: &ureq::Agent, auth: &Option<String>, url: &str, file: &Remote
 /// Collect source files. Symlinks are ignored so a sync cannot escape the
 /// selected tree. The result is deterministic (sorted by slash-separated path).
 pub fn collect_files(spec: &WebDavSpec) -> Result<Vec<RemoteFile>, String> {
-    let source = Path::new(spec.source.trim());
+    let mut files = Vec::new();
+    let mut originals = HashSet::new();
+    let mut remote_files = HashSet::new();
+    let mut remote_dirs = HashSet::new();
+    let excluded: HashSet<_> = spec.retry_skip_sources.iter().filter_map(|path| fs::canonicalize(path).ok()).collect();
+    for source in std::iter::once(&spec.source).chain(&spec.additional_sources) {
+        for mut file in collect_source(Path::new(source.trim()), spec.recursive)? {
+            let normalized = fs::canonicalize(&file.local).map_err(|err| format!("无法解析同步源：{err}"))?;
+            if excluded.contains(&normalized) || !originals.insert(normalized) {
+                continue;
+            }
+            if files.len() >= 10_000 {
+                return Err("WebDAV 同步一次最多处理 10000 个文件".into());
+            }
+            let key = file.relative.to_lowercase();
+            let parents: Vec<_> = key.match_indices('/').map(|(index, _)| &key[..index]).collect();
+            if remote_dirs.contains(&key) || parents.iter().any(|parent| remote_files.contains(*parent)) {
+                return Err(format!("远端文件和目录重名：{}", file.relative));
+            }
+            if remote_files.contains(&key) {
+                if !spec.skip_existing {
+                    return Err(format!("多个输入会覆盖同一远端目标：{}", file.relative));
+                }
+                file.skip_in_batch = true;
+            } else {
+                remote_dirs.extend(parents.into_iter().map(str::to_owned));
+                remote_files.insert(key);
+            }
+            files.push(file);
+        }
+    }
+    Ok(files)
+}
+
+fn collect_source(source: &Path, recursive: bool) -> Result<Vec<RemoteFile>, String> {
+    if source.as_os_str().is_empty() {
+        return Err("请选择 WebDAV 同步源".into());
+    }
     let meta = fs::metadata(source).map_err(|e| format!("WebDAV 同步源不可读取 {}：{e}", source.display()))?;
     if !meta.is_file() && !meta.is_dir() {
         return Err(format!("WebDAV 同步源不是普通文件或目录：{}", source.display()));
@@ -233,7 +301,7 @@ pub fn collect_files(spec: &WebDavSpec) -> Result<Vec<RemoteFile>, String> {
             .map(|s| s.to_string_lossy().into_owned())
             .ok_or_else(|| "无法取得源文件名".to_string())?;
         let size = fs::metadata(source).map_err(|e| format!("无法读取 {}：{e}", source.display()))?.len();
-        out.push(RemoteFile { local: source.to_path_buf(), relative: name, size });
+        out.push(RemoteFile { local: source.to_path_buf(), relative: name, size, skip_in_batch: false });
         return Ok(out);
     }
     fn walk(dir: &Path, prefix: &str, recursive: bool, out: &mut Vec<RemoteFile>) -> Result<(), String> {
@@ -252,7 +320,7 @@ pub fn collect_files(spec: &WebDavSpec) -> Result<Vec<RemoteFile>, String> {
                 }
             } else if ft.is_file() {
                 let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                out.push(RemoteFile { local: path, relative, size });
+                out.push(RemoteFile { local: path, relative, size, skip_in_batch: false });
                 if out.len() > 10_000 {
                     return Err("WebDAV 同步一次最多处理 10000 个文件，请选择更小的目录".into());
                 }
@@ -260,7 +328,7 @@ pub fn collect_files(spec: &WebDavSpec) -> Result<Vec<RemoteFile>, String> {
         }
         Ok(())
     }
-    walk(source, "", spec.recursive, &mut out)?;
+    walk(source, "", recursive, &mut out)?;
     out.sort_by(|a, b| a.relative.cmp(&b.relative));
     Ok(out)
 }
@@ -295,6 +363,10 @@ pub fn upload_all_report<F: FnMut(UploadEvent)>(
     for (i, file) in files.iter().enumerate() {
         if cancel.is_cancelled() {
             return Err(WebDavError::Cancelled);
+        }
+        if file.skip_in_batch {
+            on_event(UploadEvent::FileSkipped { relative: file.relative.clone() });
+            continue;
         }
         on_event(UploadEvent::FileStart { index: i, total, relative: file.relative.clone(), size: file.size });
         let rel_segments: Vec<String> = file.relative.split('/').map(encode_segment).collect();
@@ -540,6 +612,49 @@ mod tests {
     }
 
     #[test]
+    fn multi_source_webdav_skips_duplicate_target_and_refuses_batch_overwrite() {
+        let dir = std::env::temp_dir().join(format!("blt-webdav-batch-{}", uuid::Uuid::new_v4()));
+        let one = dir.join("one");
+        let two = dir.join("two");
+        fs::create_dir_all(&one).unwrap();
+        fs::create_dir_all(&two).unwrap();
+        fs::write(one.join("clip.mp4"), b"first input").unwrap();
+        fs::write(two.join("clip.mp4"), b"second input").unwrap();
+        let (base_url, state, stop, handle) = mock_server("Basic dTpw");
+        let mut spec = WebDavSpec {
+            source: one.to_string_lossy().into_owned(),
+            additional_sources: vec![two.to_string_lossy().into_owned()],
+            base_url, username: "u".into(), password: "p".into(),
+            skip_existing: true, ..Default::default()
+        };
+        let files = collect_files(&spec).unwrap();
+        assert!(!files[0].skip_in_batch && files[1].skip_in_batch);
+        let outputs = upload_all(&spec, &CancelToken::new(), &mut |_| {}).unwrap();
+        assert_eq!(outputs.len(), 1);
+        assert_eq!(state.files.lock().unwrap()["/clip.mp4"], b"first input");
+        spec.skip_existing = false;
+        assert!(collect_files(&spec).unwrap_err().contains("覆盖同一远端目标"));
+        assert_eq!(state.puts.load(Ordering::SeqCst), 1);
+        stop.store(true, Ordering::SeqCst);
+        handle.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saved_credential_reference_rejects_plain_http_before_reading() {
+        let spec = WebDavSpec {
+            base_url: "http://dav.example.com/".into(),
+            credential_id: Some(uuid::Uuid::new_v4().to_string()),
+            ..Default::default()
+        };
+        assert!(check_saved_credential(&spec).unwrap_err().contains("HTTPS"));
+        let legacy: WebDavSpec = serde_json::from_str(r#"{"source":"video.mp4","password":"legacy"}"#).unwrap();
+        assert_eq!(legacy.password, "legacy");
+        assert!(legacy.use_environment_password);
+        assert!(legacy.credential_id.is_none());
+    }
+
+    #[test]
     fn no_overwrite_protects_remote_file_created_between_probe_and_put() {
         let dir = std::env::temp_dir().join(format!("blt-webdav-race-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
@@ -580,6 +695,7 @@ mod tests {
             remote_dir: "备份/录播".into(),
             recursive: true,
             skip_existing: true,
+            ..Default::default()
         };
         let cancel = CancelToken::new();
         let mut events = Vec::new();

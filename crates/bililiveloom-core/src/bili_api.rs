@@ -94,6 +94,21 @@ pub fn parse_room_reference(input: &str) -> Result<u32, String> {
     Ok(id)
 }
 
+fn update_anchor(room: &mut LiveRoomInfo, master: &Value) {
+    let Some(info) = master.get("info") else { return };
+    if let Some(name) = info.get("uname").and_then(Value::as_str) {
+        room.uname = name.trim().to_owned();
+    }
+    let url = info.get("face").and_then(Value::as_str).unwrap_or_default().trim();
+    room.avatar = if url.starts_with("//") {
+        format!("https:{url}")
+    } else if url.starts_with("https://") || url.starts_with("http://") {
+        url.to_owned()
+    } else {
+        String::new()
+    };
+}
+
 pub fn fetch_room_info(room_id: u32) -> Result<LiveRoomInfo, String> {
     if room_id == 0 {
         return Err("直播间号必须大于 0".into());
@@ -116,6 +131,7 @@ pub fn fetch_room_info(room_id: u32) -> Result<LiveRoomInfo, String> {
         short_id: as_u64(info.get("short_id")) as u32,
         uid,
         uname: String::new(),
+        avatar: String::new(),
         title: info.get("title").and_then(Value::as_str).unwrap_or("").trim().to_string(),
         area,
         live_status: as_u64(info.get("live_status")) as u8,
@@ -136,13 +152,7 @@ pub fn fetch_room_info(room_id: u32) -> Result<LiveRoomInfo, String> {
             "https://api.live.bilibili.com/live_user/v1/Master/info?uid={uid}"
         );
         if let Ok(master) = get_json(&url) {
-            if let Some(name) = master
-                .get("info")
-                .and_then(|i| i.get("uname"))
-                .and_then(Value::as_str)
-            {
-                room.uname = name.trim().to_string();
-            }
+            update_anchor(&mut room, &master);
         }
     }
     if room.uname.is_empty() {
@@ -165,6 +175,17 @@ pub fn fetch_live_recommendations() -> Result<Vec<u32>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn anchor_avatar_is_independent_of_live_cover_and_never_a_file_path() {
+        let mut room = LiveRoomInfo { cover: "room.jpg".into(), ..Default::default() };
+        update_anchor(&mut room, &serde_json::json!({"info":{"uname":" 小白 ", "face":"//i.example.test/anchor.png"}}));
+        assert_eq!(room.uname, "小白");
+        assert_eq!(room.avatar, "https://i.example.test/anchor.png");
+        assert_eq!(room.cover, "room.jpg");
+        update_anchor(&mut room, &serde_json::json!({"info":{"face":"file:///local"}}));
+        assert!(room.avatar.is_empty());
+    }
 
     #[test]
     fn room_reference_accepts_ids_and_urls() {

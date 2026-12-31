@@ -2,12 +2,13 @@
 
 | 想了解什么 | 入口 |
 | --- | --- |
+| 当前版本 | [0.1.0-Beta-0101 发布说明与下载](https://github.com/AzureRise/BiliLiveLoom/releases/tag/0.1.0-Beta-0101) · [更新记录](../CHANGELOG.md) |
 | 使用、编译与打包 | [项目说明](../README.md) · [贡献指南](../CONTRIBUTING.md) · [第三方工具与许可](THIRD_PARTY.md) |
-| 下一步做什么 | [当前执行计划](plans/desktop-v3-next.md) |
-| 已交付功能、测试范围和本地完整包 | [实施进度](plans/desktop-v3-progress.md) |
+| 下一步做什么 | [第四版综合计划](plans/desktop-v4-plan.md) · [前期计划](plans/desktop-v3-next.md) |
+| Beta 前的开发与测试记录 | [Preview 3](plans/desktop-v4-preview3-progress.md) · [Preview 2](plans/desktop-v4-preview2-progress.md) · [Preview 1](plans/desktop-v4-progress.md) · [第三版](plans/desktop-v3-progress.md) |
 | 产品和界面设计背景 | [产品](PRODUCT.md) · [界面](DESIGN.md) · [历史截图](screenshots/) |
 | 录制与弹幕 | [引擎运行环境](engine-runtime.md) · [分段](plans/size-segmentation.md) · [弹幕账户](plans/danmaku-account-bridge.md) · [早期验证](phase0-danmaku-binding.md) |
-| 观看、投稿与自动化 | [监控室播放器](plans/monitor-player.md) · [投稿通道能力](plans/upload-capabilities.md) · [WebHook](webhook-ingress.md) |
+| 投稿与自动化 | [投稿通道能力](plans/upload-capabilities.md) · [Webhook 接入](webhook-ingress.md) · [流程编辑器](screenshots/beta-0101/automation.png) |
 | 历史发行 | [1229](releases/v0.1.0-alpha-1229.md) · [1227](releases/v0.1.0-alpha-1227.md) · [1226](releases/v0.1.0-alpha-1226.md) |
 
 ## 方案沿革

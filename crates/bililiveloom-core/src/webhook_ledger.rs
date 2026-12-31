@@ -77,15 +77,6 @@ impl Default for WebhookLedger {
     }
 }
 
-/// Metadata needed to seed a migrated legacy entry.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LegacyLedgerSeed {
-    pub id: String,
-    pub received_at: DateTime<Utc>,
-    pub event_type: String,
-    pub room_id: Option<u32>,
-}
-
 impl WebhookLedger {
     /// Load the ledger from the data directory.
     ///
@@ -215,35 +206,6 @@ impl WebhookLedger {
         true
     }
 
-    /// Add migrated `live.json` events under [`LEGACY_SOURCE`]. Idempotent:
-    /// entries already present for `(legacy, id)` are skipped. Returns how
-    /// many entries were added. Bounds are enforced afterwards.
-    pub fn seed_legacy(&mut self, seeds: &[LegacyLedgerSeed], now: DateTime<Utc>) -> usize {
-        let mut added = 0;
-        for seed in seeds {
-            if seed.id.trim().is_empty() {
-                continue;
-            }
-            let exists = self
-                .entries
-                .iter()
-                .any(|entry| entry.source == LEGACY_SOURCE && entry.id == seed.id);
-            if exists {
-                continue;
-            }
-            self.entries.push(WebhookLedgerEntry {
-                source: LEGACY_SOURCE.to_string(),
-                id: seed.id.clone(),
-                received_at: seed.received_at,
-                event_type: seed.event_type.clone(),
-                room_id: seed.room_id,
-            });
-            added += 1;
-        }
-        self.prune(now);
-        added
-    }
-
     /// Drop entries older than [`TTL_DAYS`] and then the oldest entries above
     /// [`MAX_ENTRIES`]. Pure with respect to the clock: `now` is supplied by
     /// the caller so tests can pin it. Returns how many entries were removed.
@@ -323,14 +285,13 @@ mod tests {
         assert!(ledger.is_seen("ddtv", "evt-1"));
         assert!(!ledger.is_seen("blrec", "evt-1"));
         // Migrated legacy ids match by id alone, from any provider.
-        let legacy = LegacyLedgerSeed {
+        ledger.entries.push(WebhookLedgerEntry {
+            source: LEGACY_SOURCE.into(),
             id: "old-raw-id".into(),
             received_at: now,
             event_type: "FileClosed".into(),
             room_id: Some(1),
-        };
-        assert_eq!(ledger.seed_legacy(&[legacy.clone()], now), 1);
-        assert_eq!(ledger.seed_legacy(&[legacy], now), 0, "seeding is idempotent");
+        });
         assert!(ledger.is_seen("custom", "old-raw-id"));
         assert!(ledger.is_seen("bililive_recorder", "old-raw-id"));
         assert!(ledger.is_seen("legacy", "old-raw-id"));

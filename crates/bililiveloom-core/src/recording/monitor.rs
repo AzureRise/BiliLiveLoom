@@ -18,7 +18,7 @@ pub fn project_recorder_room(room: &mut RecorderRoom, auto_record: bool, live_st
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::recording::{EngineKind, RecordingStore, Room};
+    use crate::recording::{RecordingStore, Room};
 
     #[test]
     fn projection_sets_auto_record_and_live_status() {
@@ -99,7 +99,7 @@ mod tests {
         store.rooms.push(Room::new(5440, true, chrono::Utc::now()));
         store.rooms.push(Room::new(5441, false, chrono::Utc::now()));
         store.save(&dir).unwrap();
-        let loaded = RecordingStore::load(&dir, EngineKind::Ffmpeg).unwrap().store;
+        let loaded = RecordingStore::load(&dir).unwrap().store;
         assert!(loaded.rooms.iter().find(|r| r.room_id == 5440).unwrap().auto_record);
         assert!(!loaded.rooms.iter().find(|r| r.room_id == 5441).unwrap().auto_record);
         assert_eq!(loaded.schema_version, crate::recording::SCHEMA_VERSION);

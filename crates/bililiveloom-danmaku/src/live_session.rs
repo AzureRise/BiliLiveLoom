@@ -33,7 +33,7 @@
 //! let options = SessionCaptureOptions::new(
 //!     5440,
 //!     "live-session-id",
-//!     DanmakuCaptureOptions::default(),
+//!     DanmakuCaptureOptions { chat: true, ..Default::default() },
 //! );
 //! let actor = Arc::new(DanmakuSegmentActor::spawn(options.clone())?);
 //! let actor_for_events = Arc::clone(&actor);
@@ -1982,6 +1982,7 @@ mod tests {
             4242,
             "live-session-test",
             DanmakuCaptureOptions {
+                chat: true,
                 gift: true,
                 super_chat: true,
                 guard: true,

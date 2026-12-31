@@ -62,12 +62,58 @@ pub struct StreamChoice {
     pub qn: u32,
 }
 
-/// Fetch the public play-info payload (`data` object) for a room.
-pub fn fetch_play_info(room_id: u32, qn: u32) -> Result<Value, String> {
-    let url = format!(
+fn play_info_url(room_id: u32, qn: u32) -> String {
+    format!(
         "https://api.live.bilibili.com/xlive/web-room/v2/index/getRoomPlayInfo?room_id={room_id}&qn={qn}&protocol=0,1&codec=0,1,2&format=0,1,2&only_audio=0"
-    );
-    crate::bili_api::get_json_with_referer(&url, RECORD_REFERER)
+    )
+}
+
+/// Fetch the public play-info payload (data object) for a room.
+pub fn fetch_play_info(room_id: u32, qn: u32) -> Result<Value, String> {
+    crate::bili_api::get_json_with_referer(&play_info_url(room_id, qn), RECORD_REFERER)
+}
+
+pub(crate) enum PlayInfoError {
+    LoginExpired,
+    Unavailable(String),
+}
+
+/// No caller-supplied origin, CDN host, URL or redirect can receive this header.
+/// The agent and credential live only for this single request.
+pub(crate) fn authenticated_play_info(
+    room_id: u32,
+    qn: u32,
+    credential: &crate::recording_credentials::PlayCredential,
+) -> Result<Value, PlayInfoError> {
+    let agent = ureq::AgentBuilder::new()
+        .redirects(0)
+        .timeout_connect(std::time::Duration::from_secs(5))
+        .timeout(std::time::Duration::from_secs(10))
+        .user_agent(RECORD_USER_AGENT)
+        .build();
+    let result = agent.get(&play_info_url(room_id, qn))
+        .set("Referer", RECORD_REFERER)
+        .set("Cookie", credential.header())
+        .call();
+    decode_play_response(result)
+}
+
+fn decode_play_response(result: Result<ureq::Response, ureq::Error>) -> Result<Value, PlayInfoError> {
+    use PlayInfoError::*;
+    let response = match result {
+        Ok(r) if (300..400).contains(&r.status()) => return Err(Unavailable("已拒绝播放接口重定向".into())),
+        Ok(r) => r,
+        Err(ureq::Error::Status(401, _)) => return Err(LoginExpired),
+        Err(ureq::Error::Status(code, _)) => return Err(Unavailable(format!("播放接口返回 HTTP {code}"))),
+        Err(_) => return Err(Unavailable("无法连接播放接口".into())),
+    };
+    let value: Value = response.into_json().map_err(|_| Unavailable("播放接口响应无效".into()))?;
+    match value["code"].as_i64() {
+        Some(0) => Ok(value["data"].clone()),
+        Some(-101) => Err(LoginExpired),
+        Some(code) => Err(Unavailable(format!("播放接口错误 {code}"))),
+        None => Err(Unavailable("播放接口缺少状态码".into())),
+    }
 }
 
 fn codec_name_matches(preference: RecorderStreamCodec, codec: &str) -> bool {
@@ -612,7 +658,7 @@ pub fn handling_time_allows(start: &str, end: &str, local_now: DateTime<Local>) 
 
 /// Download a room cover next to the recording output. Public Bilibili CDN
 /// image; best-effort, failures are reported to the caller/log only.
-pub fn download_cover(url: &str, destination: &Path) -> Result<(), String> {
+pub fn download_cover(url: &str, destination: &Path) -> Result<(PathBuf,[u8;32]), String> {
     let agent = ureq::AgentBuilder::new().timeout_connect(std::time::Duration::from_secs(5)).timeout(std::time::Duration::from_secs(15)).build();
     let response = agent.get(url).set("User-Agent", RECORD_USER_AGENT).set("Referer", RECORD_REFERER).call().map_err(|e| format!("下载封面失败：{e}"))?;
     if let Some(parent) = destination.parent() { std::fs::create_dir_all(parent).map_err(|e| e.to_string())?; }
@@ -621,7 +667,40 @@ pub fn download_cover(url: &str, destination: &Path) -> Result<(), String> {
     std::io::Read::read_to_end(&mut reader, &mut bytes).map_err(|e| format!("读取封面失败：{e}"))?;
     if bytes.len() > 20 * 1024 * 1024 { return Err("封面超过 20 MiB，已跳过".into()); }
     if bytes.is_empty() { return Err("封面内容为空".into()); }
-    std::fs::write(destination, bytes).map_err(|e| format!("保存封面失败：{e}"))
+    crate::flows::assets::validate_cover(&bytes).ok_or("无法读取直播封面图片")?;
+    let digest=crate::flows::assets::cover_digest(&bytes);
+    Ok((publish_cover(destination,&bytes)?,digest))
+}
+
+fn publish_cover(destination: &Path, bytes:&[u8]) -> Result<PathBuf,String> {
+    let staging=destination.with_extension(format!("part-{}",uuid::Uuid::new_v4()));
+    crate::fsutil::write_atomic(&staging,bytes).map_err(|e| format!("保存封面失败：{e}"))?;
+    let result=(||{
+        let mut available=destination.to_owned();
+        for i in 2..=1001 {
+            match crate::backend::move_no_replace(&staging,&available) {
+                Ok(())=>return Ok(available),
+                Err(e) if available.symlink_metadata().is_err()=>return Err(e),
+                Err(_)=>{}
+            }
+            let stem=destination.file_name().unwrap_or_default().to_string_lossy();
+            available=destination.with_file_name(format!("{} ({i}).cover.jpg",stem.trim_end_matches(".cover.jpg")));
+        }
+        Err("找不到可用的封面文件名".into())
+    })();
+    if result.is_err(){let _=std::fs::remove_file(staging);}
+    result
+}
+
+#[test]
+fn cover_publishing_preserves_an_existing_session() {
+    let dir=std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    let path=dir.join("old.cover.jpg");
+    assert_eq!(publish_cover(&path,b"original").unwrap(),path);
+    let next=publish_cover(&path,b"another").unwrap();
+    assert_ne!(path,next);
+    assert_eq!(std::fs::read(path).unwrap(),b"original");
+    assert_eq!(std::fs::read(next).unwrap(),b"another");
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -1067,5 +1146,23 @@ mod tests {
             ]
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[cfg(test)]
+mod recording_account_tests {
+    use super::*;
+
+    #[test]
+    fn account_play_info_origin_and_redirects_are_isolated_from_media_hosts() {
+        let url = url::Url::parse(&play_info_url(42, 10000)).unwrap();
+        assert_eq!(url.host_str(), Some("api.live.bilibili.com"));
+        assert_eq!(url.scheme(), "https");
+        assert!(!url.as_str().contains("SESSDATA"));
+        let response = "HTTP/1.1 302 Found\r\nLocation: https://other.example.test/play\r\n\r\n"
+            .parse::<ureq::Response>().unwrap();
+        assert!(matches!(decode_play_response(Ok(response)), Err(PlayInfoError::Unavailable(_))));
+        let expired = ureq::Response::new(200, "OK", r#"{"code":-101}"#).unwrap();
+        assert!(matches!(decode_play_response(Ok(expired)), Err(PlayInfoError::LoginExpired)));
     }
 }

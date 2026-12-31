@@ -1,9 +1,10 @@
 pub mod accounts;
 pub mod about;
-pub mod automation;
+pub mod inbox;
 pub mod create;
 pub mod dashboard;
-pub mod library;
+pub mod flows;
+mod recovery;
 pub mod live;
 pub mod media_batch;
 pub mod publish;

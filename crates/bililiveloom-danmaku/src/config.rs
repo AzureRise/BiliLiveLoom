@@ -254,23 +254,9 @@ impl Timeouts {
 
 /// Danmaku content options resolved once for a live session.
 ///
-/// This is the crate-side structure a future session binding (the core
-/// `DanmakuCaptureOptions` in `docs/phase0-danmaku-binding.md`) can pass. It is
-/// intentionally independent of the settings/serde types in the backend: the
-/// backend maps its `recorder_danmaku*` switches onto it once per live session,
-/// and it is not wired to settings here.
-///
-/// Mapping from the existing settings:
-///
-/// | Field | Current setting | Default |
-/// |---|---|---|
-/// | master enabled | `recorder_danmaku` / room `danmaku_enabled` (checked by the caller) | false |
-/// | `gift` | `recorder_danmaku_gift` | false |
-/// | `super_chat` | `recorder_danmaku_superchat` | true |
-/// | `guard` | `recorder_danmaku_guard` | true |
-/// | `room_changes` | new setting | true |
-/// | `server_timestamp` | new setting | true |
-/// | `raw` | `recorder_danmaku_raw` | false |
+/// Each content kind is opt-in. The backend resolves global and room
+/// settings once and starts a recording receiver only when at least one
+/// kind is enabled. Raw retention and timestamps only affect selected rows.
 ///
 /// A disabled kind is meant to be filtered *before* XML/stat reporting and
 /// counted as "filtered disabled kind", not as a dropped/failed row. Use
@@ -278,6 +264,8 @@ impl Timeouts {
 /// and [`Self::raw_retention`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DanmakuCaptureOptions {
+    /// Record ordinary chat messages.
+    pub chat: bool,
     /// Record `SEND_GIFT` rows.
     pub gift: bool,
     /// Record `SUPER_CHAT_MESSAGE` rows.
@@ -298,10 +286,11 @@ pub struct DanmakuCaptureOptions {
 impl Default for DanmakuCaptureOptions {
     fn default() -> Self {
         Self {
+            chat: false,
             gift: false,
-            super_chat: true,
-            guard: true,
-            room_changes: true,
+            super_chat: false,
+            guard: false,
+            room_changes: false,
             server_timestamp: true,
             raw: false,
         }
@@ -423,12 +412,13 @@ mod tests {
     }
 
     #[test]
-    fn capture_options_default_to_full_content_with_raw_off() {
+    fn capture_options_default_to_no_content_with_raw_off() {
         let options = DanmakuCaptureOptions::default();
+        assert!(!options.chat);
         assert!(!options.gift);
-        assert!(options.super_chat);
-        assert!(options.guard);
-        assert!(options.room_changes);
+        assert!(!options.super_chat);
+        assert!(!options.guard);
+        assert!(!options.room_changes);
         assert!(options.server_timestamp);
         assert!(!options.raw);
         assert_eq!(options.raw_retention(), RawRetention::off());

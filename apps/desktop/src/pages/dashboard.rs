@@ -1,4 +1,4 @@
-use crate::app::{DesktopApp, LOW_RECORDING_SPACE_BYTES, Page};
+use crate::app::{DesktopApp, Page};
 use crate::forms::{LiveTab, SettingsTab, TaskGroup};
 use crate::pages::{self, live, tasks};
 use crate::widgets;
@@ -84,11 +84,12 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                 .outline()
                 .clicked()
             {
-                destination = Some(Destination::RecordingDirectory);
+                destination = Some(Destination::RecordingSpace);
             }
         });
-        if recording_space.is_some_and(|bytes| bytes < LOW_RECORDING_SPACE_BYTES) {
-            ui.alert("录制目录所在磁盘的可用空间低于 5 GiB。")
+        let threshold = snapshot.settings.recording_space_threshold_gib;
+        if recording_space.is_some_and(|bytes| bytes < (threshold as u64) << 30) {
+            ui.alert(format!("录制磁盘可用空间低于 {threshold} GiB，暂缓新录制。在录房间继续运行。"))
                 .title("录制磁盘空间不足")
                 .warning();
         }
@@ -376,7 +377,7 @@ enum Destination {
     },
     History(NaiveDate),
     Tasks(TaskGroup, Option<String>),
-    RecordingDirectory,
+    RecordingSpace,
 }
 
 impl Destination {
@@ -407,10 +408,9 @@ impl Destination {
                 app.tasks.selected_id = id;
                 Page::Tasks
             }
-            Self::RecordingDirectory => {
+            Self::RecordingSpace => {
                 app.settings_search.clear();
-                app.settings.tab = SettingsTab::Recorder;
-                app.settings.recorder_tab = 0;
+                app.settings.tab = SettingsTab::Notifications;
                 Page::Settings
             }
         };

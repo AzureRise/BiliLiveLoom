@@ -1,121 +1,33 @@
 use crate::app::DesktopApp;
 use crate::async_rt::ToastTone;
 use crate::forms::{
-    path_file_name, upload_source_issues, upload_tag_values, UploadLocalMetadata,
-    UploadTextPreview,
+    path_file_name, upload_source_issues, upload_tag_values, UploadPlan, UploadTextPreview,
 };
-use crate::{pages, widgets};
-use bililiveloom_core::models::{human_size, validate_spec, TaskSpec, UploadSpec, UPLOAD_LINES};
-use cpui::{FileDialog, IconName, Style, Ui};
-use std::path::Path;
+use crate::widgets;
+use bililiveloom_core::models::{human_size, validate_spec, TaskSpec, UploadSpec};
+use cpui::{FileDialog, IconName, Ui};
 
-const VARIABLES: [&str; 14] = [
-    "{{filename}}",
-    "{{stem}}",
-    "{{index}}",
-    "{{now}}",
-    "{{yyyy}}",
-    "{{MM}}",
-    "{{dd}}",
-    "{{HH}}",
-    "{{mm}}",
-    "{{ss}}",
-    "{{title}}",
-    "{{user}}",
-    "{{roomId}}",
-    "{{hasDanmaStr}}",
+const VARIABLES: [(&str, &str); 14] = [
+    ("{{filename}}", "视频文件名，含扩展名，例如 录播.mp4"),
+    ("{{stem}}", "视频文件名，去掉最后一个扩展名，例如 录播"),
+    ("{{index}}", "分 P 序号，从 1 开始。稿件标题、简介和标签取 1。"),
+    ("{{now}}", "录制开始日期（年.月.日），例如 2026.01.09。无录制信息时取草稿日期。"),
+    ("{{yyyy}}", "录制开始年份（四位），无录制信息时取草稿年份。"),
+    ("{{MM}}", "录制开始月份（01–12），无录制信息时取草稿月份。"),
+    ("{{dd}}", "录制开始当天是几号（01–31），无录制信息时取草稿日期。"),
+    ("{{HH}}", "录制开始的小时（00–23），无录制信息时取草稿时间。"),
+    ("{{mm}}", "录制开始的分钟（00–59），无录制信息时取草稿时间。"),
+    ("{{ss}}", "录制开始的秒数（00–59），无录制信息时取草稿时间。"),
+    ("{{title}}", "视频对应的直播标题，从关联的录制场次读取。"),
+    ("{{user}}", "视频对应的主播昵称，从关联的录制场次读取。"),
+    ("{{roomId}}", "视频对应的直播间号，从关联的录制场次读取。"),
+    ("{{hasDanmaStr}}", "已匹配弹幕时显示“有弹幕”，确认无弹幕时留空。未知时提示缺值。"),
 ];
 
-pub(super) fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
-    app.publish.refresh_upload_cover();
-    let previous_spec = app.publish.upload_spec();
-    normalize_account(app);
-    let preflight_pending = app.async_rt.is_pending("publish.preflight");
-    let biliup_ready = app.snapshot.tools.available("biliup");
-
-    ui.container(Style::column().w_fill().h_fill())
-        .children(|ui| {
-            ui.container(Style::column().w_fill().px(20).py(10))
-                .children(|ui| {
-                    pages::page_header(
-                        ui,
-                        "B 站投稿",
-                        "整理视频分 P、编辑稿件或追加到已有稿件。",
-                        |_| {},
-                    );
-                    ui.flow().w_fill().gap(8).items_center().children(|ui| {
-                        ui.select(
-                            &mut app.publish.upload_append_mode,
-                            &[(false, "新投稿"), (true, "续传 · 追加分 P")],
-                        )
-                        .w(190.0);
-                        if ui.button("添加视频").outline().clicked() {
-                            ui.show_file_dialog("publish.upload.add", video_dialog());
-                        }
-                        let spec = app.publish.upload_spec();
-                        let ready = biliup_ready
-                            && app.upload_account_ready(&spec.account_id)
-                            && !preflight_pending
-                            && app.publish.validated_upload(true).is_ok();
-                        // Appending requires a successful ownership check for
-                        // this exact account and target; preflight stays open.
-                        let append_verified = !spec.append_only
-                            || app
-                                .publish
-                                .remote_video_verified(app.upload_account_uid(&spec.account_id))
-                                .is_ok();
-                        if ui
-                            .button(if preflight_pending {
-                                "预检中…"
-                            } else {
-                                "只读预检"
-                            })
-                            .icon(IconName::ShieldCheck)
-                            .outline()
-                            .disabled(!ready)
-                            .clicked()
-                        {
-                            app.preflight_upload();
-                        }
-                        let label = if spec.append_only {
-                            "追加分 P"
-                        } else {
-                            "开始上传"
-                        };
-                        if ui
-                            .button(label)
-                            .icon(IconName::Upload)
-                            .primary()
-                            .disabled(!ready || !append_verified)
-                            .clicked()
-                        {
-                            if spec.append_only {
-                                app.confirm_append_upload = Some(spec.append_to);
-                            } else {
-                                app.submit_upload();
-                            }
-                        }
-                    });
-                });
-            ui.separator();
-            pages::page_scroll(ui, |ui| {
-                missing_tool_alert(app, ui);
-                files(app, ui);
-                fields(app, ui, None);
-                ui.separator();
-                let spec = app.publish.upload_spec();
-                if spec != previous_spec {
-                    app.publish.preflight = None;
-                }
-                review(app, ui, &spec, true);
-            });
-            if !app.publish.upload_append_mode {
-                ui.separator();
-                ui.container(Style::column().w_fill().px(20).py(8))
-                    .children(|ui| preset_actions(app, ui));
-            }
-        });
-}
+#[path = "publish_upload/preview.rs"]
+mod preview;
+pub(crate) use preview::{Status, sample_preview};
+pub(super) use preview::show;
 
 pub(crate) fn normalize_account(app: &mut DesktopApp) {
     let accounts = &app.snapshot.accounts.accounts;
@@ -156,7 +68,7 @@ fn preflight_field_errors(app: &DesktopApp) -> FieldErrors {
         cover: Vec::new(),
         videos: Vec::new(),
     };
-    if app.publish.upload_append_mode {
+    if app.publish.upload_append_mode || app.publish.preflight.is_none() {
         return empty();
     }
     let spec = app.publish.upload_spec();
@@ -186,16 +98,22 @@ fn inline_errors(ui: &mut Ui<'_>, errors: &[String]) {
 pub(crate) fn fields(app: &mut DesktopApp, ui: &mut Ui<'_>, cover_video: Option<&str>) {
     let field_errors = preflight_field_errors(app);
     ui.field("上传账户").children(|ui| {
-        widgets::account_select(ui, &mut app.publish.upload_account, &app.snapshot.accounts.accounts, None);
+        if widgets::account_select(ui, &mut app.publish.upload_account, &app.snapshot.accounts.accounts, None) {
+            app.publish.remote_video = None;
+            app.publish.remote_videos = None;
+            app.publish.remote_video_pick.clear();
+        }
         if !app.upload_account_ready(&app.publish.upload_account) {
             widgets::inline_error(ui, "请在账户页登录并选择可用的 B 站账号。");
         }
     });
     if app.publish.upload_append_mode {
         ui.field("目标稿件 BV / av 号").children(|ui| {
-            ui.text_input(&mut app.publish.upload_append_to)
+            if ui.text_input(&mut app.publish.upload_append_to)
                 .w_fill()
-                .placeholder("例如 BV1GJ411x7h7 或 av170001");
+                .placeholder("例如 BV1GJ411x7h7 或 av170001").changed() {
+                app.publish.remote_video = None;
+            }
             widgets::hint(ui, "将按列表顺序追加到当前账户稿件的末尾。追加前必须查询并核对稿件归属。");
             widgets::hint(ui, "追加分 P 会直接修改线上稿件；若传输中断，重试前请先核对当前分 P 数，避免重复追加。追加只提交文件与顺序，不携带新稿标题、封面与投稿资料。");
         });
@@ -316,13 +234,12 @@ pub(crate) fn fields(app: &mut DesktopApp, ui: &mut Ui<'_>, cover_video: Option<
 
     if !app.publish.upload_append_mode {
         ui.separator();
-        preset_picker(app, ui);
-        ui.separator();
+        if app.page == crate::app::Page::Create {
+            preset_picker(app, ui);
+            ui.separator();
+        }
         widgets::section_header(ui, "稿件信息", "");
         cover_field(app, ui, cover_video, &field_errors.cover);
-        if app.publish.has_local_upload_files() {
-            local_metadata_fields(&mut app.publish.upload_local_metadata, ui);
-        }
         template_text_fields(app, ui, &field_errors.title);
         new_submission_fields(app, ui, &field_errors);
         ui.separator();
@@ -348,10 +265,7 @@ pub(crate) fn fields(app: &mut DesktopApp, ui: &mut Ui<'_>, cover_video: Option<
             .into();
         }
     });
-    if app.publish.upload_append_mode {
-        part_title_field(app, ui);
-    }
-    transfer_fields(app, ui);
+    crate::pages::tools::params::upload_transfer(ui, &mut app.publish.upload_line, &mut app.publish.upload_limit);
 }
 
 fn video_dialog() -> FileDialog {
@@ -369,12 +283,10 @@ enum FileAction {
 struct PartDrag(String);
 
 pub(crate) fn file_cards(app: &mut DesktopApp, ui: &mut Ui<'_>, selectable: bool) {
-    use cpui::Style;
-
     if app.publish.upload_files.is_empty() && selectable {
         widgets::file_drop_zone(
             ui, "选择或拖放视频", "也可从已完成的任务中选择“送去上传”",
-            &[], "publish.upload.add", video_dialog(),
+            &[], false, "publish.upload.add", video_dialog(),
         );
         return;
     }
@@ -383,76 +295,82 @@ pub(crate) fn file_cards(app: &mut DesktopApp, ui: &mut Ui<'_>, selectable: bool
     let len = app.publish.upload_files.len();
     let mut action = None;
     let mut selected = None;
-    ui.container(Style::column().w_fill().p(12).gap(6)
-        .bg(crate::theme::inset_bg(&theme)).border_dashed()
-        .border(1, theme.border_strong).rounded(theme.radius_lg))
-        .children(|ui| {
-            let mut rows = |ui: &mut Ui<'_>| {
-            for (index, file) in app.publish.upload_files.iter().enumerate() {
-                let (_, row) = ui.container(Style::row().w_fill().gap(8).px(8).py(4)
-                    .items_center().border(1, theme.border_strong).rounded(theme.radius_sm))
-                    .children_with_response(|ui| {
-                        let part = format!("P{}", index + 1);
-                        let handle = ui.button(&part).ghost().small()
-                            .tooltip("拖动调整顺序").response();
-                        if selectable && len > 1 && ui.drag_source(&handle, || PartDrag(file.clone())) {
-                            ui.drag_preview(|ui| { ui.text(path_file_name(file)); });
-                        }
-                        let label = path_file_name(file);
-                        let chars: Vec<_> = label.chars().collect();
-                        let label = if chars.len() > 58 {
-                            format!("{}…{}", chars[..35].iter().collect::<String>(),
-                                chars[chars.len() - 21..].iter().collect::<String>())
-                        } else {
-                            label
-                        };
-                        let name = ui.button(label).w_fill().tooltip(file);
-                        let name = if app.publish.upload_selected_part.as_ref() == Some(file) {
-                            name.outline()
-                        } else {
-                            name.ghost()
-                        };
-                        if name.clicked() {
-                            selected = Some(file.clone());
-                        }
-                        if selectable {
-                            for (label, icon, to) in [
-                                ("上移", IconName::ArrowUp, index.checked_sub(1)),
-                                ("下移", IconName::ArrowDown, (index + 1 < len).then_some(index + 1)),
-                            ] {
-                                if ui.button(label).icon(icon).ghost().small().icon_only()
-                                    .tooltip(label).disabled(to.is_none()).clicked() {
-                                    if let Some(to) = to {
-                                        action = Some(FileAction::Move { from: index, to });
-                                    }
+    let offset = preview::part_offset(app);
+    // One virtualized child owns scrolling inside the standard preview frame.
+    let response = widgets::file_preview_frame(ui, 1, |ui| {
+        let list = ui.list(len).row_height(42.).fill().h(162.).scrollbar_gutter().show(|ui,index| {
+            let file = &app.publish.upload_files[index];
+            let (_, row) = ui.container(widgets::file_preview_row(ui))
+                .children_with_response(|ui| {
+                    let part = offset.map_or_else(|| "待核对".to_owned(), |n| format!("P{}", index + 1 + n));
+                    let handle = ui.button(&part).ghost().small()
+                        .tooltip("拖动调整顺序").response();
+                    if selectable && len > 1 && ui.drag_source(&handle, || PartDrag(file.clone())) {
+                        ui.drag_preview(|ui| { ui.text(path_file_name(file)); });
+                    }
+                    let label = path_file_name(file);
+                    let chars: Vec<_> = label.chars().collect();
+                    let label = if chars.len() > 58 {
+                        format!("{}…{}", chars[..35].iter().collect::<String>(),
+                            chars[chars.len() - 21..].iter().collect::<String>())
+                    } else {
+                        label
+                    };
+                    let active = app.publish.upload_selected_part.as_ref() == Some(file);
+                    let name_style = cpui::Style::row().w_fill().items_center().px(6).h(28);
+                    let name_style = if active { name_style.border(1, theme.accent) } else { name_style };
+                    let (_, name) = ui.container(name_style).children_with_response(|ui| {
+                        ui.text(label).w_fill().truncate();
+                    });
+                    if name.hovered() {
+                        ui.tooltip(&name, file);
+                    }
+                    if name.clicked() {
+                        selected = Some(file.clone());
+                    }
+                    if selectable {
+                        for (label, icon, to) in [
+                            ("上移", IconName::ArrowUp, index.checked_sub(1)),
+                            ("下移", IconName::ArrowDown, (index + 1 < len).then_some(index + 1)),
+                        ] {
+                            if ui.button(label).icon(icon).ghost().small().icon_only()
+                                .tooltip(label).disabled(to.is_none()).clicked() {
+                                if let Some(to) = to {
+                                    action = Some(FileAction::Move { from: index, to });
                                 }
                             }
-                            if ui.button("移除视频").icon(IconName::Close).ghost().small()
-                                .icon_only().tooltip("移除视频").clicked() {
-                                action = Some(FileAction::Remove(index));
-                            }
                         }
-                    });
-                if selectable {
-                    if let Some(PartDrag(path)) = ui.drop_target::<PartDrag>(&row).drop() {
-                        if let Some(from) = app.publish.upload_files.iter().position(|file| file == &path) {
-                            action = Some(FileAction::Move { from, to: index });
+                        if ui.button("移除视频").icon(IconName::Close).ghost().small()
+                            .icon_only().tooltip("移除视频").clicked() {
+                            action = Some(FileAction::Remove(index));
                         }
+                    }
+                });
+            if selectable {
+                if let Some(PartDrag(path)) = ui.drop_target::<PartDrag>(&row).drop() {
+                    if let Some(from) = app.publish.upload_files.iter().position(|file| file == &path) {
+                        action = Some(FileAction::Move { from, to: index });
                     }
                 }
             }
-            };
-            if len > 5 {
-                ui.scroll().w_fill().h(250).children(&mut rows);
-            } else {
-                rows(ui);
-            }
-            if selectable && ui.button("添加视频").outline().small().clicked() {
-                ui.show_file_dialog("publish.upload.add", video_dialog());
-            }
         });
+        if selectable && let Some(row) = app.publish.upload_status.reveal_left.take() && row < len {
+            ui.scroll_to_row(&list, row);
+        }
+    });
+    if selectable {
+        let add = ui.context_menu(&response).children(|ui| {
+            ui.menu_item("追加文件…").clicked()
+        }).unwrap_or(false);
+        if add || ui.shortcut_pressed(cpui::Shortcut::command('o'))
+            || (response.clicked() && selected.is_none() && action.is_none())
+        {
+            ui.show_file_dialog("publish.upload.add", video_dialog());
+        }
+    }
 
     if let Some(file) = selected {
+        app.publish.upload_status.reveal_right = app.publish.upload_files.iter().position(|f| f == &file);
         app.publish.upload_selected_part = Some(file);
     }
     match action {
@@ -463,17 +381,25 @@ pub(crate) fn file_cards(app: &mut DesktopApp, ui: &mut Ui<'_>, selectable: bool
         Some(FileAction::Remove(index)) => {
             let file = app.publish.upload_files.remove(index);
             app.publish.upload_part_titles.remove(&file);
-            if let Some(context) = &mut app.publish.upload_recording {
-                context.files_with_danmaku.remove(file.trim());
+            if app.publish.upload_selected_part.as_ref() == Some(&file) {
+                app.publish.upload_selected_part = app.publish.upload_files.get(index.min(app.publish.upload_files.len().saturating_sub(1))).cloned();
             }
+            crate::forms::UploadRecordingContext::forget(&mut app.publish.upload_recording, &file);
         }
         None => {}
     }
 }
 
 fn files(app: &mut DesktopApp, ui: &mut Ui<'_>) {
-    widgets::section_header(ui, "投稿视频", "");
+    ui.row().w_fill().items_center().children(|ui| {
+        ui.text("上传文件").font_semibold();
+        ui.spacer();
+        if ui.button("添加文件").icon(IconName::Plus).outline().small().clicked() {
+            ui.show_file_dialog("publish.upload.add", video_dialog());
+        }
+    });
     file_cards(app, ui, true);
+    inline_errors(ui, &preflight_field_errors(app).videos);
 }
 
 fn template_text_fields(app: &mut DesktopApp, ui: &mut Ui<'_>, title_errors: &[String]) {
@@ -485,7 +411,9 @@ fn template_text_fields(app: &mut DesktopApp, ui: &mut Ui<'_>, title_errors: &[S
         variable_buttons(ui, &mut form.upload_title);
         let preview = form.preview_upload_text(&form.upload_title);
         let title = preview.text.trim();
-        preview_text(ui, &form.upload_title, title, &preview);
+        if !preview.missing.is_empty() {
+            widgets::inline_error(ui, &format!("标题缺少变量值：{}", preview.missing.join("、")));
+        }
         let length = title.chars().count();
         if length > 80 {
             widgets::inline_error(ui, &format!("渲染后的标题为 {length} 字，最多 80 字。"));
@@ -533,41 +461,14 @@ fn part_title_field(app: &mut DesktopApp, ui: &mut Ui<'_>) {
     });
 }
 
-fn local_metadata_fields(metadata: &mut UploadLocalMetadata, ui: &mut Ui<'_>) {
-    widgets::section_header(ui, "本地视频模板资料", "");
-    widgets::hint(ui, "标题、简介和标签使用列表第一个视频的资料。");
-    ui.grid(230.0).w_fill().gap(10).children(|ui| {
-        ui.field("主播").children(|ui| {
-            ui.text_input(&mut metadata.user).w_fill().placeholder("{{user}}");
-        });
-        ui.field("直播标题").children(|ui| {
-            ui.text_input(&mut metadata.title).w_fill().placeholder("{{title}}");
-        });
-        ui.field("直播间号").children(|ui| {
-            ui.text_input(&mut metadata.room).w_fill().placeholder("{{roomId}}");
-            if let Err(error) = metadata.room_id() {
-                widgets::inline_error(ui, error);
-            }
-        });
-        ui.field("直播日期（本地时间）").children(|ui| {
-            ui.text_input(&mut metadata.date)
-                .w_fill()
-                .placeholder("YYYY-MM-DD 或 YYYY-MM-DD HH:MM");
-            if let Err(error) = metadata.date_time() {
-                widgets::inline_error(ui, error);
-            }
-        });
-    });
-}
-
 fn variable_buttons(ui: &mut Ui<'_>, text: &mut String) {
     ui.flow().w_fill().gap(4).items_center().children(|ui| {
-        for variable in VARIABLES {
+        for (variable, meaning) in VARIABLES {
             if ui
                 .button(variable)
                 .ghost()
                 .small()
-                .tooltip("添加到输入末尾")
+                .tooltip(meaning)
                 .clicked()
             {
                 text.push_str(variable);
@@ -584,7 +485,7 @@ fn preview_text(ui: &mut Ui<'_>, template: &str, rendered: &str, preview: &Uploa
             widgets::hint(
                 ui,
                 format!(
-                    "当前素材缺少 {} 的值，提交时将保留变量原文。",
+                    "缺少 {} 的值，请将带有对应信息的视频放在首位或移除变量。",
                     preview.missing.join("、")
                 ),
             );
@@ -768,9 +669,11 @@ fn publication_fields(app: &mut DesktopApp, ui: &mut Ui<'_>, dtime_errors: &[Str
             .max_length(2000)
             .w_fill()
             .placeholder("发布时一并发送到空间动态，可留空");
+        let preview = form.preview_upload_text(&form.upload_dynamic);
+        preview_text(ui, &form.upload_dynamic, &preview.text, &preview);
         ui.text(format!(
             "{} / 2000 字",
-            form.upload_dynamic.chars().count()
+            preview.text.chars().count()
         ))
         .text_sm()
         .muted();
@@ -882,25 +785,8 @@ fn publication_fields(app: &mut DesktopApp, ui: &mut Ui<'_>, dtime_errors: &[Str
     );
 }
 
-fn transfer_fields(app: &mut DesktopApp, ui: &mut Ui<'_>) {
-    ui.grid(230.0).w_fill().gap(12).children(|ui| {
-        ui.field("上传线路（可选）").children(|ui| {
-            let mut line_options: Vec<(String, &str)> =
-                vec![(String::new(), "自动（不传 --line）")];
-            for line in UPLOAD_LINES {
-                line_options.push(((*line).to_string(), *line));
-            }
-            ui.select(&mut app.publish.upload_line, &line_options)
-                .w_fill();
-        });
-        ui.field("单文件并发上传数（1–16，默认 3）").children(|ui| {
-            ui.number_input(&mut app.publish.upload_limit, 1_u32..=16)
-                .w_fill();
-        });
-    });
-}
-
-pub(crate) fn review(app: &DesktopApp, ui: &mut Ui<'_>, spec: &UploadSpec, video_ready: bool) {
+pub(crate) fn review(app: &DesktopApp, ui: &mut Ui<'_>, plan: &UploadPlan, video_ready: bool) {
+    let spec = &plan.spec;
     widgets::section_header(ui, "投稿前检查", "");
     let total_bytes: u64 = spec
         .files
@@ -924,7 +810,7 @@ pub(crate) fn review(app: &DesktopApp, ui: &mut Ui<'_>, spec: &UploadSpec, video
     if !issues.is_empty() {
         ui.alert(issues.join("\n")).title("投稿素材不可用").danger();
     }
-    if let Err(error) = app.publish.validate_upload_local_metadata().map_err(str::to_owned)
+    if let Err(error) = app.publish.validate_upload_variables(plan)
         .and_then(|_| validate_spec(&TaskSpec::Upload(spec.clone())))
     {
         widgets::inline_error(ui, &error);
@@ -968,17 +854,17 @@ fn preset_picker(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                     .iter()
                     .map(|preset| (preset.id.clone(), preset.name.as_str())),
             );
-            ui.select(&mut app.publish.upload_template_id, &options)
-                .w(210.0);
+            let changed = ui.select(&mut app.publish.upload_template_id, &options)
+                .w(210.0).changed();
             let selected = templates
                 .iter()
                 .find(|template| template.id == app.publish.upload_template_id);
-            if ui
-                .button("套用预设")
+            let reapply = ui
+                .button("重新套用")
                 .outline()
                 .disabled(selected.is_none())
-                .clicked()
-            {
+                .clicked();
+            if changed || reapply {
                 if let Some(template) = selected {
                     app.publish.apply_upload_template(template);
                 }

@@ -252,6 +252,10 @@ pub struct UploadOrigin {
 pub struct UploadRecord {
     pub id: String,
     pub task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_windows: Vec<crate::models::DailyWindow>,
+    #[serde(default)]
+    pub workflow_run_id: Option<String>,
     pub retry_claimed: bool,
     pub account_id: String,
     /// `new` or `append`
@@ -428,7 +432,7 @@ pub fn new_record(
     let append = spec.append_only || !spec.append_to.trim().is_empty();
     let plan = if append { UploadPost::default() } else { spec.post.clone() };
     let steps = initial_steps(&plan);
-    let recycle = if plan.recycle_source {
+    let recycle = if plan.recycle_source || plan.recycle_after_submit {
         RecycleState { status: RecycleStatus::Pending, ..Default::default() }
     } else {
         RecycleState::default()
@@ -441,6 +445,8 @@ pub fn new_record(
     UploadRecord {
         id,
         task_id: Some(task_id),
+        allowed_windows: Vec::new(),
+        workflow_run_id: None,
         retry_claimed: false,
         account_id: account_id.trim().to_string(),
         kind: if append { "append".into() } else { "new".into() },
@@ -583,13 +589,15 @@ pub fn recycle_block_reason(
     explicit: bool,
     other_references: &[String],
 ) -> Result<(), String> {
-    if !explicit && !record.plan.recycle_source {
-        return Err("未选择审核通过后回收源文件".into());
+    if !explicit && !record.plan.recycle_source && !record.plan.recycle_after_submit {
+        return Err("未选择回收源文件".into());
     }
     if record.is_append() {
         return Err("追加分 P 的稿件属于旧视频，不回收源文件".into());
     }
-    if record.status != UploadRecordStatus::Approved {
+    if record.status != UploadRecordStatus::Approved
+        && (explicit || record.plan.recycle_source || !record.plan.recycle_after_submit || record.status != UploadRecordStatus::Submitted)
+    {
         return Err("稿件尚未审核通过，不能回收源文件".into());
     }
     if record.bvid.as_deref().map(str::trim).unwrap_or("").is_empty() {
@@ -765,6 +773,7 @@ mod tests {
             comment: "固定评论".into(),
             pin_comment: true,
             recycle_source: true,
+            recycle_after_submit: false,
         };
         let steps = initial_steps(&plan);
         assert_eq!(steps.len(), 3);
@@ -827,6 +836,14 @@ mod tests {
         let mut record = new_record("r1".into(), "t1".into(), &spec(&[&path], post), "acct", Utc::now());
         record.status = UploadRecordStatus::Submitted;
         assert!(recycle_block_reason(&record, false, &[]).unwrap_err().contains("尚未审核"));
+        let mut submitted = record.clone();
+        submitted.plan.recycle_source = false;
+        submitted.plan.recycle_after_submit = true;
+        submitted.bvid = Some("BV1xx411c7mD".into());
+        assert!(recycle_block_reason(&submitted, false, &[]).is_err());
+        submitted.parts.push(UploadPartInfo { index: 1, cid: 42, ..Default::default() });
+        assert!(recycle_block_reason(&submitted, false, &[]).is_ok());
+        assert!(recycle_block_reason(&submitted, true, &[]).is_err());
         record.status = UploadRecordStatus::Approved;
         record.bvid = Some("BV1xx411c7mD".into());
         assert!(recycle_block_reason(&record, false, &[]).is_err());

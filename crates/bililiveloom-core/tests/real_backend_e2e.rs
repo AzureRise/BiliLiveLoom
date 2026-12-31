@@ -328,8 +328,8 @@ fn real_backend_records_live_room_with_anonymous_danmaku_and_danmaku_factory_con
     settings.recorder_output_format = RecorderOutputFormat::Auto;
     settings.recorder_segment_mode = RecorderSegmentMode::Off;
     // Session-bound anonymous danmaku capture: enabled, no account lease.
-    settings.recorder_danmaku = true;
-    settings.recorder_danmaku_account_id.clear();
+    settings.recorder_danmaku_chat = true;
+    settings.recording_account_id.clear();
     settings.recorder_save_cover = false;
     settings.monitor_interval_secs = 5;
     for (env_key, target) in [

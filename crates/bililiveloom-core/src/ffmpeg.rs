@@ -516,13 +516,13 @@ pub fn build_clip_args(spec: &ClipSpec, output: &Path) -> Result<Vec<String>, St
     }
     if spec.start_seconds > 0.0 {
         args.push("-ss".into());
-        args.push(format!("{:.3}", spec.start_seconds));
+        args.push(format!("{:.6}", spec.start_seconds));
     }
     args.push("-i".into());
     args.push(spec.input.clone());
     if let Some(d) = spec.duration_seconds {
         args.push("-t".into());
-        args.push(format!("{d:.3}"));
+        args.push(format!("{d:.6}"));
     }
     args.push("-map".into());
     args.push("0:v:0".into());
@@ -882,7 +882,7 @@ mod tests {
             overwrite: false,
         };
         let joined = build_clip_args(&spec, Path::new("tmp.mp4")).unwrap().join(" ");
-        assert!(joined.contains("-ss 12.000 -i a.mp4 -t 3.500"));
+        assert!(joined.contains("-ss 12.000000 -i a.mp4 -t 3.500000"));
         assert!(joined.contains("-c copy -avoid_negative_ts make_zero -movflags +faststart"));
     }
 

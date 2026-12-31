@@ -92,7 +92,7 @@ mod imp {
         AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
         DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, LoadIconW, PostMessageW,
         PostQuitMessage, RegisterClassW, SetForegroundWindow, TrackPopupMenu, TranslateMessage,
-        MF_SEPARATOR, MF_STRING, MSG, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_CLOSE,
+        MF_SEPARATOR, MF_STRING, MSG, TPM_RIGHTBUTTON, WM_CLOSE, WM_COMMAND,
         WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_RBUTTONUP, WM_USER,
         WNDCLASSW,
     };
@@ -142,9 +142,11 @@ mod imp {
             point.y = 0;
         }
         SetForegroundWindow(hwnd);
-        let command = TrackPopupMenu(
+        // Let Windows deliver the selected command to the owner window.
+        // Keep tray operations on the normal message loop, including exit.
+        TrackPopupMenu(
             menu,
-            TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+            TPM_RIGHTBUTTON,
             point.x,
             point.y,
             0,
@@ -153,15 +155,18 @@ mod imp {
         );
         let _ = PostMessageW(hwnd, 0, 0, 0);
         DestroyMenu(menu);
-        match command {
-            1 => send(TrayEvent::Show),
-            2 => send(TrayEvent::Exit),
-            _ => {}
-        }
     }
 
     unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         match msg {
+            WM_COMMAND if lparam == 0 => {
+                match wparam {
+                    1 => send(TrayEvent::Show),
+                    2 => send(TrayEvent::Exit),
+                    _ => {}
+                }
+                0
+            }
             WM_TRAY => {
                 let mouse = (lparam as u32) & 0xFFFF;
                 if mouse == WM_LBUTTONUP || mouse == WM_LBUTTONDBLCLK {
@@ -196,7 +201,12 @@ mod imp {
                 let _ = ready.send(Err("GetModuleHandleW 失败".into()));
                 return;
             }
-            let icon = LoadIconW(instance, 32512 as *const u16); // IDI_APPLICATION
+            // IDI_APPLICATION is a system resource, not an executable resource.
+            let icon = LoadIconW(null_mut(), 32512 as *const u16);
+            if icon.is_null() {
+                let _ = ready.send(Err(format!("无法加载托盘图标（Windows 错误 {}）", GetLastError())));
+                return;
+            }
             let class_name = wide("BiliLiveLoomTrayWindow");
             let class = WNDCLASSW {
                 style: 0,

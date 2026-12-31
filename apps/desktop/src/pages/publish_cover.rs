@@ -135,28 +135,26 @@ impl Spec {
     }
 }
 
-fn thumbnail(source: &str, ffmpeg: Option<&Path>) -> Result<Bitmap, String> {
-    let path = Path::new(source);
-    if let Some(ffmpeg) = ffmpeg {
-        let result = Source::Image(source.to_owned()).command(ffmpeg)?
-            .args([
-                "-vf", "scale=224:144:force_original_aspect_ratio=decrease",
-                "-frames:v", "1", "-threads", "1", "-c:v", "png", "-f", "image2pipe", "pipe:1",
-            ])
-            .output()
-            .map_err(|error| error.to_string())?;
-        if !result.status.success() {
-            return Err("无法读取封面预览。".into());
-        }
-        return Bitmap::from_png(&result.stdout).map_err(|error| error.to_string());
-    }
+#[derive(Default)]
+struct Thumbnail {
+    source: String,
+    generation: u64,
+    version: Option<crate::covers::FileVersion>,
+    bitmap: Option<Bitmap>,
+    error: Option<String>,
+    next_check: Option<std::time::Instant>,
+}
 
-    let metadata = path.metadata().map_err(|error| error.to_string())?;
-    if metadata.len() > 16 * 1024 * 1024 {
-        return Err("预览此封面需要本地 FFmpeg。".into());
+impl Thumbnail {
+    fn select(&mut self, source: &str) {
+        if source != self.source {
+            *self = Self {
+                source: source.to_owned(),
+                generation: self.generation.wrapping_add(1),
+                ..Default::default()
+            };
+        }
     }
-    let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
-    Bitmap::from_png(&bytes).map_err(|_| "预览非 PNG 封面需要本地 FFmpeg。".into())
 }
 
 #[derive(Default)]
@@ -167,7 +165,7 @@ pub(crate) struct Design {
     second: u32,
     pending: Option<Spec>,
     preview: Option<(Spec, String, Bitmap)>,
-    thumbnail: Option<(String, Result<Bitmap, String>)>,
+    thumbnail: Thumbnail,
 }
 
 impl Ratio {
@@ -183,17 +181,35 @@ impl Fit {
 }
 
 impl Design {
-    pub(crate) fn complete(&mut self, path: String) -> Result<(), String> {
-        if let Some(spec) = self.pending.take() {
-            let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
-            let bitmap = Bitmap::from_png(&bytes).map_err(|e| e.to_string())?;
-            self.preview = Some((spec, path, bitmap));
-        }
-        Ok(())
+    pub(super) fn current_image(&self, path: &str) -> Option<&Bitmap> {
+        (self.thumbnail.source == path && self.thumbnail.error.is_none())
+            .then_some(self.thumbnail.bitmap.as_ref()).flatten()
     }
 
-    pub(crate) fn complete_thumbnail(&mut self, source: String, bitmap: Result<Bitmap, String>) {
-        self.thumbnail = Some((source, bitmap));
+    pub(crate) fn complete(&mut self, path: String, bitmap: Bitmap) {
+        if let Some(spec) = self.pending.take() {
+            self.preview = Some((spec, path, bitmap));
+        }
+    }
+
+    pub(crate) fn complete_thumbnail(&mut self, source: &str, generation: u64, result: crate::covers::ThumbnailResult) {
+        let state = &mut self.thumbnail;
+        if state.source != source || state.generation != generation { return; }
+        state.next_check = Some(std::time::Instant::now() + std::time::Duration::from_secs(
+            if result.is_err() { 10 } else { 3 }
+        ));
+        state.error = None;
+        match result {
+            Ok(Some((version, bitmap))) => {
+                if state.version.as_ref().is_some_and(|old| *old != version) {
+                    self.preview = None;
+                }
+                state.version = Some(version);
+                state.bitmap = Some(bitmap);
+            }
+            Ok(None) => {}
+            Err(error) => state.error = Some(error),
+        }
     }
 }
 
@@ -206,6 +222,7 @@ pub(super) fn show(app: &mut DesktopApp, ui: &mut Ui<'_>, cover_video: Option<&s
             .map(|(index, video)| (video.to_owned(), format!("P{} · {}", index + 1, path_file_name(video))))
             .collect(),
     };
+    app.upload_cover_design.thumbnail.select(&cover);
     let palette = ui.theme();
     let (_, frame) = ui.container(cpui::Style::column().w(256).h(144)
         .items_center().justify_center().border_dashed()
@@ -217,10 +234,21 @@ pub(super) fn show(app: &mut DesktopApp, ui: &mut Ui<'_>, cover_video: Option<&s
                 show_thumbnail(app, ui, &cover);
             }
         });
-    let mut choose = frame.clicked();
+    let mut choose = frame.clicked() && cover.is_empty();
+    if frame.clicked() && !cover.is_empty() {
+        app.image_preview.open(cover.clone(), false);
+    }
     ui.flow().gap(8).items_center().children(|ui| {
         choose |= ui.button("选择图片").outline().clicked();
-        if ui.button("设计封面").primary().disabled(cover.is_empty() && videos.is_empty()).clicked() {
+        if !cover.is_empty() && ui.button(if app.upload_cover_design.thumbnail.error.is_some() {
+            "重试预览"
+        } else { "刷新预览" }).ghost().clicked() {
+            let state = &mut app.upload_cover_design.thumbnail;
+            state.version = None;
+            state.generation = state.generation.wrapping_add(1);
+            state.next_check = None;
+        }
+        if ui.button("设计封面").outline().disabled(cover.is_empty() && videos.is_empty()).clicked() {
             app.upload_cover_design.editor_open = !app.upload_cover_design.editor_open;
         }
         if !cover.is_empty() && ui.button("清除").ghost().clicked() {
@@ -321,8 +349,9 @@ pub(super) fn show(app: &mut DesktopApp, ui: &mut Ui<'_>, cover_video: Option<&s
                 None,
                 move |backend| {
                     let tools = backend.resolved_tools();
-                    job.render(tools.ffmpeg()?, backend.data_dir())
-                        .map(Payload::Text)
+                    let path = job.render(tools.ffmpeg()?, backend.data_dir())?;
+                    let bitmap = crate::covers::read_image(Path::new(&path), crate::covers::Layout::Upload)?;
+                    Ok(Payload::UploadCoverDesign { path, bitmap })
                 },
             );
             if app.async_rt.is_pending("publish.cover_design") {
@@ -347,32 +376,26 @@ pub(super) fn show(app: &mut DesktopApp, ui: &mut Ui<'_>, cover_video: Option<&s
 }
 
 fn show_thumbnail(app: &mut DesktopApp, ui: &mut Ui<'_>, cover: &str) {
-    let state = &mut app.upload_cover_design;
-    if cover.is_empty() {
-        state.thumbnail = None;
-        return;
-    }
-    if let Some((source, result)) = &state.thumbnail {
-        if source == cover {
-            match result {
-                Ok(bitmap) => cover_image(ui, bitmap, "当前投稿封面"),
-                Err(error) => widgets::hint(ui, error),
-            }
-            return;
-        }
-    }
-    if !Path::new(cover).is_file() {
-        return;
-    }
-    if !app.async_rt.is_pending("publish.cover_thumb") {
+    let state = &mut app.upload_cover_design.thumbnail;
+    let now = std::time::Instant::now();
+    if let Some(next_check) = state.next_check.filter(|check| *check > now) {
+        ui.request_repaint_after(next_check.duration_since(now));
+    } else if app.async_rt.image_worker_available() && !app.async_rt.is_pending("publish.cover_thumb") {
         let source = cover.to_owned();
-        app.async_rt.spawn(app.backend.clone(), "publish.cover_thumb", true, None, move |backend| {
-            let tools = backend.resolved_tools();
-            let bitmap = thumbnail(&source, tools.ffmpeg().ok());
-            Ok(Payload::UploadCoverThumb { source, bitmap })
+        let previous = state.version.clone();
+        let generation = state.generation;
+        app.async_rt.spawn(app.backend.clone(), "publish.cover_thumb", true, None, move |_| {
+            let result = crate::covers::local_thumbnail(Path::new(&source), previous.as_ref());
+            Ok(Payload::UploadCoverThumb { source, generation, result })
         });
     }
-    widgets::hint(ui, "正在读取封面预览…");
+    if let Some(bitmap) = &state.bitmap {
+        cover_image(ui, bitmap, "当前投稿封面");
+    } else if let Some(error) = &state.error {
+        widgets::hint(ui, error);
+    } else {
+        widgets::hint(ui, "正在读取封面预览…");
+    }
 }
 
 fn cover_image(ui: &mut Ui<'_>, bitmap: &Bitmap, alt: &str) {
@@ -384,6 +407,21 @@ fn cover_image(ui: &mut Ui<'_>, bitmap: &Bitmap, alt: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_upload_thumbnail_never_replaces_new_selection() {
+        let mut state = Design::default();
+        state.thumbnail.select("old.png");
+        let old = state.thumbnail.generation;
+        state.thumbnail.select("new.png");
+        state.complete_thumbnail("old.png", old, Err("stale".into()));
+        assert!(state.thumbnail.error.is_none());
+        state.thumbnail.select("old.png");
+        state.complete_thumbnail("old.png", old, Err("stale".into()));
+        assert!(state.thumbnail.error.is_none());
+        state.complete_thumbnail("old.png", state.thumbnail.generation, Err("bad image".into()));
+        assert_eq!(state.thumbnail.error.as_deref(), Some("bad image"));
+    }
 
     #[test]
     fn cover_filters_keep_the_requested_output_size() {
@@ -428,7 +466,7 @@ mod tests {
             assert_eq!((reader.info().width, reader.info().height), (960, height));
             assert_eq!(std::fs::read(&original).unwrap(), input_bytes);
         }
-        let cover = thumbnail(&original.to_string_lossy(), Some(Path::new(&ffmpeg))).unwrap();
+        let cover = crate::covers::read_image(&original, crate::covers::Layout::Upload).unwrap();
         assert!(cover.size().0 <= 224 && cover.size().1 <= 144);
         let _ = std::fs::remove_dir_all(root);
     }

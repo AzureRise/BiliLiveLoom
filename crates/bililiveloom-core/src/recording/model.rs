@@ -862,6 +862,8 @@ pub struct RecoveryReceipt {
 #[serde(default)]
 pub struct MediaFile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover_digest: Option<[u8;32]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery: Option<RecoveryReceipt>,
     pub id: String,
     pub session_id: String,
@@ -891,6 +893,7 @@ pub struct MediaFile {
 impl Default for MediaFile {
     fn default() -> Self {
         Self {
+            cover_digest: None,
             recovery: None,
             id: String::new(),
             session_id: String::new(),
@@ -1099,6 +1102,7 @@ impl MediaFile {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DanmakuCaptureOptions {
+    pub chat: bool,
     pub gift: bool,
     pub super_chat: bool,
     pub guard: bool,
@@ -1108,17 +1112,23 @@ pub struct DanmakuCaptureOptions {
 }
 
 impl Default for DanmakuCaptureOptions {
-    /// Full-content capture: every content kind and server timestamps on; raw
-    /// JSON retention off (R15 keeps the switch but not as a default).
     fn default() -> Self {
         Self {
-            gift: true,
-            super_chat: true,
-            guard: true,
-            room_changes: true,
+            chat: false,
+            gift: false,
+            super_chat: false,
+            guard: false,
+            room_changes: false,
             server_timestamp: true,
             raw: false,
         }
+    }
+}
+
+impl DanmakuCaptureOptions {
+    /// Timestamps and raw payloads only modify rows of selected kinds.
+    pub fn has_content(&self) -> bool {
+        self.chat || self.gift || self.super_chat || self.guard || self.room_changes
     }
 }
 
@@ -1807,28 +1817,23 @@ mod tests {
     }
 
     #[test]
-    fn session_capture_options_default_to_full_content_with_raw_off() {
+    fn session_capture_options_default_to_no_content_with_server_timestamps() {
         let options = DanmakuCaptureOptions::default();
-        assert!(options.gift);
-        assert!(options.super_chat);
-        assert!(options.guard);
-        assert!(options.room_changes);
-        assert!(options.server_timestamp);
-        assert!(!options.raw);
+        assert!(!options.has_content());
         let parsed: DanmakuCaptureOptions = serde_json::from_str("{}").unwrap();
-        assert_eq!(parsed, DanmakuCaptureOptions::default());
+        assert_eq!(parsed, options);
         let partial: DanmakuCaptureOptions =
-            serde_json::from_str(r#"{"gift":false,"raw":true}"#).unwrap();
-        assert!(!partial.gift);
-        assert!(partial.raw);
-        assert!(partial.super_chat, "missing fields keep the full-content default");
+            serde_json::from_str(r#"{"gift":true,"raw":true}"#).unwrap();
+        assert!(partial.gift && partial.raw && partial.has_content());
+        assert!(!partial.chat && !partial.super_chat);
         assert_eq!(
-            serde_json::to_value(DanmakuCaptureOptions::default()).unwrap(),
+            serde_json::to_value(options).unwrap(),
             serde_json::json!({
-                "gift": true,
-                "super_chat": true,
-                "guard": true,
-                "room_changes": true,
+                "chat": false,
+                "gift": false,
+                "super_chat": false,
+                "guard": false,
+                "room_changes": false,
                 "server_timestamp": true,
                 "raw": false,
             })

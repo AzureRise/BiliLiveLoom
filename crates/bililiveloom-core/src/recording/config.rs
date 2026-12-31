@@ -19,7 +19,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use super::model::Room;
+use super::model::{DanmakuCaptureOptions, Room};
 use crate::models::{
     RecorderEngine, RecorderOutputFormat, RecorderSegmentMode, RecorderStreamCodec,
     RecorderStreamFormat, Settings,
@@ -88,12 +88,12 @@ impl std::fmt::Display for ConfigError {
 
 impl std::error::Error for ConfigError {}
 
-/// Per-room danmaku capture account selection.
+/// Per-room recording account selection.
 ///
 /// This is the tri-state room layer for the credential bridge:
 ///
 /// * a missing field (or explicit `null`) on [`RoomOverrides`] is `None`,
-///   which inherits the global `Settings.recorder_danmaku_account_id`;
+///   which inherits the global `Settings.recording_account_id`;
 /// * [`Anonymous`](Self::Anonymous) is an explicit anonymous choice for this
 ///   room and overrides a global account;
 /// * [`Account`](Self::Account) is an explicit application-side
@@ -108,25 +108,25 @@ impl std::error::Error for ConfigError {}
 /// or any other account.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum DanmakuAccountSelection {
+pub enum RecordingAccountSelection {
     Anonymous,
     Account(String),
 }
 
 /// Maximum app account id length for the global selector and room overrides.
-pub const MAX_DANMAKU_ACCOUNT_ID_CHARS: usize = 128;
+pub const MAX_RECORDING_ACCOUNT_ID_CHARS: usize = 128;
 
-/// Validate an explicit danmaku account id (global selector or room layer).
+/// Validate an explicit recording account id (global selector or room layer).
 ///
 /// The id is trimmed before use; the raw value must not contain control
 /// characters and the trimmed value must be non-empty and at most
-/// [`MAX_DANMAKU_ACCOUNT_ID_CHARS`] characters. The same rule is shared by
+/// [`MAX_RECORDING_ACCOUNT_ID_CHARS`] characters. The same rule is shared by
 /// `EffectiveConfig::resolve` (so `set_room_overrides` rejects bad values) and
 /// the session-start lease (so an invalid stored value is never usable).
-pub fn danmaku_account_id_is_valid(account_id: &str) -> bool {
+pub fn recording_account_id_is_valid(account_id: &str) -> bool {
     let trimmed = account_id.trim();
     !trimmed.is_empty()
-        && trimmed.chars().count() <= MAX_DANMAKU_ACCOUNT_ID_CHARS
+        && trimmed.chars().count() <= MAX_RECORDING_ACCOUNT_ID_CHARS
         && !account_id.chars().any(char::is_control)
 }
 
@@ -186,12 +186,9 @@ pub struct RoomOverrides {
     /// Audio-only recording. Maps to `Settings::recorder_only_audio`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub only_audio: Option<bool>,
-    /// Capture danmaku XML alongside this room's live video session (the
-    /// session-bound capture). Inherits the global `Settings::recorder_danmaku`
-    /// flag; it no longer starts an independent standalone capture. Resolved
-    /// once at LiveSession start and frozen for that session (R11).
+    /// Capture ordinary chat. Inherits the global chat setting when unset.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub danmaku_enabled: Option<bool>,
+    pub danmaku_chat: Option<bool>,
     /// Capture gift messages. `None` inherits `Settings::recorder_danmaku_gift`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub danmaku_gift: Option<bool>,
@@ -215,13 +212,13 @@ pub struct RoomOverrides {
     /// `Settings::recorder_danmaku_raw`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub danmaku_raw: Option<bool>,
-    /// Danmaku capture account for this room. `None` inherits the global
-    /// `Settings.recorder_danmaku_account_id`; `Some(Anonymous)` is an explicit
+    /// Recording account for this room. `None` inherits the global
+    /// `Settings.recording_account_id`; `Some(Anonymous)` is an explicit
     /// anonymous choice; `Some(Account(id))` is an explicit application
     /// `Account.id`. Resolved once at LiveSession start into the attempt
     /// snapshot and frozen for that session.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub danmaku_account: Option<DanmakuAccountSelection>,
+    pub recording_account: Option<RecordingAccountSelection>,
     /// Custom CDN host for the resolved stream. Maps to
     /// `Settings::recorder_custom_host`; an explicit empty string disables a
     /// global host.
@@ -277,14 +274,14 @@ impl<'de> Deserialize<'de> for RoomOverrides {
             quality_retry: Option<u32>,
             record_retry_immediately: Option<bool>,
             only_audio: Option<bool>,
-            danmaku_enabled: Option<bool>,
+            danmaku_chat: Option<bool>,
             danmaku_gift: Option<bool>,
             danmaku_superchat: Option<bool>,
             danmaku_guard: Option<bool>,
             danmaku_room_change: Option<bool>,
             danmaku_server_timestamp: Option<bool>,
             danmaku_raw: Option<bool>,
-            danmaku_account: Option<DanmakuAccountSelection>,
+            recording_account: Option<RecordingAccountSelection>,
             custom_host: Option<String>,
             title_keywords: Option<String>,
             handle_time_start: Option<String>,
@@ -306,14 +303,14 @@ impl<'de> Deserialize<'de> for RoomOverrides {
                     quality_retry: None,
                     record_retry_immediately: None,
                     only_audio: None,
-                    danmaku_enabled: None,
+                    danmaku_chat: None,
                     danmaku_gift: None,
                     danmaku_superchat: None,
                     danmaku_guard: None,
                     danmaku_room_change: None,
                     danmaku_server_timestamp: None,
                     danmaku_raw: None,
-                    danmaku_account: None,
+                    recording_account: None,
                     custom_host: None,
                     title_keywords: None,
                     handle_time_start: None,
@@ -337,14 +334,14 @@ impl<'de> Deserialize<'de> for RoomOverrides {
             quality_retry: strict.quality_retry,
             record_retry_immediately: strict.record_retry_immediately,
             only_audio: strict.only_audio,
-            danmaku_enabled: strict.danmaku_enabled,
+            danmaku_chat: strict.danmaku_chat,
             danmaku_gift: strict.danmaku_gift,
             danmaku_superchat: strict.danmaku_superchat,
             danmaku_guard: strict.danmaku_guard,
             danmaku_room_change: strict.danmaku_room_change,
             danmaku_server_timestamp: strict.danmaku_server_timestamp,
             danmaku_raw: strict.danmaku_raw,
-            danmaku_account: strict.danmaku_account,
+            recording_account: strict.recording_account,
             custom_host: strict.custom_host,
             title_keywords: strict.title_keywords,
             handle_time_start: strict.handle_time_start,
@@ -381,7 +378,7 @@ impl RoomOverrides {
 
 /// Fully resolved FFmpeg-relevant recording configuration for one room.
 ///
-/// `max_concurrent` and `wait_ms` are pool-level scheduler knobs; they have no
+/// `max_concurrent` and `wait_ms` pace room checks only. They have no
 /// room layer and therefore only ever report `Global` or `Platform`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EffectiveConfig {
@@ -399,18 +396,18 @@ pub struct EffectiveConfig {
     pub quality_retry: Resolved<u32>,
     pub record_retry_immediately: Resolved<bool>,
     pub only_audio: Resolved<bool>,
-    pub danmaku_enabled: Resolved<bool>,
+    pub danmaku_chat: Resolved<bool>,
     pub danmaku_gift: Resolved<bool>,
     pub danmaku_superchat: Resolved<bool>,
     pub danmaku_guard: Resolved<bool>,
     pub danmaku_room_change: Resolved<bool>,
     pub danmaku_server_timestamp: Resolved<bool>,
     pub danmaku_raw: Resolved<bool>,
-    /// Resolved danmaku capture account id: empty means anonymous; otherwise an
+    /// Resolved recording account id: empty means anonymous; otherwise an
     /// application `Account.id` (never an alias, cookie or upload account).
     /// Source is `Room` when an override is present (including explicit
     /// anonymous) and `Global` when the room inherits.
-    pub danmaku_account: Resolved<String>,
+    pub recording_account: Resolved<String>,
     pub custom_host: Resolved<String>,
     pub title_keywords: Resolved<String>,
     pub handle_time_start: Resolved<String>,
@@ -442,6 +439,19 @@ fn valid_hhmm(text: &str) -> bool {
 }
 
 impl EffectiveConfig {
+    /// Copy the independently resolved room choices for one live session.
+    pub fn danmaku_options(&self) -> DanmakuCaptureOptions {
+        DanmakuCaptureOptions {
+            chat: self.danmaku_chat.value,
+            gift: self.danmaku_gift.value,
+            super_chat: self.danmaku_superchat.value,
+            guard: self.danmaku_guard.value,
+            room_changes: self.danmaku_room_change.value,
+            server_timestamp: self.danmaku_server_timestamp.value,
+            raw: self.danmaku_raw.value,
+        }
+    }
+
     /// Resolve and validate the effective configuration for a room.
     ///
     /// Platform defaults use the same thresholds as the current timing
@@ -458,11 +468,11 @@ impl EffectiveConfig {
         // Reject an invalid explicit account id before it can be stored or
         // used. The global selector is validated by `validate_settings`; the
         // resolved-value check below also covers a direct `validate()` call.
-        if let Some(DanmakuAccountSelection::Account(account_id)) = &overrides.danmaku_account {
-            if !danmaku_account_id_is_valid(account_id) {
+        if let Some(RecordingAccountSelection::Account(account_id)) = &overrides.recording_account {
+            if !recording_account_id_is_valid(account_id) {
                 return Err(vec![ConfigError::new(
-                    "danmaku_account",
-                    "弹幕采集账户引用无效：账户 ID 不能为空、不能含控制字符，且不超过 128 个字符",
+                    "recording_account",
+                    "录制账户引用无效：账户 ID 不能为空、不能含控制字符，且不超过 128 个字符",
                 )]);
             }
         }
@@ -475,7 +485,7 @@ impl EffectiveConfig {
         let platform_monitor = (settings.bili_monitor_interval_secs >= 5)
             .then_some(settings.bili_monitor_interval_secs);
         let platform_max_concurrent = (settings.bili_recorder_max_concurrent >= 1)
-            .then_some(settings.bili_recorder_max_concurrent);
+            .then_some(settings.bili_recorder_max_concurrent.min(settings.recorder_max_concurrent));
         let platform_wait_ms =
             (settings.bili_recorder_wait_ms >= 1).then_some(settings.bili_recorder_wait_ms);
 
@@ -532,7 +542,7 @@ impl EffectiveConfig {
                 overrides.record_retry_immediately,
             ),
             only_audio: pick(settings.recorder_only_audio, None, overrides.only_audio),
-            danmaku_enabled: pick(settings.recorder_danmaku, None, overrides.danmaku_enabled),
+            danmaku_chat: pick(settings.recorder_danmaku_chat, None, overrides.danmaku_chat),
             danmaku_gift: pick(settings.recorder_danmaku_gift, None, overrides.danmaku_gift),
             danmaku_superchat: pick(
                 settings.recorder_danmaku_superchat,
@@ -551,15 +561,15 @@ impl EffectiveConfig {
                 overrides.danmaku_server_timestamp,
             ),
             danmaku_raw: pick(settings.recorder_danmaku_raw, None, overrides.danmaku_raw),
-            danmaku_account: match &overrides.danmaku_account {
-                Some(DanmakuAccountSelection::Anonymous) => {
+            recording_account: match &overrides.recording_account {
+                Some(RecordingAccountSelection::Anonymous) => {
                     Resolved::new(String::new(), ConfigSource::Room)
                 }
-                Some(DanmakuAccountSelection::Account(account_id)) => {
+                Some(RecordingAccountSelection::Account(account_id)) => {
                     Resolved::new(account_id.trim().to_string(), ConfigSource::Room)
                 }
                 None => Resolved::new(
-                    settings.recorder_danmaku_account_id.trim().to_string(),
+                    settings.recording_account_id.trim().to_string(),
                     ConfigSource::Global,
                 ),
             },
@@ -659,12 +669,12 @@ impl EffectiveConfig {
                 "录制分段的时长阈值需在 1–1440 分钟之间",
             ));
         }
-        if !self.danmaku_account.value.trim().is_empty()
-            && !danmaku_account_id_is_valid(&self.danmaku_account.value)
+        if !self.recording_account.value.trim().is_empty()
+            && !recording_account_id_is_valid(&self.recording_account.value)
         {
             errors.push(ConfigError::new(
-                "danmaku_account",
-                "弹幕采集账户引用无效：账户 ID 不能为空、不能含控制字符，且不超过 128 个字符",
+                "recording_account",
+                "录制账户引用无效：账户 ID 不能为空、不能含控制字符，且不超过 128 个字符",
             ));
         }
         if !(16..=1_048_576).contains(&self.segment_size_mb.value) {
@@ -682,13 +692,13 @@ impl EffectiveConfig {
         if !(1..=16).contains(&self.max_concurrent.value) {
             errors.push(ConfigError::new(
                 "max_concurrent",
-                "最大并发录制数需在 1–16 之间",
+                "同时检查房间数需在 1–16 之间",
             ));
         }
         if self.wait_ms.value > 10_000 {
             errors.push(ConfigError::new(
                 "wait_ms",
-                "开始录制前等待需在 0–10000 毫秒之间",
+                "检查错峰间隔需在 0–10000 毫秒之间",
             ));
         }
         let host = self.custom_host.value.trim();
@@ -743,10 +753,8 @@ pub fn resolve_effective_config(
 /// This is a plain-value copy of the resolved content fields. Scheduling
 /// fields (`monitor_interval_secs`, `handle_time_*`, `title_keywords`,
 /// `max_concurrent`, `wait_ms`, fallback allowance, tool paths) are
-/// deliberately absent: they stay live settings. Danmaku content options
-/// remain frozen on `DanmakuSession`; the enable flag and the resolved capture
-/// account selection are recorded here so a new LiveSession's credential lease
-/// uses the same frozen value as its attempt snapshot.
+/// deliberately absent: they stay live settings. The same content choices
+/// and recording account are used to create the session and credential lease.
 ///
 /// `Default` mirrors `Settings::default()` so an old or hand-edited snapshot
 /// with missing fields degrades to the documented defaults. The snapshot is
@@ -771,19 +779,23 @@ pub struct AttemptConfigSnapshot {
     pub record_retry_immediately: bool,
     pub only_audio: bool,
     pub custom_host: String,
+    /// Derived from the selected content kinds for the attempt history.
     pub danmaku_enabled: bool,
-    /// Resolved danmaku capture account selection at session start (empty =
-    /// anonymous; otherwise an application `Account.id`). An old snapshot
-    /// without this field deserializes to an empty string, i.e. anonymous —
-    /// the same meaning as the default (empty) global selector. Snapshots are
-    /// historical evidence only and never drive a lease; every new session
-    /// builds a fresh snapshot from the effective configuration.
-    pub danmaku_account: String,
+    pub danmaku_options: DanmakuCaptureOptions,
+    /// Empty means anonymous. All identity evidence is non-secret.
+    pub recording_account: String,
+    pub broadcast_started_at: Option<DateTime<Utc>>,
+    pub recording_uid: Option<u64>,
+    pub recording_label: Option<String>,
+    pub actual_recording_uid: Option<u64>,
+    pub recording_degradation: Option<String>,
+    pub actual_quality: Option<u32>,
 }
 
 impl Default for AttemptConfigSnapshot {
     fn default() -> Self {
         let settings = Settings::default();
+        let danmaku_options = DanmakuCaptureOptions::default();
         Self {
             captured_at: Utc::now(),
             engine: settings.recorder_engine,
@@ -801,8 +813,15 @@ impl Default for AttemptConfigSnapshot {
             record_retry_immediately: settings.recorder_record_retry_immediately,
             only_audio: settings.recorder_only_audio,
             custom_host: settings.recorder_custom_host.trim().to_string(),
-            danmaku_enabled: settings.recorder_danmaku,
-            danmaku_account: settings.recorder_danmaku_account_id.trim().to_string(),
+            danmaku_enabled: danmaku_options.has_content(),
+            danmaku_options,
+            recording_account: settings.recording_account_id.trim().to_string(),
+            broadcast_started_at: None,
+            recording_uid: None,
+            recording_label: None,
+            actual_recording_uid: None,
+            recording_degradation: None,
+            actual_quality: None,
         }
     }
 }
@@ -810,6 +829,7 @@ impl Default for AttemptConfigSnapshot {
 impl AttemptConfigSnapshot {
     /// Freeze an already-resolved effective configuration at this instant.
     pub fn from_effective(effective: &EffectiveConfig) -> Self {
+        let danmaku_options = effective.danmaku_options();
         Self {
             captured_at: Utc::now(),
             engine: effective.engine.value,
@@ -827,9 +847,30 @@ impl AttemptConfigSnapshot {
             record_retry_immediately: effective.record_retry_immediately.value,
             only_audio: effective.only_audio.value,
             custom_host: effective.custom_host.value.clone(),
-            danmaku_enabled: effective.danmaku_enabled.value,
-            danmaku_account: effective.danmaku_account.value.clone(),
+            danmaku_enabled: danmaku_options.has_content(),
+            danmaku_options,
+            recording_account: effective.recording_account.value.clone(),
+            broadcast_started_at: None,
+            recording_uid: None,
+            recording_label: None,
+            actual_recording_uid: None,
+            recording_degradation: None,
+            actual_quality: None,
         }
+    }
+
+    /// A reconnect may use new output settings, but must retain the same
+    /// content choices, account reference, expected UID and any downgrade.
+    pub(crate) fn inherit_identity(&mut self, previous: &Self) {
+        self.broadcast_started_at = previous.broadcast_started_at.or(self.broadcast_started_at);
+        self.danmaku_options = previous.danmaku_options;
+        self.danmaku_enabled = self.danmaku_options.has_content();
+        self.recording_account.clone_from(&previous.recording_account);
+        self.recording_uid = previous.recording_uid;
+        self.recording_label.clone_from(&previous.recording_label);
+        self.recording_degradation.clone_from(&previous.recording_degradation);
+        self.actual_recording_uid = None;
+        self.actual_quality = None;
     }
 
     /// Compact Chinese summary for attempt history (also used by the desktop
@@ -862,8 +903,19 @@ impl AttemptConfigSnapshot {
         if self.save_cover {
             text.push_str(" · 保存封面");
         }
-        if !self.danmaku_account.trim().is_empty() {
-            text.push_str(&format!(" · 弹幕账户 {}", self.danmaku_account.trim()));
+        if self.recording_account.is_empty() {
+            text.push_str(" · 录制账户 匿名");
+        } else {
+            let label = self.recording_label.as_deref().unwrap_or(&self.recording_account);
+            text.push_str(&format!(" · 录制账户 {label}"));
+            if let Some(uid) = self.recording_uid { text.push_str(&format!(" (UID {uid})")); }
+        }
+        if let Some(qn) = self.actual_quality {
+            let identity = self.actual_recording_uid.map(|uid| format!("UID {uid}")).unwrap_or_else(|| "匿名".into());
+            text.push_str(&format!(" · 实际取流 {identity} · 实际画质 {qn}"));
+        }
+        if let Some(reason) = &self.recording_degradation {
+            text.push_str(&format!(" · {reason}，已尝试匿名取流"));
         }
         if self.quality_retry > 0 {
             text.push_str(&format!(" · 取流重试 {} 次", self.quality_retry));
@@ -971,7 +1023,7 @@ mod tests {
             quality_retry: Some(0),
             record_retry_immediately: Some(false),
             only_audio: Some(false),
-            danmaku_enabled: Some(false),
+            danmaku_chat: Some(false),
             custom_host: Some(String::new()),
             title_keywords: Some(String::new()),
             handle_time_start: None,
@@ -1010,7 +1062,7 @@ mod tests {
             Resolved::new(false, ConfigSource::Room)
         );
         assert_eq!(effective.only_audio, Resolved::new(false, ConfigSource::Room));
-        assert_eq!(effective.danmaku_enabled, Resolved::new(false, ConfigSource::Room));
+        assert_eq!(effective.danmaku_chat, Resolved::new(false, ConfigSource::Room));
         assert_eq!(
             effective.custom_host,
             Resolved::new(String::new(), ConfigSource::Room)
@@ -1143,6 +1195,18 @@ mod tests {
             effective.monitor_interval_secs,
             Resolved::new(5, ConfigSource::Platform)
         );
+    }
+
+    #[test]
+    fn platform_checks_cannot_exceed_the_global_limit() {
+        let mut settings = sample_settings();
+        settings.bili_recorder_max_concurrent = 8;
+        settings.recorder_max_concurrent = 3;
+        settings.recorder_wait_ms = 0;
+        settings.bili_recorder_wait_ms = 0;
+        let effective = EffectiveConfig::resolve(&settings, &RoomOverrides::default()).unwrap();
+        assert_eq!(effective.max_concurrent.value, 3);
+        assert_eq!(effective.wait_ms.value, 0);
     }
 
     #[test]
@@ -1374,7 +1438,7 @@ mod tests {
     }
 
     #[test]
-    fn danmaku_enabled_inherits_global_and_room_override_applies_to_every_engine() {
+    fn danmaku_chat_inherits_global_and_room_override_applies_to_every_engine() {
         for engine in [
             RecorderEngine::Ffmpeg,
             RecorderEngine::Mesio,
@@ -1384,50 +1448,85 @@ mod tests {
             settings.recorder_engine = engine;
             settings.records_dir = "D:/rec".into();
             // Global default: capture is opt-in and inherited by every engine.
-            assert!(!settings.recorder_danmaku);
+            assert!(!settings.recorder_danmaku_chat);
             let effective = EffectiveConfig::resolve(&settings, &RoomOverrides::default()).unwrap();
             assert_eq!(effective.engine.value, engine);
             assert_eq!(
-                effective.danmaku_enabled,
+                effective.danmaku_chat,
                 Resolved::new(false, ConfigSource::Global)
             );
 
-            settings.recorder_danmaku = true;
+            settings.recorder_danmaku_chat = true;
             let effective = EffectiveConfig::resolve(&settings, &RoomOverrides::default()).unwrap();
             assert_eq!(
-                effective.danmaku_enabled,
+                effective.danmaku_chat,
                 Resolved::new(true, ConfigSource::Global),
-                "{engine:?} rooms inherit the global enable flag"
+                "{engine:?} rooms inherit the global chat setting"
             );
 
             // Per-room disable wins over a globally enabled capture, without
             // touching engine resolution for any engine family.
             let disabled = RoomOverrides {
-                danmaku_enabled: Some(false),
+                danmaku_chat: Some(false),
                 ..RoomOverrides::default()
             };
             let effective = EffectiveConfig::resolve(&settings, &disabled).unwrap();
             assert_eq!(effective.engine.value, engine);
             assert_eq!(
-                effective.danmaku_enabled,
+                effective.danmaku_chat,
                 Resolved::new(false, ConfigSource::Room)
             );
 
             // Per-room enable wins over a globally disabled capture.
-            settings.recorder_danmaku = false;
+            settings.recorder_danmaku_chat = false;
             let enabled = RoomOverrides {
-                danmaku_enabled: Some(true),
+                danmaku_chat: Some(true),
                 ..RoomOverrides::default()
             };
             let effective = EffectiveConfig::resolve(&settings, &enabled).unwrap();
             assert_eq!(effective.engine.value, engine);
             assert_eq!(
-                effective.danmaku_enabled,
+                effective.danmaku_chat,
                 Resolved::new(true, ConfigSource::Room),
-                "{engine:?} rooms can explicitly enable session-bound capture"
+                "{engine:?} rooms can explicitly enable ordinary chat"
             );
         }
     }
+
+    #[test]
+    fn each_content_kind_enables_capture_independently_and_retries_keep_it() {
+        let mut settings = Settings::default();
+        settings.records_dir = "D:/rec".into();
+        settings.recorder_danmaku_raw = true;
+        let resolve = |room: RoomOverrides| {
+            AttemptConfigSnapshot::from_effective(&EffectiveConfig::resolve(&settings, &room).unwrap())
+        };
+        let metadata_only = resolve(RoomOverrides::default());
+        assert!(metadata_only.danmaku_options.server_timestamp && metadata_only.danmaku_options.raw);
+        assert!(!metadata_only.danmaku_enabled);
+
+        for kind in ["chat", "gift", "superchat", "guard", "room_change"] {
+            let room: RoomOverrides = serde_json::from_value(serde_json::json!({
+                (format!("danmaku_{kind}")): true
+            })).unwrap();
+            let first = resolve(room);
+            assert!(first.danmaku_enabled, "{kind}");
+            let content = first.danmaku_options;
+            assert_eq!(content.chat, kind == "chat");
+            assert_eq!(content.gift, kind == "gift");
+            assert_eq!(content.super_chat, kind == "superchat");
+            assert_eq!(content.guard, kind == "guard");
+            assert_eq!(content.room_changes, kind == "room_change");
+            let mut retry = metadata_only.clone();
+            retry.inherit_identity(&first);
+            assert_eq!(retry.danmaku_options, content);
+            assert!(retry.danmaku_enabled);
+            retry.inherit_identity(&metadata_only);
+            assert!(!retry.danmaku_enabled);
+            assert_eq!(retry.danmaku_options, metadata_only.danmaku_options);
+        }
+    }
+
     #[test]
     fn per_room_danmaku_content_flags_inherit_global_and_override_individually() {
         let mut settings = sample_settings();
@@ -1529,7 +1628,8 @@ mod tests {
             defaults.recorder_record_retry_immediately
         );
         assert_eq!(snapshot.only_audio, defaults.recorder_only_audio);
-        assert_eq!(snapshot.danmaku_enabled, defaults.recorder_danmaku);
+        assert!(!snapshot.danmaku_enabled);
+        assert_eq!(snapshot.danmaku_options, DanmakuCaptureOptions::default());
         assert_eq!(snapshot.custom_host, defaults.recorder_custom_host.trim());
 
         // An old/hand-edited snapshot with missing fields uses the same
@@ -1557,7 +1657,7 @@ mod tests {
         settings.recorder_segment_minutes = 120;
         settings.recorder_quality = 10_000;
         settings.recorder_only_audio = false;
-        settings.recorder_danmaku = false;
+        settings.recorder_danmaku_chat = false;
         settings.recorder_save_cover = false;
         settings.recorder_quality_retry = 0;
         settings.recorder_record_retry_immediately = true;
@@ -1573,7 +1673,7 @@ mod tests {
         assert!(!snapshot.danmaku_enabled);
         assert_eq!(
             snapshot.summary(),
-            "配置快照：FFmpeg · MKV · 按时间 120 分钟 · 画质 10000 · 仅音频否 · 弹幕否 · 保存到 D:/rec"
+            "配置快照：FFmpeg · MKV · 按时间 120 分钟 · 画质 10000 · 仅音频否 · 弹幕否 · 保存到 D:/rec · 录制账户 匿名"
         );
 
         // Optional details are appended only when they differ from the common
@@ -1581,7 +1681,8 @@ mod tests {
         let mut detailed = snapshot.clone();
         detailed.save_cover = true;
         detailed.only_audio = true;
-        detailed.danmaku_enabled = true;
+        detailed.danmaku_options.chat = true;
+        detailed.danmaku_enabled = detailed.danmaku_options.has_content();
         detailed.quality_retry = 3;
         detailed.record_retry_immediately = false;
         detailed.custom_host = "cdn.example".into();
@@ -1590,7 +1691,7 @@ mod tests {
         detailed.segment_size_mb = 2048;
         let summary = detailed.summary();
         assert!(summary.starts_with(
-            "配置快照：FFmpeg · 自动容器 · 按大小 2048 MiB · 画质 10000 · 仅音频是 · 弹幕是 · 保存到 D:/rec"
+            "配置快照：FFmpeg · 自动容器 · 按大小 2048 MiB · 画质 10000 · 仅音频是 · 弹幕是 · 保存到 D:/rec · 保存封面 · 录制账户 匿名"
         ), "{summary}");
         assert!(summary.contains("保存封面"), "{summary}");
         assert!(summary.contains("取流重试 3 次"), "{summary}");
@@ -1599,128 +1700,128 @@ mod tests {
     }
 
     #[test]
-    fn danmaku_account_tri_state_resolves_global_anonymous_and_account_with_source() {
+    fn recording_account_tri_state_resolves_global_anonymous_and_account_with_source() {
         let mut settings = sample_settings();
-        settings.recorder_danmaku_account_id = "  acct-global  ".into();
+        settings.recording_account_id = "  acct-global  ".into();
 
         // None = inherit the global selector; resolution trims it.
         let effective = EffectiveConfig::resolve(&settings, &RoomOverrides::default()).unwrap();
         assert_eq!(
-            effective.danmaku_account,
+            effective.recording_account,
             Resolved::new("acct-global".to_string(), ConfigSource::Global)
         );
 
         // Explicit anonymous overrides a non-empty global selection.
         let anonymous = RoomOverrides {
-            danmaku_account: Some(DanmakuAccountSelection::Anonymous),
+            recording_account: Some(RecordingAccountSelection::Anonymous),
             ..RoomOverrides::default()
         };
         let effective = EffectiveConfig::resolve(&settings, &anonymous).unwrap();
         assert_eq!(
-            effective.danmaku_account,
+            effective.recording_account,
             Resolved::new(String::new(), ConfigSource::Room)
         );
 
         // Explicit account wins and is trimmed; source is the room layer.
         let account = RoomOverrides {
-            danmaku_account: Some(DanmakuAccountSelection::Account("  acct-room  ".into())),
+            recording_account: Some(RecordingAccountSelection::Account("  acct-room  ".into())),
             ..RoomOverrides::default()
         };
         let effective = EffectiveConfig::resolve(&settings, &account).unwrap();
         assert_eq!(
-            effective.danmaku_account,
+            effective.recording_account,
             Resolved::new("acct-room".to_string(), ConfigSource::Room)
         );
 
         // The global anonymous default is inherited when the room has no override.
-        settings.recorder_danmaku_account_id.clear();
+        settings.recording_account_id.clear();
         let effective = EffectiveConfig::resolve(&settings, &RoomOverrides::default()).unwrap();
         assert_eq!(
-            effective.danmaku_account,
+            effective.recording_account,
             Resolved::new(String::new(), ConfigSource::Global)
         );
     }
 
     #[test]
-    fn invalid_room_danmaku_account_ids_are_rejected_by_resolution() {
+    fn invalid_room_recording_account_ids_are_rejected_by_resolution() {
         let settings = sample_settings();
         for invalid in [
             String::new(),
             "   ".to_string(),
             "bad\u{0007}id".to_string(),
             "line\nbreak".to_string(),
-            "x".repeat(MAX_DANMAKU_ACCOUNT_ID_CHARS + 1),
+            "x".repeat(MAX_RECORDING_ACCOUNT_ID_CHARS + 1),
         ] {
             let errors = errors_for(&settings, |overrides| {
-                overrides.danmaku_account =
-                    Some(DanmakuAccountSelection::Account(invalid.clone()));
+                overrides.recording_account =
+                    Some(RecordingAccountSelection::Account(invalid.clone()));
             });
             assert!(
-                fields(&errors).contains(&"danmaku_account"),
+                fields(&errors).contains(&"recording_account"),
                 "id {invalid:?} must be rejected: {errors:?}"
             );
         }
 
         // At the limit (and padded) is accepted and stored trimmed.
-        let at_limit = format!("  {}  ", "x".repeat(MAX_DANMAKU_ACCOUNT_ID_CHARS));
+        let at_limit = format!("  {}  ", "x".repeat(MAX_RECORDING_ACCOUNT_ID_CHARS));
         let overrides = RoomOverrides {
-            danmaku_account: Some(DanmakuAccountSelection::Account(at_limit)),
+            recording_account: Some(RecordingAccountSelection::Account(at_limit)),
             ..RoomOverrides::default()
         };
         let effective = EffectiveConfig::resolve(&settings, &overrides).unwrap();
         assert_eq!(
-            effective.danmaku_account.value.chars().count(),
-            MAX_DANMAKU_ACCOUNT_ID_CHARS
+            effective.recording_account.value.chars().count(),
+            MAX_RECORDING_ACCOUNT_ID_CHARS
         );
 
         // Reusable validation also rejects an invalid resolved string.
         let mut effective =
             EffectiveConfig::resolve(&settings, &RoomOverrides::default()).unwrap();
-        effective.danmaku_account.value = "bad\u{0007}id".into();
+        effective.recording_account.value = "bad\u{0007}id".into();
         let errors = effective.validate().unwrap_err();
-        assert!(fields(&errors).contains(&"danmaku_account"), "{errors:?}");
+        assert!(fields(&errors).contains(&"recording_account"), "{errors:?}");
     }
 
     #[test]
-    fn danmaku_account_override_json_is_tri_state_and_old_json_inherits() {
+    fn recording_account_override_json_is_tri_state_and_old_json_inherits() {
         let inherited: RoomOverrides = serde_json::from_str("{}").unwrap();
-        assert_eq!(inherited.danmaku_account, None);
+        assert_eq!(inherited.recording_account, None);
         let explicit_null: RoomOverrides =
-            serde_json::from_str(r#"{"danmaku_account":null}"#).unwrap();
-        assert_eq!(explicit_null.danmaku_account, None);
+            serde_json::from_str(r#"{"recording_account":null}"#).unwrap();
+        assert_eq!(explicit_null.recording_account, None);
         let anonymous: RoomOverrides =
-            serde_json::from_str(r#"{"danmaku_account":"anonymous"}"#).unwrap();
+            serde_json::from_str(r#"{"recording_account":"anonymous"}"#).unwrap();
         assert_eq!(
-            anonymous.danmaku_account,
-            Some(DanmakuAccountSelection::Anonymous)
+            anonymous.recording_account,
+            Some(RecordingAccountSelection::Anonymous)
         );
         let account: RoomOverrides =
-            serde_json::from_str(r#"{"danmaku_account":{"account":"acct-1"}}"#).unwrap();
+            serde_json::from_str(r#"{"recording_account":{"account":"acct-1"}}"#).unwrap();
         assert_eq!(
-            account.danmaku_account,
-            Some(DanmakuAccountSelection::Account("acct-1".into()))
+            account.recording_account,
+            Some(RecordingAccountSelection::Account("acct-1".into()))
         );
         // A bare string is not an account; unknown shapes are rejected.
-        assert!(serde_json::from_str::<RoomOverrides>(r#"{"danmaku_account":"acct-1"}"#).is_err());
+        assert!(serde_json::from_str::<RoomOverrides>(r#"{"recording_account":"acct-1"}"#).is_err());
         assert!(
-            serde_json::from_str::<RoomOverrides>(r#"{"danmaku_account":{"unknown":"x"}}"#)
+            serde_json::from_str::<RoomOverrides>(r#"{"recording_account":{"unknown":"x"}}"#)
                 .is_err()
         );
         let round: RoomOverrides =
             serde_json::from_str(&serde_json::to_string(&account).unwrap()).unwrap();
         assert_eq!(round, account);
         assert_eq!(
-            serde_json::to_value(&account).unwrap()["danmaku_account"],
+            serde_json::to_value(&account).unwrap()["recording_account"],
             serde_json::json!({"account": "acct-1"})
         );
         assert_eq!(
-            serde_json::to_value(&anonymous).unwrap()["danmaku_account"],
+            serde_json::to_value(&anonymous).unwrap()["recording_account"],
             serde_json::json!("anonymous")
         );
         let mut explicit = RoomOverrides::default();
-        explicit.danmaku_account = Some(DanmakuAccountSelection::Account("acct-x".into()));
+        explicit.recording_account = Some(RecordingAccountSelection::Account("acct-x".into()));
         assert_eq!(
-            serde_json::to_value(&explicit).unwrap()["danmaku_account"],
+            serde_json::to_value(&explicit).unwrap()["recording_account"],
             serde_json::json!({"account": "acct-x"})
         );
         // Unset stays omitted (old JSON shape).
@@ -1731,48 +1832,48 @@ mod tests {
     }
 
     #[test]
-    fn attempt_snapshot_freezes_the_resolved_danmaku_account_and_reads_old_json_as_anonymous() {
+    fn attempt_snapshot_freezes_the_resolved_recording_account_and_reads_old_json_as_anonymous() {
         let mut settings = sample_settings();
-        settings.recorder_danmaku_account_id = "acct-global".into();
+        settings.recording_account_id = "acct-global".into();
         let overrides = RoomOverrides {
-            danmaku_account: Some(DanmakuAccountSelection::Account("acct-room".into())),
+            recording_account: Some(RecordingAccountSelection::Account("acct-room".into())),
             ..RoomOverrides::default()
         };
         let effective = EffectiveConfig::resolve(&settings, &overrides).unwrap();
         let snapshot = AttemptConfigSnapshot::from_effective(&effective);
-        assert_eq!(snapshot.danmaku_account, "acct-room");
+        assert_eq!(snapshot.recording_account, "acct-room");
         let summary = snapshot.summary();
-        assert!(summary.contains("弹幕账户 acct-room"), "{summary}");
+        assert!(summary.contains("录制账户 acct-room"), "{summary}");
         // The frozen snapshot does not follow later settings changes.
-        settings.recorder_danmaku_account_id = "acct-other".into();
-        assert_eq!(snapshot.danmaku_account, "acct-room");
+        settings.recording_account_id = "acct-other".into();
+        assert_eq!(snapshot.recording_account, "acct-room");
         let round: AttemptConfigSnapshot =
             serde_json::from_str(&serde_json::to_string(&snapshot).unwrap()).unwrap();
-        assert_eq!(round.danmaku_account, "acct-room");
+        assert_eq!(round.recording_account, "acct-room");
 
         // Explicit room anonymous freezes as the empty (anonymous) selection.
         let anonymous = RoomOverrides {
-            danmaku_account: Some(DanmakuAccountSelection::Anonymous),
+            recording_account: Some(RecordingAccountSelection::Anonymous),
             ..RoomOverrides::default()
         };
         let effective = EffectiveConfig::resolve(&settings, &anonymous).unwrap();
         let anonymous_snapshot = AttemptConfigSnapshot::from_effective(&effective);
-        assert_eq!(anonymous_snapshot.danmaku_account, "");
+        assert_eq!(anonymous_snapshot.recording_account, "");
         assert!(
-            !anonymous_snapshot.summary().contains("弹幕账户"),
+            anonymous_snapshot.summary().contains("录制账户 匿名"),
             "{}",
             anonymous_snapshot.summary()
         );
 
         // Default snapshot mirrors the default (empty) global selector.
-        assert_eq!(AttemptConfigSnapshot::default().danmaku_account, "");
+        assert_eq!(AttemptConfigSnapshot::default().recording_account, "");
         // Old snapshots written before Phase 2a lack the field: they load as
         // the empty (anonymous) selection, the default global semantics.
         // Snapshots are historical evidence only and never drive a lease.
         let old: AttemptConfigSnapshot =
             serde_json::from_str(r#"{"quality":8000,"danmaku_enabled":true}"#).unwrap();
-        assert_eq!(old.danmaku_account, "");
+        assert_eq!(old.recording_account, "");
         assert!(old.summary().contains("弹幕是"));
-        assert!(!old.summary().contains("弹幕账户"));
+        assert!(old.summary().contains("录制账户 匿名"));
     }
 }

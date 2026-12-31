@@ -1,8 +1,8 @@
 //! Session-bound danmaku capture runtime (core wiring).
 //!
 //! One [`DanmakuLiveSession`] transport and one ordered
-//! [`DanmakuSegmentActor`] exist per recording `LiveSession` while the
-//! effective `danmaku_enabled` flag is on. The transport owns the WebSocket
+//! [`DanmakuSegmentActor`] exist per recording `LiveSession` with at least one
+//! selected content kind. The transport owns the WebSocket
 //! (anonymous by default; an explicitly selected account's in-memory
 //! credentials may be leased once at session start via
 //! [`crate::recording_credentials`]) and never reconnects because a video
@@ -259,10 +259,7 @@ struct LastPersist {
     at: Option<Instant>,
 }
 
-/// Frozen content switches for a new LiveSession: the resolved
-/// `EffectiveConfig` danmaku fields (room overrides inherit the global
-/// `Settings.recorder_danmaku_*` values), gated by the room's effective
-/// `danmaku_enabled` flag. Returns `None` when capture is disabled.
+/// Resolve the room choices for callers without an attempt snapshot.
 pub(crate) fn capture_options_for_room(
     inner: &Arc<Inner>,
     room_id: u32,
@@ -270,21 +267,12 @@ pub(crate) fn capture_options_for_room(
     let settings = lock(&inner.settings).clone();
     let overrides = inner.recording_room_overrides(room_id);
     let effective = recording::EffectiveConfig::resolve(&settings, &overrides).ok()?;
-    if !effective.danmaku_enabled.value {
-        return None;
-    }
-    Some(DanmakuCaptureOptions {
-        gift: effective.danmaku_gift.value,
-        super_chat: effective.danmaku_superchat.value,
-        guard: effective.danmaku_guard.value,
-        room_changes: effective.danmaku_room_change.value,
-        server_timestamp: effective.danmaku_server_timestamp.value,
-        raw: effective.danmaku_raw.value,
-    })
+    Some(effective.danmaku_options())
 }
 
 fn crate_options(options: &DanmakuCaptureOptions) -> CrateCaptureOptions {
     CrateCaptureOptions {
+        chat: options.chat,
         gift: options.gift,
         super_chat: options.super_chat,
         guard: options.guard,

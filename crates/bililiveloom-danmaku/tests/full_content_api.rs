@@ -43,6 +43,7 @@ fn payloads() -> [(&'static str, u64); 5] {
 #[test]
 fn public_full_content_api_builds_the_phase_zero_xml_document() {
     let options = DanmakuCaptureOptions {
+        chat: true,
         gift: true,
         super_chat: true,
         guard: true,
@@ -83,7 +84,7 @@ fn public_full_content_api_builds_the_phase_zero_xml_document() {
     assert!(xml.contains("recording_start_time_ms=\"1767000000000\""));
     assert!(xml.contains("room_id=\"5440\""));
     assert!(xml.contains("loom_version=\"1\""));
-    assert!(xml.contains("gift=\"1\" super_chat=\"1\" guard=\"1\" room_change=\"1\" server_timestamp=\"1\" raw=\"1\""));
+    assert!(xml.contains("chat=\"1\" gift=\"1\" super_chat=\"1\" guard=\"1\" room_change=\"1\" server_timestamp=\"1\" raw=\"1\""));
     assert!(xml.contains("hello &amp; &lt;world&gt;</d>"));
     assert!(xml.contains("<gift ts=\"1.234\""));
     assert!(xml.contains("<guard ts=\"2.000\""));

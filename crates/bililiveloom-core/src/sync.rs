@@ -1,10 +1,11 @@
 //! Local folder synchronization: deterministic planning, chunked atomic copies,
 //! conflict policies and containment guards.
 
-use crate::fsutil::{replace_file, unique_path};
+pub(crate) mod verify;
+use crate::{backend::move_no_replace, fsutil::replace_file};
 use crate::models::{SyncConflict, SyncSpec};
 use crate::process::CancelToken;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -28,6 +29,8 @@ pub struct SyncPlanItem {
 #[derive(Debug, Clone, Default)]
 pub struct SyncPlan {
     pub items: Vec<SyncPlanItem>,
+    guards: verify::Sources,
+    conflict: SyncConflict,
     pub total_bytes: u64,
     pub copy_count: usize,
     pub skip_count: usize,
@@ -106,6 +109,19 @@ fn is_within(child: &Path, parent: &Path) -> bool {
     c == p || c.starts_with(&(p.trim_end_matches(['\\', '/']).to_string() + std::path::MAIN_SEPARATOR_STR))
 }
 
+pub(crate) fn source_covers_path(source: &Path, path: &Path, recursive: bool) -> bool {
+    if !source.is_dir() {
+        return false;
+    }
+    let root = normalized_absolute(source);
+    let path = normalized_absolute(path);
+    if recursive {
+        is_within(&path, &root)
+    } else {
+        path.parent().is_some_and(|parent| comparable(parent) == comparable(&root))
+    }
+}
+
 /// Reject source == destination, a destination inside the source tree, or a
 /// directory copied into itself. This prevents accidental recursive copies and
 /// accidental rewriting of the source material.
@@ -173,84 +189,147 @@ fn collect_files(source: &Path, recursive: bool, limit: usize) -> Result<Vec<Pat
 
 /// Build a preview/execution plan without touching the destination.
 pub fn plan_sync(spec: &SyncSpec, max_files: usize) -> Result<SyncPlan, String> {
-    let source = Path::new(spec.source.trim());
+    plan_guarded(spec, max_files, verify::Sources::default())
+}
+
+pub(crate) fn plan_guarded(spec:&SyncSpec, max_files:usize, guards:verify::Sources) -> Result<SyncPlan,String> {
+    use std::io::ErrorKind::NotFound;
+
     let destination = Path::new(spec.destination.trim());
     if spec.source.trim().is_empty() || spec.destination.trim().is_empty() {
         return Err("同步源和目标都不能为空".into());
     }
-    guard_sync_paths(source, destination)?;
-    let files = collect_files(source, spec.recursive, max_files)?;
-    let source_is_dir = source.is_dir();
-    if !source_is_dir && destination.exists() && !destination.is_dir() && destination.is_dir() {
-        return Err("目标路径无效".into());
-    }
-    if source_is_dir && destination.exists() && !destination.is_dir() {
-        return Err(format!("同步目标是已存在的文件，但同步源是目录：{}", destination.display()));
-    }
-    let mut plan = SyncPlan::default();
-    for file in files {
-        let meta = fs::metadata(&file).map_err(|e| format!("无法读取 {}：{e}", file.display()))?;
-        let relative = if source_is_dir {
-            file.strip_prefix(source).unwrap_or(&file).to_path_buf()
-        } else {
-            PathBuf::from(file.file_name().unwrap_or_default())
+    let directory_target = spec.directory_target || !spec.additional_sources.is_empty() || destination.is_dir();
+    let excluded: HashSet<_> = spec.retry_skip_sources.iter()
+        .map(|source| comparable(&normalized_absolute(Path::new(source)))).collect();
+    let mut inputs = HashSet::new();
+    let mut candidates = Vec::new();
+    for raw_source in std::iter::once(&spec.source).chain(&spec.additional_sources) {
+        if raw_source.trim().is_empty() {
+            return Err("同步源不能为空".into());
+        }
+        let source = Path::new(raw_source.trim());
+        if excluded.contains(&comparable(&normalized_absolute(source))) { continue; }
+        let single = if let Some(guard)=guards.get(source) {
+            guard.open(source)?;
+            true
+        } else { false };
+        guard_sync_paths(source, destination)?;
+        let into_directory = directory_target || source.is_dir();
+        if into_directory && destination.exists() && !destination.is_dir() {
+            return Err(format!("同步目标必须是目录：{}", destination.display()));
+        }
+        let files = if single { vec![source.to_path_buf()] } else {
+            collect_files(source, spec.recursive, max_files)?
         };
-        let mut target = if source_is_dir {
-            destination.join(&relative)
-        } else if destination.is_dir() {
-            destination.join(&relative)
-        } else {
-            destination.to_path_buf()
+        for file in files {
+            let key = comparable(&normalized_absolute(&file));
+            if inputs.contains(&key) || excluded.contains(&key) {
+                continue;
+            }
+            if candidates.len() >= max_files {
+                return Err(format!("本次同步超过 {max_files} 个文件，请拆分后重试"));
+            }
+            inputs.insert(key);
+            let target = if !single && source.is_dir() {
+                destination.join(file.strip_prefix(source).map_err(|err| err.to_string())?)
+            } else if into_directory {
+                destination.join(file.file_name().ok_or("同步源缺少文件名")?)
+            } else {
+                destination.to_path_buf()
+            };
+            if into_directory && !is_within(&normalized_absolute(&target), &normalized_absolute(destination)) {
+                return Err(format!("同步目标超出目标目录：{}", target.display()));
+            }
+            candidates.push((file, target));
+        }
+    }
+
+    let mut plan = SyncPlan { guards, conflict: spec.conflict, ..SyncPlan::default() };
+    let mut targets = HashSet::new();
+    let mut target_parents = HashSet::new();
+    for (file, mut target) in candidates {
+        let mut key = comparable(&normalized_absolute(&target));
+        if inputs.contains(&key) {
+            return Err(format!("同步目标与本次输入重合：{}", target.display()));
+        }
+        let bytes = fs::metadata(&file).map_err(|err| format!("无法读取 {}：{err}", file.display()))?.len();
+        let planned = targets.contains(&key);
+        let occupied = match target.symlink_metadata() {
+            Ok(meta) if meta.file_type().is_symlink() || meta.is_dir() => {
+                return Err(format!("文件目标被目录或链接占用：{}", target.display()));
+            }
+            Ok(_) => true,
+            Err(err) if err.kind() == NotFound => false,
+            Err(err) => return Err(format!("无法检查目标 {}：{err}", target.display())),
         };
         let mut action = SyncAction::Copy;
         let mut note = String::new();
-        if target.exists() {
+        if planned || occupied {
             match spec.conflict {
                 SyncConflict::Skip => {
                     action = SyncAction::Skip;
-                    note = "目标已存在，按策略跳过".into();
+                    note = if planned { "本次同步中已有同名目标" } else { "目标已存在" }.into();
                 }
-                SyncConflict::Overwrite => {
-                    note = "目标已存在，将原子覆盖".into();
+                SyncConflict::Overwrite if planned => {
+                    return Err(format!("多个输入会覆盖同一目标：{}", target.display()));
                 }
+                SyncConflict::Overwrite => note = "目标已存在，将原子覆盖".into(),
                 SyncConflict::Rename => {
-                    let renamed = unique_path(&target);
-                    note = format!("目标已存在，将重命名为 {}", renamed.file_name().unwrap_or_default().to_string_lossy());
-                    target = renamed;
+                    let stem = target.file_stem().ok_or("同步目标缺少文件名")?.to_string_lossy();
+                    let extension = target.extension().map(|value| format!(".{}", value.to_string_lossy())).unwrap_or_default();
+                    let available = (2..=9999).find_map(|index| {
+                        let renamed = target.with_file_name(format!("{stem} ({index}){extension}"));
+                        let renamed_key = comparable(&normalized_absolute(&renamed));
+                        (!targets.contains(&renamed_key) && !inputs.contains(&renamed_key)
+                            && matches!(renamed.symlink_metadata(), Err(err) if err.kind() == NotFound))
+                            .then_some((renamed, renamed_key))
+                    }).ok_or("找不到可用的同步目标文件名")?;
+                    (target, key) = available;
+                    note = "目标重名，已为此项分配新文件名".into();
                 }
             }
         }
-        plan.total_bytes += meta.len();
-        match action {
-            SyncAction::Copy => plan.copy_count += 1,
-            SyncAction::Skip => plan.skip_count += 1,
+        if action == SyncAction::Copy {
+            let normalized = normalized_absolute(&target);
+            if target_parents.contains(&key)
+                || normalized.ancestors().skip(1).any(|parent| targets.contains(&comparable(parent)))
+            {
+                return Err(format!("同步目标的文件和目录重名：{}", target.display()));
+            }
+            target_parents.extend(normalized.ancestors().skip(1).map(comparable));
+            targets.insert(key);
+            plan.copy_count += 1;
+        } else {
+            plan.skip_count += 1;
         }
-        plan.items.push(SyncPlanItem {
-            source: file,
-            destination: target,
-            bytes: meta.len(),
-            action,
-            note,
-        });
+        plan.total_bytes += bytes;
+        plan.items.push(SyncPlanItem { source: file, destination: target, bytes, action, note });
     }
     Ok(plan)
 }
 
 /// Chunked copy with a sibling temp file. Cancellation removes the partial temp
 /// and never touches an existing destination.
-pub fn copy_file_chunked(
+fn copy_file_chunked(
     source: &Path,
+    guard: Option<&verify::Source>,
     destination: &Path,
     cancel: &CancelToken,
+    conflict: SyncConflict,
     mut on_progress: impl FnMut(u64),
-) -> Result<u64, String> {
+) -> Result<bool, String> {
     let meta = fs::metadata(source).map_err(|e| format!("无法读取源文件：{e}"))?;
     let total = meta.len();
     let parent = destination.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent).map_err(|e| format!("无法创建目标目录：{e}"))?;
     let temp = parent.join(format!(".blt-sync-{}.part", uuid::Uuid::new_v4().simple()));
-    let result = (|| -> Result<u64, String> {
-        let mut input = File::open(source).map_err(|e| format!("无法打开源文件：{e}"))?;
+    let result = (|| -> Result<bool, String> {
+        let mut input = if let Some(guard) = guard {
+            guard.open(source)?
+        } else {
+            File::open(source).map_err(|e| format!("无法打开源文件：{e}"))?
+        };
         let mut output = File::create(&temp).map_err(|e| format!("无法创建临时文件：{e}"))?;
         let mut buffer = vec![0u8; 1024 * 1024];
         let mut copied = 0u64;
@@ -270,12 +349,26 @@ pub fn copy_file_chunked(
                 last_report = Instant::now();
             }
         }
-        output.sync_all().ok();
+        if let Some(guard) = guard {
+            guard.verify(&input)?;
+            if copied != total {return Err("复制期间文件大小发生变化".into());}
+        }
+        output.sync_all().map_err(|err| format!("无法刷新目标文件：{err}"))?;
         drop(output);
-        replace_file(&temp, destination).map_err(|e| format!("发布同步文件失败：{e}"))?;
-        Ok(copied)
+        if cancel.is_cancelled() {
+            return Err("已取消".into());
+        }
+        if conflict == SyncConflict::Overwrite {
+            replace_file(&temp, destination).map_err(|e| format!("发布同步文件失败：{e}"))?;
+        } else if let Err(err) = move_no_replace(&temp, destination) {
+            if conflict == SyncConflict::Skip && destination.symlink_metadata().is_ok_and(|meta| meta.is_file()) {
+                return Ok(false);
+            }
+            return Err(format!("发布同步文件失败：{err}"));
+        }
+        Ok(true)
     })();
-    if result.is_err() {
+    if !matches!(result, Ok(true)) {
         let _ = fs::remove_file(&temp);
     }
     result
@@ -293,8 +386,30 @@ pub fn execute_plan(
     plan: &SyncPlan,
     max_bytes: u64,
     cancel: &CancelToken,
+    on_progress: impl FnMut(f64, &str),
+    log: impl FnMut(String),
+) -> Result<SyncOutcome, String> {
+    execute_plan_with_receipts(plan, max_bytes, cancel, on_progress, log, |_| {})
+}
+
+pub fn execute_plan_with_receipts(
+    plan: &SyncPlan,
+    max_bytes: u64,
+    cancel: &CancelToken,
+    on_progress: impl FnMut(f64, &str),
+    log: impl FnMut(String),
+    mut copied_source: impl FnMut(&Path),
+) -> Result<SyncOutcome, String> {
+    execute_tracked(plan,max_bytes,cancel,on_progress,log,|item| {copied_source(&item.source);Ok(())})
+}
+
+pub(crate) fn execute_tracked(
+    plan: &SyncPlan,
+    max_bytes: u64,
+    cancel: &CancelToken,
     mut on_progress: impl FnMut(f64, &str),
     mut log: impl FnMut(String),
+    mut checkpoint: impl FnMut(&SyncPlanItem)->Result<(),String>,
 ) -> Result<SyncOutcome, String> {
     let mut outcome = SyncOutcome::default();
     let mut copied_bytes = 0u64;
@@ -310,13 +425,19 @@ pub fn execute_plan(
         }
         log(format!("复制：{} → {}{}", item.source.display(), item.destination.display(), if item.note.is_empty() { String::new() } else { format!("（{}）", item.note) }));
         let base = copied_bytes;
-        copy_file_chunked(&item.source, &item.destination, cancel, |done| {
+        let copied = copy_file_chunked(&item.source, plan.guards.get(&item.source), &item.destination, cancel, plan.conflict, |done| {
             let fraction = ((base + done) as f64 / total_bytes as f64).clamp(0.0, 1.0) * 0.95;
             on_progress(fraction, "正在复制文件");
         })?;
         copied_bytes += item.bytes;
-        outcome.copied += 1;
-        outcome.copied_bytes += item.bytes;
+        if copied {
+            checkpoint(item)?;
+            outcome.copied += 1;
+            outcome.copied_bytes += item.bytes;
+        } else {
+            outcome.skipped += 1;
+            log(format!("跳过：{}（目标在复制时出现）", item.destination.display()));
+        }
         on_progress((copied_bytes as f64 / total_bytes as f64).clamp(0.0, 1.0) * 0.95, "正在复制文件");
     }
     on_progress(1.0, "同步完成");
@@ -343,6 +464,91 @@ mod tests {
     }
 
     #[test]
+    fn multi_source_plan_resolves_collisions_without_touching_disk() {
+        let root = temp("multi-source");
+        let a = root.join("a");
+        let b = root.join("b");
+        let destination = root.join("new-target");
+        fs::create_dir(&a).unwrap();
+        fs::create_dir(&b).unwrap();
+        fs::write(a.join("clip.mp4"), b"first").unwrap();
+        fs::write(b.join("clip.mp4"), b"second").unwrap();
+        let mut spec = SyncSpec {
+            source: a.to_string_lossy().into_owned(),
+            additional_sources: vec![a.join("clip.mp4").to_string_lossy().into_owned(), b.to_string_lossy().into_owned()],
+            retry_skip_sources: Vec::new(),
+            directory_target: true,
+            destination: destination.to_string_lossy().into_owned(),
+            recursive: true,
+            conflict: SyncConflict::Skip,
+        };
+        let skip = plan_sync(&spec, 2).unwrap();
+        assert_eq!((skip.copy_count, skip.skip_count), (1, 1));
+        assert!(plan_sync(&spec, 1).is_err());
+        assert!(!destination.exists());
+        spec.conflict = SyncConflict::Overwrite;
+        assert!(plan_sync(&spec, 2).unwrap_err().contains("覆盖同一目标"));
+        spec.conflict = SyncConflict::Rename;
+        let outcome = sync_once(&spec).unwrap();
+        assert_eq!(outcome.copied, 2);
+        assert_eq!(fs::read(destination.join("clip.mp4")).unwrap(), b"first");
+        assert_eq!(fs::read(destination.join("clip (2).mp4")).unwrap(), b"second");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn directory_target_and_skip_preserve_a_file_created_after_preview() {
+        let root = temp("late-target");
+        let source = root.join("clip.mp4");
+        let destination = root.join("new-target");
+        fs::write(&source, b"source").unwrap();
+        let spec = SyncSpec {
+            source: source.to_string_lossy().into_owned(),
+            additional_sources: Vec::new(),
+            retry_skip_sources: Vec::new(),
+            directory_target: true,
+            destination: destination.to_string_lossy().into_owned(),
+            recursive: false,
+            conflict: SyncConflict::Skip,
+        };
+        let plan = plan_sync(&spec, 10).unwrap();
+        let final_path = destination.join("clip.mp4");
+        assert_eq!(plan.items[0].destination, final_path);
+        fs::create_dir(&destination).unwrap();
+        fs::write(&final_path, b"concurrent").unwrap();
+        let result = execute_plan(&plan, plan.bytes_to_copy(), &CancelToken::new(), |_, _| {}, |_| {}).unwrap();
+        assert_eq!((result.copied, result.skipped), (0, 1));
+        assert_eq!(fs::read(&final_path).unwrap(), b"concurrent");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn retry_excludes_receipts_already_copied_even_in_rename_mode() {
+        let root = temp("retry-receipts");
+        let source = root.join("source");
+        let target = root.join("target");
+        fs::create_dir(&source).unwrap();
+        fs::create_dir(&target).unwrap();
+        fs::write(source.join("a"), b"first").unwrap();
+        fs::write(source.join("b"), b"second").unwrap();
+        let mut spec = SyncSpec {
+            source: source.to_string_lossy().into_owned(), additional_sources: Vec::new(),
+            retry_skip_sources: Vec::new(), directory_target: true,
+            destination: target.to_string_lossy().into_owned(), recursive: false, conflict: SyncConflict::Rename,
+        };
+        let plan = plan_sync(&spec, 10).unwrap();
+        fs::write(target.join("b"), b"comparison").unwrap();
+        let result = execute_plan_with_receipts(&plan, plan.bytes_to_copy(), &CancelToken::new(), |_, _| {}, |_| {},
+            |source| spec.retry_skip_sources.push(source.to_string_lossy().into_owned()));
+        assert!(result.is_err());
+        assert_eq!(spec.retry_skip_sources.len(), 1);
+        assert_eq!(sync_once(&spec).unwrap().copied, 1);
+        assert!(!target.join("a (2)").exists());
+        assert_eq!(fs::read(target.join("b (2)")).unwrap(), b"second");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn sync_copies_nested_files_and_skips_existing() {
         let root = temp("plan");
         let src = root.join("src");
@@ -352,6 +558,9 @@ mod tests {
         fs::write(src.join("sub/b.txt"), b"world").unwrap();
         let spec = SyncSpec {
             source: src.to_string_lossy().into(),
+            additional_sources: Vec::new(),
+            retry_skip_sources: Vec::new(),
+            directory_target: false,
             destination: dst.to_string_lossy().into(),
             recursive: true,
             conflict: SyncConflict::Skip,
@@ -376,6 +585,9 @@ mod tests {
         fs::write(&dst, b"old").unwrap();
         let mut spec = SyncSpec {
             source: src.to_string_lossy().into(),
+            additional_sources: Vec::new(),
+            retry_skip_sources: Vec::new(),
+            directory_target: false,
             destination: dst.to_string_lossy().into(),
             recursive: false,
             conflict: SyncConflict::Rename,
@@ -397,6 +609,9 @@ mod tests {
         let dst = src.join("nested/copy");
         let spec = SyncSpec {
             source: src.to_string_lossy().into(),
+            additional_sources: Vec::new(),
+            retry_skip_sources: Vec::new(),
+            directory_target: false,
             destination: dst.to_string_lossy().into(),
             recursive: true,
             conflict: SyncConflict::Skip,
@@ -415,6 +630,9 @@ mod tests {
         fs::write(src.join("nested/deep.txt"), b"2").unwrap();
         let spec = SyncSpec {
             source: src.to_string_lossy().into(),
+            additional_sources: Vec::new(),
+            retry_skip_sources: Vec::new(),
+            directory_target: false,
             destination: dst.to_string_lossy().into(),
             recursive: false,
             conflict: SyncConflict::Skip,
@@ -434,6 +652,9 @@ mod tests {
         fs::create_dir_all(&dst).unwrap();
         let spec = SyncSpec {
             source: src.to_string_lossy().into(),
+            additional_sources: Vec::new(),
+            retry_skip_sources: Vec::new(),
+            directory_target: false,
             destination: dst.to_string_lossy().into(),
             recursive: false,
             conflict: SyncConflict::Overwrite,

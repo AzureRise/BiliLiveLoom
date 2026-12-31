@@ -7,7 +7,7 @@ use bililiveloom_core::models::*;
 use cpui::{FileDialog, IconName, Ui};
 
 #[path = "publish_upload.rs"]
-pub(super) mod upload;
+pub(crate) mod upload;
 #[path = "publish_cover.rs"]
 pub(crate) mod cover;
 
@@ -24,12 +24,16 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
     let mut do_check_sub: Option<String> = None;
     let mut do_toggle_sub: Option<(String, bool)> = None;
     let mut do_remove_sub: Option<String> = None;
-    let mut do_webdav = false;
     let biliup_ready = app.snapshot.tools.available("biliup");
 
     pages::page_scroll(ui, |ui| {
-        pages::page_header(ui, app.publish.tab.label(), app.page.subtitle(), |_| {});
-        if !biliup_ready && !matches!(app.publish.tab, PublishTab::Sync | PublishTab::Webdav) {
+        let subtitle = if app.publish.tab == PublishTab::Sync {
+            "选择文件或目录，再调用同步器。"
+        } else {
+            app.page.subtitle()
+        };
+        pages::page_header(ui, app.publish.tab.label(), subtitle, |_| {});
+        if !biliup_ready && !matches!(app.publish.tab, PublishTab::Sync) {
             ui.alert("biliup CLI 不可用。上传与视频下载会明确失败，直到在设置中配置 biliup.exe 或把它放到程序旁的 tools 目录。B 站登录与账户管理在左侧“账户”页。").title("缺少 biliup 引擎").warning();
         }
 
@@ -46,11 +50,16 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                 &mut do_toggle_sub,
                 &mut do_remove_sub,
             ),
-            PublishTab::Webdav => webdav_tab(app, ui, &mut do_webdav),
-            PublishTab::Records => records_tab(app, ui),
         }
     });
 
+    if app.publish.tab == PublishTab::Sync {
+        let mut state = app.publish.sync_editor.take();
+        if let Some(preset) = sync_editor(app, ui, &mut state) {
+            app.publish.select_synchronizer(&preset);
+        }
+        app.publish.sync_editor = state;
+    }
     if do_download { app.submit_download(); }
     if do_preview_sync { app.preview_sync(); }
     if do_sync { app.submit_sync(); }
@@ -63,7 +72,6 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
         });
     }
     if let Some(id) = do_remove_sub { app.confirm_subscription_remove = Some(id); }
-    if do_webdav { app.submit_webdav(); }
 }
 
 fn download_tab(app: &mut DesktopApp, ui: &mut Ui<'_>, do_download: &mut bool) {
@@ -171,42 +179,64 @@ fn download_tab(app: &mut DesktopApp, ui: &mut Ui<'_>, do_download: &mut bool) {
 }
 
 fn sync_tab(app: &mut DesktopApp, ui: &mut Ui<'_>, do_preview: &mut bool, do_sync: &mut bool) {
-    let mut changed = false;
+    let presets = app.backend.synchronizers();
+    let mut selection = app.publish.recheck_synchronizer(&presets);
     ui.row().w_fill().gap(16).items_start().children(|ui| {
         ui.column().w_fill().gap(16).children(|ui| {
             widgets::card(ui, |ui| {
-                widgets::section_header(ui, "本地文件夹同步", "");
-                ui.field("同步源（目录或单个文件）").children(|ui| {
-                    widgets::path_picker(
-                        ui,
-                        &mut app.publish.sync_source,
-                        "选择源目录或输入路径",
-                        "publish.sync.source",
-                        FileDialog::open_folder().title("选择同步源目录"),
-                        "选择源目录",
-                    );
+                widgets::section_header(ui, "同步文件", "");
+                let files: Vec<_> = app.publish.sync_sources.iter().map(|path| {
+                    (crate::forms::path_file_name(path), path.clone())
+                }).collect();
+                if let Some(widgets::FileRowAction::Remove(index)) = widgets::file_drop_zone(
+                    ui, "选择或拖放文件", "也可拖入目录，保留目录内的相对结构。",
+                    &files, false, "publish.sync.files", FileDialog::open_files().title("选择同步文件"),
+                ) {
+                    app.publish.sync_sources.remove(index);
+                    app.publish.clear_sync_preview();
+                }
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    if ui.button("添加目录…").outline().small().clicked() {
+                        ui.show_file_dialog("publish.sync.source", FileDialog::open_folder().title("选择同步源目录"));
+                    }
+                    if ui.button("清空").ghost().small().disabled(files.is_empty()).clicked() {
+                        app.publish.sync_sources.clear();
+                        app.publish.clear_sync_preview();
+                    }
                 });
-                ui.field("目标目录").children(|ui| {
-                    widgets::path_picker(
-                        ui,
-                        &mut app.publish.sync_destination,
-                        "选择接收文件的目标目录",
-                        "publish.sync.destination",
-                        FileDialog::open_folder().title("选择同步目标目录"),
-                        "选择目标目录",
-                    );
+            });
+            widgets::card(ui, |ui| {
+                widgets::section_header(ui, "同步器", "");
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    if synchronizer_picker(ui, &presets, &mut app.publish.sync_preset_id) {
+                        if let Some(preset) = presets.iter().find(|preset| preset.id == app.publish.sync_preset_id) {
+                            app.publish.select_synchronizer(preset);
+                        } else {
+                            app.publish.sync_preset = None;
+                            app.publish.clear_sync_preview();
+                        }
+                        selection = app.publish.recheck_synchronizer(&presets);
+                    }
+                    if ui.button("新增同步器").icon(IconName::Plus).outline().clicked() {
+                        app.publish.sync_editor = Some(crate::forms::SyncEditor {
+                            recursive: true, ..Default::default()
+                        });
+                    }
                 });
-                let old_recursive = app.publish.sync_recursive;
-                let old_conflict = app.publish.sync_conflict;
-                ui.grid(240.0).w_fill().gap(12).children(|ui| {
-                    ui.field("范围").children(|ui| {
-                        ui.switch(&mut app.publish.sync_recursive, "包含子目录（镜像目录结构）");
+                if let Some(preset) = presets.iter().find(|preset| preset.id == app.publish.sync_preset_id) {
+                    ui.row().w_fill().gap(8).items_center().children(|ui| {
+                        let edit = ui.button("编辑同步器").outline().small().clicked();
+                        let duplicate = ui.button("复制同步器").ghost().small().clicked();
+                        if ui.button("删除同步器").danger().ghost().small().clicked() {
+                            app.publish.sync_delete = Some((preset.id.clone(), preset.name.clone()));
+                            ui.open_dialog("sync.delete");
+                        }
+                        if edit || duplicate {
+                            let editor = synchronizer_editor(preset, duplicate);
+                            app.publish.sync_editor = Some(editor);
+                        }
                     });
-                    ui.field("冲突策略").children(|ui| {
-                        ui.select(&mut app.publish.sync_conflict, &SyncConflict::ALL).w_fill();
-                    });
-                });
-                changed = changed || old_recursive != app.publish.sync_recursive || old_conflict != app.publish.sync_conflict;
+                }
             });
             if let Some(plan) = &app.publish.sync_preview {
                 widgets::card(ui, |ui| {
@@ -222,7 +252,7 @@ fn sync_tab(app: &mut DesktopApp, ui: &mut Ui<'_>, do_preview: &mut bool, do_syn
                         ui.row().w_fill().gap(8).items_center().children(|ui| {
                             let (label, tone) = match item.action { bililiveloom_core::sync::SyncAction::Copy => ("复制", widgets::Tone::Accent), bililiveloom_core::sync::SyncAction::Skip => ("跳过", widgets::Tone::Neutral) };
                             widgets::badge(ui, label, tone);
-                            ui.text(item.source.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()).w_fill().truncate();
+                            ui.text(format!("{} → {}", item.source.display(), item.destination.display())).w_fill().truncate();
                             ui.text(human_size(item.bytes)).text_sm().muted();
                         });
                     }
@@ -231,32 +261,308 @@ fn sync_tab(app: &mut DesktopApp, ui: &mut Ui<'_>, do_preview: &mut bool, do_syn
                     }
                 });
             }
+            if let (Some(files), Ok(TaskSpec::Webdav(spec))) = (&app.publish.webdav_preview, app.publish.sync_task()) {
+                widgets::card(ui, |ui| {
+                    widgets::section_header(ui, "WebDAV 计划预览", "服务器上的同名文件在执行时检查。");
+                    ui.text(format!("共 {} 个文件", files.len())).text_sm().muted();
+                    for file in files.iter().take(10) {
+                        ui.row().w_fill().gap(8).items_center().children(|ui| {
+                            ui.text(if file.skip_in_batch { "跳过同名" } else { "待检查" }).text_sm().muted();
+                            ui.text(bililiveloom_core::webdav::target_url(&spec, &file.relative)).w_fill().truncate();
+                        });
+                    }
+                });
+            }
         });
         ui.column().w(340.0).gap(16).children(|ui| {
             widgets::card(ui, |ui| {
                 widgets::section_header(ui, "同步控制", "");
-                widgets::summary_row(ui, "源", if app.publish.sync_source.trim().is_empty() { "未选择".into() } else { app.publish.sync_source.clone() });
-                widgets::summary_row(ui, "目标", if app.publish.sync_destination.trim().is_empty() { "未选择".into() } else { app.publish.sync_destination.clone() });
-                widgets::summary_row(ui, "策略", app.publish.sync_conflict.label());
-                let spec = app.publish.sync_spec();
-                let validation = validate_spec(&TaskSpec::Sync(spec));
+                widgets::summary_row(ui, "源", format!("{} 项", app.publish.sync_sources.len()));
+                if let Some(preset) = presets.iter().find(|p| p.id == app.publish.sync_preset_id) {
+                    sync_target_summary(ui, &preset.target);
+                    if selection.is_err() && ui.button("确认新目标").outline().clicked() {
+                        app.publish.select_synchronizer(preset);
+                        selection = Ok(preset);
+                    }
+                }
+                let validation = selection.and_then(|_| app.publish.sync_task()).and_then(|spec| validate_spec(&spec));
                 widgets::validation_message(ui, &validation.as_ref().map(|_| ()).map_err(|e| e.clone()));
                 ui.row().w_fill().gap(8).children(|ui| {
                     let previewing = app.async_rt.is_pending("publish.sync_preview");
                     if ui.button(if previewing { "计算中…" } else { "预览计划" }).icon(IconName::Eye).outline().w_fill().disabled(previewing || validation.is_err()).clicked() {
                         *do_preview = true;
                     }
-                    if ui.button("开始同步").icon(IconName::Sync).primary().w_fill().disabled(validation.is_err()).clicked() {
+                    let submitting = app.async_rt.is_pending("publish.sync_start");
+                    if ui.button("开始同步").icon(IconName::Sync).primary().w_fill().disabled(submitting || validation.is_err()).clicked() {
                         *do_sync = true;
                     }
                 });
             });
         });
     });
-    if changed {
-        app.publish.sync_preview = None;
-        app.publish.sync_preview_note.clear();
+    if let Some((id, name)) = app.publish.sync_delete.clone() {
+        if ui.alert_dialog("sync.delete", format!("删除同步器“{name}”？"))
+            .description("仅删除预设。已入队任务和本地文件保持原样。")
+            .cancel("取消").confirm("删除").danger().confirmed()
+        {
+            match app.backend.delete_synchronizer(&id) {
+                Ok(()) => {
+                    if app.publish.sync_preset_id == id {
+                        app.publish.sync_preset_id.clear();
+                        app.publish.sync_preset = None;
+                        app.publish.clear_sync_preview();
+                    }
+                    app.async_rt.toast("同步器已删除", name, ToastTone::Success);
+                }
+                Err(error) => app.async_rt.toast("无法删除同步器", error, ToastTone::Warning),
+            }
+            app.publish.sync_delete = None;
+        } else if !ui.is_dialog_open("sync.delete") {
+            app.publish.sync_delete = None;
+        }
     }
+}
+
+pub(crate) fn sync_target_summary(ui: &mut Ui<'_>, target: &SynchronizerTarget) {
+    let (recursive, conflict) = match target {
+        SynchronizerTarget::Local { directory, recursive, conflict } => {
+            widgets::summary_row(ui, "目标", directory);
+            (*recursive, *conflict)
+        }
+        SynchronizerTarget::WebDav { base_url, username, remote_dir, recursive, skip_existing, .. } => {
+            widgets::summary_row(ui, "服务", base_url);
+            widgets::summary_row(ui, "远端目录", if remote_dir.is_empty() { "/" } else { remote_dir });
+            widgets::summary_row(ui, "账户", if username.is_empty() { "匿名" } else { username });
+            (*recursive, if *skip_existing { SyncConflict::Skip } else { SyncConflict::Overwrite })
+        }
+    };
+    widgets::summary_row(ui, "冲突策略", conflict.label());
+    widgets::summary_row(ui, "包含子目录", if recursive { "是" } else { "否" });
+}
+
+pub(crate) fn synchronizer_editor(preset: &SynchronizerPreset, duplicate: bool) -> crate::forms::SyncEditor {
+    let mut editor = crate::forms::SyncEditor::default();
+    if !duplicate {
+        editor.id = Some(preset.id.clone());
+        editor.name = preset.name.clone();
+    }
+    match &preset.target {
+        SynchronizerTarget::Local { directory, recursive, conflict } => {
+            editor.directory = directory.clone();
+            editor.recursive = *recursive;
+            editor.conflict = *conflict;
+        }
+        SynchronizerTarget::WebDav { base_url, username, remote_dir, recursive, skip_existing, credential_id } => {
+            editor.webdav = true;
+            editor.base_url = base_url.clone();
+            editor.username = username.clone();
+            editor.remote_dir = remote_dir.clone();
+            editor.recursive = *recursive;
+            editor.overwrite = !skip_existing;
+            editor.credential_id = credential_id.clone();
+        }
+    }
+    editor
+}
+
+#[cfg(test)]
+mod manual_sync_tests {
+    use super::*;
+    use crate::forms::PublishForm;
+
+    fn local() -> SynchronizerPreset {
+        SynchronizerPreset {
+            id: "archive".into(), name: "Archive".into(),
+            target: SynchronizerTarget::Local {
+                directory: std::env::temp_dir().to_string_lossy().into_owned(),
+                recursive: true, conflict: SyncConflict::Overwrite,
+            },
+        }
+    }
+
+    #[test]
+    fn manual_sync_rename_preserves_preview_but_edit_requires_confirmation() {
+        let mut form = PublishForm::new(&Settings::default());
+        let mut saved = local();
+        form.select_synchronizer(&saved);
+        form.sync_sources.push("video.flv".into());
+        form.sync_preview = Some(Default::default());
+        saved.name = "Renamed".into();
+        form.recheck_synchronizer(std::slice::from_ref(&saved)).unwrap();
+        assert_eq!(form.sync_preset.as_ref(), Some(&saved));
+        assert!(form.sync_preview.is_some());
+        if let SynchronizerTarget::Local { directory, .. } = &mut saved.target {
+            *directory = std::env::temp_dir().join("changed").to_string_lossy().into_owned();
+        }
+        let presets = std::slice::from_ref(&saved);
+        assert!(form.checked_sync_task(presets).is_err());
+        assert!(form.sync_preview.is_none() && form.sync_task().is_err());
+        assert!(form.recheck_synchronizer(presets).is_err());
+        form.select_synchronizer(&saved);
+        let (_, task) = form.checked_sync_task(presets).unwrap();
+        assert_eq!(task, saved.task(vec!["video.flv".into()]).unwrap());
+    }
+
+    #[test]
+    fn manual_sync_never_substitutes_a_same_named_target_or_a_changed_credential() {
+        let mut saved = local();
+        saved.target = SynchronizerTarget::WebDav {
+            base_url: "https://example.test".into(), remote_dir: "videos".into(), username: "user".into(),
+            recursive: false, skip_existing: true, credential_id: Some("first".into()),
+        };
+        let mut form = PublishForm::new(&Settings::default());
+        form.select_synchronizer(&saved);
+        form.webdav_preview = Some(vec![]);
+        let replacement = SynchronizerPreset { id: "other".into(), ..saved.clone() };
+        assert!(form.recheck_synchronizer(&[replacement]).is_err());
+        assert!(form.webdav_preview.is_none());
+        assert_eq!(form.sync_preset_id, saved.id);
+        form.select_synchronizer(&saved);
+        if let SynchronizerTarget::WebDav { credential_id, .. } = &mut saved.target {
+            *credential_id = Some("second".into());
+        }
+        assert!(form.recheck_synchronizer(&[saved]).is_err());
+    }
+
+    #[test]
+    fn manual_sync_duplicate_keeps_conflict_policy_without_editing_the_original() {
+        let saved = local();
+        let copy = synchronizer_editor(&saved, true);
+        assert!(copy.id.is_none() && copy.name.is_empty());
+        assert_eq!(copy.conflict, SyncConflict::Overwrite);
+        assert!(copy.recursive);
+        assert_eq!(synchronizer_editor(&saved, false).id, Some(saved.id));
+    }
+}
+
+pub(crate) fn synchronizer_picker(ui: &mut Ui<'_>, presets: &[SynchronizerPreset], current: &mut String) -> bool {
+    let mut choices = vec![(String::new(), "选择同步器".to_string())];
+    choices.extend(presets.iter().map(|p| {
+        let kind = match &p.target {
+            SynchronizerTarget::Local { .. } => "本地",
+            SynchronizerTarget::WebDav { .. } => "WebDAV",
+        };
+        (p.id.clone(), format!("{kind} · {}", p.name))
+    }));
+    if !current.is_empty() && !presets.iter().any(|p| p.id == *current) {
+        choices.push((current.clone(), "同步器已失效".to_string()));
+    }
+    ui.select(current, &choices).aria_label("选择同步器").w_fill().changed()
+}
+
+pub(crate) fn sync_editor(app: &mut DesktopApp, ui: &mut Ui<'_>, state: &mut Option<crate::forms::SyncEditor>) -> Option<SynchronizerPreset> {
+    let key = "sync.editor";
+    if state.is_none() {
+        if ui.is_dialog_open(key) { ui.close_dialog(key); }
+        return None;
+    }
+    if ui.dialog_dismissed(key) {
+        *state = None;
+        return None;
+    }
+    if !ui.is_dialog_open(key) { ui.open_dialog(key); }
+    let Some(editor) = state.as_mut() else { return None };
+    let mut cancel = false;
+    let mut saved = None;
+    ui.sheet(key)
+        .title(if editor.id.is_some() { "编辑同步器" } else { "新增同步器" })
+        .description("设置同步方式、目标目录和冲突策略。")
+        .size(520.0)
+        .children(|ui| {
+            ui.scroll().fill().children(|ui| {
+                ui.column().w_fill().gap(12).children(|ui| {
+                    ui.field("名称").children(|ui| {
+                        ui.text_input(&mut editor.name).w_fill().placeholder("例如 录播备份");
+                    });
+                    ui.field("同步方式").children(|ui| {
+                        ui.select(&mut editor.webdav, &[(false, "本地同步"), (true, "WebDAV")]).w_fill();
+                    });
+                    if editor.webdav {
+                        ui.field("WebDAV 集合地址").children(|ui| {
+                            ui.text_input(&mut editor.base_url).w_fill().placeholder("https://dav.example.com/backup");
+                        });
+                        ui.field("远端目录").children(|ui| {
+                            ui.text_input(&mut editor.remote_dir).w_fill().placeholder("留空使用集合根目录");
+                        });
+                        ui.field("用户名").children(|ui| {
+                            ui.text_input(&mut editor.username).w_fill();
+                        });
+                        ui.field("密码").children(|ui| {
+                            let placeholder = if editor.credential_id.is_some() { "留空保留原凭据" } else { "匿名访问可留空" };
+                            ui.text_input(&mut editor.password).password().w_fill().placeholder(placeholder);
+                        });
+                        ui.switch(&mut editor.overwrite, "覆盖已存在的目标文件");
+                        let probing = app.async_rt.is_pending("sync.webdav_probe");
+                        if ui.button(if probing { "连接测试中…" } else { "测试 WebDAV 连接" })
+                            .outline().small().disabled(probing || editor.base_url.trim().is_empty()).clicked()
+                        {
+                            let spec = WebDavSpec {
+                                source: ".".into(),
+                                base_url: editor.base_url.trim().to_owned(),
+                                username: editor.username.trim().to_owned(),
+                                password: editor.password.clone(),
+                                credential_id: if editor.password.is_empty() { editor.credential_id.clone() } else { None },
+                                use_environment_password: false,
+                                ..Default::default()
+                            };
+                            app.async_rt.spawn(app.backend.clone(), "sync.webdav_probe", false, Some("WebDAV 集合可访问"), move |_| {
+                                bililiveloom_core::webdav::probe_connection(&spec)?;
+                                Ok(Payload::None)
+                            });
+                        }
+                    } else {
+                        ui.field("目标目录").children(|ui| {
+                            widgets::path_picker(ui, &mut editor.directory, "选择或输入目标目录", "publish.sync.destination",
+                                FileDialog::open_folder().title("选择同步目标目录"), "选择目标目录");
+                        });
+                        ui.field("冲突策略").children(|ui| {
+                            ui.select(&mut editor.conflict, &SyncConflict::ALL).w_fill();
+                        });
+                    }
+                    ui.switch(&mut editor.recursive, "包含子目录");
+                    if let Some(error) = &editor.error {
+                        widgets::inline_error(ui, error);
+                    }
+                });
+            });
+            ui.separator();
+            ui.row().w_fill().gap(8).justify_end().children(|ui| {
+                cancel = ui.button("取消").outline().clicked();
+                let target_empty = if editor.webdav { editor.base_url.trim().is_empty() } else { editor.directory.trim().is_empty() };
+                if ui.button("保存同步器").primary().disabled(editor.name.trim().is_empty() || target_empty).clicked() {
+                    let result = if editor.webdav {
+                        let target = SynchronizerTarget::WebDav {
+                            base_url: editor.base_url.clone(),
+                            username: editor.username.clone(),
+                            remote_dir: editor.remote_dir.clone(),
+                            credential_id: editor.credential_id.clone(),
+                            recursive: editor.recursive,
+                            skip_existing: !editor.overwrite,
+                        };
+                        app.backend.save_webdav_synchronizer(editor.id.as_deref(), &editor.name, target, &editor.password)
+                    } else {
+                        let target = SynchronizerTarget::Local {
+                            directory: editor.directory.clone(), recursive: editor.recursive, conflict: editor.conflict,
+                        };
+                        app.backend.save_synchronizer(editor.id.as_deref(), &editor.name, target)
+                    };
+                    match result {
+                        Ok(preset) => saved = Some(preset),
+                        Err(error) => editor.error = Some(error),
+                    }
+                }
+            });
+        });
+    if saved.is_some() || cancel { ui.close_dialog(key); }
+    if let Some(preset) = saved {
+
+        *state = None;
+        app.async_rt.toast("同步器已保存", preset.name.clone(), ToastTone::Success);
+        return Some(preset);
+    } else if cancel || ui.dialog_dismissed(key) {
+        *state = None;
+    }
+    None
 }
 
 fn subscribe_tab(
@@ -271,9 +577,8 @@ fn subscribe_tab(
     let add_pending = app.async_rt.is_pending("publish.sub.add");
     let all_pending = app.async_rt.is_pending("publish.sub.check_all");
     let any_checking = all_pending
-        || app.async_rt.is_pending("publish.sub.auto")
+        || app.backend.checking_subscriptions()
         || app.async_rt.is_pending_prefix("publish.sub.check.");
-    let mut save_interval = false;
     let subs = app.snapshot.subscriptions.clone();
     let accounts = app.snapshot.accounts.accounts.clone();
     app.publish.sub_account =
@@ -286,6 +591,16 @@ fn subscribe_tab(
         || accounts.iter().any(|account| {
             account.id == app.publish.sub_account && account.is_usable()
         });
+    widgets::card(ui, |ui| {
+        ui.row().w_fill().items_center().gap(10).children(|ui| {
+            ui.text("自动检查间隔").font_medium();
+            ui.number_input(&mut app.settings.draft.subscription_check_minutes, 1_u64..=1440).w(124);
+            ui.text("分钟").text_sm().muted();
+            ui.spacer();
+            ui.text(app.settings.save.status()).text_sm().muted();
+        });
+        app.settings_feedback(ui);
+    });
     widgets::card(ui, |ui| {
         widgets::section_header(ui, "B 站合集与系列订阅", "");
         ui.field("合集或系列链接").children(|ui| {
@@ -321,31 +636,11 @@ fn subscribe_tab(
                     Some("不使用账户（匿名下载）"),
                 );
             });
-            ui.field("自动检查间隔（分钟）").children(|ui| {
-                ui.row().w_fill().gap(6).items_center().children(|ui| {
-                    ui.number_input(&mut app.settings.draft.subscription_check_minutes, 1_u64..=1440).w_fill();
-                    if ui.button("保存间隔").outline().small().clicked() {
-                        save_interval = true;
-                    }
-                });
-            });
         });
         if !new_account_ok {
             ui.alert("请先在账户页登录可用的 B 站账号，并在此选择订阅下载账户。").title("需要可用账户").warning();
         }
     });
-    if save_interval {
-        let minutes = app.settings.draft.subscription_check_minutes;
-        let mut settings = app.snapshot.settings.clone();
-        settings.subscription_check_minutes = minutes;
-        match app.backend.save_settings(settings) {
-            Ok(()) => {
-                app.settings.draft.subscription_check_minutes = minutes;
-                app.async_rt.toast("订阅检查间隔已保存", "", ToastTone::Success);
-            }
-            Err(err) => app.async_rt.toast("保存订阅检查间隔失败", err, ToastTone::Danger),
-        }
-    }
 
     if subs.is_empty() {
         widgets::card(ui, |ui| {
@@ -591,27 +886,15 @@ fn records_tab(app: &mut DesktopApp, ui: &mut Ui<'_>) {
         .cloned().collect();
     if records.is_empty() {
         widgets::card(ui, |ui| {
-            widgets::empty_block(
-                ui,
-                IconName::Inbox,
-                "还没有投稿记录",
-                "从「B站投稿」提交或追加分 P 后，会在这里保存提交结果、稿件审核状态、投稿后处理步骤与源文件回收记录。",
-                None,
-            );
+            let filtered = app.publish.upload_record_task_filter.is_some();
+            ui.text(if filtered { "未找到记录" } else { "暂无投稿记录" }).muted();
+            if ui.button("去投稿").outline().clicked() {
+                app.publish.upload_view = crate::forms::UploadView::Edit;
+            }
         });
         return;
     }
     let mut action: Option<RecordAct> = None;
-    widgets::card(ui, |ui| {
-        ui.row().w_fill().items_center().children(|ui| {
-            ui.column().w_fill().gap(2).children(|ui| {
-                ui.heading("投稿记录与审核跟踪");
-                ui.text("记录提交结果、审核状态、合集/评论/置顶步骤和源文件回收。结果未知的记录会阻止重复投稿，先核对或确认未提交后再重试。")
-                    .text_sm()
-                    .muted();
-            });
-        });
-    });
     for record in &records {
         let id = record.id.clone();
         let target = record.target.trim().to_string();
@@ -625,6 +908,9 @@ fn records_tab(app: &mut DesktopApp, ui: &mut Ui<'_>) {
         widgets::card(ui, |ui| {
             ui.column().w_fill().gap(5).children(|ui| {
                 ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    if app.publish.upload_record_task_filter.is_some() {
+                        widgets::badge(ui, "关联任务", widgets::Tone::Accent);
+                    }
                     widgets::badge(ui, record.status.label(), record_status_tone(record.status));
                     widgets::badge(
                         ui,
@@ -751,10 +1037,12 @@ fn records_tab(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                     }
                 });
                 if !record.recycle.receipts.is_empty() {
-                    widgets::hint(
-                        ui,
-                        format!("已移至回收站 {} 个文件，可在素材库回收站还原。", record.recycle.receipts.len()),
-                    );
+                    ui.row().w_fill().gap(8).items_center().children(|ui| {
+                        ui.text(format!("已移至回收站 {} 个文件", record.recycle.receipts.len())).text_sm().muted();
+                        if ui.button("查看应用回收站").icon(IconName::Trash).outline().small().clicked() {
+                            app.open_recovery();
+                        }
+                    });
                 }
                 ui.row().w_fill().gap(8).items_center().children(|ui| {
                     if has_vid && !record.is_append()
@@ -840,71 +1128,6 @@ fn records_tab(app: &mut DesktopApp, ui: &mut Ui<'_>) {
         Some(RecordAct::Retry(id)) => app.retry_upload_record(&id),
         None => {}
     }
-}
-
-fn webdav_tab(app: &mut DesktopApp, ui: &mut Ui<'_>, do_webdav: &mut bool) {
-    ui.row().w_fill().gap(16).items_start().children(|ui| {
-        ui.column().w_fill().gap(16).children(|ui| {
-            widgets::card(ui, |ui| {
-                widgets::section_header(ui, "WebDAV 远端同步", "");
-                ui.field("本地源（目录或单个文件）").children(|ui| {
-                    ui.row().w_fill().gap(6).items_center().children(|ui| {
-                        ui.text_input(&mut app.publish.webdav_source).w_fill().placeholder("目录或单个文件路径").icon(IconName::Folder);
-                        if ui.button("选择文件").outline().small().clicked() {
-                            ui.show_file_dialog("publish.webdav.source_file", FileDialog::open_file().title("选择要上传的文件"));
-                        }
-                        if ui.button("选择目录").outline().small().clicked() {
-                            ui.show_file_dialog("publish.webdav.source_dir", FileDialog::open_folder().title("选择要上传的目录"));
-                        }
-                    });
-                });
-                ui.field("WebDAV 集合地址").children(|ui| {
-                    ui.text_input(&mut app.publish.webdav_url).w_fill().placeholder("https://dav.example.com/dav/backup（已存在的集合）").icon(IconName::Link);
-                });
-                ui.field("远端子目录（可选）").children(|ui| {
-                    ui.text_input(&mut app.publish.webdav_remote_dir).w_fill().placeholder("BiliLiveLoom/录播；会按需创建");
-                });
-                ui.grid(240.0).w_fill().gap(12).children(|ui| {
-                    ui.field("用户名").children(|ui| {
-                        ui.text_input(&mut app.publish.webdav_username).w_fill().placeholder("Basic 认证用户名，可留空");
-                    });
-                    ui.field("密码（可留空）").children(|ui| {
-                        ui.text_input(&mut app.publish.webdav_password).password().w_fill().placeholder("留空则读取 BLT_WEBDAV_PASSWORD");
-                    });
-                });
-                ui.column().gap(6).children(|ui| {
-                    ui.switch(&mut app.publish.webdav_recursive, "包含子目录（保留相对目录结构）");
-                    ui.switch(&mut app.publish.webdav_skip_existing, "跳过远端已存在的文件（关闭则覆盖）");
-                });
-            });
-        });
-        ui.column().w(340.0).gap(16).children(|ui| {
-            widgets::card(ui, |ui| {
-                widgets::section_header(ui, "远端同步任务", "");
-                let spec = app.publish.webdav_spec();
-                let source_ok = !spec.source.is_empty()
-                    && std::fs::metadata(&spec.source).map(|m| m.is_file() || m.is_dir()).unwrap_or(false);
-                let validation = validate_spec(&TaskSpec::Webdav(spec.clone())).and_then(|_| {
-                    if source_ok { Ok(()) } else { Err(format!("本地源不存在或不可读取：{}", spec.source)) }
-                });
-                widgets::summary_row(ui, "引擎", "内置 WebDAV 上传");
-                widgets::summary_row(ui, "来源", if spec.source.is_empty() { "未选择".into() } else {
-                    let kind = std::fs::metadata(&spec.source).map(|m| if m.is_dir() { "目录" } else { "文件" }).unwrap_or("不可读取");
-                    format!("{kind} · {}", crate::forms::path_file_name(&spec.source))
-                });
-                widgets::summary_row(ui, "目标", if spec.base_url.is_empty() { "未填写".into() } else {
-                    match spec.remote_dir.as_str() {
-                        "" => spec.base_url.clone(),
-                        dir => format!("{}/{dir}", spec.base_url),
-                    }
-                });
-                widgets::validation_message(ui, &validation.as_ref().map(|_| ()).map_err(|e| e.clone()));
-                if ui.button("开始 WebDAV 上传").icon(IconName::Cloud).primary().w_fill().disabled(validation.is_err()).clicked() {
-                    *do_webdav = true;
-                }
-            });
-        });
-    });
 }
 
 fn sub_quality_label(quality: &str) -> &str {

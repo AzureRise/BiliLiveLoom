@@ -223,11 +223,9 @@ pub fn classify_start_error(message: &str) -> FailureKind {
     FailureKind::StartFailed
 }
 
-/// Failures that are not the room's fault and must not consume its retry
-/// schedule (concurrency limit, cancelled preparation).
+/// Cancelling a preparation must not consume the room's retry schedule.
 pub fn is_shared_or_cancelled_start_error(message: &str) -> bool {
-    let text = message.to_lowercase();
-    text.contains("并发录制上限") || text.contains("已取消")
+    message.contains("已取消")
 }
 
 /// Delay before the next automatic attempt.
@@ -425,7 +423,6 @@ mod tests {
             classify_start_error("无法创建录制子目录：拒绝访问"),
             FailureKind::StartFailed
         );
-        assert!(is_shared_or_cancelled_start_error("已达到并发录制上限 3"));
         assert!(is_shared_or_cancelled_start_error("录制启动已取消"));
         assert!(!is_shared_or_cancelled_start_error("stream_unavailable: 未开播"));
     }

@@ -36,14 +36,13 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                 widgets::card(ui, |ui| {
                     widgets::section_header(ui, "可以交给它做的事", "");
                     for line in [
-        "B 站直播录制：选择 FFmpeg、mesio 或内嵌录播姬 FLV 引擎自动运行，管理直播间与自动录制，接收外部录播姬、blrec、DDTV、oneLiveRec 的 WebHook；只有外部录播姬的事件映射为统一录制历史与文件（blrec / DDTV / oneLiveRec 仅进事件账本、订阅与自动化）。开启后随每个直播录制会话采集弹幕（默认匿名，可选 biliup 托管账户；聊天、礼物、SuperChat、舰长、房间变化与服务器时间戳可选），为每个被接受的有效视频分段生成同名 XML。",
+        "B 站直播录制：选择 FFmpeg、mesio 或内嵌录播姬 FLV 引擎自动运行，管理直播间与自动录制，接收外部录播姬、blrec、DDTV、oneLiveRec 的 WebHook；只有外部录播姬的事件映射为统一录制历史与文件（blrec / DDTV / oneLiveRec 仅进事件账本与订阅）。开启后随每个直播录制会话采集弹幕（默认匿名，可选 biliup 托管账户；聊天、礼物、SuperChat、舰长、房间变化与服务器时间戳可选），为每个被接受的有效视频分段生成同名 XML。",
                         "工作台：XML 弹幕转 ASS、FFmpeg 压制、仅视频转码、字幕偏移、区间裁剪，完成后可自动投稿。",
                         "画面预览：用同一套 DanmakuFactory / libass / FFmpeg 链路取一帧成片画面，不写最终输出。",
                         "媒体处理与工具：转码、音频提取、弹幕转换、高能进度 PNG、切片、合并、FLV 修复。",
                         "任务队列：持久化、并发调度、取消、重试、队列排序、日志与诊断导出。",
                         "工具：biliup 登录/预检/投稿，B 站视频/封面/字幕/分 P 下载，本地文件夹同步，视频订阅与 WebDAV 同步。",
-                        "自动化：FileClosed 等事件驱动转码、弹幕压制、目录同步、投稿或通知；WebHook 接收与设置。",
-                        "通知渠道：任务结束或自动化通知写入收件箱，并发送到 Telegram、Server 酱、ntfy、企业微信、钉钉、Bark、邮件 SMTP 或通用 WebHook。",
+                        "通知渠道：任务结束通知写入收件箱，并发送到 Telegram、Server 酱、ntfy、企业微信、钉钉、Bark、邮件 SMTP 或通用 WebHook。",
                     ] {
                         ui.row().w_fill().gap(8).items_start().children(|ui| {
                             ui.text("·").muted();
@@ -59,10 +58,10 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                         "AI 相关能力（ASR、总结/翻译、歌曲识别、歌切、模型管理）暂不做。",
                         "直播录制只做 B 站，可使用内置 FFmpeg、mesio CLI 与内嵌录播姬 FLV 引擎（进程内加载，随应用分发）；外部运行的录播姬仍可通过 WebHook 接入。不内置多平台录制器。",
                         "没有百度、夸克、123、阿里等云盘的专有 SDK；远端同步目前只支持标准 WebDAV 上传。",
-                        "直播间卡片显示录制与直播状态。监控室使用外部 mpv 独立预览 FLV/HLS。",
+                        "直播间卡片显示录制与直播状态，录播历史可查看已保存的场次和文件。",
                         "媒体处理使用静态画面预览，复杂时间线剪辑与合集投稿尚未实现。",
         "blrec / DDTV / oneLiveRec 仅支持以 WebHook 接入事件（不内置它们的录制引擎），且只处理文件完成事件；它们不会出现在直播历史中（统一录制存储只接受外部录播姬与本地引擎）。自定义 JS 弹幕过滤仍不支持。",
-                        "弹幕采集默认匿名，也可选择已登录的 biliup 账户作为直播录制账户（只读 Cookie、仅内存读取、失败回退匿名）。旧版独立（不随录制会话）弹幕采集及其手动按钮已移除；旧录制历史里的独立弹幕捕获/XML 记录不迁移，原文件保留在磁盘上。",
+                        "录制默认匿名。所选录制账户用于请求视频流，启用弹幕后也用于弹幕采集。账户失效时会尝试匿名取流并显示提示。弹幕随录制启停，旧版独立弹幕文件保留在磁盘上。",
                         "通知渠道的逐类成功/失败订阅与直播开播专属通知仍不等价于原版全部选项。",
                     ] {
                         ui.row().w_fill().gap(8).items_start().children(|ui| {

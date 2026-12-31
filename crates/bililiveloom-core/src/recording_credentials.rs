@@ -1,15 +1,15 @@
-//! Session-start danmaku credential bridge (explicit, read-only, fail-closed).
+//! Recording credential bridge (explicit, read-only, fail-closed).
 //!
 //! biliup owns the login cookies. This module reads the credential file of one
-//! *explicitly selected* managed biliup account into memory once, at
-//! `LiveSession` start, so the transport can acquire authenticated danmaku
-//! tokens. Everything else stays anonymous.
+//! explicitly selected managed account. The dedicated play-info request and
+//! optional danmaku transport load their own minimum fields. Neither stores
+//! cookies in session state or in any generic HTTP client.
 //!
 //! # Selection boundary
 //!
 //! * The selector is the application-side `Account.id` resolved per room:
-//!   `RoomOverrides.danmaku_account` (inherit / explicit anonymous / explicit
-//!   account) layered over `Settings.recorder_danmaku_account_id` (empty means
+//!   `RoomOverrides.recording_account` (inherit / explicit anonymous / explicit
+//!   account) layered over `Settings.recording_account_id` (empty means
 //!   anonymous, the default) and frozen into the session's
 //!   `AttemptConfigSnapshot`. It is never derived from the upload default
 //!   `Settings.biliup_account` or biliup's active account.
@@ -57,7 +57,7 @@ use crate::biliup::validate_account_name;
 use crate::models::{Account, AccountPlatform, AccountProvider};
 use crate::recording::{
     DANMAKU_AUTH_DEGRADED_CREDENTIAL_UNAVAILABLE, DanmakuAuthMode, DanmakuAuthSnapshot,
-    danmaku_account_id_is_valid,
+    recording_account_id_is_valid,
 };
 use bililiveloom_danmaku::DanmakuCredentials;
 use serde::Deserialize;
@@ -198,21 +198,45 @@ impl BiliupAccountFileProvider {
     }
 }
 
+impl BiliupAccountFileProvider {
+    fn cookies(&self, backend_key: &str) -> Result<Vec<StoredCookie>, CredentialError> {
+        let name = credential_account_name(backend_key)?;
+        let bytes = self.read_account_file(&name)?;
+        let parsed: CredentialFile =
+            serde_json::from_slice(&bytes).map_err(|_| CredentialError::Malformed)?;
+        Ok(parsed.cookie_info.map(|info| info.cookies).unwrap_or_default())
+    }
+}
+
+/// Deliberately has no Debug, Clone or serialization implementation.
+pub(crate) struct PlayCredential {
+    header: String,
+    #[cfg(test)]
+    pub(crate) uid: u64,
+}
+
+impl PlayCredential {
+    pub(crate) fn load(account: &Account, expected_uid: u64) -> Result<Self, CredentialError> {
+        if !eligible_for_recording(account) || account.uid != Some(expected_uid) {
+            return Err(CredentialError::UidMismatch);
+        }
+        let cookies = BiliupAccountFileProvider::from_env()?.cookies(&account.backend_key)?;
+        let header = recording_cookie(&cookies, expected_uid, false)?;
+        Ok(Self { header, #[cfg(test)] uid: expected_uid })
+    }
+
+    pub(crate) fn header(&self) -> &str {
+        &self.header
+    }
+}
+
 impl RecordingCredentialProvider for BiliupAccountFileProvider {
     fn load(
         &self,
         backend_key: &str,
         expected_uid: u64,
     ) -> Result<DanmakuCredentials, CredentialError> {
-        let name = credential_account_name(backend_key)?;
-        let bytes = self.read_account_file(&name)?;
-        let parsed: CredentialFile =
-            serde_json::from_slice(&bytes).map_err(|_| CredentialError::Malformed)?;
-        let cookies = parsed
-            .cookie_info
-            .map(|info| info.cookies)
-            .unwrap_or_default();
-        build_credentials(&cookies, expected_uid)
+        build_credentials(&self.cookies(backend_key)?, expected_uid)
     }
 }
 
@@ -234,6 +258,15 @@ pub(crate) fn credential_account_name(backend_key: &str) -> Result<String, Crede
         return Err(CredentialError::InvalidAccountName);
     }
     Ok(name)
+}
+
+/// Video selection never depends on the danmaku service or its optional device cookie.
+pub fn eligible_for_recording(account: &Account) -> bool {
+    account.provider == AccountProvider::Biliup
+        && account.platform == AccountPlatform::Bilibili
+        && account.is_usable()
+        && account.uid.is_some_and(|uid| uid > 0)
+        && credential_account_name(&account.backend_key).is_ok()
 }
 
 /// Whether an account can be offered as an explicit danmaku capture account.
@@ -258,6 +291,15 @@ fn build_credentials(
     cookies: &[StoredCookie],
     expected_uid: u64,
 ) -> Result<DanmakuCredentials, CredentialError> {
+    let cookie = recording_cookie(cookies, expected_uid, true)?;
+    DanmakuCredentials::from_cookie(cookie).map_err(|_| CredentialError::InvalidCookie)
+}
+
+fn recording_cookie(
+    cookies: &[StoredCookie],
+    expected_uid: u64,
+    include_device: bool,
+) -> Result<String, CredentialError> {
     let mut sessdata: Option<&str> = None;
     let mut uid: Option<u64> = None;
     let mut buvid3: Option<&str> = None;
@@ -284,7 +326,7 @@ fn build_credentials(
                 }
                 uid = Some(parsed);
             }
-            "buvid3" => {
+            "buvid3" if include_device => {
                 if !value.is_empty() {
                     if !cookie_value_is_safe(value) {
                         return Err(CredentialError::InvalidCookie);
@@ -304,12 +346,10 @@ fn build_credentials(
         cookie.push_str("; buvid3=");
         cookie.push_str(buvid3);
     }
-    let credentials =
-        DanmakuCredentials::from_cookie(cookie).map_err(|_| CredentialError::InvalidCookie)?;
-    if credentials.uid() != expected_uid {
+    if uid != expected_uid {
         return Err(CredentialError::UidMismatch);
     }
-    Ok(credentials)
+    Ok(cookie)
 }
 
 /// Reject control characters and cookie separators in a copied value so the
@@ -455,7 +495,7 @@ impl DanmakuCredentialLease {
     /// The session starts anonymous because the explicit selection could not
     /// be used. The configured account identity is kept for display/audit; the
     /// reason is the fixed `credential_unavailable` code.
-    fn degraded(account_id: Option<String>, account_label: Option<String>) -> Self {
+    pub(crate) fn degraded(account_id: Option<String>, account_label: Option<String>) -> Self {
         Self {
             credentials: None,
             auth: DanmakuAuthSnapshot {
@@ -465,6 +505,10 @@ impl DanmakuCredentialLease {
                 degraded_reason: Some(DANMAKU_AUTH_DEGRADED_CREDENTIAL_UNAVAILABLE.to_string()),
             },
         }
+    }
+
+    pub(crate) fn matches_uid(&self, expected: Option<u64>) -> bool {
+        self.credentials.as_ref().is_none_or(|credentials| expected == Some(credentials.uid()))
     }
 
     pub(crate) fn auth(&self) -> &DanmakuAuthSnapshot {
@@ -503,7 +547,7 @@ pub(crate) fn resolve_danmaku_credential_lease(
     // Defense in depth: `EffectiveConfig::resolve` already rejects invalid room
     // values, but a hand-edited/old store or snapshot must not be able to turn
     // an invalid id into an authenticated lease. Do not echo the invalid text.
-    if !danmaku_account_id_is_valid(selected) {
+    if !recording_account_id_is_valid(selected) {
         return DanmakuCredentialLease::degraded(None, None);
     }
     let Some(account) = accounts.iter().find(|account| account.id == selected) else {
@@ -1119,7 +1163,7 @@ mod tests {
         let store_json = serde_json::to_string(&store).unwrap();
         assert_no_secrets(&store_json, "RecordingStore JSON");
         let mut settings = Settings::default();
-        settings.recorder_danmaku_account_id = "acct-main".into();
+        settings.recording_account_id = "acct-main".into();
         let snapshot = AppSnapshot {
             revision: 0,
             data_dir: String::new(),
@@ -1137,6 +1181,7 @@ mod tests {
             recorder: RecorderCached::default(),
             tools: ToolsStatus::default(),
             webhook: WebhookStatus::default(),
+            recent_webhook_events: Vec::new(),
             stats: DashboardStats::default(),
             room_cache: Vec::new(),
             state_error: None,
@@ -1146,7 +1191,7 @@ mod tests {
         let json = serde_json::to_string(&snapshot).unwrap();
         assert_no_secrets(&json, "AppSnapshot JSON");
         assert!(json.contains("\"auth\":\"authenticated\""));
-        assert!(json.contains("\"recorder_danmaku_account_id\":\"acct-main\""));
+        assert!(json.contains("\"recording_account_id\":\"acct-main\""));
     }
 
     // ---- Per-attempt re-lease helper ----------------------------------------

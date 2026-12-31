@@ -2420,6 +2420,7 @@ mod tests {
             5_440,
             "unit-session",
             DanmakuCaptureOptions {
+                chat: true,
                 gift: true,
                 super_chat: true,
                 guard: true,

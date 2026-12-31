@@ -10,6 +10,52 @@ pub fn ensure_dir(path: &Path) -> io::Result<()> {
     fs::create_dir_all(path)
 }
 
+/// A short-lived reader without FILE_SHARE_DELETE can make MoveFileExW
+/// return access denied even though writing the sibling temp succeeded.
+/// Retry only the atomic move, with the same flags and the same source.
+/// Persistent access errors are returned without deleting the destination.
+#[cfg(windows)]
+fn move_windows(from: &Path, to: &Path, replace: bool) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    };
+
+    let wide = |p: &Path| -> Vec<u16> {
+        p.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
+    };
+    let src = wide(from);
+    let dst = wide(to);
+    let mut flags = MOVEFILE_WRITE_THROUGH;
+    if replace {
+        flags |= MOVEFILE_REPLACE_EXISTING;
+    }
+    let deadline = Instant::now() + Duration::from_millis(150);
+    let mut delays = [8, 16, 32, 64].into_iter();
+    loop {
+        if unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), flags) } != 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if !matches!(
+            err.raw_os_error().map(|code| code as u32),
+            Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+        ) {
+            return Err(err);
+        }
+        let Some(delay) = delays.next() else { return Err(err) };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(err);
+        }
+        std::thread::sleep(Duration::from_millis(delay).min(remaining));
+    }
+}
+
 /// Move `from` onto `to`, replacing an existing destination on Windows without
 /// deleting the old file first. `MoveFileExW(..., REPLACE_EXISTING | WRITE_THROUGH)`
 /// keeps the old file intact when the move cannot be performed.
@@ -25,19 +71,7 @@ pub fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
     }
     #[cfg(windows)]
     {
-        use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW};
-        let wide = |p: &Path| -> Vec<u16> {
-            p.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
-        };
-        let src = wide(from);
-        let dst = wide(to);
-        let flags = MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH;
-        let ok = unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), flags) };
-        if ok == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        return Ok(());
+        move_windows(from, to, true)
     }
     #[cfg(not(windows))]
     {
@@ -62,20 +96,7 @@ pub fn move_file_new(from: &Path, to: &Path) -> io::Result<()> {
     }
     #[cfg(windows)]
     {
-        use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
-        let wide = |p: &Path| -> Vec<u16> {
-            p.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
-        };
-        let src = wide(from);
-        let dst = wide(to);
-        // No MOVEFILE_REPLACE_EXISTING: MoveFileExW fails when `to` already
-        // exists instead of overwriting it.
-        let ok = unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), MOVEFILE_WRITE_THROUGH) };
-        if ok == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
+        move_windows(from, to, false)
     }
     #[cfg(not(windows))]
     {
@@ -428,6 +449,38 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn atomic_replace_survives_a_short_windows_reader_lock_and_reports_a_persistent_one() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+
+        let dir = std::env::temp_dir().join(format!("blt-sharing-{}", uuid::Uuid::new_v4()));
+        let target = dir.join("store.json");
+        write_atomic(&target, b"original").unwrap();
+        let reader = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(&target)
+            .unwrap();
+
+        let err = write_atomic(&target, b"blocked").unwrap_err();
+        assert!(matches!(err.raw_os_error(), Some(5 | 32 | 33)), "{err}");
+        assert_eq!(fs::read(&target).unwrap(), b"original");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            drop(reader);
+        });
+        let result = write_atomic(&target, b"published");
+        release.join().unwrap();
+        result.unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"published");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn unique_path_never_clobbers() {
         let dir = std::env::temp_dir().join(format!("blt-unique-{}", uuid::Uuid::new_v4()));
@@ -472,7 +525,7 @@ mod tests {
         let f = dir.join("settings.json");
         fs::write(&f, b"{broken").unwrap();
         let value: crate::models::Settings = read_json_or_default(&f);
-        assert_eq!(value.max_concurrent, 2);
+        assert_eq!(value.max_concurrent, -1);
         assert!(fs::read_dir(&dir).unwrap().filter_map(Result::ok).count() >= 2);
         let _ = fs::remove_dir_all(&dir);
     }

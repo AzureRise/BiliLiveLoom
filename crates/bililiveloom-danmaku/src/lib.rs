@@ -128,7 +128,7 @@
 //! let options = SessionCaptureOptions::new(
 //!     5440,
 //!     "live-session-id",
-//!     DanmakuCaptureOptions::default(),
+//!     DanmakuCaptureOptions { chat: true, ..Default::default() },
 //! );
 //! let actor = Arc::new(DanmakuSegmentActor::spawn(options.clone())?);
 //! let actor_for_events = Arc::clone(&actor);
@@ -235,7 +235,7 @@
 //!     let capture = SessionCaptureOptions::new(
 //!         5440,
 //!         "live-session-id",
-//!         DanmakuCaptureOptions::default(),
+//!         DanmakuCaptureOptions { chat: true, ..Default::default() },
 //!     );
 //!     let session = DanmakuLiveSession::start(
 //!         LiveSessionConfig::new(capture),

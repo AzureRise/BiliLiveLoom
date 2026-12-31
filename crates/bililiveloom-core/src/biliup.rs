@@ -156,7 +156,11 @@ pub fn check_auth(biliup: &Path, account: &str) -> Result<AuthStatus, String> {
     if !outcome.success {
         return Err(format_cli_error(&stderr, &stdout, outcome.code));
     }
-    let envelope = parse_envelope(&stdout).map_err(|e| {
+    parse_auth_status(&stdout, &stderr, account)
+}
+
+pub(crate) fn parse_auth_status(stdout: &str, stderr: &str, account: &str) -> Result<AuthStatus, String> {
+    let envelope = parse_envelope(stdout).map_err(|e| {
         let detail = stderr.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("");
         if detail.is_empty() { e } else { format!("{e}：{detail}") }
     })?;

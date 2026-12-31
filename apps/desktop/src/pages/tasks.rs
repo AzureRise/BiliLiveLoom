@@ -3,6 +3,7 @@ use crate::async_rt::ToastTone;
 use crate::forms::{TaskBatchOp, TaskGroup, ToolsTab};
 use crate::pages;
 use crate::widgets;
+use bililiveloom_core::backend::TaskCategory;
 use bililiveloom_core::models::*;
 use cpui::{Align, FileDialog, IconName, Style, TableColumn, Ui};
 
@@ -13,9 +14,11 @@ enum TaskOp {
 }
 
 fn task_source(task: &TaskSnapshot) -> usize {
+    if task.flow_run_id.is_some() { return 5; }
     match task.origin.as_deref() {
         Some(origin) if origin.starts_with("订阅 · ") => 3,
         Some(origin) if origin.starts_with("工作台") => 4,
+        _ if task.follow_up.is_some() => 4,
         _ if task.automated => 2,
         _ => 1,
     }
@@ -24,7 +27,7 @@ fn task_source(task: &TaskSnapshot) -> usize {
 fn batch_allowed(op: TaskBatchOp, task: &TaskSnapshot) -> bool {
     match op {
         TaskBatchOp::Cancel => !task.status.is_terminal(),
-        TaskBatchOp::Retry => matches!(task.status, TaskStatus::Failed | TaskStatus::Cancelled),
+        TaskBatchOp::Retry => task.flow_run_id.is_none() && matches!(task.status, TaskStatus::Failed | TaskStatus::Cancelled),
         TaskBatchOp::Remove => task.status.is_terminal(),
     }
 }
@@ -33,12 +36,24 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
     let (window_w, _) = ui.window_size();
     let compact = window_w < 1250.0;
     let detail_width = if compact { 328.0 } else { 384.0 };
-    let tasks = app.snapshot.tasks.clone();
+    let tasks = &app.snapshot.tasks;
+    let limits = &app.snapshot.settings;
+    let mut running = [0usize; TaskCategory::ALL.len()];
+    running[TaskCategory::Encode as usize] = usize::from(app.backend.encoding_preview_active());
+    for task in tasks.iter().filter(|task| task.status == TaskStatus::Running) {
+        running[task.spec.category() as usize] += 1;
+    }
+    let total = running.iter().sum::<usize>();
+    let total_limit = match limits.max_concurrent {
+        -1 => "不限".to_owned(),
+        cap => cap.to_string(),
+    };
+    let queue_status = format!("运行 {total}/{total_limit} · 排队 {}", app.snapshot.stats.queued);
     app.tasks.marked.retain(|id| tasks.iter().any(|task| &task.id == id));
     let query = app.tasks.search.trim().to_lowercase();
     let group = app.tasks.group;
     let kind_filter = app.tasks.kind_filter;
-    let mut filtered: Vec<TaskSnapshot> = tasks
+    let mut filtered: Vec<&TaskSnapshot> = tasks
         .iter()
         .filter(|t| group.matches(t.status))
         .filter(|t| app.tasks.source_filter == 0 || task_source(t) == app.tasks.source_filter)
@@ -52,7 +67,6 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                 || t.error.as_deref().unwrap_or("").to_lowercase().contains(&query)
                 || t.spec.kind().label().contains(&query)
         })
-        .cloned()
         .collect();
     filtered.sort_by(|a, b| b.created_at.cmp(&a.created_at));
     if app.tasks.selected_id.is_none()
@@ -60,17 +74,20 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
     {
         app.tasks.selected_id = filtered.first().map(|t| t.id.clone());
     }
-    let selected: Option<TaskSnapshot> = app
+    let selected = app
         .tasks
         .selected_id
         .as_ref()
-        .and_then(|id| tasks.iter().find(|t| &t.id == id).cloned());
+        .and_then(|id| tasks.iter().find(|t| &t.id == id));
     let unfinished = tasks.iter().filter(|t| t.status.is_terminal()).count();
     let mut op: Option<TaskOp> = None;
+    let mut locate_run = None;
     let mut remove_selected = false;
     let mut clear_finished = false;
     let mut open_path: Option<String> = None;
     let mut upload_files: Option<Vec<String>> = None;
+    let mut locate_upload = None;
+    let mut sync_files: Option<Vec<std::path::PathBuf>> = None;
     let mut create_burn: Option<BurnSpec> = None;
     let mut retool: Option<(ToolsTab, String)> = None;
     let mut retool_encode: Option<EncodeOptions> = None;
@@ -83,7 +100,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
     let mut toggle_pause = false;
 
     ui.column().fill().px(26).py(20).gap(14).children(|ui| {
-        pages::page_header(ui, "任务队列", app.page.subtitle(), |ui| {
+        pages::page_header(ui, "任务队列", &queue_status, |ui| {
             if compact && selected.is_some()
                 && ui.button(if app.tasks.compact_details { "收起详情" } else { "查看详情" })
                     .outline().small().clicked()
@@ -116,7 +133,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                     .collect();
                 ui.select(&mut app.tasks.kind_filter, &kind_options).w(136);
                 ui.select(&mut app.tasks.source_filter, &[(0, "全部来源"), (1, "手动"),
-                    (2, "自动化"), (3, "订阅"), (4, "工作台后续")]).w(118);
+                    (5, "自动化流程"), (3, "订阅"), (4, "工作台"), (2, "其他自动任务")]).w(118);
                 ui.text_input(&mut app.tasks.search).placeholder("搜索标题、路径、ID、错误…").icon(IconName::Search).w_fill().clearable();
                 ui.text(format!("{} / {}", filtered.len(), tasks.len())).text_sm().muted();
             });
@@ -175,7 +192,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                 } else {
                     let columns = [
                         TableColumn::new("任务"),
-                        TableColumn::new("状态").w(80),
+                        TableColumn::new("状态与名额").w(190),
                         TableColumn::new("进度").w(70).align(Align::End),
                         TableColumn::new("创建时间").w(106).align(Align::End),
                     ];
@@ -184,7 +201,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                         .position(|t| Some(&t.id) == app.tasks.selected_id.as_ref());
                     let table = ui.table(&columns, filtered.len()).h_fill().selected(&mut sel_idx).row_height(42.0);
                     table.show(|row, i| {
-                        let task = &filtered[i];
+                        let task = filtered[i];
                         let prefix = if task.origin.as_deref().is_some_and(|source| source.starts_with("订阅 · ")) {
                             "订阅 · "
                         } else if task.automated {
@@ -194,13 +211,15 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                         };
                         let selected_prefix = if app.tasks.marked.contains(&task.id) { "✓ " } else { "" };
                         row.text(format!("{selected_prefix}{prefix}{}", task.title));
+                        let category = task.spec.category();
                         let (label, color) = match task.status {
-                            TaskStatus::Queued if task.needs_confirmation => ("待确认", t.warning),
-                            TaskStatus::Queued => ("排队中", t.muted_foreground),
-                            TaskStatus::Running => ("处理中", t.accent),
-                            TaskStatus::Succeeded => ("已完成", t.success),
-                            TaskStatus::Failed => ("失败", t.danger),
-                            TaskStatus::Cancelled => ("已取消", t.muted_foreground),
+                            TaskStatus::Queued if task.needs_confirmation => ("待确认".to_owned(), t.warning),
+                            TaskStatus::Queued => (task.stage.clone(), t.muted_foreground),
+                            TaskStatus::Running => (format!("{}中 {}/{}", category.label(),
+                                running[category as usize], category.limit(limits)), t.accent),
+                            TaskStatus::Succeeded => ("已完成".to_owned(), t.success),
+                            TaskStatus::Failed => ("失败".to_owned(), t.danger),
+                            TaskStatus::Cancelled => ("已取消".to_owned(), t.muted_foreground),
                         };
                         row.text(label).text_color(color);
                         let pct = if task.status == TaskStatus::Succeeded { 100 } else { (task.progress * 100.0).round() as i32 };
@@ -214,7 +233,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
             });
 
             if compact && !app.tasks.compact_details { return; }
-            let Some(task) = &selected else { return };
+            let Some(task) = selected else { return };
             let t = ui.theme();
             ui.container(
                 Style::column()
@@ -234,6 +253,9 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                         ui.heading(&task.title);
                         let origin = task.origin.as_deref().map(|o| format!(" · 来源：{o}")).unwrap_or_default();
                         ui.text(format!("{} · {}{}", task.spec.kind().label(), widgets::full_time(task.created_at), origin)).text_sm().muted();
+                        if let Some(run) = &task.flow_run_id {
+                            if ui.button("查看流程运行").outline().small().clicked() { locate_run = Some(run.clone()); }
+                        }
                     });
                     widgets::badge(ui, task.status.label(), status_tone(task.status));
                 });
@@ -242,6 +264,11 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                     ui.text(format!("{:.0}%", task.progress * 100.0)).text_sm().font_medium();
                     ui.text(&task.stage).text_sm().muted().w_fill().truncate();
                 });
+                if !task.status.is_terminal() {
+                    let category = task.spec.category();
+                    ui.text(format!("{} {}/{}", category.label(),
+                        running[category as usize], category.limit(limits))).text_sm().muted();
+                }
                 if task.status == TaskStatus::Running && !task.stage.contains("预计剩余") {
                     ui.text("速度与剩余时间未知").text_sm().muted();
                 }
@@ -268,7 +295,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                             if ui.button("取消任务").icon(IconName::Stop).danger().small().clicked() { op = Some(TaskOp::Cancel(task.id.clone())); }
                         }
                         _ => {
-                            if ui.button("重新运行").icon(IconName::RotateCcw).outline().small().clicked() { op = Some(TaskOp::Retry(task.id.clone())); }
+                            if task.flow_run_id.is_none() && ui.button("重新运行").icon(IconName::RotateCcw).outline().small().clicked() { op = Some(TaskOp::Retry(task.id.clone())); }
                             if ui.button("移除记录").icon(IconName::Trash).ghost().small().clicked() { remove_selected = true; }
                             if ui.button("导出诊断").icon(IconName::Download).ghost().small().clicked() {
                                 ui.show_file_dialog(
@@ -329,8 +356,18 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                         }
                     });
                 }
+                if matches!(&task.spec, TaskSpec::Upload(_)) && ui.button("投稿记录").small().outline().clicked() {
+                    locate_upload = Some(task.id.clone());
+                }
                 if task.status == TaskStatus::Succeeded {
                     ui.flow().gap(6).children(|ui| {
+                        let local_outputs: Vec<_> = task.outputs.iter().map(std::path::PathBuf::from)
+                            .filter(|path| path.is_file()).collect();
+                        if !local_outputs.is_empty()
+                            && ui.button("送去同步").icon(IconName::Folder).outline().small().clicked()
+                        {
+                            sync_files = Some(local_outputs);
+                        }
                         match &task.spec {
                             TaskSpec::Burn(spec) => {
                                 if ui.button("再压一份").icon(IconName::Film).outline().small().clicked() {
@@ -479,6 +516,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
         ui.copy_text(text);
         app.async_rt.toast("路径已复制到剪贴板", "", ToastTone::Info);
     }
+    let upload_title = upload_files.as_ref().and_then(|_| selected.map(|task| task.title.clone()));
     if let Some(spec) = create_burn {
         app.create.tab = crate::forms::CreateTab::Ffmpeg;
         app.use_in_create(&spec.input, Some(&spec.subtitle));
@@ -508,8 +546,16 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
     }
     if let Some(outputs) = upload_files {
         let files = outputs.into_iter().filter(|p| std::path::Path::new(p).is_file()).collect();
-        app.use_files_in_upload(files, selected.as_ref().map(|t| t.title.clone()));
+        app.use_files_in_upload(files, upload_title);
     }
+    if let Some(files) = sync_files {
+        app.publish.sync_editor = None;
+        app.publish.add_sync_sources(files);
+        app.publish.tab = crate::forms::PublishTab::Sync;
+        app.navigate(crate::app::Page::Publish);
+    }
+    if let Some(id) = locate_upload { app.open_upload_record(id); }
+    if let Some(id) = locate_run { super::flows::locate(app,id); }
     if let Some(op) = op {
         match op {
             TaskOp::Cancel(id) => {

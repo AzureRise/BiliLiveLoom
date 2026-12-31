@@ -487,7 +487,10 @@ fn real_ffmpeg_danmaku_and_queue_pipeline() {
     // 9. Queue-based sync copies a real directory.
     let sync_dst = root.join("同步 目标");
     submit_and_wait(&backend, TaskSpec::Sync(SyncSpec {
-        source: assets.to_string_lossy().into(), destination: sync_dst.to_string_lossy().into(),
+        source: assets.to_string_lossy().into(),
+        additional_sources: Vec::new(),
+        retry_skip_sources: Vec::new(),
+        directory_target: false, destination: sync_dst.to_string_lossy().into(),
         recursive: true, conflict: SyncConflict::Skip,
     }), Duration::from_secs(30));
     assert!(sync_dst.join("示例 视频.mp4").is_file());
@@ -510,7 +513,7 @@ fn real_ffmpeg_danmaku_and_queue_pipeline() {
 }
 
 #[test]
-fn real_managed_recorder_webhook_and_automation_loop() {
+fn real_managed_recorder_webhook_without_rule_execution() {
     if !enabled() {
         eprintln!("skip: set BLT_E2E=1 to run real-tool tests");
         return;
@@ -522,17 +525,6 @@ fn real_managed_recorder_webhook_and_automation_loop() {
 
     // A real MP4 in the recorder workspace that our synthetic FileClosed event points at.
     let video = make_sample(&backend, &records_dir, "recording.mp4", 1.0, "mp4");
-    let rule = backend.save_rule(AutomationRule {
-        id: String::new(),
-        name: "完成后转码".into(),
-        enabled: true,
-        event_type: "FileClosed".into(),
-        room_id: Some(5440),
-        title_contains: "自动".into(),
-        action: RuleAction::Transcode { encode: encode(Encoder::H264, 32) },
-        created_at: chrono::Utc::now(),
-    }).unwrap();
-
     // Start the receiver and the in-process managed supervisor (FFmpeg engine).
     let hook = backend.start_webhook().unwrap();
     assert!(hook.running, "webhook did not start: {hook:?}");
@@ -541,23 +533,10 @@ fn real_managed_recorder_webhook_and_automation_loop() {
     assert_eq!(rec.engine, RecorderEngine::Ffmpeg);
     assert!(rec.version.contains("FFmpeg"), "version was {}", rec.version);
 
-    // Room CRUD and actions on the shared managed room pool.
-    let added = backend.add_room("5440", true).expect("add room");
-    assert_eq!(added.room_id, 5440);
-    assert!(backend.recorder_cached().rooms.iter().any(|r| r.room_id == 5440 && r.auto_record));
-    backend.set_room_auto_record(5440, false).unwrap();
-    assert!(backend.recorder_cached().rooms.iter().find(|r| r.room_id == 5440).is_some_and(|r| !r.auto_record));
-    backend.set_room_auto_record(5440, true).unwrap();
-    // Keep local WebHook coverage independent of the public metadata endpoint.
-    if std::env::var("BLT_E2E_NETWORK").ok().as_deref() == Some("1") {
-        backend.refresh_room(5440).ok();
-        let info = bililiveloom_core::bili_api::fetch_room_info(5440).expect("Bilibili public room API");
-        assert_eq!(info.room_id, 5440);
-        assert!(!info.title.is_empty());
-        assert!(!info.uname.is_empty());
-        println!("room 5440 metadata: {} / {} / {}", info.uname, info.title, info.live_label());
-        let _ = backend.sync_live();
-    }
+    // Adding a real room performs a metadata lookup, and scheduling it while
+    // live would race this fixture's external file with a real capture. The
+    // local receiver must work independently of the managed room pool.
+    let network = std::env::var("BLT_E2E_NETWORK").ok().as_deref() == Some("1");
 
     // Inject a v3 recording.output.closed event at our actual receiver.
     let port: u16 = hook.address.rsplit(':').next().unwrap().split('/').next().unwrap().parse().unwrap();
@@ -578,26 +557,7 @@ fn real_managed_recorder_webhook_and_automation_loop() {
     assert_eq!(status, 200, "webhook reply: {body}");
     assert_eq!(body["ok"], true);
 
-    // Wait for the automation run and its transcode task.
-    let started = Instant::now();
-    let mut runs = Vec::new();
-    while started.elapsed() < Duration::from_secs(15) {
-        runs = backend.snapshot().automation.runs;
-        if runs.iter().any(|r| r.rule_id == rule.id && r.status == "success") {
-            break;
-        }
-        thread::sleep(Duration::from_millis(100));
-    }
-    let run = runs.iter().find(|r| r.rule_id == rule.id).unwrap_or_else(|| panic!("no rule run: {runs:?}"));
-    assert_eq!(run.status, "success", "run failed: {run:?}");
-    let task_id = run.task_id.clone().expect("rule run has task id");
-    let task = wait_task(&backend, &task_id, Duration::from_secs(60));
-    assert_eq!(task.status, TaskStatus::Succeeded, "automation task failed: {:?}\n{}", task.error, task.logs.join("\n"));
-    assert!(task.automated);
-    let out_path = task.outputs.first().expect("transcode output");
-    assert!(Path::new(out_path).is_file(), "output not found: {out_path}");
-    assert!(probe(&backend, Path::new(out_path)).duration_seconds.unwrap_or(0.0) > 0.5);
-
+    assert!(backend.snapshot().tasks.is_empty(), "recording events must not trigger retired rules");
     // Replay the same event id: receiver returns 200 idempotently and no extra task/run appears.
     let task_count_before = backend.snapshot().tasks.len();
     let (status2, body2) = webhook::post_local(format!("127.0.0.1:{port}").parse().unwrap(), bililiveloom_core::webhook::WEBHOOK_PATH, &payload).unwrap();
@@ -606,7 +566,7 @@ fn real_managed_recorder_webhook_and_automation_loop() {
     thread::sleep(Duration::from_millis(200));
     let snap = backend.snapshot();
     assert_eq!(snap.tasks.len(), task_count_before, "duplicate webhook created a new task");
-    assert_eq!(snap.automation.runs.iter().filter(|r| r.rule_id == rule.id).count(), 1);
+    assert!(snap.automation.runs.is_empty());
     // The BililiveRecorder event lands in the unified recording store (the
     // legacy live store is gone): exactly one video media row for the closed
     // file, not duplicated by the replay.
@@ -635,10 +595,24 @@ fn real_managed_recorder_webhook_and_automation_loop() {
     // Stop/restart lifecycle and removal. Rooms live in the shared managed pool.
     let stopped = backend.stop_recorder();
     assert!(!stopped.running);
+    if network {
+        let added = backend.add_room("5440", false).expect("add room");
+        assert_eq!(added.room_id, 5440);
+        backend.set_room_auto_record(5440, true).unwrap();
+        assert!(backend.recorder_cached().rooms.iter().any(|r| r.room_id == 5440 && r.auto_record));
+        backend.set_room_auto_record(5440, false).unwrap();
+        assert!(backend.recorder_cached().rooms.iter().any(|r| r.room_id == 5440 && !r.auto_record));
+        backend.refresh_room(5440).unwrap();
+        let info = bililiveloom_core::bili_api::fetch_room_info(5440).expect("Bilibili public room API");
+        assert_eq!(info.room_id, 5440);
+        assert!(!info.title.is_empty() && !info.uname.is_empty());
+    }
     let restarted = backend.start_recorder().expect("restart recorder");
     assert!(restarted.running);
-    assert!(backend.recorder_cached().rooms.iter().any(|r| r.room_id == 5440), "managed rooms should survive an engine restart");
-    backend.remove_room(5440).unwrap();
+    if network {
+        assert!(backend.recorder_cached().rooms.iter().any(|r| r.room_id == 5440), "managed rooms should survive an engine restart");
+        backend.remove_room(5440).unwrap();
+    }
     assert!(backend.recorder_cached().rooms.iter().all(|r| r.room_id != 5440));
     backend.shutdown();
     let _ = fs::remove_dir_all(&root);

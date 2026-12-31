@@ -88,6 +88,7 @@ impl Default for WebhookCounters {
 }
 
 pub struct WebhookServer {
+    accepting: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
     pub port: u16,
@@ -99,6 +100,21 @@ impl WebhookServer {
     where
         F: Fn(&str, Value) -> Result<String, String> + Send + Sync + 'static,
     {
+        let server = Self::prepare(port, handler)?;
+        server.activate();
+        Ok(server)
+    }
+
+    pub(crate) fn activate(&self) {
+        self.accepting.store(true, Ordering::Release);
+    }
+
+    /// Bind and allocate the worker first. A failed configuration commit drops
+    /// this listener without handling an uncommitted event.
+    pub(crate) fn prepare<F>(port: u16, handler: F) -> Result<Self, String>
+    where
+        F: Fn(&str, Value) -> Result<String, String> + Send + Sync + 'static,
+    {
         let listener = TcpListener::bind(("127.0.0.1", port))
             .map_err(|e| format!("无法监听 WebHook 端口 127.0.0.1:{port}：{e}"))?;
         let local_port = listener.local_addr().map(|a| a.port()).unwrap_or(port);
@@ -107,6 +123,8 @@ impl WebhookServer {
             .map_err(|e| format!("无法设置 WebHook 监听模式：{e}"))?;
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = stop.clone();
+        let accepting = Arc::new(AtomicBool::new(false));
+        let ready = accepting.clone();
         let counters = Arc::new(WebhookCounters::default());
         let counters_flag = counters.clone();
         let handler = Arc::new(handler);
@@ -114,6 +132,10 @@ impl WebhookServer {
             .name("blt-webhook".into())
             .spawn(move || {
                 while !stop_flag.load(Ordering::SeqCst) {
+                    if !ready.load(Ordering::Acquire) {
+                        thread::sleep(Duration::from_millis(10));
+                        continue;
+                    }
                     match listener.accept() {
                         Ok((stream, _peer)) => {
                             let _ = handle_connection(stream, handler.as_ref(), &counters_flag);
@@ -127,6 +149,7 @@ impl WebhookServer {
             })
             .map_err(|e| format!("无法启动 WebHook 线程：{e}"))?;
         Ok(Self {
+            accepting,
             stop,
             join: Some(join),
             port: local_port,

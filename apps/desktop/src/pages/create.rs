@@ -8,7 +8,7 @@ use bililiveloom_core::models::*;
 use cpui::{FileDialog, IconName, Ui};
 
 pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
-    let presets = app.snapshot.presets.clone();
+    use crate::pages::tools::params;
     let flow = app.create.planned_flow().ok();
     let xml_only = flow == Some(CreateFlow::DanmakuConvert);
     let mut do_preview = false;
@@ -16,11 +16,7 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
     let mut draft_source = None;
 
     pages::page_scroll(ui, |ui| {
-        pages::page_header(ui, "工作台", app.page.subtitle(), |ui| {
-            if ui.button("素材库").icon(IconName::FolderOpen).outline().clicked() {
-                app.navigate(crate::app::Page::Library);
-            }
-        });
+        pages::page_header(ui, "工作台", app.page.subtitle(), |_| {});
 
         if app.create.encode.encoder.is_copy() && flow == Some(CreateFlow::Burn) {
             ui.alert("当前编码是“仅封装”，弹幕压制需要重新编码视频。请在“ffmpeg设置”里换成 H.264 / H.265 / AV1。").title("弹幕压制前需要重编码").warning();
@@ -41,19 +37,31 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                     let video_name = crate::forms::path_file_name(&app.create.video);
                     let subtitle_name = crate::forms::path_file_name(&app.create.subtitle);
                     if !video_name.is_empty() {
-                        chips.push(format!("视频 · {video_name}"));
+                        chips.push((format!("视频 · {video_name}"), app.create.video.clone()));
                     }
                     if !subtitle_name.is_empty() {
-                        chips.push(format!("弹幕 · {subtitle_name}"));
+                        chips.push((format!("弹幕 · {subtitle_name}"), app.create.subtitle.clone()));
                     }
-                    widgets::file_drop_zone(
+                    if let Some(widgets::FileRowAction::Remove(index)) = widgets::file_drop_zone(
                         ui,
                         "点击或拖拽文件到该区域",
                         "视频 + 弹幕/字幕 = 压制；仅视频 = 转码；仅 XML = 弹幕转换。只添加你选中的文件，不会自动带出同名字幕。",
                         &chips,
+                        false,
                         "create.files",
                         FileDialog::open_files().filter("视频与弹幕/字幕", &["mp4", "flv", "mkv", "ts", "mov", "m4v", "webm", "xml", "ass", "ssa", "srt"]),
-                    );
+                    ) {
+                        if let Some((_, path)) = chips.get(index) {
+                            if &app.create.video == path {
+                                app.create.video.clear();
+                            } else {
+                                app.create.subtitle.clear();
+                            }
+                            app.create.output.clear();
+                            app.create.output_edited = false;
+                            app.create.auto_upload = false;
+                        }
+                    }
                     app.create.sync_output(&app.backend);
                     ui.field("输出文件").children(|ui| {
                         ui.row().w_fill().gap(6).items_center().children(|ui| {
@@ -100,37 +108,11 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                     );
                     match app.create.tab {
                         CreateTab::Basic => {
-                            ui.row().w_fill().gap(22).items_center().children(|ui| {
-                                let mut hot = app.create.burn_hot_progress;
-                                if ui.switch(&mut hot, "高能进度条").changed() {
-                                    app.create.burn_hot_progress = hot;
-                                }
-                            });
-                            if app.create.burn_hot_progress {
-                                let preview_unplayed = app.create.burn_hot_progress_color.clone();
-                                let preview_played = app.create.burn_hot_progress_fill_color.clone();
-                                ui.grid(150.0).w_fill().gap(10).children(|ui| {
-                                    ui.field("采样间隔（秒，0.5–600）").children(|ui| {
-                                        ui.number_input(&mut app.create.burn_hot_progress_interval, 0.5..=600.0).decimals(1).step(1.0).w_fill();
-                                    });
-                                    ui.field("高度（px，20–300）").children(|ui| {
-                                        ui.number_input(&mut app.create.burn_hot_progress_height, 20_u32..=300).w_fill();
-                                    });
-                                    ui.field("默认颜色（#RRGGBB）").children(|ui| {
-                                        ui.row().w_fill().gap(6).items_center().children(|ui| {
-                                            widgets::color_swatch(ui, &preview_unplayed);
-                                            ui.text_input(&mut app.create.burn_hot_progress_color).w_fill().placeholder("如 #F9F5F3");
-                                        });
-                                    });
-                                    ui.field("覆盖颜色（#RRGGBB）").children(|ui| {
-                                        ui.row().w_fill().gap(6).items_center().children(|ui| {
-                                            widgets::color_swatch(ui, &preview_played);
-                                            ui.text_input(&mut app.create.burn_hot_progress_fill_color).w_fill().placeholder("如 #333333");
-                                        });
-                                    });
-                                });
-                                if preview_unplayed.trim().eq_ignore_ascii_case(&preview_played) {
-                                }
+                            let c = &mut app.create;
+                            ui.switch(&mut c.burn_hot_progress, "叠加高能进度条");
+                            if c.burn_hot_progress {
+                                params::hot(ui, &mut c.burn_hot_progress_height, &mut c.burn_hot_progress_interval,
+                                    &mut c.burn_hot_progress_color, &mut c.burn_hot_progress_fill_color, true);
                             }
                             ui.separator();
                             let mut trim = app.create.trim_enabled;
@@ -156,104 +138,18 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                             draft_source = upload_settings(app, ui, xml_only);
                         }
                         CreateTab::Danmaku => {
-                            let template_options: Vec<(String, &str)> = std::iter::once((String::new(), "选择弹幕预设…"))
-                                .chain(presets.danmakus.iter().map(|p| (p.id.clone(), p.name.as_str())))
-                                .collect();
-                            ui.row().w_fill().gap(8).items_center().children(|ui| {
-                                ui.text("预设").text_sm().muted();
-                                let mut selected = app.create.danmaku_preset_id.clone();
-                                if ui.select(&mut selected, &template_options).w(210).changed() {
-                                    app.create.danmaku_preset_id = selected.clone();
-                                    if let Some(preset) = presets.danmakus.iter().find(|p| p.id == selected) {
-                                        app.create.danmaku = preset.options.clone();
-                                    }
-                                }
-                                ui.text_input(&mut app.create.danmaku_preset_name).placeholder("新弹幕预设名称").w(160);
-                                if ui.button("保存预设").small().outline().clicked() {
-                                    match app.backend.save_danmaku_preset(&app.create.danmaku_preset_name, app.create.danmaku.clone()) {
-                                        Ok(preset) => {
-                                            app.create.danmaku_preset_id = preset.id;
-                                            app.create.danmaku_preset_name.clear();
-                                            app.async_rt.toast("弹幕预设已保存", "", ToastTone::Success);
-                                        }
-                                        Err(err) => app.async_rt.toast("保存弹幕预设失败", err, ToastTone::Warning),
-                                    }
-                                }
-                                if !app.create.danmaku_preset_id.is_empty()
-                                    && ui.button("删除所选预设").icon(IconName::Trash).ghost().small().icon_only().tooltip("删除所选预设").clicked()
-                                {
-                                    match app.backend.delete_danmaku_preset(&app.create.danmaku_preset_id) {
-                                        Ok(()) => {
-                                            app.create.danmaku_preset_id.clear();
-                                            app.async_rt.toast("弹幕预设已删除", "", ToastTone::Info);
-                                        }
-                                        Err(err) => app.async_rt.toast("删除弹幕预设失败", err, ToastTone::Warning),
-                                    }
-                                }
-                            });
-                            if !app.create.subtitle.trim().is_empty()
-                                && extension_lower(&app.create.subtitle) != "xml"
-                            {
-                                ui.alert("弹幕样式只在弹幕文件是 B 站 XML 时生效；当前所选文件会直接作为字幕压入视频。").title("当前不是 XML 弹幕").warning();
+                            if !app.create.subtitle.trim().is_empty() && extension_lower(&app.create.subtitle) != "xml" {
+                                ui.alert("当前字幕会直接压入视频，无需转换。").title("直接使用字幕").warning();
+                            } else {
+                                let lib = params::Library { store: &app.snapshot.presets, backend: &app.backend, manage: true };
+                                lib.danmaku(ui, &mut app.create.presets.danmaku, &mut app.create.danmaku);
+                                ui.separator();
                             }
-                            widgets::danmaku_fields(ui, &mut app.create.danmaku);
-                            ui.separator();
-                            ui.grid(250.0).w_fill().gap(12).children(|ui| {
-                                ui.field("字幕时间偏移（秒，正数延后）").children(|ui| {
-                                    ui.number_input(&mut app.create.subtitle_offset, -3600.0..=3600.0).decimals(2).step(0.1).w_fill();
-                                });
-                                ui.field("字体目录（可选）").children(|ui| {
-                                    widgets::path_picker(
-                                        ui,
-                                        &mut app.create.fonts_dir,
-                                        "留空使用系统字体",
-                                        "create.fonts_dir",
-                                        FileDialog::open_folder().title("选择字体目录"),
-                                        "选择字体目录",
-                                    );
-                                });
-                            });
+                            params::subtitle(ui, &mut app.create.subtitle_offset, &mut app.create.fonts_dir, "create.fonts_dir");
                         }
                         CreateTab::Ffmpeg => {
-                            let template_options: Vec<(String, &str)> = std::iter::once((String::new(), "选择编码模板…"))
-                                .chain(presets.encodes.iter().map(|p| (p.id.clone(), p.name.as_str())))
-                                .collect();
-                            ui.row().w_fill().gap(8).items_center().children(|ui| {
-                                ui.text("预设").text_sm().muted();
-                                let mut selected = app.create.encode_preset_id.clone();
-                                if ui.select(&mut selected, &template_options).w(210).changed() {
-                                    app.create.encode_preset_id = selected.clone();
-                                    if let Some(preset) = presets.encodes.iter().find(|p| p.id == selected) {
-                                        app.create.encode = preset.encode.clone();
-                                        if app.create.encode.encoder.is_copy() {
-                                            app.create.encode.audio = AudioCodec::Copy;
-                                        }
-                                    }
-                                }
-                                ui.text_input(&mut app.create.encode_preset_name).placeholder("新模板名称").w(160);
-                                if ui.button("保存模板").small().outline().clicked() {
-                                    match app.backend.save_encode_preset(&app.create.encode_preset_name, app.create.encode.clone()) {
-                                        Ok(preset) => {
-                                            app.create.encode_preset_id = preset.id;
-                                            app.create.encode_preset_name.clear();
-                                            app.async_rt.toast("编码模板已保存", "", ToastTone::Success);
-                                        }
-                                        Err(err) => app.async_rt.toast("保存编码模板失败", err, ToastTone::Warning),
-                                    }
-                                }
-                                if !app.create.encode_preset_id.is_empty()
-                                    && ui.button("删除所选模板").icon(IconName::Trash).ghost().small().icon_only().tooltip("删除所选模板").clicked()
-                                {
-                                    match app.backend.delete_encode_preset(&app.create.encode_preset_id) {
-                                        Ok(()) => {
-                                            app.create.encode_preset_id.clear();
-                                            app.async_rt.toast("编码模板已删除", "", ToastTone::Info);
-                                        }
-                                        Err(err) => app.async_rt.toast("删除编码模板失败", err, ToastTone::Warning),
-                                    }
-                                }
-                            });
-                            widgets::encode_fields(ui, &mut app.create.encode, false);
+                            let lib = params::Library { store: &app.snapshot.presets, backend: &app.backend, manage: true };
+                            lib.encode(ui, &mut app.create.presets.encode, &mut app.create.encode, false);
                         }
                     }
                 });
@@ -348,12 +244,10 @@ pub fn show(app: &mut DesktopApp, ui: &mut Ui<'_>) {
         app.render_create_preview();
     }
     if let Some(source) = draft_source {
-        app.publish.upload_files = vec![source];
-        app.publish.upload_recording = None;
+        let context = app.workbench_recording(&source);
         app.publish.upload_append_mode = false;
-        app.publish.preflight = None;
-        app.publish.tab = crate::forms::PublishTab::Upload;
-        app.navigate(crate::app::Page::Publish);
+        app.use_in_upload(vec![source], None);
+        app.publish.upload_recording = context;
     }
     if let Some((submission, follow)) = submission {
         let upload_attached = follow.is_some();
@@ -391,12 +285,12 @@ fn workbench_batch(app: &mut DesktopApp, ui: &mut Ui<'_>) {
         if ui.button("清空批量素材").ghost().small().clicked() {
             app.create.batch_sources.clear();
         }
-        let busy = app.async_rt.is_pending("tools.batch");
+        let busy = app.async_rt.is_pending("create.batch");
         if ui.button(format!("批量处理 ({count})")).primary().disabled(busy || count == 0).clicked() {
             let sources = app.create.batch_sources.clone();
             let burn_template = app.create.burn_spec();
             let transcode_template = app.create.transcode_spec();
-            app.async_rt.spawn(app.backend.clone(), "tools.batch", false, None, move |backend| {
+            app.async_rt.spawn(app.backend.clone(), "create.batch", false, None, move |backend| {
                 use crate::pages::media_batch::{BatchOutputs, ReportRow, check_source, path_key};
                 let mut outputs = BatchOutputs::new(&backend);
                 let mut seen = std::collections::HashSet::new();
@@ -426,10 +320,10 @@ fn workbench_batch(app: &mut DesktopApp, ui: &mut Ui<'_>) {
                     })();
                     report.push(ReportRow { input, outcome });
                 }
-                Ok(crate::async_rt::Payload::MediaBatch(report))
+                Ok(crate::async_rt::Payload::MediaBatch { tab: None, rows: report })
             });
         }
-        if let Some(id) = crate::pages::media_batch::report(ui, &app.tools.batch_report, &app.snapshot.tasks) {
+        if let Some(id) = crate::pages::media_batch::report(ui, &app.workbench_batch_report, &app.snapshot.tasks) {
             app.tasks.selected_id = Some(id);
             app.tasks.group = crate::forms::TaskGroup::All;
             app.tasks.kind_filter = None;
@@ -487,7 +381,7 @@ fn upload_settings(app: &mut DesktopApp, ui: &mut Ui<'_>, xml_only: bool) -> Opt
         }
         upload::fields(app, ui, cover_video.as_deref());
         ui.separator();
-        upload::review(app, ui, &app.publish.upload_spec(), !output);
+        upload::review(app, ui, &app.publish.upload_plan(), !output);
         ui.separator();
         upload::preset_actions(app, ui);
     });
@@ -506,12 +400,15 @@ fn with_workbench_source<T>(
         &mut app.publish.upload_files,
         if source.is_empty() { Vec::new() } else { vec![source.to_owned()] },
     );
-    let recording = app.publish.upload_recording.take();
+    let context = app.workbench_recording(source);
+    let recording = std::mem::replace(&mut app.publish.upload_recording, context);
+    app.publish.swap_workbench_cover_cache(&mut app.create);
     let append_mode = std::mem::replace(&mut app.publish.upload_append_mode, false);
     app.publish.refresh_upload_cover();
     let result = use_draft(app);
     app.publish.upload_files = files;
     app.publish.upload_recording = recording;
+    app.publish.swap_workbench_cover_cache(&mut app.create);
     app.publish.upload_append_mode = append_mode;
     result
 }

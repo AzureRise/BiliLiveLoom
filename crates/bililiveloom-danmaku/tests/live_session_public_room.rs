@@ -48,7 +48,7 @@ fn live_session_delivers_real_events_to_the_actor_and_seals_one_xml() {
     let options = SessionCaptureOptions::new(
         room_id,
         "live-smoke-session",
-        DanmakuCaptureOptions::default(),
+        DanmakuCaptureOptions { chat: true, ..Default::default() },
     );
     let actor = Arc::new(
         DanmakuSegmentActor::spawn(options.clone()).expect("spawn danmaku segment actor"),

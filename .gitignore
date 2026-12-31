@@ -19,6 +19,7 @@
 # Local secrets / settings / tool binaries (download separately or use Releases)
 .env
 .env.*
+.biliup/
 settings.json
 tasks.json
 presets.json

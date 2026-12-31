@@ -4,7 +4,6 @@
 use bililiveloom_core::models::SyncSpec;
 use bililiveloom_core::sync::SyncPlan;
 use bililiveloom_core::Backend;
-use bililiveloom_core::MediaInfo;
 use cpui::{Bitmap, Waker};
 use std::collections::{HashSet, VecDeque};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -28,17 +27,11 @@ pub struct ToastEvent {
 }
 
 pub enum Payload {
+    SettingsCommitted(Box<bililiveloom_core::models::Settings>),
     None,
     Text(String),
     RecordingSpace { directory: String, available: Option<u64> },
-    Library {
-        root: String,
-        recursive: bool,
-        files: Vec<MediaInfo>,
-        note: String,
-    },
-    LibraryTrash { source: String, trashed: String },
-    LibraryRestore { original: String, trashed: String },
+    LibraryRestore { original: String },
     Rooms {
         token: u64,
         auto_record: bool,
@@ -46,13 +39,18 @@ pub enum Payload {
         results: Vec<bililiveloom_core::backend::RoomAddResult>,
     },
     SyncPreview { spec: SyncSpec, plan: SyncPlan },
+    HistorySync { files: Vec<String>, skipped_covers: usize },
+    WebdavPreview { spec: bililiveloom_core::WebDavSpec, files: Vec<bililiveloom_core::webdav::RemoteFile> },
     Subscription(bililiveloom_core::models::Subscription),
     SubscriptionCheck(bililiveloom_core::models::SubscriptionCheck),
     SubscriptionsChecked(Vec<bililiveloom_core::models::SubscriptionCheck>),
-    MediaBatch(Vec<crate::pages::media_batch::ReportRow>),
-    ToolPreview { input: String, second: f64, encode: Option<bililiveloom_core::models::EncodeOptions>, bitmap: Bitmap },
-    Preview { spec: bililiveloom_core::models::PreviewSpec, path: String },
-    UploadCoverThumb { source: String, bitmap: Result<Bitmap, String> },
+    MediaBatch { tab: Option<crate::forms::ToolsTab>, rows: Vec<crate::pages::media_batch::ReportRow> },
+    MergeBatch { failed_groups: Vec<Vec<String>>, rows: Vec<crate::pages::media_batch::ReportRow> },
+    ToolPreview { tab: crate::forms::ToolsTab, input: String, second: f64, encode: Option<bililiveloom_core::models::EncodeOptions>, bitmap: Bitmap },
+    Preview { spec: bililiveloom_core::models::PreviewSpec, path: String, bitmap: Bitmap },
+    UploadCoverDesign { path: String, bitmap: Bitmap },
+    UploadCoverThumb { source: String, generation: u64, result: crate::covers::ThumbnailResult },
+    OriginalImage { generation: u64, result: Result<Bitmap, String> },
     Preflight {
         spec: bililiveloom_core::models::UploadSpec,
         outcome: bililiveloom_core::biliup::PreflightOutcome,
@@ -75,7 +73,7 @@ pub enum Payload {
         result: Result<Vec<String>, String>,
     },
     /// A finished room-cover fetch; `bitmap=None` means failed/undecodable.
-    Cover { room_id: u32, url: String, bitmap: Option<Bitmap> },
+    Cover { avatar: bool, generation: u64, url: String, bitmap: Option<Bitmap> },
     /// Result of a read-only remote manuscript lookup for append mode.
     RemoteVideo {
         account_id: String,
@@ -105,7 +103,6 @@ pub struct AsyncRuntime {
     pending: HashSet<String>,
     toasts: VecDeque<ToastEvent>,
     pub last_live_sync: Instant,
-    pub last_subscription_tick: Instant,
 }
 
 impl AsyncRuntime {
@@ -118,7 +115,6 @@ impl AsyncRuntime {
             pending: HashSet::new(),
             toasts: VecDeque::new(),
             last_live_sync: Instant::now() - std::time::Duration::from_secs(30),
-            last_subscription_tick: Instant::now() - std::time::Duration::from_secs(60),
         }
     }
 
@@ -130,12 +126,25 @@ impl AsyncRuntime {
         self.waker = Some(waker);
     }
 
+    pub fn wake(&self) {
+        if let Some(waker) = &self.waker {
+            waker.wake();
+        }
+    }
+
     pub fn is_pending(&self, key: &str) -> bool {
         self.pending.contains(key)
     }
 
     pub fn is_pending_prefix(&self, prefix: &str) -> bool {
         self.pending.iter().any(|key| key.starts_with(prefix))
+    }
+
+    /// Reserve at most two UI image workers across live and publish pages.
+    pub fn image_worker_available(&self) -> bool {
+        self.has_waker() && self.pending.iter().filter(|key| {
+            key.starts_with("live.cover.") || matches!(key.as_str(), "publish.cover_thumb" | "preview.original")
+        }).count() < 2
     }
 
     pub fn pending_count(&self) -> usize {

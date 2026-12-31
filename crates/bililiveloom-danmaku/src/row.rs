@@ -53,6 +53,8 @@ use std::fmt::Write as _;
 /// Root flags (and render controls) for one segment XML document.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct XmlFlags {
+    /// Ordinary chat rows were enabled.
+    pub chat: bool,
     /// `gift="1"`: gift rows were enabled when the segment opened.
     pub gift: bool,
     /// `super_chat="1"`: SuperChat rows were enabled.
@@ -71,6 +73,7 @@ pub struct XmlFlags {
 impl Default for XmlFlags {
     fn default() -> Self {
         Self {
+            chat: false,
             gift: false,
             super_chat: false,
             guard: false,
@@ -84,6 +87,7 @@ impl Default for XmlFlags {
 impl From<&DanmakuCaptureOptions> for XmlFlags {
     fn from(options: &DanmakuCaptureOptions) -> Self {
         Self {
+            chat: options.chat,
             gift: options.gift,
             super_chat: options.super_chat,
             guard: options.guard,
@@ -111,7 +115,7 @@ impl DanmakuCaptureOptions {
     /// `false`.
     pub fn records_kind(&self, kind: &DanmakuEventKind) -> bool {
         match kind {
-            DanmakuEventKind::Chat { .. } => true,
+            DanmakuEventKind::Chat { .. } => self.chat,
             DanmakuEventKind::Gift { .. } => self.gift,
             DanmakuEventKind::GuardBuy { .. } => self.guard,
             DanmakuEventKind::SuperChat { .. } => self.super_chat,
@@ -591,7 +595,8 @@ impl XmlHeader {
         out.push_str(&escape_attr(&self.segment_id));
         let _ = writeln!(
             out,
-            "\" loom_version=\"1\" gift=\"{}\" super_chat=\"{}\" guard=\"{}\" room_change=\"{}\" server_timestamp=\"{}\" raw=\"{}\">",
+            "\" loom_version=\"1\" chat=\"{}\" gift=\"{}\" super_chat=\"{}\" guard=\"{}\" room_change=\"{}\" server_timestamp=\"{}\" raw=\"{}\">",
+            flag(flags.chat),
             flag(flags.gift),
             flag(flags.super_chat),
             flag(flags.guard),
@@ -790,6 +795,7 @@ mod tests {
 
     fn all_options() -> DanmakuCaptureOptions {
         DanmakuCaptureOptions {
+            chat: true,
             gift: true,
             super_chat: true,
             guard: true,
@@ -858,22 +864,24 @@ mod tests {
     }
 
     #[test]
-    fn defaults_match_the_phase_zero_option_table() {
+    fn defaults_disable_all_kinds_in_options_and_xml_flags() {
         let options = DanmakuCaptureOptions::default();
+        assert!(!options.chat);
         assert!(!options.gift);
-        assert!(options.super_chat);
-        assert!(options.guard);
-        assert!(options.room_changes);
+        assert!(!options.super_chat);
+        assert!(!options.guard);
+        assert!(!options.room_changes);
         assert!(options.server_timestamp);
         assert!(!options.raw);
         let flags = options.xml_flags();
         assert_eq!(
             flags,
             XmlFlags {
+                chat: false,
                 gift: false,
-                super_chat: true,
-                guard: true,
-                room_change: true,
+                super_chat: false,
+                guard: false,
+                room_change: false,
                 server_timestamp: true,
                 raw: false,
             }
@@ -891,8 +899,11 @@ mod tests {
     fn options_filter_kinds_and_distinguish_disabled_from_unrecordable() {
         let options = DanmakuCaptureOptions::default();
         let chat = chat_event("hello", None);
-        assert!(options.records(&chat));
-        assert!(XmlRow::from_event(&chat, 0, &options).is_ok());
+        assert!(!options.records(&chat));
+        assert_eq!(XmlRow::from_event(&chat, 0, &options), Err(RowSkip::DisabledKind));
+        let chat_only = DanmakuCaptureOptions { chat: true, ..options };
+        assert!(chat_only.records(&chat));
+        assert!(XmlRow::from_event(&chat, 0, &chat_only).is_ok());
 
         let gift = event(sample_gift(), RawRetention::off());
         assert!(!options.records(&gift), "gift defaults to disabled");
@@ -908,8 +919,8 @@ mod tests {
         assert!(enabled.records(&gift));
         assert!(XmlRow::from_event(&gift, 0, &enabled).is_ok());
 
-        // Disabling chat is not possible through the type: there is no chat
-        // flag, so chat is always recorded.
+        assert!(!enabled.records(&chat));
+        assert!(!chat_only.records(&gift));
         let interact = event(
             serde_json::json!({"cmd": "INTERACT_WORD", "data": {"uid": 1, "uname": "u", "msg_type": 2}}),
             RawRetention::off(),
@@ -1070,7 +1081,7 @@ mod tests {
         };
         assert_eq!(
             header.to_xml(),
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<i recording_start_time_ms=\"1767000004321\" room_id=\"5440\" session_id=\"session-1\" segment_id=\"segment-1\" loom_version=\"1\" gift=\"1\" super_chat=\"1\" guard=\"1\" room_change=\"1\" server_timestamp=\"1\" raw=\"0\">\n"
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<i recording_start_time_ms=\"1767000004321\" room_id=\"5440\" session_id=\"session-1\" segment_id=\"segment-1\" loom_version=\"1\" chat=\"1\" gift=\"1\" super_chat=\"1\" guard=\"1\" room_change=\"1\" server_timestamp=\"1\" raw=\"0\">\n"
         );
         let mut out = String::new();
         header.write_xml(&mut out);
@@ -1085,7 +1096,7 @@ mod tests {
         let xml = disabled.to_xml();
         assert!(xml.contains("session_id=\"a&amp;b&lt;c&gt;&quot;d&quot;\""));
         assert!(xml.contains("segment_id=\"seg&apos;&amp;\""));
-        assert!(xml.contains("gift=\"0\" super_chat=\"0\" guard=\"0\" room_change=\"0\" server_timestamp=\"0\" raw=\"0\""));
+        assert!(xml.contains("chat=\"0\" gift=\"0\" super_chat=\"0\" guard=\"0\" room_change=\"0\" server_timestamp=\"0\" raw=\"0\""));
     }
 
     #[test]
@@ -1263,6 +1274,7 @@ mod tests {
     #[test]
     fn empty_document_is_still_closed_and_header_flags_describe_disabled_kinds() {
         let options = DanmakuCaptureOptions {
+            chat: false,
             gift: false,
             super_chat: false,
             guard: false,
@@ -1279,7 +1291,7 @@ mod tests {
         };
         let xml = render_document(&header, &[]);
         assert_eq!(xml.matches("</i>").count(), 1);
-        assert!(xml.contains("gift=\"0\" super_chat=\"0\" guard=\"0\" room_change=\"0\" server_timestamp=\"1\" raw=\"0\""));
+        assert!(xml.contains("chat=\"0\" gift=\"0\" super_chat=\"0\" guard=\"0\" room_change=\"0\" server_timestamp=\"1\" raw=\"0\""));
         assert!(parse_rows(&xml).is_empty());
     }
 

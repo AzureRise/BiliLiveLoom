@@ -342,29 +342,78 @@ fn embedded_engine_tool_info() -> ToolInfo {
     }
 }
 
-/// Find a sibling executable for signing in through a separate console.
-pub fn launch_login_console(biliup: &Path, account: &str) -> Result<std::process::Child, String> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
-        let mut cmd = Command::new("cmd.exe");
-        cmd.arg("/C");
-        let mut command_line = format!("\"\"{}\" auth login --method qrcode --activate", biliup.display());
-        if !account.trim().is_empty() {
-            command_line.push_str(&format!(" --name \"{}\"", account.trim().replace('"', "")));
+/// Use a fresh Windows console. A GUI process can have NULL or redirected
+/// standard handles. Leaving STARTF_USESTDHANDLES unset lets the console host
+/// supply all three handles, instead of copying those of the desktop process.
+#[cfg(windows)]
+pub(crate) struct LoginConsole(std::os::windows::io::OwnedHandle);
+
+#[cfg(windows)]
+impl LoginConsole {
+    pub(crate) fn launch(binary: &Path, name: &str) -> std::io::Result<Self> {
+        use std::os::windows::{ffi::OsStrExt, io::FromRawHandle};
+        use windows_sys::Win32::{Foundation::CloseHandle, System::Threading::*};
+        let invalid = || std::io::Error::from(std::io::ErrorKind::InvalidInput);
+        let name = crate::biliup::validate_account_name(name).map_err(|_| invalid())?;
+        let path: Vec<u16> = binary.as_os_str().encode_wide().collect();
+        if path.contains(&0) || path.contains(&34) || name.starts_with('-') {
+            return Err(invalid());
         }
-        command_line.push_str(" && echo. && echo Login finished. You can close this window. && pause\"");
-        cmd.arg(command_line);
-        let child = cmd.creation_flags(CREATE_NEW_CONSOLE)
-            .spawn()
-            .map_err(|e| format!("无法打开登录终端：{e}"))?;
-        return Ok(child);
+        // CreateProcessW accepts one writable UTF-16 argv buffer. The path is
+        // quoted explicitly. Every subsequent argument is a validated atom.
+        let mut argv = vec![34u16];
+        argv.extend_from_slice(&path);
+        argv.push(34);
+        for arg in ["auth", "login", "--name", &name, "--method", "qrcode"] {
+            argv.push(32);
+            argv.extend(arg.encode_utf16());
+        }
+        argv.push(0);
+        let mut exe = path;
+        exe.push(0);
+        let mut startup = STARTUPINFOW::default();
+        startup.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+        #[cfg(test)]
+        { startup.dwFlags = STARTF_USESHOWWINDOW; } // SW_HIDE for the fixture
+        let mut info = PROCESS_INFORMATION::default();
+        // SAFETY: both buffers are NUL-terminated and live through the call.
+        // No handles are inherited. The returned handles are closed exactly once.
+        unsafe {
+            if CreateProcessW(
+                exe.as_ptr(), argv.as_mut_ptr(), std::ptr::null(), std::ptr::null(),
+                0, CREATE_NEW_CONSOLE, std::ptr::null(), std::ptr::null(), &startup, &mut info,
+            ) == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            CloseHandle(info.hThread);
+            Ok(Self(std::os::windows::io::OwnedHandle::from_raw_handle(info.hProcess)))
+        }
     }
-    #[cfg(not(windows))]
-    {
-        let _ = (biliup, account);
-        Err("当前平台请在终端运行 biliup auth login --method qrcode".into())
+
+    pub(crate) fn poll(&self) -> std::io::Result<Option<i32>> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::{Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT}, System::Threading::*};
+        let mut code = 0;
+        let handle = self.0.as_raw_handle();
+        // SAFETY: self holds the process handle until after both calls.
+        unsafe {
+            match WaitForSingleObject(handle, 100) {
+                WAIT_TIMEOUT => Ok(None),
+                WAIT_OBJECT_0 if GetExitCodeProcess(handle, &mut code) != 0 => Ok(Some(code as i32)),
+                _ => Err(std::io::Error::last_os_error()),
+            }
+        }
+    }
+
+    pub(crate) fn stop(&self) {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::Threading::*;
+        // SAFETY: cancellation targets only this request's process handle.
+        unsafe {
+            let handle = self.0.as_raw_handle();
+            TerminateProcess(handle, 1);
+            WaitForSingleObject(handle, 2000);
+        }
     }
 }
 
